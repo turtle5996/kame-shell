@@ -228,6 +228,20 @@ pub(crate) async fn close(core: &Core, session_id: &str) -> Result<()> {
     .fetch_all(&core.store.db)
     .await?;
     for request in open {
+        // The machine that ran the AI has a copy, which would stay open there.
+        match remote::of(core, &request.node_id).await {
+            Ok(Some(remote)) => {
+                let path = format!("/permissions/{}/decide", request.id);
+                let body = DecidePermission { decision: PermissionDecision::Deny };
+                let answer: Result<DecidePermissionResponse> =
+                    remote.execute(Method::POST, &path, &body, ACTION_TIMEOUT).await;
+                if let Err(error) = answer.map(drop) {
+                    tracing::debug!(%error, id = request.id, "cannot close a request there");
+                }
+            }
+            Ok(None) => {}
+            Err(error) => tracing::debug!(%error, id = request.id, "cannot reach its machine"),
+        }
         core.emit(ClientEvent::PermissionDecided {
             id: request.id,
             session_id: request.session_id,

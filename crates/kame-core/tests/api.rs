@@ -2625,11 +2625,16 @@ async fn workers_run_in_parallel_and_record_their_output() {
 
 #[tokio::test]
 async fn ended_workers_ask_for_nothing() {
-    let server = Server::start().await;
-    let worker = server.spawn_worker(json!({"prompt": "use Bash"})).await;
-    assert_eq!(server.ended(&worker).await["status"], "failed");
-    let (_, pending) = server.get("/permissions/pending").await;
-    assert_eq!(pending, json!([]));
+    // The AI runs here, or on the other machine, which has a copy of the request.
+    let (a, b) = paired().await;
+    for node in ["hub", "myserver"] {
+        let worker = a.spawn_worker(json!({"prompt": "use Bash", "node_id": node})).await;
+        assert_eq!(a.ended(&worker).await["status"], "failed", "{node}");
+        for server in [&a, &b] {
+            let (_, pending) = server.get("/permissions/pending").await;
+            assert_eq!(pending, json!([]), "{node}");
+        }
+    }
 }
 
 #[tokio::test]
