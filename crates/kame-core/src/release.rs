@@ -1,12 +1,12 @@
 //! Updates from the releases on GitHub: a server that runs a downloaded
 //! `kame-core` replaces it with the one of the latest release, and starts again.
 
-use crate::AppState;
+use crate::{AppState, Core};
 use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
-    sync::Mutex,
-    time::Duration,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 use tokio::task::JoinSet;
 
@@ -14,6 +14,9 @@ use tokio::task::JoinSet;
 const REPO: &str = "turtle5996/kame-shell";
 /// How often the latest release is looked up.
 const CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// How old a lookup may be when the user asks.
+const RECHECK: Duration = Duration::from_secs(5 * 60);
+const RECHECK_TIMEOUT: Duration = Duration::from_secs(2);
 const API_TIMEOUT: Duration = Duration::from_secs(20);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const MAX_DOWNLOAD: u64 = 300 * 1024 * 1024;
@@ -36,6 +39,8 @@ pub(crate) struct Release {
 #[derive(Default)]
 pub(crate) struct Releases {
     latest: Mutex<Option<Release>>,
+    /// When the latest release was last looked up.
+    checked: Mutex<Option<Instant>>,
 }
 
 impl Releases {
@@ -44,13 +49,20 @@ impl Releases {
     }
 }
 
+/// This program as it was started. Linux follows the file when it is renamed,
+/// as an update does, so it is asked once, when the server starts.
+pub(crate) fn program() -> Option<&'static Path> {
+    static PROGRAM: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PROGRAM.get_or_init(|| std::env::current_exe().ok()).as_deref()
+}
+
 /// The directory of this server's binaries, if it was installed from a release:
 /// it runs as `kame-core` outside of a source checkout. The desktop app, which
 /// contains a server, is updated as a whole instead.
 pub(crate) fn installed_dir() -> Option<PathBuf> {
-    let program = std::env::current_exe().ok()?;
+    let program = program()?;
     let name = program.file_stem()?.to_str()?;
-    (name == "kame-core" && crate::update::checkout(&program).is_none())
+    (name == "kame-core" && crate::update::checkout(program).is_none())
         .then(|| program.parent().map(Path::to_owned))
         .flatten()
 }
@@ -65,17 +77,32 @@ pub(crate) fn spawn_check(core: AppState) -> Option<JoinSet<()>> {
     let mut tasks = JoinSet::new();
     tasks.spawn(async move {
         loop {
-            match latest().await {
-                Ok(found) => {
-                    let release = Release { tag: found.tag_name.clone(), sha: found.sha() };
-                    *core.releases.latest.lock().unwrap() = Some(release);
-                }
-                Err(error) => tracing::warn!(%error, "cannot look up the latest release"),
-            }
+            look_up(&core).await;
             tokio::time::sleep(CHECK_INTERVAL).await;
         }
     });
     Some(tasks)
+}
+
+/// Looks up the latest release unless that was done within `RECHECK`, so that
+/// one that just came out shows when the user checks for updates.
+pub(crate) async fn refresh(core: &Core) {
+    let checked = *core.releases.checked.lock().unwrap();
+    if installed_dir().is_some() && checked.is_none_or(|at| at.elapsed() > RECHECK) {
+        // The hub asks for the status with a short timeout.
+        let _ = tokio::time::timeout(RECHECK_TIMEOUT, look_up(core)).await;
+    }
+}
+
+async fn look_up(core: &Core) {
+    *core.releases.checked.lock().unwrap() = Some(Instant::now());
+    match latest().await {
+        Ok(found) => {
+            let release = Release { tag: found.tag_name.clone(), sha: found.sha() };
+            *core.releases.latest.lock().unwrap() = Some(release);
+        }
+        Err(error) => tracing::warn!(%error, "cannot look up the latest release"),
+    }
 }
 
 fn repo() -> String {
@@ -253,13 +280,8 @@ fn replace(new: &Path, target: &Path) -> std::io::Result<()> {
 /// Starts the server again with the program that is now in place of this one,
 /// with the same arguments and environment.
 pub(crate) fn restart() -> std::io::Result<()> {
-    let program = std::env::current_exe()?;
-    // Linux tells the path of a replaced program with " (deleted)".
-    let program = match program.to_str().and_then(|p| p.strip_suffix(" (deleted)")) {
-        Some(path) => PathBuf::from(path),
-        None => program,
-    };
-    let mut command = std::process::Command::new(&program);
+    let program = program().ok_or_else(|| std::io::Error::other("the program is unknown"))?;
+    let mut command = std::process::Command::new(program);
     command.args(std::env::args_os().skip(1)).env(RESTARTED, "1");
     #[cfg(unix)]
     {

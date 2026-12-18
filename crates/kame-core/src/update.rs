@@ -70,6 +70,7 @@ impl Updates {
 // ---- status ----
 
 async fn own_status(State(core): State<AppState>) -> Result<Json<NodeUpdateStatus>> {
+    release::refresh(&core).await;
     Ok(Json(local_status(&core).await?))
 }
 
@@ -141,6 +142,7 @@ async fn cluster_status(State(core): State<AppState>) -> Result<Json<ClusterUpda
     let nodes = core.store.nodes().await?;
     let statuses = nodes.iter().map(async |node| {
         if node.id == core.local_node_id {
+            release::refresh(&core).await;
             return local_status(&core).await;
         }
         let mut status = remote_status(&core, node).await;
@@ -233,8 +235,7 @@ impl Plan {
         if let Some(command) = command.filter(|command| !command.trim().is_empty()) {
             return Some(Self::Shell(command));
         }
-        let program = std::env::current_exe().ok();
-        if let Some(root) = program.as_deref().and_then(checkout) {
+        if let Some(root) = release::program().and_then(checkout) {
             return Some(Self::Checkout(root));
         }
         if let Some(dir) = release::installed_dir() {
