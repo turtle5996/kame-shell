@@ -21,6 +21,10 @@ pub struct NodeUpdateStatus {
     pub updating: bool,
     /// How the last update went, or why the server cannot be asked.
     pub last_message: Option<String>,
+    /// The latest release, for a server that updates from releases. It then
+    /// tells by itself whether it is outdated.
+    #[serde(default)]
+    pub release: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

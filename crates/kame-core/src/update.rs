@@ -2,7 +2,7 @@
 
 use crate::{
     error::{AppError, Result},
-    remote, AppState, Core,
+    release, remote, AppState, Core,
 };
 use axum::{
     extract::{Path, State},
@@ -73,9 +73,11 @@ async fn own_status(State(core): State<AppState>) -> Result<Json<NodeUpdateStatu
     Ok(Json(local_status(&core).await?))
 }
 
-fn latest_sha() -> Option<String> {
-    let sha = std::env::var("KAME_LATEST_SHA").ok()?;
-    Some(sha.trim().to_owned()).filter(|sha| !sha.is_empty())
+/// The build to update to: as set by the user, or else the latest release.
+fn latest_sha(core: &Core) -> Option<String> {
+    let sha = std::env::var("KAME_LATEST_SHA").ok();
+    let sha = sha.map(|sha| sha.trim().to_owned()).filter(|sha| !sha.is_empty());
+    sha.or_else(|| core.releases.latest().map(|r| r.sha).filter(|sha| !sha.is_empty()))
 }
 
 async fn local_status(core: &Core) -> Result<NodeUpdateStatus> {
@@ -96,8 +98,9 @@ async fn local_status(core: &Core) -> Result<NodeUpdateStatus> {
         latest_sha: None,
         updating,
         last_message,
+        release: core.releases.latest().map(|r| r.tag),
     };
-    compare(&mut status, (GIT_SHA, BUILT_AT), latest_sha().as_deref());
+    compare(&mut status, (GIT_SHA, BUILT_AT), latest_sha(core).as_deref());
     Ok(status)
 }
 
@@ -134,14 +137,17 @@ fn same_commit(a: &str, b: &str) -> bool {
 }
 
 async fn cluster_status(State(core): State<AppState>) -> Result<Json<ClusterUpdateStatus>> {
-    let latest = latest_sha();
+    let latest = latest_sha(&core);
     let nodes = core.store.nodes().await?;
     let statuses = nodes.iter().map(async |node| {
         if node.id == core.local_node_id {
             return local_status(&core).await;
         }
         let mut status = remote_status(&core, node).await;
-        compare(&mut status, (GIT_SHA, BUILT_AT), latest.as_deref());
+        // One that follows the releases knows best whether it is outdated.
+        if status.release.is_none() {
+            compare(&mut status, (GIT_SHA, BUILT_AT), latest.as_deref());
+        }
         Ok(status)
     });
     let nodes = join_all(statuses).await.into_iter().collect::<Result<_>>()?;
@@ -165,6 +171,7 @@ async fn remote_status(core: &Core, node: &Node) -> NodeUpdateStatus {
         latest_sha: None,
         updating: false,
         last_message: Some(message),
+        release: None,
     };
     let asked = async {
         let remote = remote::of(core, &node.id)
@@ -215,6 +222,8 @@ enum Plan {
     Shell(String),
     /// Builds the source this server comes from.
     Checkout(PathBuf),
+    /// Puts the binaries of the latest release into this directory.
+    Release(PathBuf),
 }
 
 impl Plan {
@@ -225,8 +234,13 @@ impl Plan {
             return Some(Self::Shell(command));
         }
         let program = std::env::current_exe().ok();
-        let directory = std::env::current_dir().ok();
-        [program, directory].iter().flatten().find_map(|path| checkout(path)).map(Self::Checkout)
+        if let Some(root) = program.as_deref().and_then(checkout) {
+            return Some(Self::Checkout(root));
+        }
+        if let Some(dir) = release::installed_dir() {
+            return Some(Self::Release(dir));
+        }
+        std::env::current_dir().ok().as_deref().and_then(checkout).map(Self::Checkout)
     }
 
     /// Run one after the other. No shell, as older PowerShells have no `&&`.
@@ -250,12 +264,13 @@ impl Plan {
                 build.current_dir(root);
                 vec![pull, build]
             }
+            Self::Release(_) => Vec::new(),
         }
     }
 }
 
 /// The checkout of kame-shell around a path. Others are none of our business.
-fn checkout(path: &FilePath) -> Option<PathBuf> {
+pub(crate) fn checkout(path: &FilePath) -> Option<PathBuf> {
     let is_ours = |dir: &&FilePath| {
         [".git", "Cargo.toml", "crates/kame-core/Cargo.toml"].iter().all(|f| dir.join(f).exists())
     };
@@ -282,8 +297,28 @@ async fn begin(core: &AppState, force: bool) -> Result<TriggerUpdateResponse> {
     tokio::spawn(async move {
         announce(&state).await;
         let log = state.store.data_dir().join("update.log");
-        let message = match run(plan, &log).await {
-            Ok(()) => DONE.to_owned(),
+        let result = match &plan {
+            Plan::Release(dir) => {
+                let work = state.store.data_dir().join("update");
+                release::install(dir, &work).await.map(Some)
+            }
+            _ => run(plan, &log).await.map(|()| None),
+        };
+        let message = match result {
+            Ok(Some(installed)) => {
+                let message = format!("{} 설치를 마쳤습니다. 다시 시작합니다.", installed.tag);
+                *state.updates.progress.lock().unwrap() =
+                    Progress { updating: true, last_message: Some(message) };
+                announce(&state).await;
+                // Lets the announcement reach the clients.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let error = release::restart().err();
+                format!(
+                    "업데이트를 설치했지만 다시 시작하지 못했습니다: {error:?}. \
+                     kame-core를 직접 다시 시작하세요."
+                )
+            }
+            Ok(None) => DONE.to_owned(),
             Err(reason) => {
                 tracing::warn!(reason, "update failed");
                 format!("업데이트에 실패했습니다: {reason}")
@@ -363,6 +398,7 @@ mod tests {
             latest_sha: None,
             updating: false,
             last_message: None,
+            release: None,
         }
     }
 

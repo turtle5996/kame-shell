@@ -26,13 +26,28 @@ async fn main() -> Result<()> {
         None => kame_node::paths::data_dir()?,
     };
     // Bind first, so a second instance fails before touching the database.
-    let listener = tokio::net::TcpListener::bind(args.bind)
-        .await
-        .with_context(|| format!("cannot listen on {}", args.bind))?;
+    let listener =
+        listen(args.bind).await.with_context(|| format!("cannot listen on {}", args.bind))?;
     let core = kame_core::open_default(&data_dir).await?;
     tracing::info!(data_dir = %data_dir.display(), "API token is in the `token` file there");
     tokio::select! {
         result = kame_core::serve(listener, core) => result,
         _ = tokio::signal::ctrl_c() => Ok(()),
+    }
+}
+
+/// After an update, the server that started this one may still be letting go
+/// of the port.
+async fn listen(address: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    let restarted = std::env::var_os("KAME_RESTARTED").is_some();
+    let mut tries = if restarted { 60 } else { 1 };
+    loop {
+        match tokio::net::TcpListener::bind(address).await {
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse && tries > 1 => {
+                tries -= 1;
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            result => return result,
+        }
     }
 }

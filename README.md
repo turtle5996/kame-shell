@@ -18,7 +18,16 @@ macOS · Windows · Linux를 모두 지원하는 **Main Host 중심 멀티서버
 - [docs/PROTOCOL.md](docs/PROTOCOL.md) — REST/WebSocket API, Heartbeat/Failover, 음성 WS, 슬래시 커맨드, `AiProvider` 규격
 - [docs/ROADMAP.md](docs/ROADMAP.md) — Phase 1~4 단계별 구현 로드맵 및 완료 기준(DoD)
 
-## 실행 방법
+## 설치 (릴리스)
+
+[Releases](https://github.com/turtle5996/kame-shell/releases/latest)에서 받습니다.
+
+- **Windows 앱**: `kame-shell-windows-x64-setup.exe`
+- **서버만** (화면 없는 기기): `kame-server-<os>-<arch>` 압축을 풀어 `kame-core`, `kame`을 원하는 폴더에 두고 `kame-core`를 실행합니다.
+
+릴리스에서 받은 `kame-core`는 앱의 **업데이트** 버튼으로 최신 릴리스를 받아 스스로 교체하고 다시 시작합니다(체크섬 확인 포함). 소스에서 빌드한 서버는 `git pull` 후 다시 빌드하며, `KAME_UPDATE_CMD`를 지정하면 그 명령을 대신 실행합니다.
+
+## 실행 방법 (소스)
 
 필요: Rust(stable), Node.js 20+, 그리고 OS별 [Tauri 2 준비물](https://v2.tauri.app/start/prerequisites/).
 
@@ -57,4 +66,6 @@ cargo run --release -p kame-cli -- browser screenshot   # PNG 경로 출력
 | `KAME_SERVER`, `KAME_TOKEN` | CLI·데스크톱 앱이 접속할 다른 기기의 Main Host와 토큰. CLI는 `KAME_URL`을 우선합니다. |
 | `KAME_BROWSER_PATH` | `kame browser`가 사용할 브라우저 실행 파일. Linux에서 root로 실행한다면 `exec chromium --no-sandbox "$@"` 같은 스크립트를 지정해야 합니다. |
 | `KAME_PERMISSION_MODE` | CLI AI의 도구 권한. `safe`(기본): 미리 허용한 도구만 사용. `auto_approve`: `claude`·`agy`에 `--dangerously-skip-permissions`를 전달해 **모든 도구를 확인 없이 실행**(Discord 등에서 온 요청 포함). AI가 실행되는 서버에 설정하며 `kame.env`에도 쓸 수 있습니다. 프로필별 설정(`permission_mode`)이 우선합니다. `claude`는 root로 실행 중이면 이 모드를 거부합니다. |
+| `KAME_UPDATE_CMD` | 업데이트 버튼이 실행할 명령. 없으면 소스 빌드는 `git pull` + `cargo build`, 릴리스 설치본은 최신 릴리스로 교체 |
+| `KAME_UPDATE_REPO` | 릴리스를 받을 GitHub 저장소 (기본 `turtle5996/kame-shell`) |
 | `KAME_PRICING` | 모델 단가표 (`crates/kame-ai/pricing.toml` 형식) |

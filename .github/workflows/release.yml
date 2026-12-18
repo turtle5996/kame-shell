@@ -1,0 +1,115 @@
+# Builds the servers for every platform and the Windows desktop installer, and
+# publishes them as a GitHub release, which servers update themselves from.
+# Runs for every `v*` tag, or by hand from the Actions tab.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag of the release (created at the chosen commit if missing)"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  # A draft until every file is there, as servers take the latest release.
+  draft:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create the draft
+        run: |
+          if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" \
+              --title "kame-shell $TAG" --notes "commit: $GITHUB_SHA"
+          fi
+
+  server:
+    needs: draft
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, name: linux-x86_64 }
+          - { os: macos-latest, target: aarch64-apple-darwin, name: macos-aarch64 }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, name: windows-x86_64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Install musl
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build kame-core and the kame CLI
+        run: cargo build --release --locked --target ${{ matrix.target }} -p kame-core -p kame-cli
+      - name: Pack (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p dist
+          tar -czf dist/kame-server-${{ matrix.name }}.tar.gz \
+            -C target/${{ matrix.target }}/release kame-core kame
+      - name: Pack (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $bin = "target/${{ matrix.target }}/release"
+          Compress-Archive -Path "$bin/kame-core.exe", "$bin/kame.exe" `
+            -DestinationPath dist/kame-server-${{ matrix.name }}.zip -Force
+      - name: Upload
+        shell: bash
+        run: gh release upload "$TAG" dist/* --clobber -R "$GITHUB_REPOSITORY"
+
+  windows-app:
+    needs: draft
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ui/src-tauri -> target
+      - name: Install UI dependencies
+        working-directory: ui
+        run: npm ci
+      - name: Build the desktop installer
+        working-directory: ui
+        run: npx tauri build --bundles nsis
+      - name: Upload
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $installer = Get-ChildItem ui/src-tauri/target/release/bundle/nsis/*.exe | Select-Object -First 1
+          Copy-Item $installer.FullName "dist/kame-shell-windows-x64-setup.exe"
+          gh release upload $env:TAG dist/kame-shell-windows-x64-setup.exe --clobber -R $env:GITHUB_REPOSITORY
+
+  publish:
+    needs: [server, windows-app]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Add checksums and publish
+        run: |
+          mkdir files && cd files
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" --pattern 'kame-*'
+          sha256sum kame-* > SHA256SUMS
+          cat SHA256SUMS
+          gh release upload "$TAG" SHA256SUMS --clobber -R "$GITHUB_REPOSITORY"
+          notes="$(printf 'Servers update themselves from this release.\n\n- Windows app: kame-shell-windows-x64-setup.exe\n- Servers: kame-server-<os>-<arch> (kame-core, kame)\n\ncommit: %s' "$GITHUB_SHA")"
+          gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false --latest --notes "$notes"
