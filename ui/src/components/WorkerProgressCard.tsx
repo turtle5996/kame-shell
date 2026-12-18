@@ -191,29 +191,42 @@ interface Props {
 
 /** What AIs are doing in the background. Takes no room while there is nothing to tell. */
 export function WorkerProgressCard({ projectId }: Props) {
-  const { workers, names, now, cancel } = useWorkers(projectId);
+  const { workers, names, now, cancel, clearFinished } = useWorkers(projectId);
   const [open, setOpen] = useState(true);
   if (workers.length === 0) return null;
 
   const states = workers.map(workerState);
   const overall = (["running", "failed", "done", "canceled"] as const).find((s) => states.includes(s))!;
+  const anyFinished = states.some((s) => s !== "running");
   return (
     <section aria-label="워커 진행 상황" className="rounded-lg border border-line bg-raised text-xs">
-      <button
-        type="button"
-        aria-expanded={open}
-        onClick={() => setOpen(!open)}
-        className="flex w-full items-center gap-2 rounded-lg px-3 py-1.5 text-left hover:bg-line/50"
-      >
-        <StateIcon state={overall} />
-        <span role="status" className="min-w-0 truncate font-medium">
-          {workerSummary(workers)}
-        </span>
-        <ActiveLogos workers={workers} names={names} />
-        <span className="ml-auto">
-          <Chevron open={open} />
-        </span>
-      </button>
+      <div className="flex items-center rounded-lg hover:bg-line/50">
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={() => setOpen(!open)}
+          className="flex min-w-0 flex-1 items-center gap-2 px-3 py-1.5 text-left"
+        >
+          <StateIcon state={overall} />
+          <span role="status" className="min-w-0 truncate font-medium">
+            {workerSummary(workers)}
+          </span>
+          <ActiveLogos workers={workers} names={names} />
+          <span className="ml-auto">
+            <Chevron open={open} />
+          </span>
+        </button>
+        {anyFinished && (
+          <button
+            type="button"
+            onClick={clearFinished}
+            title="끝난 워커를 목록에서 지웁니다"
+            className="mr-1.5 shrink-0 rounded-md px-2 py-0.5 text-muted hover:bg-line hover:text-text"
+          >
+            지우기
+          </button>
+        )}
+      </div>
       {open && (
         <ul className="max-h-80 overflow-y-auto border-t border-line py-1">
           {workers.map((w) => (

@@ -74,8 +74,8 @@ test("running and recently finished workers are shown, oldest first", () => {
   const all = [
     worker("new", { started_at: ago(1), project_id: "p" }),
     worker("old", { started_at: ago(600) }),
-    worker("recent", { status: "failed", finished_at: ago(14), project_id: "p" }),
-    worker("past", { status: "done", finished_at: ago(15), project_id: "p" }),
+    worker("recent", { status: "failed", finished_at: ago(2.9), project_id: "p" }),
+    worker("past", { status: "done", finished_at: ago(3), project_id: "p" }),
   ];
   assert.deepEqual(ids(visibleWorkers(all, null, NOW)), ["old"]);
   assert.deepEqual(ids(visibleWorkers(all, "p", NOW)), ["recent", "new"]);

@@ -3,7 +3,9 @@ import { api, onConnectionChange, onEvent } from "./api";
 import type { Message, PermissionDecision, PermissionRequest, WorkerInfo } from "./types";
 
 /** How long a finished worker stays listed. */
-export const RECENT_MS = 15 * 60_000;
+export const RECENT_MS = 3 * 60_000;
+/** How often the list is looked at again while only finished workers are shown. */
+const FINISHED_TICK_MS = 5000;
 /** Ends of workers may be missed while disconnected, so running ones are checked again. */
 const CHECK_MS = 30_000;
 /** While an AI replies it may start workers at any time. */
@@ -134,10 +136,12 @@ interface WorkerSnapshot {
   workers: WorkerInfo[];
   /** Names of the AI profiles by id. */
   names: ReadonlyMap<string, string>;
+  /** Finished workers the user cleared away. */
+  dismissed: ReadonlySet<string>;
 }
 
 /** Shared by every conversation on screen. */
-let snapshot: WorkerSnapshot = { workers: [], names: new Map() };
+let snapshot: WorkerSnapshot = { workers: [], names: new Map(), dismissed: new Set() };
 const listeners = new Set<() => void>();
 let stop: (() => void) | undefined;
 /** Profiles looked for already, so one that is gone is not asked for again and again. */
@@ -202,9 +206,9 @@ function subscribe(listener: () => void) {
 
 /** The workers to show for a project, or for all of them when null, with a clock for their timers. */
 export function useWorkers(projectId: string | null) {
-  const { workers: all, names } = useSyncExternalStore(subscribe, () => snapshot);
+  const { workers: all, names, dismissed } = useSyncExternalStore(subscribe, () => snapshot);
   const [now, setNow] = useState(Date.now);
-  const workers = visibleWorkers(all, projectId, now);
+  const workers = visibleWorkers(all, projectId, now).filter((w) => !dismissed.has(w.id));
   const running = workers.some((w) => workerState(w) === "running");
   const shown = workers.length > 0;
 
@@ -212,9 +216,15 @@ export function useWorkers(projectId: string | null) {
     if (!shown) return;
     const tick = () => setNow(Date.now());
     tick();
-    const timer = setInterval(tick, running ? 1000 : CHECK_MS);
+    const timer = setInterval(tick, running ? 1000 : FINISHED_TICK_MS);
     return () => clearInterval(timer);
   }, [shown, running]);
+
+  /** Takes the finished ones off the list, in every chat of this window. */
+  const clearFinished = () => {
+    const ended = workers.filter((w) => workerState(w) !== "running").map((w) => w.id);
+    publish({ dismissed: new Set([...snapshot.dismissed, ...ended]) });
+  };
 
   /** Fails when the server could not stop it. */
   const cancel = useCallback(async (id: string) => {
@@ -222,7 +232,7 @@ export function useWorkers(projectId: string | null) {
     await list.load();
   }, []);
 
-  return { workers, names, now, cancel };
+  return { workers, names, now, cancel, clearFinished };
 }
 
 /** Looks for new workers right away and often while an AI replies, in case an event was missed. */
