@@ -3,20 +3,16 @@ import { api } from "../api";
 import type { System } from "../systems";
 import type { AiProfile, PersonaUpdate } from "../types";
 import { Badge, RoleBadge } from "./Badge";
-import { Block, BUTTON, Card, Empty, FIELD, Highlight, Labeled, LoadError, Row, Segmented } from "./SettingsParts";
+import { Block, BUTTON, Card, Empty, FIELD, Labeled, LoadError, Row, Segmented } from "./SettingsParts";
 
 const ROLES = ["총괄 지휘", "홈서버 집사", "코드 구현", "코드 리뷰", "리서치", "문서 정리"];
-const KEYS = ["role_title", "role_description", "soul_md", "memory_md", "permission_mode"] as const;
+/** What the editor of an AI changes. The memory is the server's, edited on its own. */
+const KEYS = ["role_title", "role_description", "soul_md", "permission_mode"] as const;
 const PERMISSIONS = [
   ["", "기본"],
   ["safe", "안전 모드"],
   ["auto_approve", "자동 승인"],
 ] as const;
-const DOCUMENTS = [
-  { key: "soul_md", label: "SOUL.md (페르소나 · 지침)", placeholder: "말투, 판단 기준, 꼭 지켜야 할 규칙" },
-  { key: "memory_md", label: "MEMORY.md (장기 기억)", placeholder: "대화가 바뀌어도 기억해야 할 사실" },
-] as const;
-type DocumentKey = (typeof DOCUMENTS)[number]["key"];
 
 const count = new Intl.NumberFormat("ko");
 /** A memory is sent whole on every turn, so the server keeps it small. */
@@ -29,12 +25,12 @@ type Draft = Partial<PersonaUpdate>;
 
 /** Unsaved text by AI. Outlives the settings, which Escape closes. */
 let kept: Record<string, Draft> = {};
+/** Unsaved server memories by server, likewise. */
+let keptMemory: Record<string, string> = {};
 
 /** What the server has for an AI, and why the last request for it failed. */
 interface Loaded {
   stored?: PersonaUpdate;
-  /** The memory is the server's, as the AI is the main AI there. */
-  serverMemory?: boolean;
   error?: string;
 }
 
@@ -74,7 +70,7 @@ export function PersonaSettings({ systems, initialId, online, active, onRefresh 
       setLoaded((all) => ({ ...all, [profileId]: { ...all[profileId], error: undefined, ...result } }));
     };
     api.getPersona(profileId).then(
-      (persona) => finish({ stored: toFields(persona), serverMemory: persona.server_memory ?? false }),
+      (persona) => finish({ stored: toFields(persona) }),
       (e: Error) => finish({ error: e.message }),
     );
   }, []);
@@ -127,9 +123,27 @@ export function PersonaSettings({ systems, initialId, online, active, onRefresh 
           drafts={drafts}
           onSelect={setServerId}
         />
+        {system.sun && (
+          <ServerMemory
+            key={node.id}
+            nodeId={node.id}
+            nodeName={node.name}
+            sun={system.sun}
+            loaded={loaded[system.sun.id]}
+            online={online}
+            onRetry={() => system.sun && load(system.sun.id)}
+            onSaved={(profileId, memory) =>
+              setLoaded((all) => {
+                const stored = all[profileId]?.stored;
+                return stored ? { ...all, [profileId]: { ...all[profileId], stored: { ...stored, memory_md: memory } } } : all;
+              })
+            }
+          />
+        )}
         {profile ? (
           <AiCards
             ais={ais}
+            sunId={system.sun?.id}
             selectedId={profile.id}
             loaded={loaded}
             drafts={drafts}
@@ -209,13 +223,14 @@ function ServerTabs({ systems, selectedId, online, drafts, onSelect }: ServerTab
 
 interface AiCardsProps {
   ais: AiProfile[];
+  sunId?: string;
   selectedId: string;
   loaded: Record<string, Loaded>;
   drafts: Record<string, Draft>;
   onSelect: (profileId: string) => void;
 }
 
-function AiCards({ ais, selectedId, loaded, drafts, onSelect }: AiCardsProps) {
+function AiCards({ ais, sunId, selectedId, loaded, drafts, onSelect }: AiCardsProps) {
   const name = useId();
   return (
     <div
@@ -226,10 +241,7 @@ function AiCards({ ais, selectedId, loaded, drafts, onSelect }: AiCardsProps) {
       {ais.map((p) => {
         const stored = loaded[p.id]?.stored;
         const role = stored?.role_title ?? p.role_title;
-        const written = [
-          ["SOUL", "SOUL.md", stored?.soul_md],
-          ["MEM", "MEMORY.md", stored?.memory_md],
-        ].filter(([, , text]) => text?.trim());
+        const written = [["SOUL", "SOUL.md", stored?.soul_md]].filter(([, , text]) => text?.trim());
         return (
           <label
             key={p.id}
@@ -248,6 +260,11 @@ function AiCards({ ais, selectedId, loaded, drafts, onSelect }: AiCardsProps) {
                 {p.name}
               </span>
               <Badge backend={p.backend_type} color={p.color} />
+              {p.id === sunId && (
+                <span title="이 서버의 태양 AI" className="shrink-0 text-[11px] text-amber-300">
+                  ☀ 태양
+                </span>
+              )}
               {drafts[p.id] && (
                 <span className="ml-auto flex">
                   <Unsaved />
@@ -282,8 +299,7 @@ type EditorProps = Pick<Props, "online" | "active" | "onRefresh"> & {
 };
 
 function Editor({ profile, loaded = {}, draft = {}, online, active, onDraft, onRetry, onSaved, onRefresh }: EditorProps) {
-  const { stored, error: loadError, serverMemory } = loaded;
-  const [shown, setShown] = useState<DocumentKey>("soul_md");
+  const { stored, error: loadError } = loaded;
   const [saving, setSaving] = useState(false);
   const [result, setResult] = useState<{ ok: boolean; message: string }>();
 
@@ -297,7 +313,9 @@ function Editor({ profile, loaded = {}, draft = {}, online, active, onDraft, onR
     setSaving(true);
     setResult(undefined);
     try {
-      const answer = await api.savePersona(profile.id, sent);
+      // Never the memory, which may have been changed on its own meanwhile.
+      const { memory_md: _, ...update } = sent;
+      const answer = await api.savePersona(profile.id, update);
       onSaved(profile.id, value, toFields({ ...sent, ...answer }));
       // Saved by now, so a failed refresh must not look like a failed save.
       await onRefresh().catch(() => undefined);
@@ -327,7 +345,7 @@ function Editor({ profile, loaded = {}, draft = {}, online, active, onDraft, onR
     if (loadError) {
       return (
         <div className="rounded-xl border border-line bg-ink">
-          <LoadError what={`${profile.name}의 역할과 메모리를`} error={loadError} onRetry={onRetry} />
+          <LoadError what={`${profile.name}의 역할과 지침을`} error={loadError} onRetry={onRetry} />
         </div>
       );
     }
@@ -338,7 +356,7 @@ function Editor({ profile, loaded = {}, draft = {}, online, active, onDraft, onR
         ))}
       </div>
     ) : (
-      <p className="text-muted">Main Host에 연결되면 역할과 메모리가 여기에 표시됩니다.</p>
+      <p className="text-muted">Main Host에 연결되면 역할과 지침이 여기에 표시됩니다.</p>
     );
   }
 
@@ -346,15 +364,11 @@ function Editor({ profile, loaded = {}, draft = {}, online, active, onDraft, onR
     setResult(undefined);
     onDraft(profile.id, difference({ ...value, ...change }, stored));
   };
-  const file = DOCUMENTS.find((d) => d.key === shown)!;
-  const text = value[shown];
-  const memorySize = bytes(value.memory_md);
-  const titleOf = (key: DocumentKey, label: string) =>
-    key === "memory_md" && serverMemory ? "MEMORY.md (서버 메모리)" : label;
+  const text = value.soul_md;
 
   return (
     <form
-      aria-label={`${profile.name} 역할과 메모리`}
+      aria-label={`${profile.name} 역할과 지침`}
       className="space-y-7"
       onSubmit={(e: FormEvent) => {
         e.preventDefault();
@@ -415,50 +429,23 @@ function Editor({ profile, loaded = {}, draft = {}, online, active, onDraft, onR
         </Row>
       </Card>
       <Card
-        title="지침 & 메모리"
-        keywords="SOUL.md MEMORY.md 페르소나 장기 기억"
+        title="지침 (SOUL.md)"
+        hint="이 AI의 말투, 판단 기준, 꼭 지켜야 할 규칙입니다."
+        keywords="SOUL.md 페르소나 지침"
         action={
           <span className="shrink-0 text-xs text-muted tabular-nums">
             {count.format([...text].length)}자 · {count.format(text ? text.split("\n").length : 0)}줄
           </span>
         }
       >
-        <div className="flex px-3 py-2.5">
-          <Segmented<DocumentKey>
-            label="편집할 문서"
-            value={shown}
-            options={DOCUMENTS.map(
-              ({ key, label }) =>
-                [
-                  key,
-                  <span key={key} className="flex items-center gap-1.5">
-                    <Highlight text={titleOf(key, label)} />
-                    {changed(key) && <Unsaved />}
-                  </span>,
-                ] as const,
-            )}
-            onChange={setShown}
-          />
-        </div>
-        {shown === "memory_md" && (
-          <p className={`px-4 pb-1 text-xs ${memorySize > MAX_MEMORY ? "text-danger" : "text-muted"}`}>
-            {serverMemory
-              ? "태양 AI가 쓰는 이 서버의 메모리입니다. 태양을 다른 AI로 바꿔도 이 메모리는 서버에 남습니다. "
-              : ""}
-            {count.format(memorySize)} / {count.format(MAX_MEMORY)}바이트
-            {memorySize > MAX_MEMORY && " · 한도를 넘어 저장할 수 없습니다. 줄여 주세요."}
-          </p>
-        )}
-        {/* By document, so undoing never brings back the other one's text. */}
         <textarea
-          key={shown}
-          aria-label={titleOf(shown, file.label)}
+          aria-label="SOUL.md (페르소나 · 지침)"
           rows={16}
           value={text}
-          onChange={(e) => edit({ [shown]: e.target.value })}
-          placeholder={file.placeholder}
+          onChange={(e) => edit({ soul_md: e.target.value })}
+          placeholder="말투, 판단 기준, 꼭 지켜야 할 규칙"
           spellCheck={false}
-          className="block w-full resize-y rounded-b-xl bg-transparent px-4 py-3 font-mono text-xs leading-5 placeholder:font-sans placeholder:text-muted"
+          className="block w-full resize-y rounded-xl bg-transparent px-4 py-3 font-mono text-xs leading-5 placeholder:font-sans placeholder:text-muted"
         />
       </Card>
       <div className="sticky bottom-0 z-10 flex items-center gap-2 border-t border-line bg-panel py-3">
@@ -482,13 +469,124 @@ function Editor({ profile, loaded = {}, draft = {}, online, active, onDraft, onR
         <button
           type="submit"
           title={`저장 (${SAVE_KEYS})`}
-          disabled={!dirty || !online || saving || memorySize > MAX_MEMORY}
+          disabled={!dirty || !online || saving}
           className="shrink-0 rounded-md border border-line px-3.5 py-1 font-semibold text-muted enabled:border-emerald-500 enabled:bg-emerald-600 enabled:text-white enabled:hover:bg-emerald-500"
         >
           {saving ? "저장 중…" : "저장"}
         </button>
       </div>
     </form>
+  );
+}
+
+interface ServerMemoryProps {
+  nodeId: string;
+  nodeName: string;
+  /** Its main AI, which reads and writes the memory. */
+  sun: AiProfile;
+  loaded?: Loaded;
+  online: boolean;
+  onRetry: () => void;
+  onSaved: (profileId: string, memory: string) => void;
+}
+
+/**
+ * The memory of kame-shell on a server: what its main AI ("sun") keeps across
+ * conversations. It stays with the server when another AI becomes the sun.
+ */
+function ServerMemory({ nodeId, nodeName, sun, loaded = {}, online, onRetry, onSaved }: ServerMemoryProps) {
+  const stored = loaded.stored?.memory_md;
+  const [draft, setDraftState] = useState<string | undefined>(keptMemory[nodeId]);
+  const [saving, setSaving] = useState(false);
+  const [result, setResult] = useState<{ ok: boolean; message: string }>();
+  const setDraft = (text: string | undefined) => {
+    const { [nodeId]: _, ...others } = keptMemory;
+    keptMemory = text === undefined ? others : { ...others, [nodeId]: text };
+    setDraftState(text);
+  };
+  const value = draft ?? stored ?? "";
+  const dirty = stored !== undefined && draft !== undefined && draft !== stored;
+  const size = bytes(value);
+
+  const save = async () => {
+    if (!dirty || !online || saving || size > MAX_MEMORY) return;
+    setSaving(true);
+    setResult(undefined);
+    try {
+      const answer = await api.savePersona(sun.id, { memory_md: value });
+      onSaved(sun.id, answer?.memory_md ?? value);
+      setDraft(undefined);
+      setResult({ ok: true, message: "저장했습니다." });
+    } catch (e) {
+      setResult({ ok: false, message: (e as Error).message });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Card
+      title={`☀ 서버 메모리 · ${nodeName}`}
+      hint={`kame-shell이 이 서버에서 기억하는 내용입니다. 태양 AI(${sun.name})가 읽고 쓰며, 태양을 바꿔도 메모리는 서버에 남습니다.`}
+      keywords="MEMORY.md 서버 메모리 태양 장기 기억"
+      action={
+        <span className={`shrink-0 text-xs tabular-nums ${size > MAX_MEMORY ? "text-danger" : "text-muted"}`}>
+          {count.format(size)} / {count.format(MAX_MEMORY)}바이트
+        </span>
+      }
+    >
+      {stored === undefined ? (
+        loaded.error ? (
+          <LoadError what="서버 메모리를" error={loaded.error} onRetry={onRetry} />
+        ) : (
+          <div role="status" aria-label="불러오는 중" className="h-40 animate-pulse rounded-xl bg-ink" />
+        )
+      ) : (
+        <>
+          <textarea
+            aria-label={`${nodeName} 서버 메모리`}
+            rows={10}
+            value={value}
+            onChange={(e) => {
+              setResult(undefined);
+              setDraft(e.target.value === stored ? undefined : e.target.value);
+            }}
+            placeholder="대화가 바뀌어도 기억해야 할 사실"
+            spellCheck={false}
+            className="block w-full resize-y bg-transparent px-4 py-3 font-mono text-xs leading-5 placeholder:font-sans placeholder:text-muted"
+          />
+          <div className="flex items-center gap-2 border-t border-line px-3 py-2">
+            <p
+              role="status"
+              className={`min-w-0 flex-1 text-xs ${
+                result ? (result.ok ? "text-shell" : "text-danger") : size > MAX_MEMORY ? "text-danger" : "text-muted"
+              }`}
+            >
+              {result
+                ? `${result.ok ? "✓" : "✕"} ${result.message}`
+                : size > MAX_MEMORY
+                  ? "한도를 넘어 저장할 수 없습니다. 줄여 주세요."
+                  : dirty
+                    ? "● 변경 사항 있음"
+                    : ""}
+            </p>
+            {dirty && (
+              <button type="button" disabled={saving} onClick={() => setDraft(undefined)} className={BUTTON}>
+                되돌리기
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={!dirty || !online || saving || size > MAX_MEMORY}
+              onClick={() => void save()}
+              className="shrink-0 rounded-md border border-line px-3.5 py-1 text-xs font-semibold text-muted enabled:border-emerald-500 enabled:bg-emerald-600 enabled:text-white enabled:hover:bg-emerald-500"
+            >
+              {saving ? "저장 중…" : "메모리 저장"}
+            </button>
+          </div>
+        </>
+      )}
+    </Card>
   );
 }
 

@@ -401,7 +401,7 @@ export const api = {
   profiles: () => call<AiProfile[]>("GET", "/profiles"),
   getPersona: (profileId: string) =>
     call<ProfilePersona>("GET", `/profiles/${encodeURIComponent(profileId)}/persona`),
-  savePersona: (profileId: string, update: PersonaUpdate) =>
+  savePersona: (profileId: string, update: Partial<PersonaUpdate>) =>
     call<ProfilePersona | undefined>(
       "PUT",
       `/profiles/${encodeURIComponent(profileId)}/persona`,
