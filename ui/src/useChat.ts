@@ -83,7 +83,8 @@ onEvent((event) => {
 });
 
 export interface WorkspaceStatus {
-  status: "running" | "done" | "error";
+  /** `permission`: an AI waits for the user to allow a tool, which matters most. */
+  status: "running" | "done" | "error" | "permission";
   startedAt?: string;
 }
 /** By `workspaceKey`; a workspace with nothing to tell is left out. */
@@ -95,6 +96,8 @@ export interface TurnBook {
   running: Readonly<Record<string, { key: string; startedAt?: string }>>;
   /** How the last reply ended, by `workspaceKey`, until it was looked at. */
   ended: Readonly<Record<string, "done" | "error">>;
+  /** By `workspaceKey`, those with a permission request that was not answered yet. */
+  asking?: readonly string[];
 }
 export const NO_TURNS: TurnBook = { running: {}, ended: {} };
 
@@ -111,11 +114,16 @@ export function withTurn(book: TurnBook, turn: TurnState): TurnBook {
   if (turn.status === "running") {
     const startedAt = turn.started_at ?? undefined;
     return {
+      ...book,
       running: { ...book.running, [turn.session_id]: { key, startedAt } },
       ended: without(book.ended, key),
     };
   }
-  return { running: without(book.running, turn.session_id), ended: { ...book.ended, [key]: turn.status } };
+  return {
+    ...book,
+    running: without(book.running, turn.session_id),
+    ended: { ...book.ended, [key]: turn.status },
+  };
 }
 
 /** `touched` are sessions heard of since the list was asked for, which know better than the list. */
@@ -138,11 +146,23 @@ export function withVisit(book: TurnBook, key: string): TurnBook {
   return ended === book.ended ? book : { ...book, ended };
 }
 
-export function statusesOf({ running, ended }: TurnBook): WorkspaceStatuses {
+export function statusesOf({ running, ended, asking = [] }: TurnBook): WorkspaceStatuses {
   const all: Record<string, WorkspaceStatus> = {};
   for (const [key, status] of Object.entries(ended)) all[key] = { status };
   for (const { key, startedAt } of Object.values(running)) all[key] = { status: "running", startedAt };
+  for (const key of asking) all[key] = { ...all[key], status: "permission" };
   return all;
+}
+
+/** The workspaces of the open permission requests; those outside of projects have none. */
+export function withAsking(
+  book: TurnBook,
+  pending: readonly { project_id?: string | null; worktree_id?: string | null }[],
+): TurnBook {
+  const keys = pending.flatMap((r) => (r.project_id ? [workspaceKey(r.project_id, r.worktree_id)] : []));
+  const asking = [...new Set(keys)].sort();
+  const same = asking.length === (book.asking ?? []).length && asking.every((k, i) => book.asking?.[i] === k);
+  return same ? book : { ...book, asking };
 }
 
 // Kept outside of the hook, so the sidebar and the workspaces reach it without passing it around.

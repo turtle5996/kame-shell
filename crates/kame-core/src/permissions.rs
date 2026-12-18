@@ -30,6 +30,7 @@ const MIRROR_TIMEOUT: Duration = Duration::from_secs(5);
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/sessions/{id}/permissions", get(list_requests))
+        .route("/permissions/pending", get(list_pending))
         .route("/permissions/{id}/decide", post(decide))
 }
 
@@ -227,6 +228,35 @@ async fn list_requests(
     );
     let list = query.bind(&id).bind(MAX_LISTED).try_map(request_row);
     Ok(Json(list.fetch_all(&core.store.db).await?))
+}
+
+/// An open request, with the workspace whose AI waits for it.
+#[derive(serde::Serialize)]
+struct PendingRequest {
+    #[serde(flatten)]
+    request: PermissionRequest,
+    project_id: Option<String>,
+    worktree_id: Option<String>,
+}
+
+/// Every open request, so that apps can tell which workspaces wait for the user.
+async fn list_pending(State(core): State<AppState>) -> Result<Json<Vec<PendingRequest>>> {
+    let query = sqlx::query(
+        "SELECT r.*, s.project_id AS project_id, s.worktree_id AS worktree_id
+         FROM permission_requests r JOIN sessions s ON s.id = r.session_id
+         WHERE r.status = 'pending' ORDER BY r.created_at, r.rowid",
+    );
+    let list = query
+        .try_map(|row: SqliteRow| {
+            Ok(PendingRequest {
+                project_id: row.try_get("project_id")?,
+                worktree_id: row.try_get("worktree_id")?,
+                request: request_row(row)?,
+            })
+        })
+        .fetch_all(&core.store.db)
+        .await?;
+    Ok(Json(list))
 }
 
 /// Takes over what was decided on the other machine itself, as the request would

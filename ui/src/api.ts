@@ -614,6 +614,12 @@ export const api = {
   listWorkers: () => call<WorkerInfo[]>("GET", "/workers"),
   cancelWorker: (id: string) =>
     call<unknown>("POST", `/workers/${encodeURIComponent(id)}/cancel`),
+  /** Open requests of every session, with the workspace whose AI waits; fails on older servers. */
+  pendingPermissions: () =>
+    call<(PermissionRequest & { project_id: string | null; worktree_id: string | null })[]>(
+      "GET",
+      "/permissions/pending",
+    ),
   listSessionPermissions: (sessionId: string) =>
     call<PermissionRequest[]>("GET", `/sessions/${encodeURIComponent(sessionId)}/permissions`),
   /** `retry_prompt` is the message to send again now that the tool is allowed. */

@@ -61,7 +61,7 @@ impl Remote {
     }
 
     /// The remote node's id for itself, which can differ from the one used here.
-    async fn own_id(&self) -> Result<String> {
+    pub(crate) async fn own_id(&self) -> Result<String> {
         Ok(self.own_node().await?.ok_or_else(|| self.unrecognized())?.id)
     }
 

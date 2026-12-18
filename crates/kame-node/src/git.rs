@@ -136,6 +136,35 @@ pub async fn list_worktrees(repo_root: &Path) -> Result<Vec<GitWorktree>> {
     Ok(found)
 }
 
+/// The directories of every checkout git still knows, detached ones included, so
+/// that a checkout in the middle of a rebase is not taken for gone.
+pub async fn worktree_paths(repo_root: &Path) -> Result<Vec<PathBuf>> {
+    let root = open_repository(repo_root)?;
+    let list = root.read_git(&["worktree", "list", "--porcelain"]).await?;
+    let mut found = Vec::new();
+    for entry in list.split("\n\n") {
+        let path = entry.lines().find_map(|line| line.strip_prefix("worktree "));
+        let gone = entry.lines().any(|line| line.split(' ').next() == Some("prunable"));
+        if let (Some(path), false) = (path, gone) {
+            if Path::new(path).is_dir() {
+                found.push(path.into());
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Tells repositories apart: the first commit of the history, which every
+/// clone shares. `None` for a repository without commits.
+pub async fn repo_id(repo_root: &Path) -> Result<Option<String>> {
+    let root = open_repository(repo_root)?;
+    let Ok(roots) = root.read_git(&["rev-list", "--max-parents=0", "HEAD"]).await else {
+        return Ok(None);
+    };
+    // Merged histories have several; the smallest is the same everywhere.
+    Ok(roots.lines().map(str::trim).filter(|l| !l.is_empty()).min().map(str::to_owned))
+}
+
 /// The names of the local branches.
 pub async fn list_branches(repo_root: &Path) -> Result<Vec<String>> {
     let root = open_repository(repo_root)?;

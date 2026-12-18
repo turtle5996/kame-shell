@@ -74,6 +74,8 @@ fn project(r: SqliteRow) -> sqlx::Result<Project> {
         default_branch: r.try_get("default_branch")?,
         default_ai_profile_id: r.try_get("default_ai_profile_id")?,
         created_at: r.try_get("created_at")?,
+        // Not stored: the server that has the files tells, see `worktrees::watch`.
+        repo_id: None,
     })
 }
 

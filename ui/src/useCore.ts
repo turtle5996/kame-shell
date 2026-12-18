@@ -32,6 +32,7 @@ import {
   NO_TURNS,
   updateTurnBook,
   useWorkspaceStatus,
+  withAsking,
   withSessions,
   withTurn,
 } from "./useChat";
@@ -49,10 +50,18 @@ const HUB_CHECK_MS = 15_000;
 /** When the servers have told each other about a new Main Host. */
 const MESH_DELAYS_MS = [2_000, 6_000];
 
-function notify(kind: "soundOnReply" | "soundOnTask") {
+/** A reply that ends in a permission request would sound twice otherwise. */
+const SOUND_GAP_MS = 1500;
+let lastSound = 0;
+
+/** `urgent` sounds also while the window is in front: the AI waits for the user. */
+function notify(kind: "soundOnReply" | "soundOnTask", urgent = false) {
   const preferences = getPreferences();
   if (!preferences[kind]) return;
-  if (preferences.soundOnlyBackground && !document.hidden && document.hasFocus()) return;
+  if (!urgent && preferences.soundOnlyBackground && !document.hidden && document.hasFocus()) return;
+  const now = Date.now();
+  if (now - lastSound < SOUND_GAP_MS) return;
+  lastSound = now;
   void playNotificationSound(preferences.soundId, preferences.soundVolume);
 }
 
@@ -111,6 +120,18 @@ export function useCore() {
       const lists = await Promise.all(all.map((p) => api.sessions(p.id, null)));
       if (touched === mine) updateTurnBook((book) => withSessions(book, lists.flat(), mine));
     };
+    /** Read anew on every change, as the events do not say which workspace waits. */
+    let permissionsTurn = 0;
+    const loadPermissions = () => {
+      const turn = ++permissionsTurn;
+      api.pendingPermissions().then(
+        (pending) => {
+          if (turn === permissionsTurn) updateTurnBook((book) => withAsking(book, pending));
+        },
+        // Older servers cannot tell; the chat still shows its own requests.
+        () => undefined,
+      );
+    };
 
     const stopUnlock = unlockSoundOnInput();
     /** When each task was finished: editing a finished task announces it again. */
@@ -132,6 +153,11 @@ export function useCore() {
       } else if (event.type === "turn.state") {
         touched.add(event.data.session_id);
         updateTurnBook((book) => withTurn(book, event.data));
+      } else if (event.type === "permission.requested") {
+        notify("soundOnReply", true);
+        loadPermissions();
+      } else if (event.type === "permission.decided") {
+        loadPermissions();
       } else if (event.type === "message.done") {
         if (event.data.role === "assistant") notify("soundOnReply");
       } else if (event.type === "task.status") {
@@ -159,12 +185,14 @@ export function useCore() {
         // Only the marks in the sidebar depend on it.
         loadTurns(all).catch(() => undefined);
       }, fail);
+      loadPermissions();
       loadProjects();
     };
     const close = openEvents(follow, () => {
       // At once, so that everything that loads when online does so again even if
       // the next server answers right away.
       projectsTurn.current++;
+      permissionsTurn++;
       touched = new Set();
       flushSync(() => {
         updateTurnBook(() => NO_TURNS);

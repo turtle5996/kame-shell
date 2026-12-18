@@ -15,7 +15,7 @@ pub use computer_use::ComputerUseDriver;
 pub use fs::MAX_FILE_BYTES;
 pub use git::{
     create_worktree, list_branches, list_worktrees, merge_worktree_branch, remove_worktree,
-    validate_branch_name, GitCheckpoint, GitWorktree, MAX_DIFF_BYTES,
+    repo_id, validate_branch_name, worktree_paths, GitCheckpoint, GitWorktree, MAX_DIFF_BYTES,
 };
 pub use machine::{slugify, Machine};
 pub use sandbox::ProjectRoot;

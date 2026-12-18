@@ -85,6 +85,11 @@ pub struct Project {
     #[serde(default)]
     pub default_ai_profile_id: Option<String>,
     pub created_at: String,
+    /// The first commit of a git project's history, the same in every clone, so
+    /// that copies on other servers are known to be the same project. Missing
+    /// until the server that has the files has looked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

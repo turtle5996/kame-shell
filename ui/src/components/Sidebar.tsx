@@ -10,6 +10,39 @@ import { ExternalFolderIcon, SettingsIcon, TerminalIcon } from "./Icons";
 /** How long a note about something that worked stays. A failure stays until it is closed. */
 const NOTE_MS = 4000;
 
+/** Copies of one project on several servers, shown as one. */
+export interface ProjectGroup {
+  key: string;
+  /** In the order they came in. */
+  members: Project[];
+}
+
+/**
+ * Projects with the same name and the same first commit are the same project on
+ * other servers. A name alone proves nothing, so without a known repository a
+ * project stays on its own. The order stays.
+ */
+export function groupProjects(projects: readonly Project[]): ProjectGroup[] {
+  const groups = new Map<string, ProjectGroup>();
+  for (const project of projects) {
+    const key =
+      project.kind === "git" && project.repo_id ? `repo:${project.name}\n${project.repo_id}` : `id:${project.id}`;
+    const group = groups.get(key);
+    if (group) group.members.push(project);
+    else groups.set(key, { key, members: [project] });
+  }
+  return [...groups.values()];
+}
+
+/** Why projects of the same name are shown apart; undefined when the name is not shared. */
+export function namesakeNote(group: ProjectGroup, all: readonly ProjectGroup[]): string | undefined {
+  const name = group.members[0]?.name;
+  if (all.filter((g) => g.members[0]?.name === name).length < 2) return undefined;
+  return group.members[0]?.repo_id
+    ? "이름은 같지만 다른 git 저장소입니다"
+    : "같은 저장소인지 확인할 수 없어 따로 표시합니다";
+}
+
 /** Pinned projects first; otherwise the order stays. */
 export function pinnedFirst<T extends { id: string }>(projects: readonly T[], pinnedIds: readonly string[]): T[] {
   const pinned = new Set(pinnedIds);
@@ -77,6 +110,7 @@ export function Sidebar(props: Props) {
   const visible = pinnedFirst(projects, pinnedIds).filter((p) =>
     `${p.name} ${p.root_path}`.toLowerCase().includes(wanted),
   );
+  const groups = groupProjects(visible);
 
   return (
     <nav className="flex w-60 shrink-0 flex-col border-r border-line bg-panel">
@@ -130,29 +164,61 @@ export function Sidebar(props: Props) {
         </IconButton>
       </div>
       <ul className="min-h-0 flex-1 overflow-y-auto p-2">
-        {visible.map((project) => (
-          <ProjectRow
-            key={project.id}
-            project={project}
-            node={nodes.find((n) => n.id === project.node_id)}
-            profile={profiles.find((p) => p.id === project.default_ai_profile_id)}
-            selected={project.id === selectedId}
-            worktrees={childWorktrees(project, worktrees[project.id])}
-            activeWorktreeId={project.id === selectedId ? activeWorktreeId : null}
-            statusOf={(worktree) => statuses[workspaceKey(project.id, worktree?.id)]?.status}
-            onSelect={(worktree) => {
+        {groups.map((group) => {
+          const { members } = group;
+          // The same one always, so that the row does not change when another copy is opened.
+          const primary = members[0]!;
+          const merged = members.length > 1;
+          const placeOf = (project: Project): Place => ({
+            project,
+            node: nodes.find((n) => n.id === project.node_id),
+            worktrees: childWorktrees(project, worktrees[project.id]),
+            activeWorktreeId: project.id === selectedId ? activeWorktreeId : null,
+            mainSelected: project.id === selectedId && activeWorktreeId === null,
+            statusOf: (worktree) => statuses[workspaceKey(project.id, worktree?.id)]?.status,
+            onSelect: (worktree) => {
               clearWorkspaceStatus(project.id, worktree?.id);
               onSelect(project, worktree);
-            }}
-            onCreateWorktree={(branch) => onCreateWorktree(project, branch)}
-            onDeleteWorktree={onDeleteWorktree}
-            onTerminal={(worktree) => onTerminal(project, worktree)}
-            inFinder={inFinder(project)}
-            pinned={pinnedIds.includes(project.id)}
-            onPin={(pinned) => onPin(project, pinned)}
-            onDelete={() => onDelete(project)}
-          />
-        ))}
+            },
+            onTerminal: (worktree) => onTerminal(project, worktree),
+            onDeleteWorktree,
+            inFinder: inFinder(project),
+          });
+          const places = members.map(placeOf);
+          const main = places.find((p) => p.project === primary)!;
+          return (
+            <ProjectRow
+              key={group.key}
+              project={primary}
+              node={main.node}
+              otherNodes={places.flatMap((p) => (p.project !== primary && p.node ? [p.node] : []))}
+              namesake={namesakeNote(group, groups)}
+              profile={profiles.find((p) => p.id === primary.default_ai_profile_id)}
+              selected={members.some((p) => p.id === selectedId)}
+              worktrees={merged ? [] : main.worktrees}
+              activeWorktreeId={main.activeWorktreeId}
+              // Several servers: their checkouts are listed below, each with its server.
+              statusOf={merged ? (worktree) => (worktree ? main.statusOf(worktree) : undefined) : main.statusOf}
+              mainSelected={!merged && main.mainSelected}
+              onSelect={main.onSelect}
+              onCreateWorktree={(branch) => onCreateWorktree(primary, branch)}
+              onDeleteWorktree={onDeleteWorktree}
+              onTerminal={main.onTerminal}
+              inFinder={main.inFinder}
+              pinned={members.some((p) => pinnedIds.includes(p.id))}
+              onPin={(pinned) => members.forEach((p) => onPin(p, pinned))}
+              onDelete={() => onDelete(primary)}
+            >
+              {merged && (
+                <ul aria-label={`${primary.name} 서버별 작업공간`} className="mb-1 ml-3.5 border-l border-line pl-1.5">
+                  {places.map((place) => (
+                    <PlaceRows key={place.project.id} place={place} />
+                  ))}
+                </ul>
+              )}
+            </ProjectRow>
+          );
+        })}
         {visible.length === 0 && (
           <li className="px-2 text-muted">
             {wanted ? "일치하는 프로젝트가 없습니다." : "+ 를 눌러 프로젝트를 추가하세요."}
@@ -187,11 +253,39 @@ function IconButton(props: { label: string; onClick: () => void; children: React
   );
 }
 
-const STATUS_LABEL = { running: "AI 작업 중", done: "작업 완료", error: "작업 오류" };
+const STATUS_LABEL = {
+  running: "AI 작업 중",
+  done: "작업 완료",
+  error: "작업 오류",
+  permission: "권한 허용 필요",
+};
 
-/** Whether an AI is at work in a workspace, or how that ended. */
+/** Whether an AI is at work in a workspace, waits for a permission, or how that ended. */
 export function StatusMark({ status }: { status?: WorkspaceStatus["status"] }) {
   if (!status) return null;
+  if (status === "permission") {
+    return (
+      <span
+        role="img"
+        aria-label={STATUS_LABEL.permission}
+        title={STATUS_LABEL.permission}
+        data-status={status}
+        className="permission-pulse shrink-0 text-amber-400"
+      >
+        <svg width={13} height={13} viewBox="0 0 12 12" fill="none" aria-hidden className="block">
+          <path d="M6 1 11.25 10.5H.75L6 1Z" fill="currentColor" opacity="0.2" />
+          <path
+            d="M6 1 11.25 10.5H.75L6 1Z"
+            stroke="currentColor"
+            strokeWidth={1.25}
+            strokeLinejoin="round"
+          />
+          <path d="M6 4.5v2.75" stroke="currentColor" strokeWidth={1.4} strokeLinecap="round" />
+          <circle cx="6" cy="8.85" r="0.75" fill="currentColor" />
+        </svg>
+      </span>
+    );
+  }
   const color = { running: "text-emerald-400", done: "text-emerald-400", error: "text-red-400" }[status];
   return (
     <span
@@ -347,9 +441,84 @@ function InlineConfirm({ title, text, action, danger, working, error, onCancel, 
   );
 }
 
+/** One copy of a project, on one server, with what can be done with it. */
+interface Place {
+  project: Project;
+  node?: Node;
+  /** Without the main checkout. */
+  worktrees: Worktree[];
+  activeWorktreeId: string | null;
+  mainSelected: boolean;
+  statusOf: (worktree?: Worktree) => WorkspaceStatus["status"] | undefined;
+  onSelect: (worktree?: Worktree) => void;
+  onTerminal: (worktree?: Worktree) => void;
+  onDeleteWorktree: (worktree: Worktree) => Promise<void>;
+  inFinder: boolean;
+}
+
+function NodeTag({ node }: { node: Node }) {
+  return (
+    <span
+      className="max-w-28 shrink-0 truncate rounded-sm border px-1 text-[10px] leading-4"
+      style={{ borderColor: `color-mix(in srgb, ${node.accent_color} 45%, transparent)` }}
+    >
+      {node.name}
+    </span>
+  );
+}
+
+/** The main checkout of a copy on one server, and its branch workspaces. */
+function PlaceRows({ place }: { place: Place }) {
+  const { project, node, worktrees, activeWorktreeId, mainSelected, statusOf, onSelect, onTerminal } = place;
+  const terminalReady = node !== undefined && node.mode !== "offline";
+  return (
+    <>
+      <li>
+        <button
+          type="button"
+          aria-current={mainSelected || undefined}
+          title={`${node?.name ?? ""}\n${project.root_path}`}
+          onClick={() => onSelect()}
+          className={`flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left text-xs ${
+            mainSelected ? "bg-shell-deep/50 text-text" : "text-muted hover:bg-raised hover:text-text"
+          }`}
+        >
+          <BranchIcon size={13} />
+          <span className="truncate">{project.default_branch || "폴더"}</span>
+          {node && <NodeTag node={node} />}
+          <StatusMark status={statusOf()} />
+        </button>
+      </li>
+      {worktrees.map((worktree) => (
+        <WorktreeRow
+          key={worktree.id}
+          project={project}
+          worktree={worktree}
+          node={node}
+          open={worktree.id === activeWorktreeId}
+          status={statusOf(worktree)}
+          terminalReady={terminalReady}
+          inFinder={place.inFinder}
+          onSelect={() => onSelect(worktree)}
+          onTerminal={() => onTerminal(worktree)}
+          onDelete={() => place.onDeleteWorktree(worktree)}
+        />
+      ))}
+    </>
+  );
+}
+
 interface RowProps {
   project: Project;
   node?: Node;
+  /** The servers of the other copies of the same project. */
+  otherNodes?: Node[];
+  /** Why another project of this name is shown apart. */
+  namesake?: string;
+  /** The main checkout of this very project is open. */
+  mainSelected: boolean;
+  /** Below the row, such as the copies on other servers. */
+  children?: ReactNode;
   /** The AI assigned to the project. */
   profile?: AiProfile;
   /** Open, in its main checkout or in one of its worktrees. */
@@ -370,11 +539,10 @@ interface RowProps {
 }
 
 function ProjectRow(props: RowProps) {
-  const { project, node, profile, selected, worktrees, activeWorktreeId } = props;
+  const { project, node, profile, worktrees, activeWorktreeId } = props;
   const { statusOf, onSelect, onCreateWorktree, onDeleteWorktree, onDelete } = props;
-  const { onTerminal, inFinder, pinned, onPin } = props;
+  const { onTerminal, inFinder, pinned, onPin, otherNodes = [], namesake, mainSelected } = props;
   const isGit = project.kind === "git";
-  const mainSelected = selected && activeWorktreeId === null;
   const [naming, setNaming] = useState(false);
   const [step, setStep] = useState<"idle" | "asking" | "deleting">("idle");
   const [error, setError] = useState("");
@@ -464,15 +632,16 @@ function ProjectRow(props: RowProps) {
             )}
           </span>
           <span className="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted">
-            {node && (
-              <span
-                className="max-w-28 shrink-0 truncate rounded-sm border px-1 text-[10px] leading-4"
-                style={{ borderColor: `color-mix(in srgb, ${node.accent_color} 45%, transparent)` }}
-              >
-                {node.name}
+            {node && <NodeTag node={node} />}
+            {otherNodes.map((other) => (
+              <NodeTag key={other.id} node={other} />
+            ))}
+            {otherNodes.length === 0 && <span className="truncate">{project.default_branch || "폴더"}</span>}
+            {namesake && (
+              <span title={namesake} className="shrink-0 truncate text-amber-400/80">
+                {project.repo_id ? "다른 저장소" : "확인 불가"}
               </span>
             )}
-            <span className="truncate">{project.default_branch || "폴더"}</span>
           </span>
         </button>
         {isGit && (
@@ -525,6 +694,7 @@ function ProjectRow(props: RowProps) {
           ))}
         </ul>
       )}
+      {props.children}
     </li>
   );
 }
@@ -532,6 +702,8 @@ function ProjectRow(props: RowProps) {
 interface WorktreeRowProps {
   project: Project;
   worktree: Worktree;
+  /** Named when copies of the project on several servers are listed together. */
+  node?: Node;
   /** On screen. */
   open: boolean;
   status?: WorkspaceStatus["status"];
@@ -628,6 +800,7 @@ function WorktreeRow(props: WorktreeRowProps) {
       >
         <BranchIcon size={13} />
         <span className="truncate">{worktree.branch}</span>
+        {props.node && <NodeTag node={props.node} />}
         <StatusMark status={status} />
       </button>
       {row.menu}

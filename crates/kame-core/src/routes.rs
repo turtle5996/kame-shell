@@ -467,7 +467,7 @@ async fn git_diff(file: ProjectFile) -> Result<Response> {
 // ---- projects ----
 
 async fn list_projects(State(core): State<AppState>) -> Result<Json<Vec<Project>>> {
-    Ok(Json(core.store.projects().await?))
+    Ok(Json(core.repo_ids.fill(core.store.projects().await?)))
 }
 
 async fn create_project(

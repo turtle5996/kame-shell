@@ -74,6 +74,11 @@ export interface Project {
   kind: "git" | "folder";
   default_branch: string | null;
   default_ai_profile_id?: string | null;
+  /**
+   * The first commit of a git project, the same in every clone: copies on other
+   * servers with the same one are the same project. Missing until known.
+   */
+  repo_id?: string | null;
 }
 
 /** A checkout of one branch of a git project; the main checkout counts as one too. */

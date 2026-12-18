@@ -4,8 +4,9 @@
 use crate::{
     chat,
     error::{AppError, Result},
+    remote,
     remote_exec::{RemoteProject, ACTION_TIMEOUT},
-    store::non_empty,
+    store::{non_empty, now},
     AppState, Core, Store,
 };
 use axum::{
@@ -147,43 +148,194 @@ async fn list_worktrees(
 ) -> Result<Json<Vec<Worktree>>> {
     let project = core.store.project(&id).await?;
     if project.kind == ProjectKind::Git {
-        // What is known here is still worth showing.
-        if let Err(error) = adopt(&core, &project).await {
-            tracing::warn!(project = %id, error = %error.message, "cannot list git's worktrees");
+        match adopt(&core, &project).await {
+            Ok(true) => announce(&core, &id),
+            Ok(false) => {}
+            // What is known here is still worth showing.
+            Err(error) => {
+                tracing::warn!(project = %id, error = %error.message, "cannot list git's worktrees")
+            }
         }
     }
     Ok(Json(core.store.worktrees(&id).await?))
 }
 
-/// Takes in the worktrees that were made elsewhere, such as by hand or by another
-/// tool, and the branches that were checked out since.
-async fn adopt(core: &Core, project: &Project) -> Result<()> {
-    let found: Vec<(String, String)> = match RemoteProject::of(core, project).await? {
-        // It does the same over there.
-        Some(there) => {
-            let none = None::<&()>;
-            let listed: Vec<Worktree> =
-                there.call(Method::GET, "/worktrees", none, LIST_TIMEOUT).await?;
-            listed.into_iter().map(|w| (w.path, w.branch)).collect()
-        }
-        None => kame_node::list_worktrees(project.root_path.as_ref())
-            .await?
-            .into_iter()
-            .filter_map(|w| Some((w.path.to_str()?.to_owned(), w.branch)))
-            .collect(),
-    };
+/// Brings the worktrees known here in line with git: takes in those that were made
+/// elsewhere, such as by hand or by another tool, the branches that were checked
+/// out since, and forgets those that were removed. Returns whether anything changed.
+async fn adopt(core: &Core, project: &Project) -> Result<bool> {
+    // Held while git is asked, so that a worktree removed meanwhile is not taken in again.
     let _changing = core.workers.worktrees.lock().await;
+    // Those registered while git was asked are not in its answer yet.
+    let asked_at = now();
+    let (found, present): (Vec<(String, String)>, Vec<String>) =
+        match RemoteProject::of(core, project).await? {
+            // It does the same over there.
+            Some(there) => {
+                let none = None::<&()>;
+                let listed: Vec<Worktree> =
+                    there.call(Method::GET, "/worktrees", none, LIST_TIMEOUT).await?;
+                let present = listed.iter().map(|w| w.path.clone()).collect();
+                (listed.into_iter().map(|w| (w.path, w.branch)).collect(), present)
+            }
+            None => {
+                let root: &std::path::Path = project.root_path.as_ref();
+                let found = kame_node::list_worktrees(root)
+                    .await?
+                    .into_iter()
+                    .filter_map(|w| Some((w.path.to_str()?.to_owned(), w.branch)))
+                    .collect();
+                let present = kame_node::worktree_paths(root)
+                    .await?
+                    .into_iter()
+                    .filter_map(|path| path.to_str().map(str::to_owned))
+                    .collect();
+                (found, present)
+            }
+        };
     let known = core.store.worktrees(&project.id).await?;
+    let mut changed = false;
     for (path, branch) in found {
         match known.iter().find(|w| same_place(&w.path, &path)) {
             Some(known) if known.branch == branch => {}
             Some(known) => {
-                drop(core.store.register_worktree(&project.id, &known.path, &branch).await?)
+                drop(core.store.register_worktree(&project.id, &known.path, &branch).await?);
+                changed = true;
             }
-            None => drop(core.store.register_worktree(&project.id, &path, &branch).await?),
+            None => {
+                drop(core.store.register_worktree(&project.id, &path, &branch).await?);
+                changed = true;
+            }
         }
     }
+    let gone = known.iter().filter(|w| {
+        !is_main(project, w)
+            && w.created_at < asked_at
+            && !present.iter().any(|path| same_place(&w.path, path))
+    });
+    for worktree in gone {
+        // Its AI is still at work; it is looked at again later.
+        if chat::any_busy(core, &core.store.worktree_session_ids(&worktree.id).await?) {
+            continue;
+        }
+        core.store.delete_worktree(&worktree.id).await?;
+        changed = true;
+    }
+    Ok(changed)
+}
+
+// ---- watching ----
+
+/// How soon a branch that was checked out or removed outside of kame-shell shows.
+const WATCH_INTERVAL: Duration = Duration::from_secs(3);
+/// Projects on other servers cost a few requests each, so they are looked at less often.
+const REMOTE_EVERY: u64 = 2;
+
+/// Repository ids of git projects, by project id; see [`Project::repo_id`]. Not
+/// stored, as the server that has the files tells it again after a restart.
+#[derive(Default)]
+pub(crate) struct RepoIds(std::sync::Mutex<std::collections::HashMap<String, String>>);
+
+impl RepoIds {
+    fn get(&self, project_id: &str) -> Option<String> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).get(project_id).cloned()
+    }
+
+    /// Returns whether it was new.
+    fn set(&self, project_id: &str, repo_id: String) -> bool {
+        let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        all.insert(project_id.to_owned(), repo_id.clone()).as_ref() != Some(&repo_id)
+    }
+
+    /// Fills in what is known.
+    pub fn fill(&self, mut projects: Vec<Project>) -> Vec<Project> {
+        for project in &mut projects {
+            project.repo_id = project.repo_id.take().or_else(|| self.get(&project.id));
+        }
+        projects
+    }
+}
+
+/// Keeps the worktrees and repository ids of every git project up to date, so that
+/// what changes in git shows in every app at once.
+pub(crate) fn spawn_watch(core: AppState) -> tokio::task::JoinSet<()> {
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(async move {
+        let mut ticks = tokio::time::interval(WATCH_INTERVAL);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        for round in 0u64.. {
+            ticks.tick().await;
+            if let Err(error) = watch_once(&core, round % REMOTE_EVERY == 0).await {
+                tracing::debug!(%error, "cannot look at the worktrees");
+            }
+        }
+    });
+    tasks
+}
+
+async fn watch_once(core: &Core, with_remote: bool) -> Result<()> {
+    let projects = core.store.projects().await?;
+    let mut nodes = std::collections::HashMap::new();
+    for node in core.store.nodes().await? {
+        nodes.insert(node.id.clone(), node);
+    }
+    let watched = projects.into_iter().filter(|p| {
+        let local = p.node_id == core.local_node_id;
+        let reachable = nodes.get(&p.node_id).is_some_and(|n| n.mode != NodeMode::Offline);
+        p.kind == ProjectKind::Git && (local || (with_remote && reachable))
+    });
+    let looks = watched.map(|project| async move {
+        let mut renamed = false;
+        let repo_id = match files_of(core, &project).await {
+            Ok(Files::Here) if core.repo_ids.get(&project.id).is_none() => {
+                kame_node::repo_id(project.root_path.as_ref()).await.map_err(AppError::from)
+            }
+            Ok(Files::Here) => Ok(None),
+            Ok(Files::There(there)) => Ok(there.repo_id),
+            // Looking would register it over there, which is up to the user.
+            Ok(Files::Unknown) => return false,
+            Err(error) => Err(error),
+        };
+        match repo_id {
+            Ok(Some(id)) => renamed = core.repo_ids.set(&project.id, id),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::debug!(%error, project = project.id, "cannot look at the project");
+                return false;
+            }
+        }
+        match adopt(core, &project).await {
+            Ok(true) => announce(core, &project.id),
+            Ok(false) => {}
+            Err(error) => tracing::debug!(%error, project = project.id, "cannot watch worktrees"),
+        }
+        renamed
+    });
+    if futures::future::join_all(looks).await.into_iter().any(|new| new) {
+        core.emit(ClientEvent::ProjectsUpdated {});
+    }
     Ok(())
+}
+
+/// Where the files of a project are.
+enum Files {
+    /// On this machine.
+    Here,
+    /// On another server, which calls the project this; older servers do not tell
+    /// its `repo_id`.
+    There(Project),
+    /// That server does not know the project yet.
+    Unknown,
+}
+
+async fn files_of(core: &Core, project: &Project) -> Result<Files> {
+    let Some(remote) = remote::of(core, &project.node_id).await? else { return Ok(Files::Here) };
+    let own_id = remote.own_id().await?;
+    let known: Vec<Project> = remote.decode(remote.call(Method::GET, "/projects", None).await?)?;
+    let found = known
+        .into_iter()
+        .find(|p| p.node_id == own_id && same_path(&p.root_path, &project.root_path));
+    Ok(found.map_or(Files::Unknown, Files::There))
 }
 
 /// The same directory, also when it was named in another way, such as through

@@ -311,13 +311,26 @@ html[data-motion="off"] *::after {
   }
 }
 
+/* An AI waits for the user to allow a tool. */
+.permission-pulse {
+  animation: kame-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes kame-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
 /* Shortened like the others, a spinner would flicker instead of resting. */
-html[data-motion="off"] .spinner {
+html[data-motion="off"] .spinner,
+html[data-motion="off"] .permission-pulse {
   animation: none !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  html:not([data-motion="on"]) .spinner {
+  html:not([data-motion="on"]) .spinner,
+  html:not([data-motion="on"]) .permission-pulse {
     animation: none !important;
   }
 }
