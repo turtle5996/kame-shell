@@ -67,19 +67,26 @@ struct Core(OnceCell<Local>);
 
 /// Connects on the first call; a failure is reported and can be retried.
 #[tauri::command]
-async fn core_connection(core: tauri::State<'_, Core>) -> Result<Connection, String> {
-    let local = core.0.get_or_try_init(start_local).await.map_err(|e| format!("{e:#}"))?;
+async fn core_connection(
+    app: tauri::AppHandle,
+    core: tauri::State<'_, Core>,
+) -> Result<Connection, String> {
+    let start = || start_local(app);
+    let local = core.0.get_or_try_init(start).await.map_err(|e| format!("{e:#}"))?;
     Ok(resolve(local).await)
 }
 
 /// Looks for the Main Host again. Never starts a second server.
 #[tauri::command]
-async fn resolve_connection(core: tauri::State<'_, Core>) -> Result<Connection, String> {
-    core_connection(core).await
+async fn resolve_connection(
+    app: tauri::AppHandle,
+    core: tauri::State<'_, Core>,
+) -> Result<Connection, String> {
+    core_connection(app, core).await
 }
 
 /// Finds or starts the server of this machine.
-async fn start_local() -> Result<Local> {
+async fn start_local(app: tauri::AppHandle) -> Result<Local> {
     let data_dir = kame_node::paths::data_dir()?;
     let token =
         || kame_node::paths::read_token(&data_dir).context("no API token found; set KAME_TOKEN");
@@ -108,12 +115,34 @@ async fn start_local() -> Result<Local> {
     };
     let url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
     let core = kame_core::open_default(&data_dir).await?;
+    core.set_app_updater(app_updater(app));
     tauri::async_runtime::spawn(async move {
         if let Err(error) = kame_core::serve(listener, core).await {
             eprintln!("kame-core stopped: {error:#}");
         }
     });
     Ok(Local { url, token: token()?, data_dir: Some(data_dir) })
+}
+
+/// Lets the update button of other servers update this app, which runs the
+/// server of this machine.
+fn app_updater(app: tauri::AppHandle) -> kame_core::AppUpdater {
+    let restarting = app.clone();
+    kame_core::AppUpdater {
+        install: Box::new(move || {
+            let app = app.clone();
+            Box::pin(async move { install_update(&app).await.map_err(|e| format!("{e:#}")) })
+        }),
+        restart: Box::new(move || restarting.restart()),
+    }
+}
+
+/// Returns the version it installed, if there was a newer one.
+async fn install_update(app: &tauri::AppHandle) -> Result<Option<String>> {
+    use tauri_plugin_updater::UpdaterExt;
+    let Some(update) = app.updater()?.check().await? else { return Ok(None) };
+    update.download_and_install(|_, _| {}, || {}).await?;
+    Ok(Some(format!("v{}", update.version)))
 }
 
 async fn resolve(local: &Local) -> Connection {

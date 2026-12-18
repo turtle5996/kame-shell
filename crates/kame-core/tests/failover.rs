@@ -701,6 +701,53 @@ async fn paired_servers_learn_of_each_other_and_of_the_main_host() {
 }
 
 #[tokio::test]
+async fn every_server_shows_the_same_main_host_and_main_ais() {
+    let a = Instance::start("a", "A").await;
+    let b = Instance::start("b", "B").await;
+    let c = Instance::start("c", "C").await;
+    a.pair(&b).await;
+    a.pair(&c).await;
+    all_know_each_other(&[&a, &b, &c]).await;
+    let main_hosts = async |of: &Instance| {
+        let nodes = of.core.store.nodes().await.unwrap();
+        nodes.into_iter().filter(|n| n.is_main_host).map(|n| n.id).collect::<Vec<_>>()
+    };
+    for one in [&a, &b, &c] {
+        eventually("A is the Main Host", async || main_hosts(one).await == ["a"]).await;
+    }
+    let (status, body) = a.call(Method::POST, "/nodes/b/set-main", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for one in [&a, &b, &c] {
+        eventually("B is the Main Host", async || main_hosts(one).await == ["b"]).await;
+    }
+
+    // An AI added on B becomes its main AI, chosen on A.
+    let helper = CreateProfile {
+        id: Some("helper".into()),
+        name: "Helper".into(),
+        color: None,
+        provider: Provider::ClaudeCli,
+        model: String::new(),
+        default_node_id: None,
+        voice_id: None,
+        base_url: None,
+    };
+    b.core.store.create_profile(helper).await.unwrap();
+    for one in [&a, &c] {
+        let (status, body) = one.call(Method::POST, "/nodes/b/sync", Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let body = json!({"ai_profile_id": "b:helper"});
+    let (status, body) = a.call(Method::PATCH, "/nodes/b/primary-ai", body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let main_ai =
+        async |of: &Instance| of.core.store.node("b").await.unwrap().primary_ai_profile_id;
+    eventually("B uses it", async || main_ai(&b).await.as_deref() == Some("helper")).await;
+    eventually("C shows it", async || main_ai(&c).await.as_deref() == Some("b:helper")).await;
+    assert_eq!(main_ai(&a).await.as_deref(), Some("b:helper"));
+}
+
+#[tokio::test]
 async fn clients_are_led_to_a_main_host_on_another_machine() {
     let found = async |of: &Instance| {
         let host = kame_core::remote_main_host(of._dir.path()).await.unwrap();

@@ -160,6 +160,7 @@ pub(crate) async fn follow(core: &Core, node_id: &str) -> Result<()> {
         _ => (None, None),
     };
     let saved = core.store.failover_config().await?;
+    mark_main_host(core, node_id).await?;
     // Starting over would forget when the Main Host last answered.
     if saved.config.main_host_url == url && saved.token == token {
         return Ok(());
@@ -171,6 +172,24 @@ pub(crate) async fn follow(core: &Core, node_id: &str) -> Result<()> {
     };
     configure(core, change).await?;
     Ok(())
+}
+
+/// Every server starts out as its own Main Host; the one it follows is shown
+/// as such instead, so that every app shows the same one.
+async fn mark_main_host(core: &Core, node_id: &str) -> Result<()> {
+    if core.store.mark_main_host(node_id).await? {
+        core.emit(ClientEvent::MainHostChanged { node_id: node_id.to_owned() });
+    }
+    Ok(())
+}
+
+/// Marks the Main Host that was followed before this version marked it.
+async fn mark_followed(core: &Core) -> Result<()> {
+    let nodes = core.store.nodes().await?;
+    match main_host(core, &nodes).await? {
+        Some(id) => mark_main_host(core, &id).await,
+        None => Ok(()),
+    }
 }
 
 /// The Main Host of the cluster as far as this server knows. Every server is
@@ -320,6 +339,9 @@ pub(crate) fn spawn_failover_monitor(core: AppState) -> JoinSet<()> {
 async fn monitor(core: AppState) {
     let changed = &core.failover.changed;
     core.failover.contact.lock().unwrap().1 = Instant::now();
+    if let Err(error) = mark_followed(&core).await {
+        tracing::warn!(%error, "cannot mark the Main Host");
+    }
     let mut last_problem = None;
     loop {
         // Interrupting a resync is safe, as unconfirmed messages are sent again.

@@ -75,8 +75,12 @@ async fn receive(
         if peer.is_main_host {
             main_host = Some(node.id.clone());
         }
+        let node = match &peer.primary_ai_profile_id {
+            Some(profile) => adopt_primary_ai(&core, node, profile).await,
+            None => node,
+        };
         core.emit(ClientEvent::NodeStatus(node.clone()));
-        nodes.push(node.id);
+        nodes.push((node.id, peer.primary_ai_profile_id.clone()));
     }
 
     // Every server is born as its own Main Host, so the sender's view counts.
@@ -99,11 +103,19 @@ async fn receive(
     drop(registering);
 
     // Not waited for, as the sender is waiting for us.
-    for id in nodes {
+    for (id, primary_ai) in nodes {
         let core = core.clone();
         tokio::spawn(async move {
             if let Err(error) = ping::ping(&core, &id).await {
                 tracing::warn!(%error, node = id, "cannot refresh a peer");
+            }
+            // The ping brings its AIs, which a new main AI may be one of.
+            if let (Some(profile), Ok(node)) = (primary_ai, core.store.node(&id).await) {
+                let before = node.primary_ai_profile_id.clone();
+                let node = adopt_primary_ai(&core, node, &profile).await;
+                if node.primary_ai_profile_id != before {
+                    core.emit(ClientEvent::NodeStatus(node));
+                }
             }
         });
     }
@@ -113,6 +125,50 @@ async fn receive(
         spawn_broadcast(core);
     }
     Ok(Json(result))
+}
+
+/// Takes the main AI that a server told for itself, if that AI is known here.
+async fn adopt_primary_ai(core: &Core, node: Node, profile: &str) -> Node {
+    let id = profile_here(&core.local_node_id, &node.id, profile);
+    if node.primary_ai_profile_id.as_deref() == Some(id.as_str()) {
+        return node;
+    }
+    match core.store.set_primary_ai(&node.id, &id).await {
+        Ok(changed) => changed,
+        Err(error) => {
+            tracing::debug!(%error, node = node.id, profile = id, "main AI of a peer is not known here");
+            node
+        }
+    }
+}
+
+/// The id here of an AI profile of server `owner`, given by `owner`'s id for it:
+/// its own AIs are known here with its id in front, and ours without one.
+pub(crate) fn profile_here(local_node_id: &str, owner: &str, profile: &str) -> String {
+    match profile.split_once(':') {
+        Some((node, rest)) if node == local_node_id => rest.to_owned(),
+        Some(_) => profile.to_owned(),
+        None => format!("{owner}:{profile}"),
+    }
+}
+
+/// Sets the main AI of another server on that server, which then tells everyone.
+pub(crate) async fn tell_primary_ai(core: &Core, node_id: &str, profile: &str) -> Result<()> {
+    let Some(remote) = crate::remote::of(core, node_id).await? else { return Ok(()) };
+    let own: Node = remote.decode(remote.call(Method::GET, "/node", None).await?)?;
+    // Their own AIs go by our id for them here, ours by none.
+    let there = match profile.strip_prefix(&format!("{node_id}:")) {
+        Some(theirs) => theirs.to_owned(),
+        None if !profile.contains(':') => format!("{}:{profile}", core.local_node_id),
+        None => profile.to_owned(),
+    };
+    if own.primary_ai_profile_id.as_deref() == Some(there.as_str()) {
+        return Ok(());
+    }
+    let path = format!("/nodes/{}/primary-ai", own.id);
+    let body = SetPrimaryAi { ai_profile_id: there };
+    let _: Node = remote.execute(Method::PATCH, &path, &body, TIMEOUT).await?;
+    Ok(())
 }
 
 /// Where this server may be registered by others.
@@ -150,13 +206,17 @@ pub(crate) async fn broadcast_mesh(core: &Core) -> Result<MeshBroadcastResult> {
         api_token,
         is_main_host: main_host.as_ref() == Some(&node.id),
         has_gui: node.has_gui,
+        primary_ai_profile_id: None,
     };
     let mut own = None;
     let mut others = Vec::new();
     for node in &nodes {
         if node.id == core.local_node_id {
             // The address depends on who asks.
-            own = Some(peer(node, String::new(), core.token.clone()));
+            own = Some(MeshPeer {
+                primary_ai_profile_id: node.primary_ai_profile_id.clone(),
+                ..peer(node, String::new(), core.token.clone())
+            });
         } else if let Some(address) = &node.address {
             if let Some(token) = core.store.node_api_token(&node.id).await? {
                 others.push(peer(node, address.clone(), token));

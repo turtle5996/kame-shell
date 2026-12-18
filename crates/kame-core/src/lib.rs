@@ -60,6 +60,7 @@ use tokio::{net::TcpListener, sync::broadcast};
 pub use failover::{remote_main_host, RemoteMainHost};
 pub use routes::router;
 pub use store::Store;
+pub use update::AppUpdater;
 
 /// Events a slow WebSocket client may fall behind before it loses some.
 const EVENT_BUFFER: usize = 256;
@@ -170,6 +171,12 @@ impl Core {
     /// first call has an effect.
     pub fn set_update_command(&self, command: &str) {
         self.updates.set_command(command);
+    }
+
+    /// Has remote updates install a new version of the desktop app that this
+    /// server runs in. Only the first call has an effect.
+    pub fn set_app_updater(&self, updater: update::AppUpdater) {
+        self.updates.set_app_updater(updater);
     }
 
     /// The address this is served on, or the default one before it is.

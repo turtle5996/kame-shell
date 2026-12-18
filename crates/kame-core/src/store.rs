@@ -642,6 +642,30 @@ impl Store {
         Ok(main)
     }
 
+    /// Marks the Main Host that this server follows, leaving the modes alone.
+    /// Returns whether that changed anything.
+    pub(crate) async fn mark_main_host(&self, id: &str) -> Result<bool> {
+        let mut tx = self.db.begin().await?;
+        let marked: Option<bool> =
+            sqlx::query_scalar("SELECT is_main_host FROM nodes WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if marked != Some(false) {
+            return Ok(false);
+        }
+        // Two steps, as only one may be marked at any time.
+        sqlx::query("UPDATE nodes SET is_main_host = 0 WHERE is_main_host = 1")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE nodes SET is_main_host = 1 WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// Grants or withdraws the user's consent to Computer Use on a node.
     pub async fn set_computer_use(&self, id: &str, enabled: bool) -> Result<Node> {
         if !self.node(id).await?.has_gui {

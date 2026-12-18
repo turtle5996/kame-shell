@@ -14,6 +14,9 @@ pub struct MeshPeer {
     pub api_token: String,
     pub is_main_host: bool,
     pub has_gui: bool,
+    /// Its main AI ("sun"), by the sender's id for it. Only the sender tells its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_ai_profile_id: Option<String>,
 }
 
 impl fmt::Debug for MeshPeer {
@@ -26,6 +29,7 @@ impl fmt::Debug for MeshPeer {
             .field("api_token", &"[redacted]")
             .field("is_main_host", &self.is_main_host)
             .field("has_gui", &self.has_gui)
+            .field("primary_ai_profile_id", &self.primary_ai_profile_id)
             .finish()
     }
 }
@@ -71,6 +75,7 @@ mod tests {
             api_token: "s3cret".into(),
             is_main_host: false,
             has_gui: false,
+            primary_ai_profile_id: None,
         };
         let text = format!("{:?}", MeshSyncRequest { peers: vec![peer] });
         assert!(text.contains("100.64.0.1") && !text.contains("s3cret"), "{text}");

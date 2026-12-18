@@ -11,7 +11,7 @@ use axum::{
     Json, Router,
 };
 use chrono::DateTime;
-use futures::future::join_all;
+use futures::future::{join_all, BoxFuture};
 use kame_protocol::*;
 use reqwest::Method;
 use std::{
@@ -53,6 +53,16 @@ pub(crate) struct Updates {
     progress: Mutex<Progress>,
     /// Used instead of `KAME_UPDATE_CMD`.
     command: OnceLock<String>,
+    /// Of the desktop app that this server runs in.
+    app: OnceLock<AppUpdater>,
+}
+
+/// How a desktop app that runs this server updates itself, as a whole.
+pub struct AppUpdater {
+    /// Installs the latest version, if there is one, and tells which it was.
+    pub install: Box<dyn Fn() -> BoxFuture<'static, Result<Option<String>, String>> + Send + Sync>,
+    /// Starts the installed version instead of this one.
+    pub restart: Box<dyn Fn() + Send + Sync>,
 }
 
 #[derive(Default, Clone)]
@@ -64,6 +74,10 @@ struct Progress {
 impl Updates {
     pub fn set_command(&self, command: &str) {
         let _ = self.command.set(command.to_owned());
+    }
+
+    pub fn set_app_updater(&self, updater: AppUpdater) {
+        let _ = self.app.set(updater);
     }
 }
 
@@ -226,6 +240,8 @@ enum Plan {
     Checkout(PathBuf),
     /// Puts the binaries of the latest release into this directory.
     Release(PathBuf),
+    /// Has the desktop app that this server runs in update itself.
+    App,
 }
 
 impl Plan {
@@ -234,6 +250,9 @@ impl Plan {
         let command = command.or_else(|| std::env::var("KAME_UPDATE_CMD").ok());
         if let Some(command) = command.filter(|command| !command.trim().is_empty()) {
             return Some(Self::Shell(command));
+        }
+        if core.updates.app.get().is_some() {
+            return Some(Self::App);
         }
         if let Some(root) = release::program().and_then(checkout) {
             return Some(Self::Checkout(root));
@@ -265,7 +284,7 @@ impl Plan {
                 build.current_dir(root);
                 vec![pull, build]
             }
-            Self::Release(_) => Vec::new(),
+            Self::Release(_) | Self::App => Vec::new(),
         }
     }
 }
@@ -301,18 +320,28 @@ async fn begin(core: &AppState, force: bool) -> Result<TriggerUpdateResponse> {
         let result = match &plan {
             Plan::Release(dir) => {
                 let work = state.store.data_dir().join("update");
-                release::install(dir, &work).await.map(Some)
+                release::install(dir, &work).await.map(|installed| Some(installed.tag))
             }
+            Plan::App => match state.updates.app.get() {
+                Some(app) => match (app.install)().await {
+                    Ok(None) => Err("새 앱 버전이 없습니다.".to_owned()),
+                    result => result,
+                },
+                None => Err(NO_COMMAND.to_owned()),
+            },
             _ => run(plan, &log).await.map(|()| None),
         };
         let message = match result {
             Ok(Some(installed)) => {
-                let message = format!("{} 설치를 마쳤습니다. 다시 시작합니다.", installed.tag);
+                let message = format!("{installed} 설치를 마쳤습니다. 다시 시작합니다.");
                 *state.updates.progress.lock().unwrap() =
                     Progress { updating: true, last_message: Some(message) };
                 announce(&state).await;
                 // Lets the announcement reach the clients.
                 tokio::time::sleep(Duration::from_secs(1)).await;
+                if let Some(app) = state.updates.app.get() {
+                    (app.restart)();
+                }
                 let error = release::restart().err();
                 format!(
                     "업데이트를 설치했지만 다시 시작하지 못했습니다: {error:?}. \

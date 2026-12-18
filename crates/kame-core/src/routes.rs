@@ -259,6 +259,18 @@ async fn set_primary_ai(
 ) -> Result<Json<Node>> {
     let node = core.store.set_primary_ai(&id, &body.ai_profile_id).await?;
     core.emit(ClientEvent::NodeStatus(node.clone()));
+    if node.id == core.local_node_id {
+        // The others learn of it, so that every app shows the same.
+        mesh::spawn_broadcast(core);
+    } else {
+        // The server itself has to know: it uses its main AI's memory.
+        let (core, profile) = (core.clone(), body.ai_profile_id.clone());
+        tokio::spawn(async move {
+            if let Err(error) = mesh::tell_primary_ai(&core, &id, &profile).await {
+                tracing::warn!(%error, node = id, "cannot tell a server its main AI");
+            }
+        });
+    }
     Ok(Json(node))
 }
 
