@@ -188,6 +188,20 @@ const getWorkspaceStatuses = () => workspaceStatuses;
 export const useWorkspaceStatus = (): WorkspaceStatuses =>
   useSyncExternalStore(onStatusChange, getWorkspaceStatuses, getWorkspaceStatuses);
 
+/** A message written while the AI was still busy, sent once it is free. */
+export interface Queued {
+  id: string;
+  content: string;
+  files: Attachment[];
+}
+
+/** By AI and workspace, so that they outlive the chat when another workspace is opened. */
+const queues = new Map<string, Queued[]>();
+let queuedSeq = 0;
+
+export const queueKey = (profileId: string, projectId: string | null, worktreeId: string | null) =>
+  `${profileId}\n${projectId ? workspaceKey(projectId, worktreeId) : ""}`;
+
 /** Call this when a workspace is looked at; it keeps showing that an AI is at work. */
 export const clearWorkspaceStatus = (projectId: string, worktreeId?: string | null) =>
   updateTurnBook((book) => withVisit(book, workspaceKey(projectId, worktreeId)));
@@ -452,6 +466,8 @@ export function useChat(
     const id = current.current?.id;
     if (!id || cancelling) return;
     cancelled.current = true;
+    // Stopping means to think again, also about what was to come next.
+    setHeld(true);
     setCancelling(true);
     setError("");
     try {
@@ -484,6 +500,37 @@ export function useChat(
       setCompacting(false);
     }
   };
+
+  // ---- messages waiting for the reply under way ----
+  const key = queueKey(profileId, projectId, worktreeId);
+  const [queue, setQueue] = useState<Queued[]>(() => queues.get(key) ?? []);
+  /** The user stopped the reply, or one failed: what waits is not sent by itself. */
+  const [held, setHeld] = useState(false);
+  useEffect(() => {
+    setQueue(queues.get(key) ?? []);
+    setHeld(false);
+  }, [key]);
+  const changeQueue = (change: (all: Queued[]) => Queued[]) =>
+    setQueue((all) => {
+      const next = change(all);
+      queues.set(key, next);
+      return next;
+    });
+  const enqueue = (content: string, files: Attachment[] = []) =>
+    changeQueue((all) => [...all, { id: `queued-${++queuedSeq}`, content, files }]);
+  const editQueued = (id: string, content: string) =>
+    changeQueue((all) => all.map((q) => (q.id === id ? { ...q, content } : q)));
+  const removeQueued = (id: string) => changeQueue((all) => all.filter((q) => q.id !== id));
+  const resumeQueue = () => setHeld(false);
+
+  const next = queue[0];
+  useEffect(() => {
+    if (!next || held || busy || compacting || !ready || !active || sending.current) return;
+    changeQueue((all) => all.filter((q) => q.id !== next.id));
+    void send(next.content, next.files).then((reply) => {
+      if (!reply) setHeld(true);
+    });
+  }, [next, held, busy, compacting, ready, active]);
 
   const switchModel = async (change: ModelChange) => {
     try {
@@ -524,6 +571,13 @@ export function useChat(
     compact,
     switchModel,
     restart,
+    queue,
+    /** What waits is not sent by itself until `resumeQueue`. */
+    held,
+    enqueue,
+    editQueued,
+    removeQueued,
+    resumeQueue,
   };
 }
 

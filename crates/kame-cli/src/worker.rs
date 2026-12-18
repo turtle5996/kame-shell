@@ -52,6 +52,23 @@ pub enum Worker {
     Cancel { id: String },
 }
 
+/// The project of this machine that the current directory is in; `None` when
+/// there is none or it cannot be told.
+async fn here(client: &Client) -> Option<Project> {
+    let cwd = std::env::current_dir().ok()?;
+    let own: kame_protocol::Node = client.get("/node", &[]).await.ok()?;
+    let projects: Vec<Project> = client.get("/projects", &[]).await.ok()?;
+    containing(&cwd, &own.id, projects)
+}
+
+/// The deepest of the projects on `node_id` whose folder holds `dir`.
+fn containing(dir: &std::path::Path, node_id: &str, projects: Vec<Project>) -> Option<Project> {
+    projects
+        .into_iter()
+        .filter(|p| p.node_id == node_id && dir.starts_with(&p.root_path))
+        .max_by_key(|p| p.root_path.len())
+}
+
 pub async fn run(client: &Client, command: Worker, json: bool) -> Result<()> {
     match command {
         Worker::Spawn { ai, node, project, worktree, title, model, effort, prompt } => {
@@ -62,7 +79,9 @@ pub async fn run(client: &Client, command: Worker, json: bool) -> Result<()> {
             };
             let project: Option<Project> = match project {
                 Some(project) => Some(client.project(&project).await?),
-                None => None,
+                // AIs run this inside the project they work on, which is where
+                // the worker belongs, and is shown.
+                None => here(client).await.filter(|p| node_id.as_ref().is_none_or(|id| *id == p.node_id)),
             };
             let body = SpawnWorkerRequest {
                 title,
@@ -143,4 +162,42 @@ fn report(worker: &WorkerInfo) -> String {
         report.push_str(&format!("\nworktree: {path}"));
     }
     format!("{report}\n{}\n", text.trim())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kame_protocol::ProjectKind;
+    use std::path::Path;
+
+    fn project(id: &str, node_id: &str, root_path: &str) -> Project {
+        Project {
+            id: id.into(),
+            node_id: node_id.into(),
+            name: id.into(),
+            root_path: root_path.into(),
+            kind: ProjectKind::Git,
+            default_branch: None,
+            default_ai_profile_id: None,
+            created_at: String::new(),
+            repo_id: None,
+        }
+    }
+
+    #[test]
+    fn the_deepest_project_of_this_machine_holds_the_directory() {
+        let all = || {
+            vec![
+                project("outer", "mac", "/Users/me/pj"),
+                project("inner", "mac", "/Users/me/pj/app"),
+                project("elsewhere", "pc", "/Users/me/pj/app/sub"),
+                project("prefix", "mac", "/Users/me/pj/ap"),
+            ]
+        };
+        let found = |dir: &str| containing(Path::new(dir), "mac", all()).map(|p| p.id);
+        assert_eq!(found("/Users/me/pj/app/.kame-worktrees/fix/src").as_deref(), Some("inner"));
+        assert_eq!(found("/Users/me/pj/app/sub").as_deref(), Some("inner"));
+        assert_eq!(found("/Users/me/pj/apple").as_deref(), Some("outer"));
+        assert_eq!(found("/tmp"), None);
+    }
 }

@@ -77,19 +77,19 @@ test("running and recently finished workers are shown, oldest first", () => {
     worker("recent", { status: "failed", finished_at: ago(14), project_id: "p" }),
     worker("past", { status: "done", finished_at: ago(15), project_id: "p" }),
   ];
-  assert.deepEqual(ids(visibleWorkers(all, null, NOW)), ["old", "recent", "new"]);
-  assert.deepEqual(ids(visibleWorkers(all, "p", NOW)), ["old", "recent", "new"]);
+  assert.deepEqual(ids(visibleWorkers(all, null, NOW)), ["old"]);
+  assert.deepEqual(ids(visibleWorkers(all, "p", NOW)), ["recent", "new"]);
 });
 
-test("a project shows its own workers and those of no project", () => {
+test("a project shows only its own workers, the hub those of no project", () => {
   const all = [
     worker("own", { project_id: "p", started_at: ago(4) }),
     worker("null", { project_id: null, started_at: ago(3) }),
     worker("absent", { started_at: ago(2) }),
     worker("other", { project_id: "q", started_at: ago(1) }),
   ];
-  assert.deepEqual(ids(visibleWorkers(all, "p", NOW)), ["own", "null", "absent"]);
-  assert.deepEqual(ids(visibleWorkers(all, null, NOW)), ["own", "null", "absent", "other"]);
+  assert.deepEqual(ids(visibleWorkers(all, "p", NOW)), ["own"]);
+  assert.deepEqual(ids(visibleWorkers(all, null, NOW)), ["null", "absent"]);
 });
 
 test("the summary counts what is running, or how it ended", () => {

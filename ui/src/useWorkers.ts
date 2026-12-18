@@ -41,13 +41,13 @@ export function workerElapsed(worker: WorkerInfo, now: number): string | undefin
 }
 
 /**
- * Running and recently finished workers, oldest first; of every project when
- * `projectId` is null. AIs often start workers without naming a project, so
- * those belong to every project.
+ * Running and recently finished workers of a project, oldest first. Those of no
+ * project belong to the hub, where `projectId` is null; the CLI names the project
+ * that an AI starts a worker from, so they are rare.
  */
 export function visibleWorkers(all: WorkerInfo[], projectId: string | null, now: number): WorkerInfo[] {
   return all
-    .filter((w) => projectId === null || w.project_id == null || w.project_id === projectId)
+    .filter((w) => (w.project_id ?? null) === projectId)
     .filter(
       (w) => workerState(w) === "running" || now - Date.parse(w.finished_at ?? w.started_at) < RECENT_MS,
     )

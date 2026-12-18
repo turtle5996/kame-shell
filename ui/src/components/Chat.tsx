@@ -2,7 +2,7 @@ import { memo, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, ty
 import { insertPills, splitMarkers, withoutPills } from "../imagePills";
 import { insertMention } from "../mention";
 import type { Attachment, Message } from "../types";
-import { replyDuration, type Chat } from "../useChat";
+import { replyDuration, type Chat, type Queued } from "../useChat";
 import { isImage } from "../useAttachments";
 import { useDraft } from "../useDraft";
 import { useLiveVoiceContext } from "../useLiveVoice";
@@ -362,7 +362,10 @@ export function Composer({ chat, placeholder, inputRef, onSend, className = "" }
     );
   });
   const waiting = chat.busy || chat.compacting || !chat.ready || attachments.uploading;
-  const blocked = waiting || (!draft.trim() && files.length === 0);
+  const empty = !draft.trim() && files.length === 0;
+  const blocked = waiting || empty;
+  /** Written while the AI is still at work: it waits for its turn. */
+  const queueing = (chat.busy || chat.compacting) && chat.ready && !attachments.uploading && !empty;
   const send = (text: string) => {
     const content = serialize(text).trim();
     clear();
@@ -373,8 +376,14 @@ export function Composer({ chat, placeholder, inputRef, onSend, className = "" }
       files.flatMap((f) => f.uploaded ?? []),
     );
   };
+  const queue = () => {
+    chat.enqueue(serialize(draft).trim(), files.flatMap((f) => f.uploaded ?? []));
+    clear();
+    attachments.clear();
+  };
   const submit = () => {
-    if (!blocked) void send(draft);
+    if (queueing) queue();
+    else if (!blocked) void send(draft);
   };
 
   const voice = useVoiceContext();
@@ -404,6 +413,15 @@ export function Composer({ chat, placeholder, inputRef, onSend, className = "" }
         submit();
       }}
     >
+      {chat.queue.length > 0 && (
+        <QueuedMessages
+          queue={chat.queue}
+          held={chat.held && !chat.busy}
+          onEdit={chat.editQueued}
+          onRemove={chat.removeQueued}
+          onResume={chat.resumeQueue}
+        />
+      )}
       {files.length > 0 && (
         <PendingFiles
           files={files}
@@ -501,6 +519,16 @@ export function Composer({ chat, placeholder, inputRef, onSend, className = "" }
           </button>
           <MicButton target={target} />
         </div>
+        {chat.busy && queueing && (
+          <button
+            key="queue"
+            type="submit"
+            title="응답이 끝나면 이어서 보냅니다"
+            className="shrink-0 rounded-lg border border-shell/50 bg-shell/10 px-4 py-[7px] font-semibold text-shell hover:bg-shell/20"
+          >
+            대기
+          </button>
+        )}
         {chat.busy ? (
           <button
             key="cancel"
@@ -522,7 +550,7 @@ export function Composer({ chat, placeholder, inputRef, onSend, className = "" }
           <button
             key="send"
             type="submit"
-            disabled={blocked}
+            disabled={blocked && !queueing}
             className="shrink-0 rounded-lg bg-shell-deep px-4 py-2 font-semibold disabled:opacity-40"
           >
             전송
@@ -531,6 +559,99 @@ export function Composer({ chat, placeholder, inputRef, onSend, className = "" }
       </div>
       {opened && <ImageLightbox image={opened} onClose={() => setOpened(undefined)} />}
     </form>
+  );
+}
+
+interface QueuedProps {
+  queue: Queued[];
+  /** Not sent by itself, as the last reply was stopped or failed. */
+  held: boolean;
+  onEdit: (id: string, content: string) => void;
+  onRemove: (id: string) => void;
+  onResume: () => void;
+}
+
+/** Messages that go out one after another, each once the reply before it is done. */
+function QueuedMessages({ queue, held, onEdit, onRemove, onResume }: QueuedProps) {
+  const [editing, setEditing] = useState<{ id: string; text: string }>();
+  const save = () => {
+    if (!editing) return;
+    const text = editing.text.trim();
+    if (text) onEdit(editing.id, text);
+    else onRemove(editing.id);
+    setEditing(undefined);
+  };
+  return (
+    <section aria-label="대기 중인 메시지" className="rounded-lg border border-line bg-panel/60 p-1.5 text-xs">
+      <div className="flex items-center justify-between px-1.5 pb-1 text-muted">
+        <span>
+          대기 중 {queue.length}개 · {held ? "멈춤" : "응답이 끝나면 차례로 보냅니다"}
+        </span>
+        {held && (
+          <button
+            type="button"
+            onClick={onResume}
+            className="rounded-md border border-shell/50 px-2 py-0.5 text-shell hover:bg-shell/10"
+          >
+            이어서 보내기
+          </button>
+        )}
+      </div>
+      <ol className="flex flex-col gap-1">
+        {queue.map((item, i) => (
+          <li key={item.id} className="group flex items-start gap-2 rounded-md bg-raised/60 px-2 py-1">
+            <span className="shrink-0 pt-px text-muted tabular-nums">{i + 1}</span>
+            {editing?.id === item.id ? (
+              <textarea
+                autoFocus
+                value={editing.text}
+                onChange={(e) => setEditing({ id: item.id, text: e.target.value })}
+                onBlur={save}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing) return;
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    save();
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setEditing(undefined);
+                  }
+                }}
+                rows={Math.min(6, editing.text.split("\n").length)}
+                aria-label={`대기 메시지 ${i + 1} 수정`}
+                className="min-w-0 flex-1 resize-none rounded border border-line bg-ink px-1.5 py-0.5"
+              />
+            ) : (
+              <p className="selectable min-w-0 flex-1 break-words whitespace-pre-wrap">
+                {item.content}
+                {item.files.length > 0 && <span className="text-muted"> · 첨부 {item.files.length}개</span>}
+              </p>
+            )}
+            {editing?.id !== item.id && (
+              <span className="flex shrink-0 gap-1 opacity-60 group-hover:opacity-100">
+                <button
+                  type="button"
+                  onClick={() => setEditing({ id: item.id, text: item.content })}
+                  className="rounded px-1 text-muted hover:bg-line hover:text-text"
+                >
+                  수정
+                </button>
+                <button
+                  type="button"
+                  aria-label={`대기 메시지 ${i + 1} 취소`}
+                  title="취소"
+                  onClick={() => onRemove(item.id)}
+                  className="rounded px-1 text-muted hover:bg-line hover:text-danger"
+                >
+                  ✕
+                </button>
+              </span>
+            )}
+          </li>
+        ))}
+      </ol>
+    </section>
   );
 }
 

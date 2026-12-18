@@ -148,6 +148,11 @@ async fn peers(core: &Core) -> Result<Vec<Peer>> {
         if node.id == core.local_node_id {
             continue;
         }
+        // Waiting for one that is off would hold up every look at the memory; it
+        // catches up by itself once it is back.
+        if node.mode == NodeMode::Offline {
+            continue;
+        }
         known.extend(node.address.as_deref().and_then(|a| ping::base_url(a).ok()));
         let remote = match remote::of(core, &node.id).await {
             Ok(Some(remote)) => Ok(remote),
