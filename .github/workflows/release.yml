@@ -138,6 +138,15 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+          # Always the same certificate, so that macOS keeps the permissions
+          # it gave the app across updates. Self-signed: there is no notarizing.
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+      - name: Check the signature
+        run: |
+          app=ui/src-tauri/target/release/bundle/macos/kame-shell.app
+          codesign -dr - "$app" 2>&1 | tee /dev/stderr | grep -q "certificate leaf"
       - name: Upload
         run: |
           mkdir dist
