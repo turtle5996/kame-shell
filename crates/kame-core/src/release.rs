@@ -53,7 +53,17 @@ impl Releases {
 /// as an update does, so it is asked once, when the server starts.
 pub(crate) fn program() -> Option<&'static Path> {
     static PROGRAM: OnceLock<Option<PathBuf>> = OnceLock::new();
-    PROGRAM.get_or_init(|| std::env::current_exe().ok()).as_deref()
+    PROGRAM.get_or_init(|| std::env::current_exe().ok().map(|p| in_place(&p))).as_deref()
+}
+
+/// Where a program belongs. Older versions started the new server from where
+/// the update had put the old one aside.
+fn in_place(program: &Path) -> PathBuf {
+    let Some(name) = program.file_name().and_then(|n| n.to_str()) else {
+        return program.to_owned();
+    };
+    let name = name.strip_suffix(" (deleted)").unwrap_or(name);
+    program.with_file_name(name.strip_suffix(".old").unwrap_or(name))
 }
 
 /// The directory of this server's binaries, if it was installed from a release:
@@ -326,6 +336,18 @@ mod tests {
         };
         assert_eq!(release("Built.\n\ncommit: 0123456789abcdef\n").sha(), "0123456");
         assert_eq!(release("no commit").sha(), "");
+    }
+
+    #[test]
+    fn programs_are_found_in_place() {
+        for (path, expected) in [
+            ("/bin/kame-core", "/bin/kame-core"),
+            ("/bin/kame-core.old", "/bin/kame-core"),
+            ("/bin/kame-core.old (deleted)", "/bin/kame-core"),
+            ("/bin/kame-core (deleted)", "/bin/kame-core"),
+        ] {
+            assert_eq!(in_place(Path::new(path)), Path::new(expected), "{path}");
+        }
     }
 
     #[test]
