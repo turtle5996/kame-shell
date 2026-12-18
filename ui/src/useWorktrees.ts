@@ -78,8 +78,8 @@ export function useWorktrees(projects: readonly Project[], link: Link) {
   );
 
   const create = useCallback(
-    async (projectId: string, branch: string) => {
-      const made = await api.createWorktree(projectId, branch);
+    async (projectId: string, branch: string, base?: string) => {
+      const made = await api.createWorktree(projectId, branch, base);
       change(projectId, (list) => [...list.filter((w) => w.id !== made.id), made]);
       return made;
     },

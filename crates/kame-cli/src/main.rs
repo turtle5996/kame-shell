@@ -645,7 +645,8 @@ mod tests {
         };
         assert_eq!((ids.len(), timeout), (2, Some(5)));
         assert!(parse("kame worker wait").is_err());
-        assert!(parse("kame worker spawn --worktree a x").is_err());
+        // The project is the one of the current directory.
+        assert!(parse("kame worker spawn --worktree a x").is_ok());
     }
 
     #[test]

@@ -14,6 +14,13 @@ pub struct SpawnWorkerRequest {
     /// Work in a git worktree of this name instead of the project's own checkout.
     /// It is created on first use.
     pub worktree_name: Option<String>,
+    /// Where a new `worktree_name` branches off, such as the branch the caller works on.
+    /// Defaults to the project's current commit.
+    #[serde(default)]
+    pub base_branch: Option<String>,
+    /// Work in this existing workspace of the project, unless `worktree_name` is given.
+    #[serde(default)]
+    pub worktree_id: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
 }

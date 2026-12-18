@@ -178,8 +178,16 @@ fn title_of(title: Option<String>, prompt: &str) -> String {
     title.trim().chars().take(MAX_TITLE_CHARS).collect()
 }
 
+/// Branches of worktrees that workers make, which are cleaned up after them.
+const WORKER_BRANCH: &str = "kame-worker/";
+
 /// The worktree called `name` of a project on this machine, made on first use.
-async fn worktree(core: &Core, project: Option<&Project>, name: &str) -> Result<Worktree> {
+async fn worktree(
+    core: &Core,
+    project: Option<&Project>,
+    name: &str,
+    base: Option<&str>,
+) -> Result<Worktree> {
     let project = project
         .ok_or_else(|| AppError::bad_request("a worktree needs a project to make it from"))?;
     if project.node_id != core.local_node_id {
@@ -189,10 +197,53 @@ async fn worktree(core: &Core, project: Option<&Project>, name: &str) -> Result<
     }
     let root = ProjectRoot::open(&project.root_path)?;
     let _making = core.workers.worktrees.lock().await;
-    let (path, branch) = root.add_worktree(name).await?;
+    let (path, branch) = root.add_worktree(name, base).await?;
     let made = core.store.register_worktree(&project.id, path.as_str(), &branch).await?;
     worktrees::announce(core, &project.id);
     Ok(made)
+}
+
+/// An existing workspace of the project, such as the one the caller works in.
+async fn existing_worktree(core: &Core, project: Option<&Project>, id: &str) -> Result<Worktree> {
+    let worktree = core.store.worktree(id).await?;
+    if project.is_none_or(|p| p.id != worktree.project_id) {
+        return Err(AppError::bad_request("the worktree belongs to another project"));
+    }
+    Ok(worktree)
+}
+
+/// Removes the worktree that a worker made once it has ended, so that only the
+/// branch is left with what it committed. The branch goes too if it holds nothing
+/// new. Kept while it has uncommitted changes or somebody else works in it.
+async fn clean_up(core: &Core, worker_id: &str, worktree: &Worktree) -> Result<bool> {
+    if !worktree.branch.starts_with(WORKER_BRANCH) {
+        return Ok(false);
+    }
+    let project = core.store.project(&worktree.project_id).await?;
+    let _changing = core.workers.worktrees.lock().await;
+    let others: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM workers WHERE status = 'running' AND worktree_path = ? AND id != ?",
+    )
+    .bind(&worktree.path)
+    .bind(worker_id)
+    .fetch_one(&core.store.db)
+    .await?;
+    let sessions = core.store.worktree_session_ids(&worktree.id).await?;
+    if others > 0 || chat::any_busy(core, &sessions) {
+        return Ok(false);
+    }
+    let changes = match ProjectRoot::open(&worktree.path) {
+        Ok(checkout) => checkout.count_changes().await.unwrap_or(1),
+        Err(_) => 0,
+    };
+    if changes > 0 {
+        return Ok(false);
+    }
+    let (root, path) = (project.root_path.as_ref(), worktree.path.as_ref());
+    kame_node::remove_worktree(root, path, Some(&worktree.branch), true).await?;
+    core.store.delete_worktree(&worktree.id).await?;
+    worktrees::announce(core, &project.id);
+    Ok(true)
 }
 
 // ---- handlers ----
@@ -245,10 +296,15 @@ pub(crate) async fn spawn(core: &AppState, new: SpawnWorkerRequest) -> Result<Wo
     if node.id == core.local_node_id {
         settings::ensure_provider_ready(core, profile).await?;
     }
-    let worktree = match non_empty(new.worktree_name) {
-        Some(name) => Some(worktree(core, project.as_ref(), &name).await?),
-        None => None,
+    let base = non_empty(new.base_branch);
+    let (worktree, own) = match (non_empty(new.worktree_name), non_empty(new.worktree_id)) {
+        (Some(name), _) => {
+            (Some(worktree(core, project.as_ref(), &name, base.as_deref()).await?), true)
+        }
+        (None, Some(id)) => (Some(existing_worktree(core, project.as_ref(), &id).await?), false),
+        (None, None) => (None, false),
     };
+    let made = worktree.clone().filter(|_| own);
 
     let session = CreateSession {
         ai_profile_id: profile.id.clone(),
@@ -296,12 +352,13 @@ pub(crate) async fn spawn(core: &AppState, new: SpawnWorkerRequest) -> Result<Wo
     // Announced first, as it may end at once.
     core.emit(ClientEvent::TaskStatus(task));
     core.emit(ClientEvent::WorkerUpdated(worker.clone()));
-    start(core, &worker.id, session.id, new.prompt);
+    start(core, &worker.id, session.id, new.prompt, made);
     Ok(worker)
 }
 
-/// Leaves the worker to itself, with a handle to cancel it.
-fn start(core: &AppState, id: &str, session_id: String, prompt: String) {
+/// Leaves the worker to itself, with a handle to cancel it. The worktree it made
+/// for itself is removed when it ends.
+fn start(core: &AppState, id: &str, session_id: String, prompt: String, made: Option<Worktree>) {
     let (cancel, canceled) = oneshot::channel();
     let (finished, done) = watch::channel(());
     let handle = Handle { cancel: Some(cancel), done };
@@ -313,6 +370,26 @@ fn start(core: &AppState, id: &str, session_id: String, prompt: String) {
             Ok(Some(task)) => core.emit(ClientEvent::TaskStatus(task)),
             Ok(None) => {}
             Err(error) => tracing::error!(%error, id, "cannot record the end of a worker"),
+        }
+        // Once it has ended, so that of two in one worktree the last one cleans up.
+        if let Some(worktree) = made {
+            match clean_up(&core, &id, &worktree).await {
+                Ok(true) => {
+                    let note = format!(
+                        "\n\n(Its worktree was removed. What it committed is on branch `{}`, \
+                         unless that held nothing new.)",
+                        worktree.branch
+                    );
+                    let query = "UPDATE workers SET output = output || ? WHERE id = ? AND output IS NOT NULL";
+                    if let Err(error) =
+                        sqlx::query(query).bind(note).bind(&id).execute(&core.store.db).await
+                    {
+                        tracing::warn!(%error, id, "cannot note the removal of a worktree");
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => tracing::warn!(%error, id, "cannot remove the worktree of a worker"),
+            }
         }
         match find(&core.store, &id).await {
             Ok(worker) => core.emit(ClientEvent::WorkerUpdated(worker)),

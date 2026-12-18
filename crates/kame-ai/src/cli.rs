@@ -114,7 +114,9 @@ impl CliProvider {
                 args.push("--dangerously-skip-permissions");
             }
         }
-        if self.provider == Provider::ClaudeCli && self.permission_mode == PermissionMode::AcceptEdits {
+        if self.provider == Provider::ClaudeCli
+            && self.permission_mode == PermissionMode::AcceptEdits
+        {
             args.extend(["--permission-mode", "acceptEdits"]);
         }
         if self.provider == Provider::CodexCli {

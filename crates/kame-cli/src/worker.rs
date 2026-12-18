@@ -24,8 +24,10 @@ pub enum Worker {
         /// Work inside a project (name or id).
         #[arg(long)]
         project: Option<String>,
-        /// Work in a git worktree of the project, which is created if needed.
-        #[arg(long, requires = "project")]
+        /// Work in a git worktree of the project, which is created if needed. It
+        /// branches off the branch of the current directory, and is removed when the
+        /// worker ends, leaving its commits on the branch.
+        #[arg(long)]
         worktree: Option<String>,
         #[arg(long)]
         title: Option<String>,
@@ -61,6 +63,37 @@ async fn here(client: &Client) -> Option<Project> {
     containing(&cwd, &own.id, projects)
 }
 
+/// Where in `project` the current directory is: the branch checked out there and,
+/// if it is a workspace of its own, that workspace. A worker then goes on from
+/// there instead of from the project's main checkout.
+async fn checkout_here(client: &Client, project: &Project) -> (Option<String>, Option<String>) {
+    let Ok(cwd) = std::env::current_dir() else { return (None, None) };
+    let own: Option<kame_protocol::Node> = client.get("/node", &[]).await.ok();
+    if own.is_none_or(|own| own.id != project.node_id) {
+        return (None, None);
+    }
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").arg("-C").arg(&cwd).args(args).output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        (out.status.success() && !text.is_empty()).then_some(text)
+    };
+    let real = |path: &std::path::Path| std::fs::canonicalize(path).ok();
+    let Some(top) = git(&["rev-parse", "--show-toplevel"]) else { return (None, None) };
+    let (top, root) = (real(top.as_ref()), real(project.root_path.as_ref()));
+    // Only from inside this very project.
+    if top.is_none() || root.as_ref().is_none_or(|root| !top.as_ref().unwrap().starts_with(root)) {
+        return (None, None);
+    }
+    let branch = git(&["branch", "--show-current"]);
+    if top == root {
+        return (branch, None);
+    }
+    let path = format!("/projects/{}/worktrees", project.id);
+    let worktrees: Vec<kame_protocol::Worktree> = client.get(&path, &[]).await.unwrap_or_default();
+    let id = worktrees.into_iter().find(|w| real(w.path.as_ref()) == top).map(|w| w.id);
+    (branch, id)
+}
+
 /// The deepest of the projects on `node_id` whose folder holds `dir`.
 fn containing(dir: &std::path::Path, node_id: &str, projects: Vec<Project>) -> Option<Project> {
     projects
@@ -81,7 +114,13 @@ pub async fn run(client: &Client, command: Worker, json: bool) -> Result<()> {
                 Some(project) => Some(client.project(&project).await?),
                 // AIs run this inside the project they work on, which is where
                 // the worker belongs, and is shown.
-                None => here(client).await.filter(|p| node_id.as_ref().is_none_or(|id| *id == p.node_id)),
+                None => here(client)
+                    .await
+                    .filter(|p| node_id.as_ref().is_none_or(|id| *id == p.node_id)),
+            };
+            let (branch, worktree_id) = match &project {
+                Some(project) => checkout_here(client, project).await,
+                None => (None, None),
             };
             let body = SpawnWorkerRequest {
                 title,
@@ -89,6 +128,9 @@ pub async fn run(client: &Client, command: Worker, json: bool) -> Result<()> {
                 ai_profile_id: ai,
                 node_id,
                 project_id: project.map(|p| p.id),
+                // A new worktree branches off the branch worked on here.
+                base_branch: worktree.as_ref().and(branch),
+                worktree_id: worktree.is_none().then_some(worktree_id).flatten(),
                 worktree_name: worktree,
                 model,
                 effort,

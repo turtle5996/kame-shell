@@ -195,8 +195,8 @@ export function App() {
     const others = getPreferences().pinnedProjects.filter((id) => id !== projectId);
     setPreferences({ pinnedProjects: pinned ? [...others, projectId] : others });
   };
-  const createWorktree = async (project: Project, branch: string) =>
-    openProject(project, await worktrees.create(project.id, branch));
+  const createWorktree = async (project: Project, branch: string, base?: string) =>
+    openProject(project, await worktrees.create(project.id, branch, base));
   const deleteWorktree = async (worktree: Worktree) => {
     await worktrees.remove(worktree.project_id, worktree.id);
     // Another workspace may have been opened meanwhile.

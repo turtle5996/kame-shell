@@ -2722,10 +2722,21 @@ async fn workers_get_worktrees_of_their_own() {
         assert_eq!(worker["worktree_path"], json!(path));
         assert!(path.join("hello.txt").exists());
         let expected = format!("{} Some(\"high\")", path.display());
-        assert_eq!(server.ended(&worker).await["output"], json!(expected));
+        let output = server.ended(&worker).await["output"].as_str().unwrap().to_owned();
+        assert!(output.starts_with(&expected), "{output}");
     }
+    // Nothing was committed, so neither worktrees nor branches are left.
     let path = format!("/projects/{}/worktrees", project["id"].as_str().unwrap());
-    assert_eq!(server.get(&path).await.1.as_array().unwrap().len(), 2);
+    for _ in 0..50 {
+        if server.get(&path).await.1.as_array().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(server.get(&path).await.1, json!([]));
+    assert!(!std::path::Path::new(root).join(".kame-worktrees/b").exists());
+    let branches = std::process::Command::new("git").args(["branch"]).current_dir(root).output();
+    assert!(!String::from_utf8_lossy(&branches.unwrap().stdout).contains("kame-worker/"));
 }
 
 #[tokio::test]

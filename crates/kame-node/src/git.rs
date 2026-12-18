@@ -402,8 +402,13 @@ impl ProjectRoot {
     }
 
     /// A separate checkout under [`WORKTREES`], on a branch of its own that starts
-    /// at `HEAD`. One that exists is reused. Returns its path and branch.
-    pub async fn add_worktree(&self, name: &str) -> Result<(Utf8PathBuf, String)> {
+    /// at `base`, or else at `HEAD`. One that exists is reused. Returns its path and branch.
+    pub async fn add_worktree(
+        &self,
+        name: &str,
+        base: Option<&str>,
+    ) -> Result<(Utf8PathBuf, String)> {
+        let base = base.map(validate_branch_name).transpose()?;
         let name = slugify(name);
         if name.is_empty() {
             let message = "the name of a worktree needs a letter from a to z or a digit";
@@ -436,7 +441,7 @@ impl ProjectRoot {
         if exists.success() {
             args.extend([path.as_str(), &branch]);
         } else {
-            args.extend(["-b", &branch, path.as_str(), "HEAD"]);
+            args.extend(["-b", &branch, path.as_str(), base.as_deref().unwrap_or("HEAD")]);
         }
         self.run_git(&args).await?;
         Ok((path, branch))
@@ -629,16 +634,19 @@ mod tests {
     async fn worktrees_are_separate_and_reused() {
         let dir = tempfile::tempdir().unwrap();
         let root = ProjectRoot::open(Utf8Path::from_path(dir.path()).unwrap()).unwrap();
-        assert!(matches!(root.add_worktree("a").await, Err(NodeError::Invalid(_))));
+        assert!(matches!(root.add_worktree("a", None).await, Err(NodeError::Invalid(_))));
         root.git_init().await.unwrap();
-        assert!(matches!(root.add_worktree("a").await, Err(NodeError::Git(_))), "no commit yet");
+        assert!(
+            matches!(root.add_worktree("a", None).await, Err(NodeError::Git(_))),
+            "no commit yet"
+        );
         root.write("a.txt", "one\n".into()).await.unwrap();
         root.run_git(&["add", "."]).await.unwrap();
         let commit = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x"];
         root.run_git(&commit).await.unwrap();
-        assert!(matches!(root.add_worktree("../").await, Err(NodeError::Invalid(_))));
+        assert!(matches!(root.add_worktree("../", None).await, Err(NodeError::Invalid(_))));
 
-        let (path, branch) = root.add_worktree("../Fix it").await.unwrap();
+        let (path, branch) = root.add_worktree("../Fix it", None).await.unwrap();
         assert_eq!(path, root.path().join(".kame-worktrees/fix-it"));
         assert_eq!(branch, "kame-worker/fix-it");
         std::fs::write(path.join("a.txt"), "two\n").unwrap();
@@ -646,12 +654,26 @@ mod tests {
         let status = root.git(&["status", "--porcelain"]).output().await.unwrap();
         assert_eq!(String::from_utf8_lossy(&status.stdout), "");
 
-        assert_eq!(root.add_worktree("fix it").await.unwrap(), (path.clone(), branch.clone()));
+        assert_eq!(
+            root.add_worktree("fix it", None).await.unwrap(),
+            (path.clone(), branch.clone())
+        );
         assert_eq!(std::fs::read_to_string(path.join("a.txt")).unwrap(), "two\n");
         // Its directory can be deleted by hand, which keeps the branch.
         std::fs::remove_dir_all(&path).unwrap();
-        assert_eq!(root.add_worktree("fix it").await.unwrap(), (path.clone(), branch));
+        assert_eq!(
+            root.add_worktree("fix it", None).await.unwrap(),
+            (path.clone(), branch.clone())
+        );
         assert_eq!(std::fs::read_to_string(path.join("a.txt")).unwrap(), "one\n");
+
+        // A branch of a branch.
+        std::fs::write(path.join("a.txt"), "three\n").unwrap();
+        let commit_there = ["-C", path.as_str(), "-c", "user.name=t", "-c", "user.email=t@t"];
+        root.run_git(&[&commit_there[..], &["commit", "-qam", "y"]].concat()).await.unwrap();
+        let (nested, _) = root.add_worktree("nested", Some(&branch)).await.unwrap();
+        assert_eq!(std::fs::read_to_string(nested.join("a.txt")).unwrap(), "three\n");
+        assert!(root.add_worktree("other", Some("no-such-branch")).await.is_err());
     }
 
     #[test]

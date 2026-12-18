@@ -48,9 +48,9 @@ const MODES: { value: Mode; label: string }[] = [
   { value: "existing", label: "기존 프로젝트 연결" },
   { value: "new", label: "새 프로젝트 만들기" },
 ];
-const SUBMIT_KEY = /Mac|iP/.test(navigator.platform) ? "⌘↵" : "Ctrl ↵";
-const FIELD = "w-full rounded-lg border border-line bg-ink px-3 py-2 placeholder:text-muted";
-const SMALL_BUTTON =
+export const SUBMIT_KEY = /Mac|iP/.test(navigator.platform) ? "⌘↵" : "Ctrl ↵";
+export const FIELD = "w-full rounded-lg border border-line bg-ink px-3 py-2 placeholder:text-muted";
+export const SMALL_BUTTON =
   "shrink-0 rounded-md border border-line px-2.5 text-xs leading-6 hover:bg-line aria-expanded:bg-line";
 
 export function ProjectModal(props: Props) {
@@ -497,7 +497,7 @@ function Discovered({ nodeId, selectedPath, isAdded, onSelect }: DiscoveredProps
   );
 }
 
-function NodeLabel({ node }: { node: Node }) {
+export function NodeLabel({ node }: { node: Node }) {
   const offline = node.mode === "offline";
   const gui = hasGui(node);
   return (
@@ -544,7 +544,7 @@ function MachineIcon({ gui }: { gui: boolean }) {
   );
 }
 
-function Field({ label, children }: { label: string; children: (id: string) => ReactNode }) {
+export function Field({ label, children }: { label: string; children: (id: string) => ReactNode }) {
   const id = useId();
   return (
     <div>
@@ -565,7 +565,7 @@ interface SelectProps {
 }
 
 /** A select whose options can hold dots and badges. Focus stays on the button. */
-function Select({ id, value, options, empty, onChange }: SelectProps) {
+export function Select({ id, value, options, empty, onChange }: SelectProps) {
   const [open, setOpen] = useState(false);
   const [cursor, setCursor] = useState(0);
   const list = useRef<HTMLUListElement>(null);

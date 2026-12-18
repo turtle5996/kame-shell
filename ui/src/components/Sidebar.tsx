@@ -1,9 +1,18 @@
-import { useEffect, useState, type FormEvent, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useState,
+  type KeyboardEvent,
+  type MouseEvent,
+  type ReactNode,
+} from "react";
 import { api } from "../api";
 import { FILE_MANAGER, revealInFinder } from "../finder";
 import type { AiProfile, Node, Project, Worktree } from "../types";
 import { clearWorkspaceStatus, useWorkspaceStatus, type WorkspaceStatus } from "../useChat";
-import { branchError, childWorktrees, workspaceKey } from "../useWorktrees";
+import { childWorktrees, workspaceKey } from "../useWorktrees";
+import { BranchModal } from "./BranchModal";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { ExternalFolderIcon, SettingsIcon, TerminalIcon } from "./Icons";
 
@@ -60,8 +69,8 @@ interface Props {
   activeWorktreeId: string | null;
   /** Without a worktree, the main checkout is opened. */
   onSelect: (project: Project, worktree?: Worktree) => void;
-  /** Makes a branch workspace and opens it. */
-  onCreateWorktree: (project: Project, branch: string) => Promise<void>;
+  /** Makes a branch workspace and opens it; a new branch starts at `base`. */
+  onCreateWorktree: (project: Project, branch: string, base?: string) => Promise<void>;
   /** Deletes a branch workspace together with its branch. */
   onDeleteWorktree: (worktree: Worktree) => Promise<void>;
   /** Opens a workspace with its terminal; without a worktree, that of the main checkout. */
@@ -92,6 +101,29 @@ export function Sidebar(props: Props) {
   const statuses = useWorkspaceStatus();
   const [collapsed, setCollapsed] = useState(false);
   const [query, setQuery] = useState("");
+  const [branching, setBranching] = useState<{
+    copies: Project[];
+    projectId: string;
+    base?: string;
+  }>();
+  const [picked, setPicked] = useState<ReadonlyMap<string, Picked>>(new Map());
+
+  // Those deleted meanwhile, also elsewhere, are no longer chosen.
+  const chosen = [...picked.values()].filter(({ project, worktree }) =>
+    (worktrees[project.id] ?? []).some((w) => w.id === worktree.id),
+  );
+  const selection: Selection = {
+    count: chosen.length,
+    has: (worktree) => chosen.some((c) => c.worktree.id === worktree.id),
+    toggle: (project, worktree) =>
+      setPicked((now) => {
+        const next = new Map(now);
+        if (next.has(worktree.id)) next.delete(worktree.id);
+        else next.set(worktree.id, { project, worktree });
+        return next;
+      }),
+    clear: () => setPicked(new Map()),
+  };
 
   if (collapsed) {
     return (
@@ -163,68 +195,99 @@ export function Sidebar(props: Props) {
           +
         </IconButton>
       </div>
-      <ul className="min-h-0 flex-1 overflow-y-auto p-2">
-        {groups.map((group) => {
-          const { members } = group;
-          // The same one always, so that the row does not change when another copy is opened.
-          const primary = members[0]!;
-          const merged = members.length > 1;
-          const placeOf = (project: Project): Place => ({
-            project,
-            node: nodes.find((n) => n.id === project.node_id),
-            worktrees: childWorktrees(project, worktrees[project.id]),
-            activeWorktreeId: project.id === selectedId ? activeWorktreeId : null,
-            mainSelected: project.id === selectedId && activeWorktreeId === null,
-            statusOf: (worktree) => statuses[workspaceKey(project.id, worktree?.id)]?.status,
-            onSelect: (worktree) => {
-              clearWorkspaceStatus(project.id, worktree?.id);
-              onSelect(project, worktree);
-            },
-            onTerminal: (worktree) => onTerminal(project, worktree),
-            onDeleteWorktree,
-            inFinder: inFinder(project),
-          });
-          const places = members.map(placeOf);
-          const main = places.find((p) => p.project === primary)!;
-          return (
-            <ProjectRow
-              key={group.key}
-              project={primary}
-              node={main.node}
-              otherNodes={places.flatMap((p) => (p.project !== primary && p.node ? [p.node] : []))}
-              namesake={namesakeNote(group, groups)}
-              profile={profiles.find((p) => p.id === primary.default_ai_profile_id)}
-              selected={members.some((p) => p.id === selectedId)}
-              worktrees={merged ? [] : main.worktrees}
-              activeWorktreeId={main.activeWorktreeId}
-              // Several servers: their checkouts are listed below, each with its server.
-              statusOf={merged ? (worktree) => (worktree ? main.statusOf(worktree) : undefined) : main.statusOf}
-              mainSelected={!merged && main.mainSelected}
-              onSelect={main.onSelect}
-              onCreateWorktree={(branch) => onCreateWorktree(primary, branch)}
-              onDeleteWorktree={onDeleteWorktree}
-              onTerminal={main.onTerminal}
-              inFinder={main.inFinder}
-              pinned={members.some((p) => pinnedIds.includes(p.id))}
-              onPin={(pinned) => members.forEach((p) => onPin(p, pinned))}
-              onDelete={() => onDelete(primary)}
-            >
-              {merged && (
-                <ul aria-label={`${primary.name} 서버별 작업공간`} className="mb-1 ml-3.5 border-l border-line pl-1.5">
-                  {places.map((place) => (
-                    <PlaceRows key={place.project.id} place={place} />
-                  ))}
-                </ul>
-              )}
-            </ProjectRow>
-          );
-        })}
-        {visible.length === 0 && (
-          <li className="px-2 text-muted">
-            {wanted ? "일치하는 프로젝트가 없습니다." : "+ 를 눌러 프로젝트를 추가하세요."}
-          </li>
-        )}
-      </ul>
+      <SelectionContext.Provider value={selection}>
+        <ul className="min-h-0 flex-1 overflow-y-auto p-2">
+          {groups.map((group) => {
+            const { members } = group;
+            // The same one always, so that the row does not change when another copy is opened.
+            const primary = members[0]!;
+            const merged = members.length > 1;
+            const placeOf = (project: Project): Place => ({
+              project,
+              node: nodes.find((n) => n.id === project.node_id),
+              worktrees: childWorktrees(project, worktrees[project.id]),
+              activeWorktreeId: project.id === selectedId ? activeWorktreeId : null,
+              mainSelected: project.id === selectedId && activeWorktreeId === null,
+              statusOf: (worktree) => statuses[workspaceKey(project.id, worktree?.id)]?.status,
+              onSelect: (worktree) => {
+                clearWorkspaceStatus(project.id, worktree?.id);
+                onSelect(project, worktree);
+              },
+              onTerminal: (worktree) => onTerminal(project, worktree),
+              onDeleteWorktree,
+              onBranchFrom: (worktree) =>
+                setBranching({
+                  copies: members,
+                  projectId: project.id,
+                  base: worktree?.branch,
+                }),
+              inFinder: inFinder(project),
+            });
+            const places = members.map(placeOf);
+            const main = places.find((p) => p.project === primary)!;
+            return (
+              <ProjectRow
+                key={group.key}
+                project={primary}
+                node={main.node}
+                otherNodes={places.flatMap((p) => (p.project !== primary && p.node ? [p.node] : []))}
+                namesake={namesakeNote(group, groups)}
+                profile={profiles.find((p) => p.id === primary.default_ai_profile_id)}
+                selected={members.some((p) => p.id === selectedId)}
+                worktrees={merged ? [] : main.worktrees}
+                activeWorktreeId={main.activeWorktreeId}
+                // Several servers: their checkouts are listed below, each with its server.
+                statusOf={merged ? (worktree) => (worktree ? main.statusOf(worktree) : undefined) : main.statusOf}
+                mainSelected={!merged && main.mainSelected}
+                onSelect={main.onSelect}
+                onBranchFrom={(worktree) =>
+                  setBranching({
+                    copies: members,
+                    projectId: primary.id,
+                    base: worktree?.branch,
+                  })
+                }
+                onDeleteWorktree={onDeleteWorktree}
+                onTerminal={main.onTerminal}
+                inFinder={main.inFinder}
+                pinned={members.some((p) => pinnedIds.includes(p.id))}
+                onPin={(pinned) => members.forEach((p) => onPin(p, pinned))}
+                onDelete={() => onDelete(primary)}
+              >
+                {merged && (
+                  <ul
+                    aria-label={`${primary.name} 서버별 작업공간`}
+                    className="mb-1 ml-3.5 border-l border-line pl-1.5"
+                  >
+                    {places.map((place) => (
+                      <PlaceRows key={place.project.id} place={place} />
+                    ))}
+                  </ul>
+                )}
+              </ProjectRow>
+            );
+          })}
+          {visible.length === 0 && (
+            <li className="px-2 text-muted">
+              {wanted ? "일치하는 프로젝트가 없습니다." : "+ 를 눌러 프로젝트를 추가하세요."}
+            </li>
+          )}
+        </ul>
+      </SelectionContext.Provider>
+      {chosen.length > 0 && (
+        <SelectionBar chosen={chosen} onDeleteWorktree={onDeleteWorktree} onClear={selection.clear} />
+      )}
+      {branching && (
+        <BranchModal
+          copies={branching.copies}
+          nodes={nodes}
+          worktrees={worktrees}
+          initialProjectId={branching.projectId}
+          initialBase={branching.base}
+          onCreate={onCreateWorktree}
+          onClose={() => setBranching(undefined)}
+        />
+      )}
       <div className="border-t border-line p-2">
         <button
           type="button"
@@ -274,19 +337,18 @@ export function StatusMark({ status }: { status?: WorkspaceStatus["status"] }) {
       >
         <svg width={13} height={13} viewBox="0 0 12 12" fill="none" aria-hidden className="block">
           <path d="M6 1 11.25 10.5H.75L6 1Z" fill="currentColor" opacity="0.2" />
-          <path
-            d="M6 1 11.25 10.5H.75L6 1Z"
-            stroke="currentColor"
-            strokeWidth={1.25}
-            strokeLinejoin="round"
-          />
+          <path d="M6 1 11.25 10.5H.75L6 1Z" stroke="currentColor" strokeWidth={1.25} strokeLinejoin="round" />
           <path d="M6 4.5v2.75" stroke="currentColor" strokeWidth={1.4} strokeLinecap="round" />
           <circle cx="6" cy="8.85" r="0.75" fill="currentColor" />
         </svg>
       </span>
     );
   }
-  const color = { running: "text-emerald-400", done: "text-emerald-400", error: "text-red-400" }[status];
+  const color = {
+    running: "text-emerald-400",
+    done: "text-emerald-400",
+    error: "text-red-400",
+  }[status];
   return (
     <span
       role="img"
@@ -327,7 +389,11 @@ interface Note {
 
 /** The menu of a row, and the note below it about what came of a choice. */
 function useRowMenu(label: string, items: () => ContextMenuItem[]) {
-  const [menu, setMenu] = useState<{ x: number; y: number; items: ContextMenuItem[] }>();
+  const [menu, setMenu] = useState<{
+    x: number;
+    y: number;
+    items: ContextMenuItem[];
+  }>();
   const [note, setNote] = useState<Note>();
 
   useEffect(() => {
@@ -453,6 +519,8 @@ interface Place {
   onSelect: (worktree?: Worktree) => void;
   onTerminal: (worktree?: Worktree) => void;
   onDeleteWorktree: (worktree: Worktree) => Promise<void>;
+  /** Asks for a new branch workspace, starting at this one's branch. */
+  onBranchFrom: (worktree?: Worktree) => void;
   inFinder: boolean;
 }
 
@@ -460,7 +528,9 @@ function NodeTag({ node }: { node: Node }) {
   return (
     <span
       className="max-w-28 shrink-0 truncate rounded-sm border px-1 text-[10px] leading-4"
-      style={{ borderColor: `color-mix(in srgb, ${node.accent_color} 45%, transparent)` }}
+      style={{
+        borderColor: `color-mix(in srgb, ${node.accent_color} 45%, transparent)`,
+      }}
     >
       {node.name}
     </span>
@@ -501,6 +571,7 @@ function PlaceRows({ place }: { place: Place }) {
           inFinder={place.inFinder}
           onSelect={() => onSelect(worktree)}
           onTerminal={() => onTerminal(worktree)}
+          onBranchFrom={() => place.onBranchFrom(worktree)}
           onDelete={() => place.onDeleteWorktree(worktree)}
         />
       ))}
@@ -529,7 +600,8 @@ interface RowProps {
   /** Without a worktree, that of the main checkout. */
   statusOf: (worktree?: Worktree) => WorkspaceStatus["status"] | undefined;
   onSelect: (worktree?: Worktree) => void;
-  onCreateWorktree: (branch: string) => Promise<void>;
+  /** Asks for a new branch workspace; from a worktree, starting at its branch. */
+  onBranchFrom: (worktree?: Worktree) => void;
   onDeleteWorktree: (worktree: Worktree) => Promise<void>;
   onTerminal: (worktree?: Worktree) => void;
   inFinder: boolean;
@@ -540,10 +612,9 @@ interface RowProps {
 
 function ProjectRow(props: RowProps) {
   const { project, node, profile, worktrees, activeWorktreeId } = props;
-  const { statusOf, onSelect, onCreateWorktree, onDeleteWorktree, onDelete } = props;
+  const { statusOf, onSelect, onBranchFrom, onDeleteWorktree, onDelete } = props;
   const { onTerminal, inFinder, pinned, onPin, otherNodes = [], namesake, mainSelected } = props;
   const isGit = project.kind === "git";
-  const [naming, setNaming] = useState(false);
   const [step, setStep] = useState<"idle" | "asking" | "deleting">("idle");
   const [error, setError] = useState("");
 
@@ -551,7 +622,13 @@ function ProjectRow(props: RowProps) {
   const terminalReady = node !== undefined && node.mode !== "offline";
   const row = useRowMenu(`${project.name} 메뉴`, () => [
     ...(isGit
-      ? [{ label: "새 브랜치 작업공간", icon: <BranchIcon size={14} />, onClick: () => setNaming(true) }]
+      ? [
+          {
+            label: "새 브랜치 작업공간…",
+            icon: <BranchIcon size={14} />,
+            onClick: () => onBranchFrom(),
+          },
+        ]
       : []),
     {
       label: "터미널 열기",
@@ -560,7 +637,11 @@ function ProjectRow(props: RowProps) {
       onClick: () => onTerminal(),
     },
     ...folderItems(project.root_path, inFinder, row.setNote),
-    { label: pinned ? "고정 해제" : "상단 고정", icon: <PinIcon size={14} />, onClick: () => onPin(!pinned) },
+    {
+      label: pinned ? "고정 해제" : "상단 고정",
+      icon: <PinIcon size={14} />,
+      onClick: () => onPin(!pinned),
+    },
     { type: "separator" },
     {
       label: "kame-shell에서 프로젝트 제거",
@@ -609,9 +690,7 @@ function ProjectRow(props: RowProps) {
           aria-current={mainSelected || undefined}
           title={project.root_path}
           onClick={() => onSelect()}
-          className={`w-full rounded-md px-2 py-1.5 text-left ${
-            mainSelected ? "bg-shell-deep/50" : "hover:bg-raised"
-          }`}
+          className={`w-full rounded-md px-2 py-1.5 text-left ${mainSelected ? "bg-shell-deep/50" : "hover:bg-raised"}`}
         >
           <span className={`flex items-center gap-2 ${isGit ? "pr-12" : "pr-6"}`}>
             {profile && (
@@ -648,10 +727,9 @@ function ProjectRow(props: RowProps) {
           <button
             type="button"
             aria-label={`${project.name} 새 브랜치 작업공간`}
-            aria-expanded={naming}
             title="새 브랜치 작업공간"
-            onClick={() => setNaming(!naming)}
-            className="absolute top-1 right-7 size-6 rounded-md text-base leading-none text-muted opacity-50 group-hover:opacity-100 hover:bg-line hover:text-text focus-visible:opacity-100 aria-expanded:text-shell aria-expanded:opacity-100"
+            onClick={() => onBranchFrom()}
+            className="absolute top-1 right-7 size-6 rounded-md text-base leading-none text-muted opacity-50 group-hover:opacity-100 hover:bg-line hover:text-text focus-visible:opacity-100"
           >
             +
           </button>
@@ -668,14 +746,6 @@ function ProjectRow(props: RowProps) {
       </div>
       {row.menu}
       {row.note}
-      {naming && (
-        <NewWorktree
-          projectId={project.id}
-          taken={[project.default_branch ?? "", ...worktrees.map((w) => w.branch)]}
-          onCreate={onCreateWorktree}
-          onClose={() => setNaming(false)}
-        />
-      )}
       {worktrees.length > 0 && (
         <ul aria-label={`${project.name} 브랜치 작업공간`} className="mb-1 ml-3.5 border-l border-line pl-1.5">
           {worktrees.map((worktree) => (
@@ -689,6 +759,7 @@ function ProjectRow(props: RowProps) {
               inFinder={inFinder}
               onSelect={() => onSelect(worktree)}
               onTerminal={() => onTerminal(worktree)}
+              onBranchFrom={() => onBranchFrom(worktree)}
               onDelete={() => onDeleteWorktree(worktree)}
             />
           ))}
@@ -711,11 +782,14 @@ interface WorktreeRowProps {
   inFinder: boolean;
   onSelect: () => void;
   onTerminal: () => void;
+  onBranchFrom: () => void;
   onDelete: () => Promise<void>;
 }
 
 function WorktreeRow(props: WorktreeRowProps) {
   const { project, worktree, open, status, terminalReady, inFinder, onSelect, onTerminal, onDelete } = props;
+  const selection = useContext(SelectionContext);
+  const checked = selection.has(worktree);
   const [asking, setAsking] = useState<"merge" | "delete">();
   const [working, setWorking] = useState(false);
   const [error, setError] = useState("");
@@ -727,6 +801,28 @@ function WorktreeRow(props: WorktreeRowProps) {
     setAsking(what);
   };
   const row = useRowMenu(`${worktree.branch} 메뉴`, () => [
+    // With others chosen too, the menu is about all of them, which the bar below handles.
+    ...(checked && selection.count > 1
+      ? [
+          {
+            label: `선택 해제 (${selection.count}개 선택됨)`,
+            icon: <CheckIcon />,
+            onClick: selection.clear,
+          },
+        ]
+      : [
+          {
+            label: checked ? "선택 해제" : "선택 (여러 개)",
+            icon: <CheckIcon />,
+            onClick: () => selection.toggle(project, worktree),
+          },
+        ]),
+    { type: "separator" as const },
+    {
+      label: "여기서 새 브랜치…",
+      icon: <BranchIcon size={14} />,
+      onClick: props.onBranchFrom,
+    },
     {
       label: "터미널 열기",
       icon: <TerminalIcon size={14} />,
@@ -734,9 +830,18 @@ function WorktreeRow(props: WorktreeRowProps) {
       onClick: onTerminal,
     },
     ...folderItems(worktree.path, inFinder, row.setNote),
-    { label: "메인 브랜치에 병합", icon: <MergeIcon />, onClick: () => ask("merge") },
+    {
+      label: "메인 브랜치에 병합",
+      icon: <MergeIcon />,
+      onClick: () => ask("merge"),
+    },
     { type: "separator" },
-    { label: "워크트리 삭제", icon: <TrashIcon />, danger: true, onClick: () => ask("delete") },
+    {
+      label: "워크트리 삭제",
+      icon: <TrashIcon />,
+      danger: true,
+      onClick: () => ask("delete"),
+    },
   ]);
 
   const confirm = async () => {
@@ -791,14 +896,30 @@ function WorktreeRow(props: WorktreeRowProps) {
       <button
         type="button"
         aria-current={open || undefined}
-        title={`${worktree.branch}\n${worktree.path}`}
-        onClick={onSelect}
+        aria-pressed={selection.count > 0 ? checked : undefined}
+        title={`${worktree.branch}\n${worktree.path}\n${MULTI_KEY}+클릭으로 여러 개 선택`}
+        onClick={(e) => {
+          if (e.metaKey || e.ctrlKey || e.shiftKey) {
+            e.preventDefault();
+            selection.toggle(project, worktree);
+          } else onSelect();
+        }}
         onContextMenu={row.open}
         className={`flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left text-xs ${
-          open ? "bg-shell-deep/50 text-text" : "text-muted hover:bg-raised hover:text-text"
+          checked
+            ? "bg-shell/15 text-text ring-1 ring-shell/40 ring-inset"
+            : open
+              ? "bg-shell-deep/50 text-text"
+              : "text-muted hover:bg-raised hover:text-text"
         }`}
       >
-        <BranchIcon size={13} />
+        {checked ? (
+          <span className="text-shell">
+            <CheckIcon size={13} />
+          </span>
+        ) : (
+          <BranchIcon size={13} />
+        )}
         <span className="truncate">{worktree.branch}</span>
         {props.node && <NodeTag node={props.node} />}
         <StatusMark status={status} />
@@ -809,109 +930,162 @@ function WorktreeRow(props: WorktreeRowProps) {
   );
 }
 
-interface NewWorktreeProps {
-  projectId: string;
-  /** Branches that are checked out already. */
-  taken: string[];
-  onCreate: (branch: string) => Promise<void>;
-  onClose: () => void;
+const MULTI_KEY = /Mac|iP/.test(navigator.platform) ? "⌘" : "Ctrl";
+
+/** A worktree chosen for doing something with several at once. */
+interface Picked {
+  project: Project;
+  worktree: Worktree;
 }
 
-/** Right below a project: the name of the branch to work on, new or existing. */
-function NewWorktree({ projectId, taken, onCreate, onClose }: NewWorktreeProps) {
-  const [branch, setBranch] = useState("");
+interface Selection {
+  count: number;
+  has: (worktree: Worktree) => boolean;
+  toggle: (project: Project, worktree: Worktree) => void;
+  clear: () => void;
+}
+
+const SelectionContext = createContext<Selection>({
+  count: 0,
+  has: () => false,
+  toggle: () => undefined,
+  clear: () => undefined,
+});
+
+interface SelectionBarProps {
+  chosen: Picked[];
+  onDeleteWorktree: (worktree: Worktree) => Promise<void>;
+  onClear: () => void;
+}
+
+/** What can be done with all chosen worktrees at once. */
+function SelectionBar({ chosen, onDeleteWorktree, onClear }: SelectionBarProps) {
+  const [asking, setAsking] = useState<"merge" | "delete">();
   const [working, setWorking] = useState(false);
-  const [error, setError] = useState("");
-  /** Branches in git without a workspace, such as ones made by hand or by other tools. */
-  const [existing, setExisting] = useState<string[]>([]);
+  const [notes, setNotes] = useState<Note[]>([]);
 
-  useEffect(() => {
-    let current = true;
-    api.branches(projectId).then(
-      (names) => current && setExisting(names),
-      // Typing a name still works.
-      () => undefined,
-    );
-    return () => {
-      current = false;
-    };
-  }, [projectId]);
-
-  const typed = branch.trim().toLowerCase();
-  const offered = existing.filter((name) => !taken.includes(name) && name.toLowerCase().includes(typed));
-
-  const open = async (name: string) => {
-    if (working) return;
-    const invalid = branchError(name, taken);
-    setError(invalid);
-    if (invalid) return;
+  // One by one, as git changes one repository at a time; what fails is told, the rest goes on.
+  const run = async (what: "merge" | "delete") => {
     setWorking(true);
-    try {
-      await onCreate(name);
-      onClose();
-    } catch (e) {
-      setError((e as Error).message);
-      setWorking(false);
+    const done: Note[] = [];
+    for (const { project, worktree } of chosen) {
+      try {
+        if (what === "delete") {
+          await onDeleteWorktree(worktree);
+        } else {
+          const result = await api.mergeWorktree(project.id, worktree.id, project.default_branch || "main");
+          done.push({
+            ok: result.merged,
+            message: `${worktree.branch}: ${result.message || (result.merged ? "병합함" : "병합 못 함")}`,
+          });
+        }
+      } catch (e) {
+        done.push({
+          ok: false,
+          message: `${worktree.branch}: ${(e as Error).message}`,
+        });
+      }
     }
-  };
-  const submit = (e: FormEvent) => {
-    e.preventDefault();
-    void open(branch.trim());
+    setNotes(done);
+    setWorking(false);
+    setAsking(undefined);
+    if (what === "delete" && done.length === 0) onClear();
   };
 
   return (
-    <form onSubmit={submit} className="my-1 ml-3.5 pl-1.5">
-      <input
-        autoFocus
-        value={branch}
-        readOnly={working}
-        onChange={(e) => {
-          setBranch(e.target.value);
-          setError("");
-        }}
-        onKeyDown={(e) => {
-          if (e.key !== "Escape" || e.nativeEvent.isComposing) return;
-          e.preventDefault(); // Escape also leaves the workspace
-          if (!working) onClose();
-        }}
-        maxLength={200}
-        spellCheck={false}
-        autoCapitalize="off"
-        autoCorrect="off"
-        aria-label="새 브랜치 이름"
-        aria-invalid={error !== ""}
-        placeholder={existing.length > 0 ? "새 브랜치 이름 또는 아래에서 선택" : "브랜치 이름 (예: feat-ui)"}
-        className="w-full rounded-md border border-line bg-ink px-2 py-1 text-xs placeholder:text-muted read-only:opacity-60"
-      />
-      {offered.length > 0 && !working && (
-        <ul aria-label="기존 브랜치" className="mt-1 max-h-40 overflow-y-auto">
-          <li className="px-1 pt-0.5 text-[10px] text-muted">기존 브랜치 열기</li>
-          {offered.map((name) => (
-            <li key={name}>
-              <button
-                type="button"
-                title={name}
-                onClick={() => void open(name)}
-                className="flex w-full items-center gap-1.5 rounded-md px-1.5 py-0.5 text-left text-xs text-muted hover:bg-raised hover:text-text"
-              >
-                <BranchIcon size={12} />
-                <span className="truncate">{name}</span>
-              </button>
+    <div
+      role="region"
+      aria-label="선택한 작업공간"
+      className="border-t border-line bg-raised/60 p-2 text-xs"
+      onKeyDown={(e: KeyboardEvent) => {
+        if (e.key !== "Escape" || working) return;
+        e.preventDefault();
+        if (asking) setAsking(undefined);
+        else onClear();
+      }}
+    >
+      <div className="flex items-center justify-between gap-2 px-1">
+        <span className="font-medium">{chosen.length}개 선택됨</span>
+        <button
+          type="button"
+          disabled={working}
+          onClick={onClear}
+          className="rounded-md px-1.5 py-0.5 text-muted hover:bg-line hover:text-text disabled:opacity-40"
+        >
+          선택 해제
+        </button>
+      </div>
+      {asking ? (
+        <div className="mt-1.5 rounded-md border border-line bg-panel px-2 py-1.5">
+          <p className="text-[11px] text-muted">
+            {asking === "delete"
+              ? `작업공간 ${chosen.length}개와 그 브랜치를 삭제할까요? 커밋하지 않은 변경은 사라집니다.`
+              : `${chosen.length}개 브랜치를 각 프로젝트의 기본 브랜치에 병합할까요?`}
+          </p>
+          <div className="mt-1.5 flex justify-end gap-1.5">
+            <button
+              type="button"
+              autoFocus
+              disabled={working}
+              onClick={() => setAsking(undefined)}
+              className="rounded-md px-2 py-0.5 text-muted hover:bg-line hover:text-text disabled:opacity-40"
+            >
+              취소
+            </button>
+            <button
+              type="button"
+              disabled={working}
+              onClick={() => void run(asking)}
+              className={`rounded-md border px-2 py-0.5 disabled:opacity-40 ${
+                asking === "delete"
+                  ? "border-danger/50 text-danger hover:bg-danger/10"
+                  : "border-shell/50 text-shell hover:bg-shell/10"
+              }`}
+            >
+              {working ? "하는 중…" : asking === "delete" ? "모두 삭제" : "모두 병합"}
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="mt-1.5 grid grid-cols-2 gap-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              setNotes([]);
+              setAsking("merge");
+            }}
+            className="flex items-center justify-center gap-1 rounded-md border border-line py-1 hover:bg-line"
+          >
+            <MergeIcon /> 병합
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setNotes([]);
+              setAsking("delete");
+            }}
+            className="flex items-center justify-center gap-1 rounded-md border border-danger/40 py-1 text-danger hover:bg-danger/10"
+          >
+            <TrashIcon /> 삭제
+          </button>
+        </div>
+      )}
+      {notes.length > 0 && (
+        <ul className="mt-1.5 max-h-24 space-y-0.5 overflow-y-auto">
+          {notes.map((note, i) => (
+            <li
+              key={i}
+              role={note.ok ? "status" : "alert"}
+              className={`selectable rounded-md px-1.5 py-0.5 text-[11px] break-words ${
+                note.ok ? "bg-shell/10 text-shell" : "bg-danger/10 text-danger"
+              }`}
+            >
+              {note.message}
             </li>
           ))}
         </ul>
       )}
-      {working && (
-        <p role="status" className="mt-1 text-[11px] text-muted">
-          만드는 중…
-        </p>
-      )}
-      {error && (
-        <p role="alert" className="selectable mt-1 text-[11px] break-words text-danger">
-          {error}
-        </p>
-      )}
-    </form>
+    </div>
   );
 }
 
@@ -962,6 +1136,13 @@ const CopyIcon = () => (
   <LineIcon>
     <rect x="8.5" y="8.5" width="12" height="12" rx="2" />
     <path d="M15.5 8.5v-3a2 2 0 0 0-2-2h-8a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h3" />
+  </LineIcon>
+);
+
+const CheckIcon = ({ size }: { size?: number }) => (
+  <LineIcon size={size}>
+    <rect x="3.5" y="3.5" width="17" height="17" rx="4" />
+    <path d="M8 12.5l3 3 5.5-6.5" />
   </LineIcon>
 );
 
