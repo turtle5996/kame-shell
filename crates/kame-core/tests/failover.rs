@@ -751,7 +751,16 @@ async fn every_server_shows_the_same_main_host_and_main_ais() {
 async fn clients_are_led_to_a_main_host_on_another_machine() {
     let found = async |of: &Instance| {
         let host = kame_core::remote_main_host(of._dir.path()).await.unwrap();
-        host.map(|host| (host.name, host.url, host.token))
+        let host = host.map(|host| (host.name, host.url, host.token));
+        // The apps ask the server, which has to tell the same.
+        let (status, told) = of.call(Method::GET, "/failover/main-host", Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{told}");
+        let told = told.as_object().map(|t| {
+            let text = |key: &str| t[key].as_str().unwrap().to_owned();
+            (text("name"), text("url"), text("token"))
+        });
+        assert_eq!(told, host);
+        host
     };
     let a = Instance::start("a", "A").await;
     let b = Instance::start("b", "B").await;

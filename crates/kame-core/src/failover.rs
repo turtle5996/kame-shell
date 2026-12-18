@@ -48,6 +48,7 @@ pub fn routes() -> Router<AppState> {
         .route("/failover/config", put(put_config))
         .route("/failover/resync", post(receive))
         .route("/failover/resync-now", post(resync_now))
+        .route("/failover/main-host", get(get_main_host))
 }
 
 /// What is known about the Main Host since this server started.
@@ -218,6 +219,7 @@ fn find_main_host<'a>(
 
 /// Where clients of this machine reach its Main Host. Not `Debug`, as it
 /// carries a secret.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct RemoteMainHost {
     pub name: String,
     pub url: String,
@@ -314,6 +316,13 @@ async fn add_projects(core: &Core, source: &Node, projects: Vec<ResyncProject>) 
         }
     }
     Ok(added)
+}
+
+/// How the apps of this machine reach its Main Host, which they would rather
+/// not look up in a database that this server has open: Windows may not let
+/// them. Only for those that may use this server anyway.
+async fn get_main_host(State(core): State<AppState>) -> Result<Json<Option<RemoteMainHost>>> {
+    Ok(Json(find_remote_main_host(&core.store).await?))
 }
 
 async fn resync_now(State(core): State<AppState>) -> Result<Json<ResyncResult>> {

@@ -147,11 +147,16 @@ async fn install_update(app: &tauri::AppHandle) -> Result<Option<String>> {
 
 async fn resolve(local: &Local) -> Connection {
     let hub = match &local.data_dir {
-        Some(data_dir) => kame_core::remote_main_host(data_dir).await.unwrap_or_else(|error| {
-            // Such as a database of another version; this machine still works.
-            eprintln!("cannot look up the Main Host: {error:#}");
-            None
-        }),
+        // Asked first, as Windows may not let the database be read while the
+        // server has it open. Older servers cannot tell.
+        Some(data_dir) => match get(&local.url, &local.token, "/failover/main-host").await {
+            Some(found) => found,
+            None => kame_core::remote_main_host(data_dir).await.unwrap_or_else(|error| {
+                // Such as a database of another version; this machine still works.
+                eprintln!("cannot look up the Main Host: {error:#}");
+                None
+            }),
+        },
         None => None,
     };
     let reachable = match &hub {
