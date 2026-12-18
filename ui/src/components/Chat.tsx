@@ -1,4 +1,14 @@
-import { memo, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type RefObject } from "react";
+import {
+  memo,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type MouseEvent,
+  type ReactNode,
+  type RefObject,
+} from "react";
+import { api, onEvent } from "../api";
 import { insertPills, splitMarkers, withoutPills } from "../imagePills";
 import { insertMention } from "../mention";
 import type { Attachment, Message } from "../types";
@@ -468,6 +478,7 @@ export function Composer({ chat, placeholder, inputRef, onSend, className = "" }
         </div>
       )}
       <div className="flex items-end gap-2">
+        <PermissionModeButton profileId={chat.profileId} />
         <div className="relative min-w-0 flex-1">
           <div
             {...props}
@@ -561,6 +572,151 @@ export function Composer({ chat, placeholder, inputRef, onSend, className = "" }
     </form>
   );
 }
+
+type PermissionModeValue = "safe" | "accept_edits" | "auto_approve";
+
+const PERMISSION_MODES: readonly {
+  mode: PermissionModeValue;
+  label: string;
+  hint: string;
+  icon: (size: number) => ReactNode;
+}[] = [
+  { mode: "safe", label: "승인 요청", hint: "허용하지 않은 도구는 먼저 묻습니다", icon: (s) => <HandIcon size={s} /> },
+  {
+    mode: "accept_edits",
+    label: "편집 허용",
+    hint: "파일 수정은 묻지 않고, 명령 실행은 묻습니다 (Claude만)",
+    icon: (s) => <EditFileIcon size={s} />,
+  },
+  {
+    mode: "auto_approve",
+    label: "전체 액세스",
+    hint: "모든 도구를 묻지 않고 실행합니다",
+    icon: (s) => <ShieldAlertIcon size={s} />,
+  },
+];
+
+/**
+ * What the AI of the conversation may do without asking. It is the setting of
+ * the AI, so it holds for all its conversations, on whichever server it runs.
+ */
+function PermissionModeButton({ profileId }: { profileId: string }) {
+  /** Undefined while unknown; "" follows the server's default. */
+  const [mode, setMode] = useState<string>();
+  const [menu, setMenu] = useState<{ x: number; y: number }>();
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let current = true;
+    setMode(undefined);
+    api.getPersona(profileId).then(
+      (persona) => current && setMode(persona.permission_mode ?? ""),
+      () => current && setMode(""),
+    );
+    const stop = onEvent((event) => {
+      if (event.type !== "profiles.updated") return;
+      api.getPersona(profileId).then((persona) => current && setMode(persona.permission_mode ?? ""), () => undefined);
+    });
+    return () => {
+      current = false;
+      stop();
+    };
+  }, [profileId]);
+
+  const choose = async (next: PermissionModeValue) => {
+    const before = mode;
+    setMode(next);
+    setError("");
+    try {
+      await api.savePersona(profileId, { permission_mode: next });
+    } catch (e) {
+      setMode(before);
+      setError((e as Error).message);
+    }
+  };
+
+  const shown = PERMISSION_MODES.find((m) => m.mode === mode) ?? PERMISSION_MODES[0]!;
+  const full = mode === "auto_approve";
+  const label = `도구 권한: ${shown.label}${mode === "" ? " (기본)" : ""}`;
+  return (
+    <>
+      <button
+        type="button"
+        aria-label={label}
+        title={error ? `${label}\n바꾸지 못했습니다: ${error}` : `${label}\n${shown.hint}`}
+        aria-haspopup="menu"
+        disabled={mode === undefined}
+        onClick={(e) => {
+          const box = e.currentTarget.getBoundingClientRect();
+          // Above the button, as the input is at the bottom of the window.
+          setMenu({ x: box.left, y: box.top - 4 - 3 * 32 });
+        }}
+        className={`grid size-[38px] shrink-0 place-items-center rounded-lg border disabled:opacity-40 ${
+          full
+            ? "border-amber-400/50 bg-amber-400/10 text-amber-400 hover:bg-amber-400/20"
+            : error
+              ? "border-danger/50 text-danger"
+              : "border-line text-muted hover:bg-raised hover:text-text"
+        }`}
+      >
+        {shown.icon(16)}
+      </button>
+      {menu && (
+        <ContextMenu
+          {...menu}
+          label="도구 권한"
+          onClose={() => setMenu(undefined)}
+          items={PERMISSION_MODES.map((m) => ({
+            label: m.label,
+            icon: m.icon(14),
+            shortcut: m.mode === shown.mode ? "●" : undefined,
+            danger: m.mode === "auto_approve",
+            onClick: () => void choose(m.mode),
+          }))}
+        />
+      )}
+    </>
+  );
+}
+
+function ModeIcon({ size, children }: { size: number; children: ReactNode }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.75}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden
+      className="shrink-0"
+    >
+      {children}
+    </svg>
+  );
+}
+
+const HandIcon = ({ size }: { size: number }) => (
+  <ModeIcon size={size}>
+    <path d="M8 13V5.5a1.5 1.5 0 0 1 3 0V12M11 11.5v-7a1.5 1.5 0 0 1 3 0v7M14 11.5v-5a1.5 1.5 0 0 1 3 0v7.5a7 7 0 0 1-7 7h-.5a6 6 0 0 1-5-2.7L3 15a1.6 1.6 0 0 1 2.6-1.8L8 15.5" />
+  </ModeIcon>
+);
+
+const EditFileIcon = ({ size }: { size: number }) => (
+  <ModeIcon size={size}>
+    <path d="M13 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h4M13 3l5 5v2M13 3v5h5" />
+    <path d="M19.5 13.5a1.4 1.4 0 0 1 2 2L16 21l-2.5.5.5-2.5 5.5-5.5Z" />
+  </ModeIcon>
+);
+
+const ShieldAlertIcon = ({ size }: { size: number }) => (
+  <ModeIcon size={size}>
+    <path d="M12 3 5 6v5c0 4.5 3 8.3 7 10 4-1.7 7-5.5 7-10V6l-7-3Z" />
+    <path d="M12 8v4.5M12 16h.01" />
+  </ModeIcon>
+);
 
 interface QueuedProps {
   queue: Queued[];

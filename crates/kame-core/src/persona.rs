@@ -145,7 +145,9 @@ pub(crate) async fn save_persona(
         None => None,
         Some("") => Some(None),
         Some(mode) => Some(Some(PermissionMode::parse(mode).ok_or_else(|| {
-            AppError::bad_request("permission_mode must be `safe` or `auto_approve`")
+            AppError::bad_request(
+                "permission_mode must be `safe`, `accept_edits` or `auto_approve`",
+            )
         })?)),
     };
     let memory = match req.memory_md.is_some() && is_main_ai(state, profile_id).await? {

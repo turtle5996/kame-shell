@@ -554,6 +554,8 @@ export function useChat(
   };
 
   return {
+    /** The AI of the conversation, also before it has a session. */
+    profileId: session?.ai_profile_id ?? profileId,
     session,
     effort: effortOf(session) ?? null,
     ready,

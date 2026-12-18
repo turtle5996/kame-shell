@@ -28,6 +28,9 @@ pub enum PermissionMode {
     /// Only what is allowed in advance; everything else is refused.
     #[default]
     Safe,
+    /// Like `Safe`, and files may be changed without asking. Only Claude can tell
+    /// edits apart; other CLIs work as with `Safe`.
+    AcceptEdits,
     /// Every tool, without asking.
     AutoApprove,
 }
@@ -36,12 +39,15 @@ impl PermissionMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Safe => "safe",
+            Self::AcceptEdits => "accept_edits",
             Self::AutoApprove => "auto_approve",
         }
     }
 
     pub fn parse(text: &str) -> Option<Self> {
-        [Self::Safe, Self::AutoApprove].into_iter().find(|mode| mode.as_str() == text.trim())
+        [Self::Safe, Self::AcceptEdits, Self::AutoApprove]
+            .into_iter()
+            .find(|mode| mode.as_str() == text.trim())
     }
 }
 

@@ -10,8 +10,9 @@ const ROLES = ["총괄 지휘", "홈서버 집사", "코드 구현", "코드 리
 const KEYS = ["role_title", "role_description", "soul_md", "permission_mode"] as const;
 const PERMISSIONS = [
   ["", "기본"],
-  ["safe", "안전 모드"],
-  ["auto_approve", "자동 승인"],
+  ["safe", "승인 요청"],
+  ["accept_edits", "편집 허용"],
+  ["auto_approve", "전체 액세스"],
 ] as const;
 
 const count = new Intl.NumberFormat("ko");
