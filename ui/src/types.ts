@@ -1,0 +1,628 @@
+// Mirrors crates/kame-protocol.
+
+export type BackendType = "api" | "cli" | "local";
+export type NodeMode = "hub" | "connected" | "standalone" | "offline";
+
+export interface Node {
+  id: string;
+  name: string;
+  os: "macos" | "windows" | "linux";
+  is_main_host: boolean;
+  mode: NodeMode;
+  accent_color: string;
+  address?: string | null;
+  /** Missing on servers that predate GUI detection; read it through `hasGui`. */
+  has_gui?: boolean;
+  computer_use_enabled?: boolean;
+  /** The AI at the centre of this server's solar system; see systems.ts for the default. */
+  primary_ai_profile_id?: string | null;
+  /** Whether a token for this server's own kame-core is stored; the token itself is never sent. */
+  has_api_token?: boolean;
+}
+
+export interface CreateNodeRequest {
+  name: string;
+  os: Node["os"];
+  address: string;
+  accent_color?: string;
+  has_gui?: boolean;
+  /** Lets the Main Host manage the AIs of the kame-core at `address`. */
+  api_token?: string;
+}
+
+/** Omitted fields keep their value. */
+export interface UpdateNodeRequest {
+  api_token?: string;
+}
+
+/** Lets another kame-core add this server in one step. */
+export interface PairCode {
+  /** `kame://pair?...`; whoever holds it can connect to the server. */
+  pairing_code: string;
+  host: string;
+  name: string;
+  os: string;
+}
+
+/** What came of telling every server about all others. */
+export interface MeshBroadcast {
+  total_peers: number;
+  synced_nodes: string[];
+  failed_nodes: { node_id: string; error: string }[];
+}
+
+export interface NodePing {
+  ok: boolean;
+  status: string;
+  latency_ms: number;
+  message: string;
+}
+
+export const hasGui = (node: Node) => node.has_gui ?? (node.is_main_host || node.os === "macos");
+
+export const OS_NAMES: Record<Node["os"], string> = {
+  macos: "macOS",
+  windows: "Windows",
+  linux: "Linux",
+};
+
+export interface Project {
+  id: string;
+  node_id: string;
+  name: string;
+  root_path: string;
+  kind: "git" | "folder";
+  default_branch: string | null;
+  default_ai_profile_id?: string | null;
+}
+
+/** A checkout of one branch of a git project; the main checkout counts as one too. */
+export interface Worktree {
+  id: string;
+  project_id: string;
+  branch: string;
+  path: string;
+  status: string;
+  created_at: string;
+}
+
+export interface MergeWorktreeResult {
+  merged: boolean;
+  branch: string;
+  target_branch: string;
+  message: string;
+}
+
+export interface CreateProjectRequest {
+  name: string;
+  root_path: string;
+  /** Main Host when omitted. */
+  node_id?: string;
+  /** Detected by the server when omitted. */
+  kind?: Project["kind"];
+  default_ai_profile_id?: string | null;
+  /** Makes the folder at `root_path` first. */
+  create_dir?: boolean;
+  /** Runs `git init` in it. */
+  init_git?: boolean;
+}
+
+/** A folder on a server. */
+export interface BrowseEntry {
+  name: string;
+  path: string;
+  is_git: boolean;
+}
+
+export interface BrowseResponse {
+  current_path: string;
+  /** Missing at the top of the file system. */
+  parent_path?: string | null;
+  entries: BrowseEntry[];
+}
+
+/** A folder that looks like a project, whether or not it has been added. */
+export interface DiscoveredProject {
+  name: string;
+  path: string;
+  is_git: boolean;
+}
+
+export interface AiProfile {
+  id: string;
+  name: string;
+  color: string;
+  backend_type: BackendType;
+  provider: string;
+  model: string;
+  default_node_id: string | null;
+  /** What this AI is for, such as "총괄 지휘"; the rest of its persona is loaded on demand. */
+  role_title?: string | null;
+}
+
+export interface ProfilePersona {
+  ai_profile_id: string;
+  role_title: string;
+  role_description: string;
+  /** Persona and rules of conduct, as Markdown. */
+  soul_md: string;
+  /** Long-term memory, as Markdown. */
+  memory_md: string;
+  /** `memory_md` is the server's, as this is its main AI; it stays when another AI becomes the main AI. */
+  server_memory?: boolean;
+  /** What its CLI may do without asking: "safe", "auto_approve", or "" for the server's own setting. */
+  permission_mode?: string;
+}
+
+/** What every AI on every server is told. */
+export interface SharedMemory {
+  content: string;
+  /** Empty if nothing was ever saved. */
+  updated_at: string;
+  max_bytes: number;
+  /** The other servers, and why one does not have it yet. */
+  servers: { name: string; error?: string | null }[];
+}
+
+export type PersonaUpdate = Omit<ProfilePersona, "ai_profile_id" | "server_memory">;
+
+export interface ProviderStatus {
+  provider: string;
+  backend_type: BackendType;
+  configured: boolean;
+  has_api_key: boolean;
+  api_key_masked?: string | null;
+  base_url?: string | null;
+  cli_path?: string | null;
+  /** CLI found on the server's PATH without any setting. */
+  detected_binary?: string | null;
+  default_model?: string | null;
+}
+
+/** Omitted fields keep their value; an empty string clears one. */
+export interface ProviderUpdate {
+  api_key?: string;
+  clear_api_key?: boolean;
+  base_url?: string;
+  cli_path?: string;
+  default_model?: string;
+}
+
+export interface ProviderTest {
+  ok: boolean;
+  message: string;
+  latency_ms?: number;
+}
+
+export interface Session {
+  id: string;
+  ai_profile_id: string;
+  node_id: string;
+  project_id: string | null;
+  /** The branch workspace it works in; none for the main checkout. */
+  worktree_id?: string | null;
+  model: string | null;
+  /** A reply is being written right now; missing on servers that cannot tell. */
+  busy?: boolean;
+  /** When that reply was asked for. */
+  busy_since?: string | null;
+}
+
+/** Where the reply of a session stands, whoever asked for it. */
+export interface TurnState {
+  session_id: string;
+  project_id?: string | null;
+  worktree_id?: string | null;
+  status: "running" | "done" | "error";
+  started_at?: string | null;
+  error?: string | null;
+}
+
+/** A file stored by kame-core; `path` is where it lies on the server. */
+export interface Attachment {
+  id: string;
+  name: string;
+  mime_type: string;
+  size_bytes: number;
+  path: string;
+}
+
+export interface Message {
+  id: string;
+  session_id: string;
+  role: "user" | "assistant" | "tool" | "system";
+  content: string;
+  attachments?: Attachment[];
+}
+
+export interface Usage {
+  model: string;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  estimated_cost_usd: number;
+}
+
+export interface PostMessageResponse {
+  user_message: Message;
+  assistant_message: Message;
+  usage: Usage;
+}
+
+export interface UsageTotals extends Omit<Usage, "model"> {
+  requests: number;
+}
+
+export interface UsageSummary {
+  totals: UsageTotals;
+  groups: (UsageTotals & { key: string })[];
+}
+
+/** A saved state of a git project, files that are not committed included. */
+export interface CheckpointInfo {
+  id: string;
+  project_id: string;
+  label: string;
+  git_ref: string;
+  head_sha: string;
+  changed_files: number;
+  created_at: string;
+}
+
+export interface RestoreCheckpointResult {
+  restored: boolean;
+  checkpoint_id: string;
+  /** The state just before the restore. */
+  backup_checkpoint_id?: string | null;
+}
+
+export interface QuotaBucket {
+  id: string;
+  label: string;
+  window: string;
+  used_percent: number;
+  remaining_percent: number;
+  reset_at?: string | null;
+}
+
+export interface ProviderQuota {
+  provider: string;
+  name: string;
+  plan?: string | null;
+  reset_at?: string | null;
+  buckets: QuotaBucket[];
+  today_cost_usd?: number | null;
+  status: "live" | "estimated" | "unavailable";
+  error?: string | null;
+}
+
+export interface NodeQuotasResponse {
+  node_id: string;
+  fetched_at: string;
+  providers: ProviderQuota[];
+}
+
+export interface FileEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size: number;
+}
+
+/** Both ids are equal when the Main Host does the work itself. */
+export interface NodeActivity {
+  from_node_id: string;
+  to_node_id: string;
+  kind: "chat" | "computer_use";
+  active: boolean;
+}
+
+/** Any one of the ids is enough to find the node on the hub. */
+export interface TaskStatus {
+  id?: string;
+  finished_at?: string | null;
+  node_id?: string | null;
+  ai_profile_id?: string | null;
+  session_id?: string | null;
+  status: string;
+}
+
+/** The columns of the task board, in order. */
+export type TaskColumn = "todo" | "running" | "review" | "done";
+
+export interface TaskItem {
+  id: string;
+  title: string;
+  prompt: string;
+  /** A `TaskColumn`, or a state that `columnOf` places in one. */
+  status: string;
+  node_id: string;
+  ai_profile_id: string;
+  project_id?: string | null;
+  /** What came out of it, once the AI has reported. */
+  summary?: string | null;
+  created_at?: string;
+}
+
+export interface CreateTaskRequest {
+  title: string;
+  prompt: string;
+  node_id: string;
+  ai_profile_id: string;
+  project_id?: string;
+}
+
+/** The headless Chromium that the AIs drive through kame-core. */
+export interface BrowserState {
+  url: string;
+  title: string;
+  active: boolean;
+  error_count: number;
+  /** The page had not finished loading at the last operation. */
+  loading?: boolean;
+  /** Whether the page is laid out as on a phone. */
+  mobile?: boolean;
+}
+
+export interface BrowserLog {
+  level: "error" | "warning" | "info";
+  text: string;
+  /** Milliseconds since the epoch, when the server recorded it. */
+  time?: number;
+  /** Where in the page's code it came from. */
+  source?: string;
+}
+
+/** CSS pixels to lay the page out at. */
+export interface BrowserViewport {
+  width: number;
+  height: number;
+  mobile: boolean;
+}
+
+export interface FileTransfer {
+  id: string;
+  source_node_id: string;
+  target_node_id: string;
+  source_path: string;
+  target_path: string;
+  size_bytes?: number | null;
+  sha256?: string | null;
+  status: "queued" | "transferring" | "completed" | "failed";
+  triggered_by?: string | null;
+  created_at: string;
+}
+
+export interface CreateTransferRequest {
+  /** Main Host when omitted. */
+  source_node_id?: string;
+  target_node_id: string;
+  /** Relative to the project's folder when `project_id` is given. */
+  source_path: string;
+  /** Decided by the server when omitted. */
+  target_path?: string;
+  project_id?: string;
+  triggered_by?: "ui_drag";
+}
+
+export interface TransferProgress {
+  id: string;
+  status: string;
+  bytes_sent: number;
+  total_bytes: number;
+}
+
+/** How the connected kame-core gets along with the Main Host above it. */
+export interface FailoverStatus {
+  state: "hub" | "connected" | "standalone" | "resyncing";
+  main_host_url: string | null;
+  last_contact_at: string | null;
+  unsynced_messages: number;
+  heartbeat_timeout_secs: number;
+  auto_standalone: boolean;
+}
+
+/** Omitted fields keep their value; null clears one. */
+export interface FailoverConfig {
+  main_host_url?: string | null;
+  main_host_token?: string | null;
+  heartbeat_timeout_secs?: number;
+  auto_standalone?: boolean;
+}
+
+export type DiscordMode = "webhook" | "bot_token";
+
+/** Secrets are only ever received masked. */
+export interface DiscordBinding {
+  node_id: string;
+  mode: DiscordMode;
+  has_webhook: boolean;
+  has_bot_token: boolean;
+  webhook_masked?: string | null;
+  bot_token_masked?: string | null;
+  channel_id?: string | null;
+  enabled: boolean;
+  updated_at: string;
+}
+
+/** Omitted fields keep their value. */
+export interface DiscordUpdate {
+  mode: DiscordMode;
+  webhook_url?: string;
+  bot_token?: string;
+  channel_id?: string;
+  enabled?: boolean;
+}
+
+export type TriggerType = "cron" | "once" | "webhook";
+
+export interface Automation {
+  id: string;
+  name: string;
+  node_id: string;
+  ai_profile_id: string;
+  enabled: boolean;
+  trigger_type: TriggerType;
+  /** A cron expression, or the time of a `once` automation. */
+  schedule?: string | null;
+  prompt: string;
+  notify_discord: boolean;
+  last_run_at?: string | null;
+  next_run_at?: string | null;
+  created_at: string;
+}
+
+export interface CreateAutomationRequest {
+  name: string;
+  node_id: string;
+  ai_profile_id: string;
+  trigger_type: TriggerType;
+  schedule?: string;
+  prompt: string;
+  notify_discord?: boolean;
+  enabled?: boolean;
+}
+
+export interface AutomationRun {
+  id: string;
+  automation_id: string;
+  status: string;
+  output_summary?: string | null;
+  started_at: string;
+  finished_at?: string | null;
+}
+
+export type VoiceMode = "off" | "push_to_talk" | "hands_free_vad";
+
+export interface VoiceSettings {
+  /** "browser", "local_whisper", "openai_api" or "google_api". */
+  stt_backend: string;
+  /** "browser", "macos_say", "edge_tts", "local_piper", "openai_api", "custom_http" or "custom_cmd". */
+  tts_backend: string;
+  voice_mode: VoiceMode;
+  auto_speak_reply: boolean;
+  /** "ko", "en" or "auto". */
+  language: string;
+  /** A voice of the TTS backend; its default one when empty. */
+  voice_id?: string | null;
+  /** 1 is the normal speed. Servers that do not know it leave it out. */
+  speech_rate?: number;
+  /** For "custom_http". */
+  custom_tts_url?: string | null;
+  /** For "custom_cmd". */
+  custom_tts_cmd?: string | null;
+  /** Who answers live calls. Servers that do not know them leave it out. */
+  live_backend?: "off" | "gemini_live" | "openai_realtime";
+  /** The backend's default one when empty. */
+  live_model?: string | null;
+}
+
+export interface VoiceInfo {
+  id: string;
+  name: string;
+  /** Such as "ko-KR" or "ko_KR"; "multi" for any, empty when unknown. */
+  language: string;
+  /** The TTS backend it belongs to. */
+  backend: string;
+  /** False while the server lacks the program or API key for it. */
+  installed?: boolean;
+}
+
+export interface VoiceList {
+  voices: VoiceInfo[];
+  /** Where the server looks for Piper voices. */
+  voices_dir: string | null;
+}
+
+export interface VoiceTestResult {
+  stt_ok: boolean;
+  stt_message: string;
+  tts_ok: boolean;
+  tts_message: string;
+}
+
+export interface TranscribeResponse {
+  text: string;
+  backend: string;
+}
+
+export interface SpeakResponse {
+  mime_type: string;
+  audio_base64: string;
+  spoken_text: string;
+  backend: string;
+}
+
+export interface DiscordVoiceStatus {
+  connected: boolean;
+  guild_id?: string | null;
+  channel_id?: string | null;
+  bridge_installed: boolean;
+  error?: string | null;
+}
+
+export interface DiscordVoiceJoin {
+  guild_id: string;
+  channel_id: string;
+  text_channel_id?: string;
+}
+
+/** A job that an AI does in the background. */
+export interface WorkerInfo {
+  id: string;
+  title: string;
+  status: "running" | "done" | "failed" | "canceled" | string;
+  node_id: string;
+  ai_profile_id: string;
+  project_id?: string | null;
+  worktree_path?: string | null;
+  output?: string | null;
+  error?: string | null;
+  started_at: string;
+  finished_at?: string | null;
+}
+
+export type PermissionDecision = "allow" | "always_allow" | "deny";
+
+/** A tool that the AI of a session may not use without being allowed. */
+export interface PermissionRequest {
+  id: string;
+  session_id: string;
+  node_id: string;
+  ai_profile_id: string;
+  tool_name: string;
+  prompt: string;
+  status: "pending" | "allowed" | "always_allowed" | "denied";
+  created_at: string;
+  decided_at?: string | null;
+}
+
+export type ClientEvent =
+  | { type: "worker.updated"; data: WorkerInfo }
+  | { type: "permission.requested"; data: PermissionRequest }
+  | {
+      type: "permission.decided";
+      data: { id: string; session_id: string; tool_name: string; decision: PermissionDecision };
+    }
+  | { type: "transfer.progress"; data: TransferProgress }
+  | { type: "transfer.done"; data: FileTransfer }
+  | { type: "transfer.failed"; data: { id: string; error: string } }
+  | { type: "automation.triggered"; data: { automation_id: string; run_id: string; status: string } }
+  | { type: "browser.updated"; data: BrowserState }
+  | { type: "node.activity"; data: NodeActivity }
+  | { type: "task.status"; data: TaskStatus }
+  /** Sent by this window only, around each message it posts. */
+  | { type: "local.turn"; data: { session_id: string; active: boolean } }
+  | { type: "node.status"; data: Node }
+  | { type: "node.deleted"; data: { node_id: string } }
+  | { type: "profiles.updated"; data: { node_id: string } }
+  | { type: "projects.updated"; data: Record<string, never> }
+  | { type: "worktrees.updated"; data: { project_id: string } }
+  | { type: "automations.updated"; data: Record<string, never> }
+  | { type: "main_host.changed"; data: { node_id: string } }
+  | { type: "message.delta"; data: { session_id: string; message_id: string; text: string } }
+  | { type: "message.done"; data: Message }
+  | { type: "message.failed"; data: { session_id: string; message_id: string; error: string } }
+  | { type: "turn.state"; data: TurnState }
+  | { type: "usage.recorded"; data: { session_id: string; usage: Usage } };

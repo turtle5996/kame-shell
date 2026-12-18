@@ -1,0 +1,33 @@
+[package]
+name = "kame-desktop"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "kame_desktop"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+kame-core = { path = "../../crates/kame-core" }
+kame-node = { path = "../../crates/kame-node" }
+kame-protocol = { path = "../../crates/kame-protocol" }
+anyhow = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["net", "sync"] }
+
+[dev-dependencies]
+serde_json = "1"
+
+# Separate from the root workspace; see `exclude` in ../../Cargo.toml.
+[workspace]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

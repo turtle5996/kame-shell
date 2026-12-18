@@ -1,0 +1,311 @@
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { api } from "../api";
+import { diffGutters, diffRuns, type DiffKind } from "../diff";
+import { FILE_MANAGER, joinProjectPath, revealInFinder } from "../finder";
+import type { OpenTab } from "../openTabs";
+import type { Project } from "../types";
+import { workspaceKey } from "../useWorktrees";
+import { ExternalFolderIcon } from "./Icons";
+
+interface Props {
+  project: Project;
+  /** The main checkout when omitted. */
+  worktreeId?: string | null;
+  tab: OpenTab;
+  /** Whether this tab is on screen. Others stay mounted to keep their place. */
+  active: boolean;
+  /** Read again whenever this grows. */
+  revision: number;
+  /** The folder of the workspace, if it can be shown in the Finder of this machine. */
+  finderRoot: string | null;
+}
+
+/** One file, editable, or the uncommitted changes of a project, filling the center pane. */
+export const FileTabView = memo(function FileTabView(props: Props) {
+  const { project, worktreeId, tab, active, revision, finderRoot } = props;
+  const { kind, path } = tab;
+  /** A new object for every read, also when the text is the same. */
+  const [loaded, setLoaded] = useState<{ text: string }>();
+  const [error, setError] = useState("");
+  const [finderError, setFinderError] = useState("");
+  /** Counts reads, so only the last one is shown. */
+  const reads = useRef(0);
+
+  // Every time the tab comes into view: an AI may have changed the file meanwhile.
+  useEffect(() => {
+    if (!active) return;
+    const read = ++reads.current;
+    const load =
+      kind === "file"
+        ? api.readFile(project, path, worktreeId).then((f) => f.content)
+        : api.diff(project, path, worktreeId).then((d) => d.diff + (d.truncated ? "\n… (너무 길어 생략됨)" : ""));
+    load.then(
+      (text) => {
+        if (read !== reads.current) return;
+        setLoaded({ text });
+        setError("");
+      },
+      (e: Error) => {
+        if (read === reads.current) setError(e.message);
+      },
+    );
+  }, [project, worktreeId, kind, path, active, revision]);
+  /** What is still being read may be older than what was just saved. */
+  const onSaved = useCallback(() => void reads.current++, []);
+
+  return (
+    <section
+      className={`min-h-0 flex-1 flex-col ${active ? "flex" : "hidden"}`}
+      aria-label={kind === "diff" ? "변경 사항" : path}
+    >
+      {finderRoot && kind === "file" && (
+        <header className="flex items-center gap-2 border-b border-line px-4 py-1 text-xs text-muted">
+          <span className="selectable min-w-0 truncate" title={path}>
+            {path}
+          </span>
+          <button
+            type="button"
+            title={`${FILE_MANAGER}에서 보기`}
+            onClick={() => {
+              setFinderError("");
+              revealInFinder(joinProjectPath(finderRoot, path)).catch((e: Error) => setFinderError(e.message));
+            }}
+            className="flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 hover:bg-raised hover:text-text"
+          >
+            <ExternalFolderIcon size={13} /> {FILE_MANAGER}
+          </button>
+          {finderError && (
+            <span role="alert" className="selectable min-w-0 flex-1 break-words text-danger">
+              ✕ {finderError}
+            </span>
+          )}
+        </header>
+      )}
+      {error && (
+        <p role="alert" className="selectable px-5 py-3 break-words text-danger">
+          {error}
+        </p>
+      )}
+      {!loaded && !error && <p className="px-5 py-3 text-muted">불러오는 중…</p>}
+      {loaded && kind === "file" && (
+        <Editor project={project} worktreeId={worktreeId} path={path} loaded={loaded} onSaved={onSaved} />
+      )}
+      {loaded && kind === "diff" && (
+        <div className="selectable min-h-0 flex-1 overflow-auto py-3 font-mono text-[13px] leading-5">
+          {loaded.text === "" ? (
+            <p className="px-5 font-sans text-muted">커밋되지 않은 변경이 없습니다.</p>
+          ) : (
+            <Diff text={loaded.text} />
+          )}
+        </div>
+      )}
+    </section>
+  );
+});
+
+const DIFF_STYLES: Record<DiffKind, string> = {
+  meta: "text-muted",
+  hunk: "bg-cyan-400/10 text-cyan-300/80",
+  add: "bg-shell/15 text-shell",
+  remove: "bg-danger/15 text-danger",
+  context: "",
+};
+
+function Diff({ text }: { text: string }) {
+  const runs = useMemo(() => diffRuns(text), [text]);
+  const gutters = useMemo(() => diffGutters(runs), [runs]);
+  return (
+    // As wide as its longest line, so the tints reach the end when scrolled.
+    <div className="w-max min-w-full">
+      {runs.map((run, i) => (
+        <div key={i} className={`flex ${DIFF_STYLES[run.kind]}`}>
+          <pre
+            aria-hidden
+            className="sticky left-0 shrink-0 border-r border-line bg-ink pr-3 pl-4 text-muted/60 select-none"
+          >
+            {gutters[i]}
+          </pre>
+          <pre className="pr-6 pl-4">{run.lines.join("\n") || " "}</pre>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** Unsaved edits, by workspace and path. They outlive the editor, so leaving a file loses nothing. */
+const drafts = new Map<string, { base: string; text: string }>();
+const draftListeners = new Set<() => void>();
+
+function setDraft(key: string, draft: { base: string; text: string } | null) {
+  if (draft) drafts.set(key, draft);
+  else drafts.delete(key);
+  draftListeners.forEach((listener) => listener());
+}
+
+function subscribeDrafts(listener: () => void) {
+  draftListeners.add(listener);
+  return () => void draftListeners.delete(listener);
+}
+
+const draftKey = (project: Project, worktreeId: string | null | undefined, path: string) =>
+  `${workspaceKey(project.id, worktreeId)}:${path}`;
+
+/** Whether the file of a tab has unsaved edits. */
+export const useDirty = (project: Project, worktreeId: string | null | undefined, tab: OpenTab) =>
+  useSyncExternalStore(
+    subscribeDrafts,
+    () => tab.kind === "file" && drafts.has(draftKey(project, worktreeId, tab.path)),
+  );
+
+/** A textarea only knows `\n`. */
+const toLf = (content: string) => content.replace(/\r\n/g, "\n");
+
+interface EditorProps {
+  project: Project;
+  worktreeId?: string | null;
+  path: string;
+  /** The file as it was last read. */
+  loaded: { text: string };
+  onSaved: () => void;
+}
+
+function Editor({ project, worktreeId, path, loaded, onSaved }: EditorProps) {
+  const key = draftKey(project, worktreeId, path);
+  const content = loaded.text;
+  /** The file as it was when the edit began. */
+  const [base, setBase] = useState(() => drafts.get(key)?.base ?? content);
+  const [text, setText] = useState(() => drafts.get(key)?.text ?? toLf(content));
+  const [working, setWorking] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [error, setError] = useState("");
+  const dirty = text !== toLf(base);
+  const gutter = useRef<HTMLPreElement>(null);
+  const lines = useMemo(() => text.split("\n").length, [text]);
+  const numbers = useMemo(() => Array.from({ length: lines }, (_, i) => i + 1).join("\n"), [lines]);
+
+  // Read again: shown at once, unless there are edits. Those are only overwritten on request.
+  useLayoutEffect(() => {
+    if (drafts.has(key)) return;
+    setBase(loaded.text);
+    setText(toLf(loaded.text));
+    setError("");
+  }, [key, loaded]);
+
+  const change = (next: string) => {
+    setText(next);
+    setSaved(false);
+    setDraft(key, next === toLf(base) ? null : { base, text: next });
+  };
+  /** Takes over what is on disk and keeps the edits, including those made meanwhile. */
+  const rebase = (disk: string) => {
+    const latest = drafts.get(key)?.text;
+    setBase(disk);
+    setDraft(key, latest === undefined || latest === toLf(disk) ? null : { base: disk, text: latest });
+  };
+  const run = async (job: () => Promise<void>) => {
+    if (working || !dirty) return;
+    setWorking(true);
+    setSaved(false);
+    setError("");
+    try {
+      await job();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setWorking(false);
+    }
+  };
+  const save = () =>
+    run(async () => {
+      // An AI may have changed the file since it was opened.
+      const disk = (await api.readFile(project, path, worktreeId)).content;
+      if (disk !== base) {
+        rebase(disk);
+        throw new Error("그사이 파일이 변경되었습니다. 다시 저장하면 덮어씁니다.");
+      }
+      const next = base.includes("\r\n") ? text.replace(/\n/g, "\r\n") : text;
+      await api.writeFile(project, path, next, worktreeId);
+      onSaved();
+      rebase(next);
+      setSaved(true);
+    });
+  const revert = () =>
+    run(async () => {
+      const disk = (await api.readFile(project, path, worktreeId)).content;
+      setDraft(key, null);
+      setBase(disk);
+      setText(toLf(disk));
+    });
+
+  return (
+    <div
+      className="flex min-h-0 flex-1 flex-col"
+      onKeyDown={(e) => {
+        // With a Korean layout the S key may report the letter it types.
+        const isS = e.key.toLowerCase() === "s" || e.key === "ㄴ";
+        if (isS && (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey) {
+          e.preventDefault();
+          void save();
+        } else if (e.key === "Escape" && !e.nativeEvent.isComposing) {
+          // This Escape only leaves the editor, not the workspace.
+          e.preventDefault();
+          (e.target as HTMLElement).blur();
+        }
+      }}
+    >
+      <div className="flex min-h-0 flex-1">
+        <div aria-hidden className="shrink-0 overflow-hidden border-r border-line">
+          <pre
+            ref={gutter}
+            className="min-w-12 py-3 pr-3 pl-4 text-right font-mono text-[13px] leading-5 text-muted/60"
+          >
+            {numbers}
+          </pre>
+        </div>
+        <textarea
+          aria-label={`${path} 편집`}
+          value={text}
+          onChange={(e) => change(e.target.value)}
+          readOnly={working}
+          wrap="off"
+          spellCheck={false}
+          autoCapitalize="off"
+          autoCorrect="off"
+          // Moved rather than scrolled: the gutter has no scrollbar that would make it shorter too.
+          onScroll={(e) => {
+            if (gutter.current) gutter.current.style.transform = `translateY(${-e.currentTarget.scrollTop}px)`;
+          }}
+          placeholder="빈 파일입니다."
+          className="selectable min-w-0 flex-1 resize-none bg-transparent px-4 py-3 font-mono text-[13px] leading-5 outline-none placeholder:font-sans placeholder:text-muted"
+        />
+      </div>
+      <div className="flex items-center gap-2 border-t border-line px-4 py-1.5 text-xs">
+        <p
+          role="status"
+          className={`selectable min-w-0 flex-1 break-words ${error ? "text-danger" : saved && !dirty ? "text-shell" : "text-muted"}`}
+        >
+          {error ? `✕ ${error}` : dirty ? "수정됨" : saved && "✓ 저장했습니다."}
+        </p>
+        {dirty && (
+          <button
+            type="button"
+            disabled={working}
+            onClick={() => void revert()}
+            className="shrink-0 rounded-md px-2 py-0.5 text-muted hover:bg-raised hover:text-text disabled:opacity-40"
+          >
+            되돌리기
+          </button>
+        )}
+        <button
+          type="button"
+          title="⌘S / Ctrl+S"
+          disabled={!dirty || working}
+          onClick={() => void save()}
+          className="shrink-0 rounded-md border border-line px-2 py-0.5 hover:bg-raised disabled:opacity-40"
+        >
+          {working ? "처리 중…" : "저장"}
+        </button>
+      </div>
+    </div>
+  );
+}

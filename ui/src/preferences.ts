@@ -1,0 +1,123 @@
+import { useSyncExternalStore } from "react";
+import { isSoundId, type SoundId } from "./sound";
+import { applyFontScale, clampFontScale, DEFAULT_FONT_SCALE } from "./useFontScale";
+
+/** Whether quotas are told by what is left or by what is used. */
+export type QuotaDisplayMode = "remaining" | "used";
+
+/** Choices of this window only; everything else is stored by the server. */
+export interface Preferences {
+  /** Server that is chosen first in forms; the Main Host when empty, as it is after changing that. */
+  defaultHostId: string;
+  density: "low" | "normal" | "high";
+  motion: boolean;
+  compact: boolean;
+  /** Text size in percent, from MIN_FONT_SCALE to MAX_FONT_SCALE. */
+  fontScale: number;
+  soundId: SoundId;
+  /** From MIN_VOLUME to 1. */
+  soundVolume: number;
+  /** Play when an AI finishes answering. */
+  soundOnReply: boolean;
+  /** Play when a task is done. */
+  soundOnTask: boolean;
+  /** Stay silent while the user is looking at this window. */
+  soundOnlyBackground: boolean;
+  /** Microphone of the voice input; the system's when empty. */
+  micDeviceId: string;
+  /** Speaker of the voice output; the system's when empty. */
+  speakerDeviceId: string;
+  quotaDisplayMode: QuotaDisplayMode;
+  /** The macOS permissions were offered once; they stay in the settings. */
+  permissionsOnboardingDismissed: boolean;
+  /** Ids of the projects that come first in the sidebar. */
+  pinnedProjects: string[];
+}
+
+export const MIN_VOLUME = 0.1;
+
+/** Hub particles relative to the normal amount. */
+export const DENSITY: Record<Preferences["density"], number> = { low: 0.45, normal: 1, high: 1.6 };
+
+const KEY = "kame.preferences";
+const DEFAULTS: Preferences = {
+  defaultHostId: "",
+  density: "normal",
+  motion: true,
+  compact: false,
+  fontScale: DEFAULT_FONT_SCALE,
+  soundId: "chime",
+  soundVolume: 0.5,
+  soundOnReply: true,
+  soundOnTask: true,
+  soundOnlyBackground: false,
+  micDeviceId: "",
+  speakerDeviceId: "",
+  quotaDisplayMode: "remaining",
+  permissionsOnboardingDismissed: false,
+  pinnedProjects: [],
+};
+
+function load(): Preferences {
+  try {
+    const stored = JSON.parse(localStorage.getItem(KEY) ?? "{}") as Partial<Preferences>;
+    return {
+      defaultHostId: typeof stored.defaultHostId === "string" ? stored.defaultHostId : "",
+      density: stored.density && Object.hasOwn(DENSITY, stored.density) ? stored.density : "normal",
+      motion: stored.motion !== false,
+      compact: stored.compact === true,
+      fontScale: clampFontScale(stored.fontScale),
+      soundId: isSoundId(stored.soundId) ? stored.soundId : DEFAULTS.soundId,
+      soundVolume:
+        typeof stored.soundVolume === "number"
+          ? Math.min(1, Math.max(MIN_VOLUME, stored.soundVolume))
+          : DEFAULTS.soundVolume,
+      soundOnReply: stored.soundOnReply !== false,
+      soundOnTask: stored.soundOnTask !== false,
+      soundOnlyBackground: stored.soundOnlyBackground === true,
+      micDeviceId: typeof stored.micDeviceId === "string" ? stored.micDeviceId : "",
+      speakerDeviceId: typeof stored.speakerDeviceId === "string" ? stored.speakerDeviceId : "",
+      quotaDisplayMode: stored.quotaDisplayMode === "used" ? "used" : "remaining",
+      permissionsOnboardingDismissed: stored.permissionsOnboardingDismissed === true,
+      pinnedProjects: Array.isArray(stored.pinnedProjects)
+        ? stored.pinnedProjects.filter((id) => typeof id === "string")
+        : [],
+    };
+  } catch {
+    return DEFAULTS;
+  }
+}
+
+/** styles.css reads these. */
+function apply({ motion, compact, fontScale }: Preferences) {
+  Object.assign(document.documentElement.dataset, { motion, compact });
+  applyFontScale(fontScale);
+  // The 13px and 12px of styles.css, but in rem: inherited text has to scale too.
+  document.body.style.fontSize = compact ? "0.75rem" : "0.8125rem";
+}
+
+let current = load();
+apply(current);
+const listeners = new Set<() => void>();
+
+export function setPreferences(change: Partial<Preferences>) {
+  current = { ...current, ...change };
+  current.fontScale = clampFontScale(current.fontScale);
+  apply(current);
+  try {
+    localStorage.setItem(KEY, JSON.stringify(current));
+  } catch {
+    // Without storage they last until the window closes.
+  }
+  listeners.forEach((listener) => listener());
+}
+
+const subscribe = (listener: () => void) => {
+  listeners.add(listener);
+  return () => void listeners.delete(listener);
+};
+
+/** For code outside of components. */
+export const getPreferences = () => current;
+
+export const usePreferences = () => useSyncExternalStore(subscribe, () => current);

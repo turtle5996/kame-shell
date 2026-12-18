@@ -1,0 +1,391 @@
+//! Uses the system's own `osascript` and `screencapture`. macOS asks the user to
+//! allow Accessibility, Automation and Screen Recording for the host program.
+
+use super::ComputerUseDriver;
+use crate::{NodeError, Result};
+use async_trait::async_trait;
+use base64::{prelude::BASE64_STANDARD, Engine};
+use kame_protocol::{Screenshot, WindowInfo};
+use std::{process::Stdio, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+    sync::Mutex,
+};
+
+const MAX_SCREENSHOT_BYTES: u64 = 32 * 1024 * 1024;
+/// Long enough to answer a permission prompt that appears on first use.
+const TIMEOUT: Duration = Duration::from_secs(30);
+/// Programs read the clipboard shortly after they receive the shortcut.
+const PASTE_DELAY: Duration = Duration::from_millis(50);
+
+const LIST_WINDOWS: &str = r#"
+const events = Application("System Events");
+if (!events.uiElementsEnabled()) {
+    throw new Error("Accessibility permission is required (System Settings > Privacy & Security)");
+}
+const windows = [];
+for (const process of events.processes.whose({ visible: true })()) {
+    try {
+        const app = process.name();
+        for (const window of process.windows()) {
+            try {
+                const [x, y] = window.position();
+                const [width, height] = window.size();
+                windows.push({ app, title: window.title() || "", x, y, width, height });
+            } catch (error) {} // closed meanwhile
+        }
+    } catch (error) {} // quit meanwhile
+}
+JSON.stringify(windows);
+"#;
+
+const MAIN_DISPLAY_SCALE: &str =
+    r#"ObjC.import("AppKit"); $.NSScreen.screens.objectAtIndex(0).backingScaleFactor"#;
+
+pub struct MacDriver;
+
+#[async_trait]
+impl ComputerUseDriver for MacDriver {
+    async fn screenshot(&self) -> Result<Screenshot> {
+        // A private directory, removed with its content on every way out.
+        let dir = tempfile::Builder::new().prefix("kame-screen-").tempdir()?;
+        let path = dir.path().join("screen.png");
+        let mut command = Command::new("/usr/sbin/screencapture");
+        command.args(["-x", "-m", "-t", "png"]).arg(&path);
+        run(command, "").await?;
+
+        let mut png = Vec::new();
+        let file = tokio::fs::File::open(&path).await.map_err(|_| {
+            NodeError::ComputerUse("no screenshot was taken; is Screen Recording allowed?".into())
+        })?;
+        file.take(MAX_SCREENSHOT_BYTES + 1).read_to_end(&mut png).await?;
+        dir.close()?;
+        let size = png.len() as u64;
+        if size > MAX_SCREENSHOT_BYTES {
+            return Err(NodeError::TooLarge { size, limit: MAX_SCREENSHOT_BYTES });
+        }
+        let (width, height) = png_size(&png)
+            .ok_or_else(|| NodeError::ComputerUse("screencapture did not write a PNG".into()))?;
+        let scale = osascript("JavaScript", MAIN_DISPLAY_SCALE).await?;
+        Ok(Screenshot {
+            mime_type: "image/png".into(),
+            data_base64: BASE64_STANDARD.encode(png),
+            width,
+            height,
+            scale: scale.trim().parse().map_err(unexpected)?,
+        })
+    }
+
+    async fn list_windows(&self) -> Result<Vec<WindowInfo>> {
+        serde_json::from_str(&osascript("JavaScript", LIST_WINDOWS).await?).map_err(unexpected)
+    }
+
+    async fn click(&self, x: i32, y: i32) -> Result<()> {
+        input(&format!("click at {{{x}, {y}}}")).await
+    }
+
+    async fn type_text(&self, text: &str) -> Result<()> {
+        // Two texts at once would save and restore each other's clipboard.
+        static TYPING: Mutex<()> = Mutex::const_new(());
+        let text = typeable(text)?.to_owned();
+        // A task of its own, so the clipboard is restored even when the client
+        // that asked for this goes away.
+        let typing = tokio::spawn(async move {
+            let _guard = TYPING.lock().await;
+            paste(&SystemClipboard, &text).await
+        });
+        typing.await.map_err(|e| NodeError::ComputerUse(format!("typing failed: {e}")))?
+    }
+
+    async fn hotkey(&self, keys: &[String]) -> Result<()> {
+        input(&chord(keys)?).await
+    }
+}
+
+fn unexpected(error: impl std::fmt::Display) -> NodeError {
+    NodeError::ComputerUse(format!("unexpected osascript output: {error}"))
+}
+
+/// The size in the IHDR chunk, which always comes first.
+fn png_size(png: &[u8]) -> Option<(u32, u32)> {
+    let header = png.strip_prefix(b"\x89PNG\r\n\x1a\n")?.get(8..16)?;
+    let (width, height) = header.split_at(4);
+    Some((u32::from_be_bytes(width.try_into().ok()?), u32::from_be_bytes(height.try_into().ok()?)))
+}
+
+/// Any Unicode text, but no line break, which could submit a form or run a
+/// command, and no other control character.
+fn typeable(text: &str) -> Result<&str> {
+    if text.chars().any(char::is_control) {
+        return Err(NodeError::Invalid(
+            "type_text does not accept control characters; press Return or Tab with a hotkey"
+                .into(),
+        ));
+    }
+    Ok(text)
+}
+
+/// What [`paste`] needs from the desktop.
+#[async_trait]
+trait Clipboard: Sync {
+    async fn read(&self) -> Result<String>;
+    async fn write(&self, text: &str) -> Result<()>;
+    async fn press_paste(&self) -> Result<()>;
+}
+
+struct SystemClipboard;
+
+#[async_trait]
+impl Clipboard for SystemClipboard {
+    async fn read(&self) -> Result<String> {
+        run(clipboard_command("/usr/bin/pbpaste"), "").await
+    }
+
+    async fn write(&self, text: &str) -> Result<()> {
+        run(clipboard_command("/usr/bin/pbcopy"), text).await.map(drop)
+    }
+
+    async fn press_paste(&self) -> Result<()> {
+        input(r#"keystroke "v" using command down"#).await
+    }
+}
+
+/// Desktop apps and services have no locale, without which these tools lose
+/// everything that is not ASCII.
+fn clipboard_command(program: &str) -> Command {
+    let mut command = Command::new(program);
+    command.env("LC_ALL", "en_US.UTF-8");
+    command
+}
+
+/// Enters text through the clipboard, because `keystroke` types something else
+/// for characters that are not on the keyboard, and for all of them while a
+/// Korean input source is active. Only a text clipboard can be restored.
+async fn paste(clipboard: &impl Clipboard, text: &str) -> Result<()> {
+    let previous = clipboard.read().await?;
+    let pasted = async {
+        clipboard.write(text).await?;
+        clipboard.press_paste().await?;
+        tokio::time::sleep(PASTE_DELAY).await;
+        Ok(())
+    }
+    .await;
+    let restored = clipboard.write(&previous).await;
+    pasted.and(restored)
+}
+
+/// An AppleScript string literal of printable ASCII text.
+fn quoted(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn chord(keys: &[String]) -> Result<String> {
+    let mut modifiers = Vec::new();
+    let mut key = None;
+    for name in keys {
+        let name = name.to_ascii_lowercase();
+        let modifier = match name.as_str() {
+            "cmd" | "command" | "meta" => "command down",
+            "shift" => "shift down",
+            "alt" | "option" => "option down",
+            "ctrl" | "control" => "control down",
+            _ => {
+                let press = match key_code(&name) {
+                    Some(code) => format!("key code {code}"),
+                    None if name.len() == 1 && name.as_bytes()[0].is_ascii_graphic() => {
+                        format!("keystroke {}", quoted(&name))
+                    }
+                    None => return Err(NodeError::Invalid(format!("unknown key: {name}"))),
+                };
+                if key.replace(press).is_some() {
+                    return Err(NodeError::Invalid("a hotkey has only one main key".into()));
+                }
+                continue;
+            }
+        };
+        if !modifiers.contains(&modifier) {
+            modifiers.push(modifier);
+        }
+    }
+    let key = key.ok_or_else(|| NodeError::Invalid("a hotkey needs a main key".into()))?;
+    if modifiers.is_empty() {
+        return Ok(key);
+    }
+    Ok(format!("{key} using {{{}}}", modifiers.join(", ")))
+}
+
+fn key_code(name: &str) -> Option<u8> {
+    Some(match name {
+        "enter" | "return" => 36,
+        "tab" => 48,
+        "space" => 49,
+        "backspace" => 51,
+        "esc" | "escape" => 53,
+        "delete" => 117,
+        "home" => 115,
+        "end" => 119,
+        "pageup" => 116,
+        "pagedown" => 121,
+        "left" => 123,
+        "right" => 124,
+        "down" => 125,
+        "up" => 126,
+        "f1" => 122,
+        "f2" => 120,
+        "f3" => 99,
+        "f4" => 118,
+        "f5" => 96,
+        "f6" => 97,
+        "f7" => 98,
+        "f8" => 100,
+        "f9" => 101,
+        "f10" => 109,
+        "f11" => 103,
+        "f12" => 111,
+        _ => return None,
+    })
+}
+
+async fn input(statement: &str) -> Result<()> {
+    let script = format!("tell application \"System Events\" to {statement}\n");
+    osascript("AppleScript", &script).await.map(drop)
+}
+
+/// Scripts go through stdin, because arguments are visible to every process.
+async fn osascript(language: &str, script: &str) -> Result<String> {
+    let mut command = Command::new("/usr/bin/osascript");
+    command.args(["-l", language, "-"]);
+    run(command, script).await
+}
+
+async fn run(mut command: Command, stdin: &str) -> Result<String> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut input = child.stdin.take().expect("stdin is piped");
+    let finished = tokio::time::timeout(TIMEOUT, async {
+        // A program that exits without reading reports why on stderr.
+        let _ = input.write_all(stdin.as_bytes()).await;
+        drop(input);
+        child.wait_with_output().await
+    });
+    let output = finished
+        .await
+        .map_err(|_| NodeError::ComputerUse("macOS did not respond in time".into()))??;
+    if !output.status.success() {
+        let message = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(NodeError::ComputerUse(if message.is_empty() {
+            format!("failed with {}", output.status)
+        } else {
+            message
+        }));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Records what would happen on the desktop.
+    #[derive(Default)]
+    struct FakeClipboard {
+        content: std::sync::Mutex<String>,
+        pasted: std::sync::Mutex<Vec<String>>,
+        refuses_input: bool,
+    }
+
+    #[async_trait]
+    impl Clipboard for FakeClipboard {
+        async fn read(&self) -> Result<String> {
+            Ok(self.content.lock().unwrap().clone())
+        }
+        async fn write(&self, text: &str) -> Result<()> {
+            *self.content.lock().unwrap() = text.to_owned();
+            Ok(())
+        }
+        async fn press_paste(&self) -> Result<()> {
+            if self.refuses_input {
+                return Err(NodeError::ComputerUse("not allowed".into()));
+            }
+            let content = self.content.lock().unwrap().clone();
+            self.pasted.lock().unwrap().push(content);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn typing_pastes_any_text_and_restores_the_clipboard() {
+        for text in [r#"plain "ASCII" & \ $(x)"#, "안녕하세요, 거북이 🐢", "\u{1112}\u{1161}"]
+        {
+            let clipboard = FakeClipboard::default();
+            clipboard.write("이전 내용").await.unwrap();
+            paste(&clipboard, typeable(text).unwrap()).await.unwrap();
+            assert_eq!(*clipboard.pasted.lock().unwrap(), [text]);
+            assert_eq!(clipboard.read().await.unwrap(), "이전 내용");
+        }
+
+        let clipboard = FakeClipboard { refuses_input: true, ..Default::default() };
+        clipboard.write("before").await.unwrap();
+        let error = paste(&clipboard, "한글").await;
+        assert!(matches!(error, Err(NodeError::ComputerUse(m)) if m == "not allowed"));
+        assert_eq!(clipboard.read().await.unwrap(), "before");
+    }
+
+    #[test]
+    fn control_characters_are_not_typed() {
+        for text in ["line\nbreak", "한글\r", "\t", "\u{1b}", "\u{85}"] {
+            assert!(matches!(typeable(text), Err(NodeError::Invalid(_))), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn hotkeys_are_modifiers_plus_one_key() {
+        let chord = |keys: &[&str]| chord(&keys.iter().map(|k| k.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            chord(&["Cmd", "shift", "T"]).unwrap(),
+            r#"keystroke "t" using {command down, shift down}"#
+        );
+        assert_eq!(chord(&["enter"]).unwrap(), "key code 36");
+        assert_eq!(chord(&["cmd", "\""]).unwrap(), r#"keystroke "\"" using {command down}"#);
+        for keys in [&[][..], &["cmd"], &["a", "b"], &["cmd", "nope"], &["é"]] {
+            assert!(matches!(chord(keys), Err(NodeError::Invalid(_))), "{keys:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn scripts_run_and_report_errors() {
+        assert_eq!(osascript("JavaScript", "JSON.stringify([1])").await.unwrap().trim(), "[1]");
+        let error = osascript("AppleScript", "error \"nope\"").await;
+        assert!(matches!(error, Err(NodeError::ComputerUse(m)) if m.contains("nope")));
+    }
+
+    /// On a pasteboard of its own, so the user's clipboard is not touched.
+    #[tokio::test]
+    #[ignore = "needs a desktop session"]
+    async fn clipboard_tools_keep_unicode() {
+        let command = |program| {
+            let mut command = clipboard_command(program);
+            command.env_remove("LANG").args(["-pboard", "ruler"]);
+            command
+        };
+        for text in ["plain ASCII", "안녕하세요 🐢", ""] {
+            run(command("/usr/bin/pbcopy"), text).await.unwrap();
+            assert_eq!(run(command("/usr/bin/pbpaste"), "").await.unwrap(), text);
+        }
+    }
+
+    /// Needs a desktop and privacy permissions: `cargo test -p kame-node -- --ignored`.
+    #[tokio::test]
+    #[ignore = "reads the real desktop"]
+    async fn reads_the_real_desktop() {
+        let shot = MacDriver.screenshot().await.unwrap();
+        assert!(shot.width > 0 && shot.height > 0 && shot.scale >= 1.0);
+        println!("{}x{} @{}", shot.width, shot.height, shot.scale);
+        println!("{} windows", MacDriver.list_windows().await.unwrap().len());
+    }
+}

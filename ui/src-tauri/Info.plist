@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- The menus of macOS itself, as for editing a text, follow the language of the system. -->
+  <key>CFBundleAllowMixedLocalizations</key>
+  <true/>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>ko</string>
+  <key>CFBundleLocalizations</key>
+  <array>
+    <string>ko</string>
+    <string>en</string>
+  </array>
+  <!-- The webview talks to kame-core over plain HTTP on localhost or a private network. -->
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsArbitraryLoadsInWebContent</key>
+    <true/>
+    <key>NSAllowsLocalNetworking</key>
+    <true/>
+  </dict>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>kame-shell uses macOS Automation when Computer Use is explicitly enabled on this node.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>kame-shell uses your microphone when you speak to an AI assistant.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>kame-shell uses speech recognition to turn your voice into chat messages.</string>
+</dict>
+</plist>

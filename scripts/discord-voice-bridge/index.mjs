@@ -1,0 +1,422 @@
+// Connects one Discord voice channel to the AI of one kame-shell node: what
+// people say is transcribed and sent to the AI, and its reply is read out.
+//
+// kame-core starts it and reads its stdout, which has one JSON object per line:
+//   {"event":"ready"} {"event":"reconnecting"} {"event":"error","message":"..."}
+// It leaves the channel on SIGTERM and SIGINT, and with BRIDGE_STDIN=1 also when
+// its stdin is closed, which works on every platform and if kame-core crashes.
+
+import { once } from 'node:events';
+import { Readable } from 'node:stream';
+import { setTimeout as sleep } from 'node:timers/promises';
+import {
+  AudioPlayerStatus,
+  EndBehaviorType,
+  StreamType,
+  VoiceConnectionStatus,
+  createAudioPlayer,
+  createAudioResource,
+  entersState,
+  joinVoiceChannel,
+} from '@discordjs/voice';
+import { Client, Events, GatewayIntentBits } from 'discord.js';
+import prism from 'prism-media';
+import {
+  SPEECH_RATE,
+  encodeWav,
+  kameApi,
+  pcmFrames,
+  pcmMillis,
+  splitText,
+  toSpeechPcm,
+  wavToDiscordPcm,
+} from './lib.mjs';
+
+/** A pause this long ends what somebody says. */
+const SILENCE_MS = 550;
+/** Anything shorter is a cough or a click. */
+const MIN_SPEECH_MS = 300;
+/** Fits kame-core's limit for requests. */
+const MAX_SPEECH_MS = 90_000;
+const CONNECT_MS = 20_000;
+const RECONNECT_MS = 5_000;
+/** How long to wait while the chat is busy with a message from elsewhere. */
+const BUSY_MS = 5 * 60_000;
+/** Discord allows 2000. */
+const MAX_MESSAGE_CHARS = 1950;
+/** Of one reply. The rest can be read in the text channel. */
+const MAX_SPOKEN_CHARS = 1500;
+const CODE_NOTICE = '코드는 화면을 확인하세요.';
+
+const env = (name) => {
+  const value = process.env[name]?.trim();
+  if (!value) fail(`${name} is not set`);
+  return value;
+};
+
+const emit = (event, extra = {}) =>
+  process.stdout.write(`${JSON.stringify({ event, ...extra })}\n`);
+const log = (what, error) => process.stderr.write(`${what}: ${error?.message ?? error}\n`);
+
+function fail(message) {
+  emit('error', { message });
+  process.exit(1);
+}
+
+const TOKEN = env('DISCORD_BOT_TOKEN');
+const GUILD_ID = env('GUILD_ID');
+const VOICE_CHANNEL_ID = env('VOICE_CHANNEL_ID');
+// Voice channels have a text chat of their own.
+const TEXT_CHANNEL_ID = process.env.TEXT_CHANNEL_ID?.trim() || VOICE_CHANNEL_ID;
+const NODE_ID = env('NODE_ID');
+const api = kameApi(env('KAME_URL'), env('KAME_TOKEN'));
+
+const client = new Client({
+  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates],
+  // What an AI writes must not be able to ping anybody.
+  allowedMentions: { parse: [] },
+});
+const player = createAudioPlayer();
+let connection = null;
+let textChannel = null;
+let sessionId = process.env.SESSION_ID?.trim() || null;
+let leaving = false;
+
+// ---- leaving ----
+
+async function leave(code = 0) {
+  if (leaving) return;
+  leaving = true;
+  interrupt();
+  if (connection && connection.state.status !== VoiceConnectionStatus.Destroyed) {
+    connection.destroy();
+    // Lets the goodbye reach Discord; otherwise the bot stays visible for a while.
+    await sleep(300);
+  }
+  await Promise.race([client.destroy(), sleep(2000)]).catch(() => {});
+  process.exit(code);
+}
+
+async function giveUp(message) {
+  if (leaving) return;
+  emit('error', { message });
+  await leave(1);
+}
+
+process.on('SIGTERM', () => leave());
+process.on('SIGINT', () => leave());
+if (process.env.BRIDGE_STDIN === '1') {
+  process.stdin.on('end', () => leave());
+  process.stdin.on('error', () => leave());
+  process.stdin.resume();
+}
+
+// ---- listening ----
+
+/** The users whose speech is being recorded. */
+const recording = new Set();
+/** Recordings that are not answered yet, apart from the one being worked on. */
+let waiting = 0;
+let work = Promise.resolve();
+
+function onSpeech(userId) {
+  // Other bots, such as those that play music.
+  if (leaving || client.users.cache.get(userId)?.bot) return;
+  // Barge-in: whoever speaks is listened to.
+  interrupt();
+  if (recording.has(userId)) return;
+  recording.add(userId);
+
+  const stream = connection.receiver.subscribe(userId, {
+    end: { behavior: EndBehaviorType.AfterSilence, duration: SILENCE_MS },
+  });
+  const decoder = new prism.opus.Decoder({ rate: 48_000, channels: 2, frameSize: 960 });
+  const chunks = [];
+  let length = 0;
+  decoder.on('data', (pcm) => {
+    chunks.push(pcm);
+    length += pcm.length;
+    if (pcmMillis(length) >= MAX_SPEECH_MS) stream.destroy();
+  });
+  // A packet that is broken ends the recording, but what came before counts.
+  decoder.on('error', (error) => {
+    log('cannot decode audio', error);
+    stream.destroy();
+  });
+  stream.on('error', (error) => log('cannot receive audio', error));
+  stream.on('data', (packet) => {
+    if (!decoder.destroyed) decoder.write(packet);
+  });
+  stream.once('close', () => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      recording.delete(userId);
+      decoder.destroy();
+      if (!leaving && pcmMillis(length) >= MIN_SPEECH_MS) enqueue(userId, Buffer.concat(chunks));
+    };
+    decoder.once('end', finish);
+    decoder.once('close', finish);
+    if (decoder.destroyed) finish();
+    else decoder.end();
+  });
+}
+
+/** One after the other, as they share a chat. */
+function enqueue(userId, pcm) {
+  waiting += 1;
+  work = work.then(async () => {
+    waiting -= 1;
+    try {
+      await answer(userId, pcm);
+    } catch (error) {
+      log('cannot answer', error);
+      await post(`⚠️ ${error.message}`);
+    }
+  });
+}
+
+// ---- answering ----
+
+async function answer(userId, pcm) {
+  const user = await client.users.fetch(userId);
+  if (user.bot || leaving) return;
+  const wav = encodeWav(toSpeechPcm(pcm), SPEECH_RATE);
+  const { text: heard } = await api('/voice/transcribe', {
+    audio_base64: wav.toString('base64'),
+    mime_type: 'audio/wav',
+  });
+  const text = heard?.trim();
+  if (!text) return;
+  await post(`🎙️ **${user.displayName}**: ${text}`);
+  const typing = setInterval(() => textChannel.sendTyping().catch(() => {}), 8000);
+  textChannel.sendTyping().catch(() => {});
+  let reply;
+  try {
+    reply = await ask(text);
+  } finally {
+    clearInterval(typing);
+  }
+  if (!reply.trim()) {
+    await post('⚠️ The AI ended without an answer.');
+    return;
+  }
+  await post(reply);
+  await speak(reply);
+}
+
+async function ask(text) {
+  sessionId ??= await createSession();
+  const giveUpAt = Date.now() + BUSY_MS;
+  for (;;) {
+    try {
+      // The mark also keeps the text from being taken for a slash command.
+      const body = { content: `[음성 대화] ${text}`, attachments: [] };
+      const reply = await api(`/sessions/${sessionId}/messages`, body);
+      return reply.assistant_message.content;
+    } catch (error) {
+      // Somebody is writing to the AI in the text channel.
+      if (error.status !== 409 || Date.now() > giveUpAt || leaving) throw error;
+      await sleep(1500);
+    }
+  }
+}
+
+/** Only when it is started by hand; kame-core names the chat of the text channel. */
+async function createSession() {
+  const profile = env('AI_PROFILE_ID');
+  const body = { ai_profile_id: profile, node_id: NODE_ID, source: 'discord' };
+  return (await api('/sessions', body)).id;
+}
+
+async function post(text) {
+  for (const part of splitText(text, MAX_MESSAGE_CHARS)) {
+    try {
+      await textChannel.send(part);
+    } catch (error) {
+      log('cannot post to the text channel', error);
+      return;
+    }
+  }
+}
+
+/** Aborts the reply that is being read out, once its first sentence plays. */
+let speech = null;
+
+/** Silences the bot, and drops the sentences that it was still to say. */
+function interrupt() {
+  speech?.abort();
+  player.stop(true);
+}
+
+/** What is to be said of a reply in Markdown, sentence by sentence and without code. */
+function sentencesOf(reply) {
+  const sentences = [];
+  let length = 0;
+  const add = (text) => {
+    // Nothing is left to say of rules, bare addresses and the like.
+    if (!/[\p{L}\p{N}]/u.test(text.replace(/https?:\/\/\S+/g, ''))) return;
+    if (length >= MAX_SPOKEN_CHARS) return;
+    length += text.length;
+    sentences.push(text.trim());
+  };
+  let fence = null;
+  for (const line of reply.split(/\r?\n/)) {
+    const bare = line.trim();
+    if (fence) {
+      if (bare.length >= fence.length && bare === fence[0].repeat(bare.length)) fence = null;
+      continue;
+    }
+    // ```x``` within a line, and then the start of a block.
+    const parts = line.split(/(`{3,}).*?\1`*/).filter((part) => !/^`{3,}$/.test(part));
+    parts.forEach((part, i) => {
+      if (i > 0) add(CODE_NOTICE);
+      const open = /`{3,}|^\s*~{3,}/.exec(part);
+      const prose = open ? part.slice(0, open.index) : part;
+      // Not after the number of a list item.
+      prose.split(/(?<=[.!?…][)\]"'”’*_`]*)(?<!^\s*\d+\.)\s+|(?<=[。！？])/).forEach(add);
+      if (!open) return;
+      add(CODE_NOTICE);
+      fence = open[0].trim();
+    });
+  }
+  return sentences;
+}
+
+/** Reads the reply out, unless somebody has said something new. */
+async function speak(reply) {
+  if (waiting > 0 || leaving) return;
+  const sentences = sentencesOf(reply);
+  const abort = new AbortController();
+  const { signal } = abort;
+  const fetched = [];
+  const fetchAudio = (i) => {
+    if (i >= sentences.length) return null;
+    if (!fetched[i]) {
+      fetched[i] = api('/voice/speak', { text: sentences[i] }, signal);
+      // Reported when it is its turn.
+      fetched[i].catch(() => {});
+    }
+    return fetched[i];
+  };
+  try {
+    for (let i = 0; i < sentences.length; i++) {
+      const current = fetchAudio(i);
+      // The next one is ready by the time that this one has been said.
+      fetchAudio(i + 1);
+      const { audio_base64: audio } = await current;
+      if (signal.aborted) return;
+      fetched[i] = null;
+      if (!audio) continue;
+      if (!speech) {
+        while (recording.size > 0 && !leaving) await sleep(100);
+        if (waiting > 0 || leaving) return;
+        speech = abort;
+      }
+      const ended = once(player, AudioPlayerStatus.Idle, { signal });
+      ended.catch(() => {});
+      player.play(resourceOf(Buffer.from(audio, 'base64')));
+      await ended;
+    }
+  } catch (error) {
+    if (!signal.aborted) throw error;
+  } finally {
+    speech = null;
+    abort.abort();
+  }
+}
+
+function resourceOf(bytes) {
+  const pcm = wavToDiscordPcm(bytes);
+  try {
+    return pcm
+      ? createAudioResource(Readable.from(pcmFrames(pcm), { objectMode: false }), {
+          inputType: StreamType.Raw,
+        })
+      : // MP3 and others are converted by ffmpeg.
+        createAudioResource(Readable.from([bytes], { objectMode: false }), {
+          inputType: StreamType.Arbitrary,
+        });
+  } catch (error) {
+    throw new Error(
+      `The reply cannot be played (${error.message}). ` +
+        'Install ffmpeg, or choose a voice of this computer in the settings.',
+    );
+  }
+}
+
+player.on('error', (error) => log('cannot play audio', error));
+player.on(AudioPlayerStatus.Playing, () => {
+  // Somebody may have started to speak while the audio was being prepared.
+  if (recording.size > 0) interrupt();
+});
+
+// ---- connecting ----
+
+async function join() {
+  const guild = await client.guilds.fetch(GUILD_ID).catch(() => null);
+  if (!guild) throw new Error('The bot is not a member of that Discord server.');
+  const channel = await client.channels.fetch(VOICE_CHANNEL_ID).catch(() => null);
+  if (!channel?.isVoiceBased() || channel.guildId !== GUILD_ID) {
+    throw new Error('The bot cannot see a voice channel with that ID in the Discord server.');
+  }
+  if (!channel.joinable) throw new Error(`The bot has no permission to join ${channel.name}.`);
+  textChannel = await client.channels.fetch(TEXT_CHANNEL_ID).catch(() => null);
+  if (!textChannel?.isSendable()) throw new Error('The bot cannot write to the text channel.');
+
+  connection = joinVoiceChannel({
+    guildId: GUILD_ID,
+    channelId: VOICE_CHANNEL_ID,
+    adapterCreator: guild.voiceAdapterCreator,
+    selfDeaf: false,
+    selfMute: false,
+  });
+  connection.on('error', (error) => log('voice connection', error));
+  try {
+    await entersState(connection, VoiceConnectionStatus.Ready, CONNECT_MS);
+  } catch {
+    throw new Error('The voice channel did not answer in time.');
+  }
+  connection.subscribe(player);
+  connection.on(VoiceConnectionStatus.Disconnected, reconnect);
+  connection.receiver.speaking.on('start', onSpeech);
+}
+
+let reconnecting = false;
+async function reconnect() {
+  if (reconnecting || leaving) return;
+  reconnecting = true;
+  emit('reconnecting');
+  try {
+    // It does so by itself, unless the bot was removed from the channel.
+    await Promise.race([
+      entersState(connection, VoiceConnectionStatus.Signalling, RECONNECT_MS),
+      entersState(connection, VoiceConnectionStatus.Connecting, RECONNECT_MS),
+    ]);
+    await entersState(connection, VoiceConnectionStatus.Ready, CONNECT_MS);
+    emit('ready');
+  } catch {
+    await giveUp('The bot was disconnected from the voice channel.');
+  } finally {
+    reconnecting = false;
+  }
+}
+
+process.on('unhandledRejection', (error) => log('unhandled', error));
+client.on(Events.Error, (error) => log('Discord', error));
+client.once(Events.ClientReady, async () => {
+  try {
+    await join();
+    if (!leaving) emit('ready');
+  } catch (error) {
+    await giveUp(error.message);
+  }
+});
+
+try {
+  await client.login(TOKEN);
+} catch (error) {
+  // Discord's library never includes the token in its errors.
+  await giveUp(`Discord refuses the bot: ${error.message}`);
+}

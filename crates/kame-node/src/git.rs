@@ -1,0 +1,794 @@
+use crate::{slugify, NodeError, ProjectRoot, Result};
+use camino::{Utf8Path, Utf8PathBuf};
+use kame_protocol::{GitDiff, MergeWorktreeResult};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    process::Stdio,
+};
+use tokio::{io::AsyncReadExt, process::Command};
+
+pub const MAX_DIFF_BYTES: u64 = 1024 * 1024;
+/// Where a project keeps its worktrees.
+const WORKTREES: &str = ".kame-worktrees";
+/// The length of a directory name under it.
+const MAX_SLUG: usize = 60;
+/// How many files with conflicts are named.
+const MAX_LISTED: usize = 10;
+/// The refs that keep checkpoints.
+const CHECKPOINTS: &str = "refs/kame-checkpoints";
+
+/// The tracked files of a repository at some point in time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GitCheckpoint {
+    /// The commit with the files, which is `head_sha` if nothing was changed.
+    pub git_ref: String,
+    pub head_sha: String,
+    /// How many files differed from `HEAD`, including untracked ones.
+    pub changed_files: usize,
+}
+
+/// Accepts names that git allows and that cannot be taken for an option, a range
+/// or any other revision syntax. Surrounding whitespace is removed.
+pub fn validate_branch_name(name: &str) -> Result<String> {
+    let name = name.trim();
+    let invalid =
+        |why: &str| Err(NodeError::Invalid(format!("브랜치 이름이 올바르지 않습니다: {why}")));
+    if name.is_empty() {
+        return invalid("이름이 비어 있습니다.");
+    }
+    if name.starts_with('-') {
+        return invalid("`-`로 시작할 수 없습니다.");
+    }
+    let forbidden = |c: char| c.is_whitespace() || c.is_control() || r"~^:?*[\".contains(c);
+    if let Some(c) = name.chars().find(|c| forbidden(*c)) {
+        return invalid(&format!("{c:?} 문자는 사용할 수 없습니다."));
+    }
+    if name.contains("..") || name.contains("@{") || name.ends_with('.') {
+        return invalid("`..`, `@{` 또는 마지막 `.`은 사용할 수 없습니다.");
+    }
+    let bad_part = |part: &str| part.is_empty() || part.starts_with('.') || part.ends_with(".lock");
+    if name.split('/').any(bad_part) {
+        return invalid(
+            "`/` 사이의 이름은 비어 있거나 `.`으로 시작하거나 `.lock`으로 끝날 수 없습니다.",
+        );
+    }
+    if name == "@" || name == "HEAD" || name.starts_with("refs/") {
+        return invalid("git이 예약한 이름입니다.");
+    }
+    Ok(name.to_owned())
+}
+
+/// Checks out a branch in a directory of its own under [`WORKTREES`], and creates
+/// the branch at `base_branch`, or else `HEAD`, unless it exists.
+pub async fn create_worktree(
+    repo_root: &Path,
+    branch: &str,
+    base_branch: Option<&str>,
+) -> Result<PathBuf> {
+    let root = open_repository(repo_root)?;
+    let branch = validate_branch_name(branch)?;
+    let base = base_branch.map(validate_branch_name).transpose()?;
+    root.ignore_worktrees().await?;
+    // The user may have deleted the directory of an earlier one.
+    root.run_git(&["worktree", "prune"]).await?;
+
+    let dir = root.path().join(WORKTREES);
+    tokio::fs::create_dir_all(&dir).await?;
+    // Fails if it is a link that leads out of the project.
+    root.existing(WORKTREES)?;
+    let path = unused_path(&dir, &branch);
+    if root.has_branch(&branch).await? {
+        if let Some(path) = root.checkout_of(&branch).await? {
+            return Err(NodeError::Conflict(format!(
+                "`{branch}` 브랜치는 이미 다른 곳에서 사용 중입니다: {path}"
+            )));
+        }
+        root.run_git(&["worktree", "add", "--quiet", path.as_str(), &branch]).await?;
+    } else {
+        let start = base.as_deref().unwrap_or("HEAD");
+        if !root
+            .succeeds(&["rev-parse", "--verify", "--quiet", &format!("{start}^{{commit}}")])
+            .await?
+        {
+            return Err(NodeError::Invalid(match base {
+                Some(base) => format!("기준 브랜치를 찾을 수 없습니다: {base}"),
+                None => "워크트리를 만들려면 저장소에 커밋이 하나 이상 있어야 합니다.".into(),
+            }));
+        }
+        let args =
+            ["worktree", "add", "--quiet", "--no-track", "-b", &branch, path.as_str(), start];
+        root.run_git(&args).await?;
+    }
+    Ok(ProjectRoot::open(&path)?.path().as_std_path().to_owned())
+}
+
+/// A branch that is checked out somewhere.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitWorktree {
+    pub path: PathBuf,
+    pub branch: String,
+}
+
+/// Every checkout of a branch, the repository's own first, whoever made it.
+/// Detached ones and those whose directory is gone are left out.
+pub async fn list_worktrees(repo_root: &Path) -> Result<Vec<GitWorktree>> {
+    let root = open_repository(repo_root)?;
+    let list = root.read_git(&["worktree", "list", "--porcelain"]).await?;
+    let mut found = Vec::new();
+    for entry in list.split("\n\n") {
+        let (mut path, mut branch, mut gone) = (None, None, false);
+        for line in entry.lines() {
+            if let Some(dir) = line.strip_prefix("worktree ") {
+                path = Some(dir);
+            } else if let Some(name) = line.strip_prefix("branch refs/heads/") {
+                branch = Some(name);
+            } else if line == "bare" || line.split(' ').next() == Some("prunable") {
+                gone = true;
+            }
+        }
+        if let (Some(path), Some(branch), false) = (path, branch, gone) {
+            if Path::new(path).is_dir() {
+                found.push(GitWorktree { path: path.into(), branch: branch.to_owned() });
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The names of the local branches.
+pub async fn list_branches(repo_root: &Path) -> Result<Vec<String>> {
+    let root = open_repository(repo_root)?;
+    let list = root.read_git(&["for-each-ref", "--format=%(refname)", "refs/heads"]).await?;
+    Ok(list.lines().filter_map(|l| l.strip_prefix("refs/heads/")).map(str::to_owned).collect())
+}
+
+/// Merges a branch into `target_branch`, or else the current branch of the
+/// repository. If that is another one, it is checked out again afterwards.
+pub async fn merge_worktree_branch(
+    repo_root: &Path,
+    branch: &str,
+    target_branch: Option<&str>,
+) -> Result<MergeWorktreeResult> {
+    let root = open_repository(repo_root)?;
+    let branch = validate_branch_name(branch)?;
+    let current = root.current_branch().await;
+    let target = match (target_branch, &current) {
+        (Some(target), _) => validate_branch_name(target)?,
+        (None, Some(current)) => current.clone(),
+        (None, None) => {
+            let message = "프로젝트가 브랜치에 있지 않습니다. 병합할 대상 브랜치를 지정하세요.";
+            return Err(NodeError::Invalid(message.into()));
+        }
+    };
+    if branch == target {
+        let message = format!("`{branch}` 브랜치를 자기 자신에 병합할 수 없습니다.");
+        return Err(NodeError::Invalid(message));
+    }
+    for name in [&branch, &target] {
+        if !root.has_branch(name).await? {
+            return Err(NodeError::Invalid(format!("브랜치를 찾을 수 없습니다: {name}")));
+        }
+    }
+    if root.is_merging().await? {
+        let message = "프로젝트에 끝나지 않은 병합이 있습니다. 먼저 완료하거나 취소하세요.";
+        return Err(NodeError::Conflict(message.into()));
+    }
+    let changes = root.count_changes().await?;
+    if changes > 0 {
+        return Err(NodeError::Conflict(format!(
+            "프로젝트에 커밋되지 않은 변경 사항이 {changes}개 있어 병합할 수 없습니다. 먼저 커밋하거나 되돌리세요."
+        )));
+    }
+
+    if current.as_ref() == Some(&target) {
+        return root.merge(&branch, target).await;
+    }
+    if let Some(path) = root.checkout_of(&target).await? {
+        return Err(NodeError::Conflict(format!(
+            "대상 브랜치 `{target}`이(가) 다른 워크트리에서 사용 중입니다: {path}"
+        )));
+    }
+    let back = match &current {
+        Some(branch) => vec!["switch", "--quiet", "--no-guess", branch],
+        None => vec!["switch", "--quiet", "--detach"],
+    };
+    let head = root.read_git(&["rev-parse", "HEAD"]).await?;
+    let back = if current.is_none() { [&back[..], &[head.trim()]].concat() } else { back };
+    root.run_git(&["switch", "--quiet", "--no-guess", &target]).await?;
+    let merged = root.merge(&branch, target).await;
+    let returned = root.run_git(&back).await;
+    let merged = merged?;
+    returned?;
+    Ok(merged)
+}
+
+/// Deletes a worktree with everything in it that was not committed. Its branch is
+/// only deleted on request, and only if nothing would be lost.
+pub async fn remove_worktree(
+    repo_root: &Path,
+    wt_path: &Path,
+    branch: Option<&str>,
+    delete_branch: bool,
+) -> Result<()> {
+    let root = open_repository(repo_root)?;
+    let path = utf8(wt_path)?;
+    if path.exists() {
+        if ProjectRoot::open(path)?.path() == root.path() {
+            let message = "프로젝트의 기본 폴더는 워크트리로 삭제할 수 없습니다.";
+            return Err(NodeError::Invalid(message.into()));
+        }
+        root.run_git(&["worktree", "remove", "--force", path.as_str()]).await?;
+    }
+    // Also forgets one whose directory was deleted by hand.
+    root.run_git(&["worktree", "prune"]).await?;
+    if let (true, Some(branch)) = (delete_branch, branch) {
+        // Refused by git if it has commits that are nowhere else.
+        let _ = root.run_git(&["branch", "--quiet", "-d", &validate_branch_name(branch)?]).await;
+    }
+    Ok(())
+}
+
+fn utf8(path: &Path) -> Result<&Utf8Path> {
+    Utf8Path::from_path(path)
+        .ok_or_else(|| NodeError::Invalid(format!("path is not UTF-8: {}", path.display())))
+}
+
+fn open_repository(path: &Path) -> Result<ProjectRoot> {
+    let root = ProjectRoot::open(utf8(path)?)?;
+    if !root.is_git() {
+        return Err(NodeError::Invalid(format!("git 저장소가 아닙니다: {}", root.path())));
+    }
+    Ok(root)
+}
+
+/// Different branches can have the same slug, or none, so it may get a number.
+fn unused_path(dir: &Utf8Path, branch: &str) -> Utf8PathBuf {
+    let mut slug = slugify(branch);
+    slug.truncate(MAX_SLUG);
+    let slug = match slug.trim_end_matches('-') {
+        "" => "worktree",
+        slug => slug,
+    };
+    let numbered = (2..).map(|n| format!("{slug}-{n}"));
+    let names = std::iter::once(slug.to_owned()).chain(numbered);
+    let mut paths = names.map(|name| dir.join(name));
+    paths.find(|path| path.symlink_metadata().is_err()).expect("there are enough numbers")
+}
+
+impl ProjectRoot {
+    /// Keeps the worktrees out of the project's own changes.
+    async fn ignore_worktrees(&self) -> Result<()> {
+        let path = self.read_git(&["rev-parse", "--git-path", "info/exclude"]).await?;
+        let path = self.path().join(path.trim_end_matches(['\r', '\n']));
+        let mut text = match tokio::fs::read(&path).await {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e.into()),
+        };
+        let line = format!("{WORKTREES}/");
+        if String::from_utf8_lossy(&text).lines().any(|known| known.trim() == line) {
+            return Ok(());
+        }
+        if text.last().is_some_and(|last| *last != b'\n') {
+            text.push(b'\n');
+        }
+        text.extend_from_slice(format!("{line}\n").as_bytes());
+        if let Some(dir) = path.parent() {
+            tokio::fs::create_dir_all(dir).await?;
+        }
+        Ok(tokio::fs::write(&path, text).await?)
+    }
+
+    async fn succeeds(&self, args: &[&str]) -> Result<bool> {
+        Ok(self.git(args).output().await?.status.success())
+    }
+
+    async fn has_branch(&self, branch: &str) -> Result<bool> {
+        let reference = format!("refs/heads/{branch}");
+        self.succeeds(&["show-ref", "--verify", "--quiet", &reference]).await
+    }
+
+    async fn is_merging(&self) -> Result<bool> {
+        self.succeeds(&["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).await
+    }
+
+    /// The checkout that has a branch, as it can only be in one at a time.
+    async fn checkout_of(&self, branch: &str) -> Result<Option<String>> {
+        let list = self.read_git(&["worktree", "list", "--porcelain"]).await?;
+        let wanted = format!("branch refs/heads/{branch}");
+        let mut path = None;
+        for line in list.lines() {
+            if let Some(found) = line.strip_prefix("worktree ") {
+                path = Some(found);
+            } else if line == wanted {
+                return Ok(path.map(str::to_owned));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Merges into the branch that is checked out, or leaves everything as it was.
+    async fn merge(&self, branch: &str, target_branch: String) -> Result<MergeWorktreeResult> {
+        let before = self.read_git(&["rev-parse", "HEAD"]).await?;
+        let mut args = Vec::new();
+        // A server may never have been told who commits there.
+        if !self.succeeds(&["var", "GIT_COMMITTER_IDENT"]).await? {
+            args.extend(["-c", "user.name=kame-shell", "-c", "user.email=kame-shell@localhost"]);
+        }
+        let reference = format!("refs/heads/{branch}");
+        let message = format!("Merge branch '{branch}'");
+        args.extend(["merge", "--quiet", "--no-ff", "-m", &message, &reference]);
+        if let Err(error) = self.run_git(&args).await {
+            let unmerged = ["diff", "--name-only", "--diff-filter=U", "-z"];
+            let files = self.read_git(&unmerged).await.unwrap_or_default();
+            if self.is_merging().await? {
+                self.run_git(&["merge", "--abort"]).await?;
+            }
+            let files: Vec<&str> = files.split_terminator('\0').collect();
+            if files.is_empty() {
+                return Err(error);
+            }
+            let more = match files.len().saturating_sub(MAX_LISTED) {
+                0 => String::new(),
+                more => format!(" 외 {more}개"),
+            };
+            let files = files[..files.len().min(MAX_LISTED)].join(", ");
+            return Err(NodeError::Conflict(format!(
+                "`{branch}` 브랜치를 `{target_branch}`에 병합하는 중 충돌이 발생해 병합을 취소했습니다. \
+                 충돌 파일: {files}{more}. 워크트리에서 `{target_branch}`의 변경 사항을 먼저 반영한 뒤 다시 시도하세요."
+            )));
+        }
+        let message = if self.read_git(&["rev-parse", "HEAD"]).await? == before {
+            format!("`{target_branch}`에 이미 `{branch}`의 모든 커밋이 있습니다.")
+        } else {
+            format!("`{branch}` 브랜치를 `{target_branch}`에 병합했습니다.")
+        };
+        Ok(MergeWorktreeResult { merged: true, branch: branch.to_owned(), target_branch, message })
+    }
+
+    pub fn is_git(&self) -> bool {
+        // A worktree has a `.git` file rather than a directory.
+        self.path().join(".git").exists()
+    }
+
+    pub async fn current_branch(&self) -> Option<String> {
+        let output = self.git(&["symbolic-ref", "--short", "HEAD"]).output().await.ok()?;
+        let branch = String::from_utf8(output.stdout).ok()?.trim().to_owned();
+        (output.status.success() && !branch.is_empty()).then_some(branch)
+    }
+
+    /// Makes the directory a repository, unless it is one already.
+    pub async fn git_init(&self) -> Result<()> {
+        if self.is_git() {
+            return Ok(());
+        }
+        let output = self.git(&["init", "--quiet"]).output().await.map_err(|e| {
+            NodeError::Git(format!("cannot run `git init`, is git installed? ({e})"))
+        })?;
+        if !output.status.success() {
+            return Err(NodeError::Git(String::from_utf8_lossy(&output.stderr).trim().to_owned()));
+        }
+        Ok(())
+    }
+
+    /// A separate checkout under [`WORKTREES`], on a branch of its own that starts
+    /// at `HEAD`. One that exists is reused. Returns its path and branch.
+    pub async fn add_worktree(&self, name: &str) -> Result<(Utf8PathBuf, String)> {
+        let name = slugify(name);
+        if name.is_empty() {
+            let message = "the name of a worktree needs a letter from a to z or a digit";
+            return Err(NodeError::Invalid(message.into()));
+        }
+        if !self.is_git() {
+            return Err(NodeError::Invalid(format!("not a git repository: {}", self.path())));
+        }
+        let dir = self.path().join(WORKTREES);
+        tokio::fs::create_dir_all(&dir).await?;
+        // Fails if it is a link that leads out of the project.
+        self.existing(WORKTREES)?;
+        let ignore = dir.join(".gitignore");
+        if !ignore.exists() {
+            // Keeps the worktrees out of the project's own changes.
+            tokio::fs::write(&ignore, "*\n").await?;
+        }
+        let path = dir.join(&name);
+        let branch = format!("kame-worker/{name}");
+        if path.join(".git").is_file() {
+            let known = ProjectRoot::open(&path)?;
+            return Ok((path, known.current_branch().await.unwrap_or(branch)));
+        }
+
+        // The user may have deleted the directory of an earlier one.
+        self.run_git(&["worktree", "prune"]).await?;
+        let reference = format!("refs/heads/{branch}");
+        let exists = self.git(&["show-ref", "--verify", "--quiet", &reference]).status().await?;
+        let mut args = vec!["worktree", "add", "--quiet"];
+        if exists.success() {
+            args.extend([path.as_str(), &branch]);
+        } else {
+            args.extend(["-b", &branch, path.as_str(), "HEAD"]);
+        }
+        self.run_git(&args).await?;
+        Ok((path, branch))
+    }
+
+    /// Keeps the current state of the tracked files as `refs/kame-checkpoints/<id>`,
+    /// without touching the files, the index or the branch.
+    pub async fn create_checkpoint(&self, id: &str, label: &str) -> Result<GitCheckpoint> {
+        let head = self.git(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+        let head_sha = Self::stdout_of(head).await.map_err(|_| {
+            NodeError::Invalid(
+                "체크포인트를 만들려면 저장소에 커밋이 하나 이상 있어야 합니다.".into(),
+            )
+        })?;
+        let head_sha = head_sha.trim().to_owned();
+        let changed_files = self.count_changes().await?;
+        let message = format!("kame-checkpoint: {label}");
+        // Prints nothing if there is nothing to keep.
+        let stash = self.read_git(&["stash", "create", &message]).await?.trim().to_owned();
+        let git_ref = if stash.is_empty() { head_sha.clone() } else { stash };
+        // Otherwise git would delete the commit some day, as nothing refers to it.
+        self.run_git(&["update-ref", &format!("{CHECKPOINTS}/{id}"), &git_ref]).await?;
+        Ok(GitCheckpoint { git_ref, head_sha, changed_files })
+    }
+
+    /// How many files differ from `HEAD`, including untracked ones.
+    pub async fn count_changes(&self) -> Result<usize> {
+        Ok(self.read_git(&["status", "--porcelain"]).await?.lines().count())
+    }
+
+    /// What has changed in tracked files since a commit.
+    pub async fn diff_since(&self, commit: &str) -> Result<GitDiff> {
+        self.diff(commit, "").await
+    }
+
+    /// Makes the tracked files what they were in a commit. The branch stays where it
+    /// is, and untracked files are left alone. Changes that were not saved before
+    /// are lost.
+    pub async fn restore_files(&self, commit: &str) -> Result<()> {
+        // Also deletes files that are tracked now, but were not then.
+        let source = format!("--source={commit}");
+        self.run_git(&["restore", &source, "--staged", "--worktree", "--", "."]).await
+    }
+
+    /// An untracked file that [`Self::restore_files`] would overwrite. No checkpoint
+    /// contains those, so they would be lost.
+    pub async fn untracked_in_the_way(&self, commit: &str) -> Result<Option<String>> {
+        let args = ["diff", "--cached", "--name-only", "--no-renames", "--diff-filter=D", "-z"];
+        let added = self.read_git(&[&args[..], &[commit, "--"]].concat()).await?;
+        if added.is_empty() {
+            return Ok(None);
+        }
+        let tracked = self.read_git(&["ls-files", "-z"]).await?;
+        let tracked: HashSet<&str> = tracked.split_terminator('\0').collect();
+        for path in added.split_terminator('\0') {
+            let ends = path.match_indices('/').map(|(end, _)| end).chain([path.len()]);
+            for part in ends.map(|end| &path[..end]) {
+                let Ok(found) = self.path().join(part).symlink_metadata() else { break };
+                let untracked = if !found.is_dir() {
+                    !tracked.contains(part)
+                } else if part == path {
+                    !self.read_git(&["ls-files", "--others", "-z", "--", part]).await?.is_empty()
+                } else {
+                    continue;
+                };
+                if untracked {
+                    return Ok(Some(part.to_owned()));
+                }
+                break;
+            }
+        }
+        Ok(None)
+    }
+
+    async fn run_git(&self, args: &[&str]) -> Result<()> {
+        self.read_git(args).await.map(drop)
+    }
+
+    /// Runs git without the repository's hooks, and returns what it prints.
+    async fn read_git(&self, args: &[&str]) -> Result<String> {
+        let args = [&["-c", "core.hooksPath=/dev/null"], args].concat();
+        Self::stdout_of(self.git(&args)).await
+    }
+
+    async fn stdout_of(mut command: Command) -> Result<String> {
+        let output = command.output().await?;
+        if !output.status.success() {
+            return Err(NodeError::Git(String::from_utf8_lossy(&output.stderr).trim().to_owned()));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    /// Staged and unstaged changes to tracked files, relative to `HEAD`.
+    pub async fn git_diff(&self, path: &str) -> Result<GitDiff> {
+        // Only checked lexically: a deleted file no longer exists but has a diff.
+        let path = Self::relative(path)?;
+        let has_head = self
+            .git(&["rev-parse", "--verify", "--quiet", "HEAD"])
+            .output()
+            .await?
+            .status
+            .success();
+        // Before the first commit, compare with the index instead.
+        let base = if has_head { "HEAD" } else { "--" };
+        let diff = self.diff(base, &path).await?;
+        Ok(GitDiff { path, ..diff })
+    }
+
+    /// Compares a commit, or the index if it is `--`, with the files on disk.
+    async fn diff(&self, base: &str, path: &str) -> Result<GitDiff> {
+        let mut command = self.git(&["diff", "--no-ext-diff", "--no-textconv", "--no-color"]);
+        command.args(["--relative", base]);
+        if base != "--" {
+            command.arg("--");
+        }
+        command.arg(if path.is_empty() { "." } else { path });
+
+        let mut child = command.spawn()?;
+        let mut stdout = child.stdout.take().expect("stdout is piped").take(MAX_DIFF_BYTES + 1);
+        let mut stderr = child.stderr.take().expect("stderr is piped").take(4096);
+        let (mut diff, mut errors) = (Vec::new(), Vec::new());
+        let (read, read_errors) =
+            tokio::join!(stdout.read_to_end(&mut diff), stderr.read_to_end(&mut errors));
+        read?;
+        read_errors?;
+
+        let truncated = diff.len() as u64 > MAX_DIFF_BYTES;
+        if truncated {
+            diff.truncate(MAX_DIFF_BYTES as usize);
+            child.kill().await?;
+        } else if !child.wait().await?.success() {
+            return Err(NodeError::Git(String::from_utf8_lossy(&errors).trim().to_owned()));
+        }
+        Ok(GitDiff {
+            path: path.to_owned(),
+            diff: String::from_utf8_lossy(&diff).into_owned(),
+            truncated,
+        })
+    }
+
+    fn git(&self, args: &[&str]) -> Command {
+        let mut command = Command::new("git");
+        command
+            // A hostile repository must not run programs or widen the path.
+            .args(["--literal-pathspecs", "-c", "core.fsmonitor=false"])
+            .args(args)
+            .current_dir(self.path())
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        command
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn diffs_tracked_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = ProjectRoot::open(Utf8Path::from_path(dir.path()).unwrap()).unwrap();
+        assert!(root.git_diff("").await.is_err(), "not a repository");
+
+        assert!(root.git(&["init", "-q", "-b", "trunk"]).status().await.unwrap().success());
+        root.write("a.txt", "one\n".into()).await.unwrap();
+        root.write("b.txt", "one\n".into()).await.unwrap();
+        assert!(root.git(&["add", "."]).status().await.unwrap().success());
+        assert_eq!(root.git_diff("").await.unwrap().diff, "");
+        let commit =
+            ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--no-verify", "-m", "x"];
+        assert!(root.git(&commit).status().await.unwrap().success());
+        assert!(root.is_git());
+        assert_eq!(root.current_branch().await.as_deref(), Some("trunk"));
+
+        root.write("a.txt", "two\n".into()).await.unwrap();
+        std::fs::remove_file(dir.path().join("b.txt")).unwrap();
+        let all = root.git_diff("").await.unwrap();
+        assert!(all.diff.contains("+two") && all.diff.contains("b.txt") && !all.truncated);
+        let deleted = root.git_diff("b.txt").await.unwrap().diff;
+        assert!(deleted.contains("-one") && !deleted.contains("a.txt"));
+        assert!(matches!(root.git_diff("../x").await, Err(NodeError::OutsideProject(_))));
+    }
+
+    #[tokio::test]
+    async fn worktrees_are_separate_and_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = ProjectRoot::open(Utf8Path::from_path(dir.path()).unwrap()).unwrap();
+        assert!(matches!(root.add_worktree("a").await, Err(NodeError::Invalid(_))));
+        root.git_init().await.unwrap();
+        assert!(matches!(root.add_worktree("a").await, Err(NodeError::Git(_))), "no commit yet");
+        root.write("a.txt", "one\n".into()).await.unwrap();
+        root.run_git(&["add", "."]).await.unwrap();
+        let commit = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x"];
+        root.run_git(&commit).await.unwrap();
+        assert!(matches!(root.add_worktree("../").await, Err(NodeError::Invalid(_))));
+
+        let (path, branch) = root.add_worktree("../Fix it").await.unwrap();
+        assert_eq!(path, root.path().join(".kame-worktrees/fix-it"));
+        assert_eq!(branch, "kame-worker/fix-it");
+        std::fs::write(path.join("a.txt"), "two\n").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "one\n");
+        let status = root.git(&["status", "--porcelain"]).output().await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&status.stdout), "");
+
+        assert_eq!(root.add_worktree("fix it").await.unwrap(), (path.clone(), branch.clone()));
+        assert_eq!(std::fs::read_to_string(path.join("a.txt")).unwrap(), "two\n");
+        // Its directory can be deleted by hand, which keeps the branch.
+        std::fs::remove_dir_all(&path).unwrap();
+        assert_eq!(root.add_worktree("fix it").await.unwrap(), (path.clone(), branch));
+        assert_eq!(std::fs::read_to_string(path.join("a.txt")).unwrap(), "one\n");
+    }
+
+    #[test]
+    fn branch_names_are_checked() {
+        for name in ["main", "feat/a-b", "기능/로그인", "v1.2", "a@b", " padded "] {
+            assert_eq!(validate_branch_name(name).unwrap(), name.trim());
+        }
+        for name in [
+            "",
+            " ",
+            "-d",
+            "a..b",
+            "a b",
+            "a~1",
+            "a^",
+            "a:b",
+            "a?",
+            "a*",
+            "a[b",
+            "a\\b",
+            "a\nb",
+            "a\0b",
+            "/a",
+            "a/",
+            "a//b",
+            ".a",
+            "a/.b",
+            "a.lock",
+            "a.",
+            "@",
+            "HEAD",
+            "a@{1}",
+            "refs/heads/a",
+        ] {
+            assert!(matches!(validate_branch_name(name), Err(NodeError::Invalid(_))), "{name:?}");
+        }
+    }
+
+    /// A repository with a commit on `main` that contains `a.txt`.
+    async fn repository() -> (tempfile::TempDir, ProjectRoot) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = ProjectRoot::open(Utf8Path::from_path(dir.path()).unwrap()).unwrap();
+        root.run_git(&["init", "-q", "-b", "main"]).await.unwrap();
+        commit(&root, "a.txt", "one\n").await;
+        (dir, root)
+    }
+
+    async fn commit(root: &ProjectRoot, file: &str, text: &str) {
+        root.write(file, text.into()).await.unwrap();
+        root.run_git(&["add", "."]).await.unwrap();
+        let commit = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", file];
+        root.run_git(&commit).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn branches_get_worktrees() {
+        let (_dir, root) = repository().await;
+        let repo = root.path().as_std_path();
+        let path = create_worktree(repo, "feat/a", None).await.unwrap();
+        assert_eq!(path, repo.join(".kame-worktrees/feat-a"));
+        // The same slug, but another branch.
+        let other = create_worktree(repo, "feat-a", Some("feat/a")).await.unwrap();
+        assert_eq!(other, repo.join(".kame-worktrees/feat-a-2"));
+        let korean = create_worktree(repo, "기능", None).await.unwrap();
+        assert_eq!(korean, repo.join(".kame-worktrees/worktree"));
+        assert_eq!(root.count_changes().await.unwrap(), 0);
+        let exclude = std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+        assert_eq!(exclude.lines().filter(|l| *l == ".kame-worktrees/").count(), 1);
+
+        assert!(matches!(create_worktree(repo, "main", None).await, Err(NodeError::Conflict(_))));
+        let no_base = create_worktree(repo, "x", Some("nope")).await;
+        assert!(matches!(no_base, Err(NodeError::Invalid(_))));
+
+        // An existing branch is checked out as it is.
+        let worktree = ProjectRoot::open(utf8(&path).unwrap()).unwrap();
+        commit(&worktree, "b.txt", "b\n").await;
+        remove_worktree(repo, &path, Some("feat/a"), true).await.unwrap();
+        assert!(!path.exists());
+        assert!(root.has_branch("feat/a").await.unwrap(), "it is not merged");
+        let path = create_worktree(repo, "feat/a", None).await.unwrap();
+        assert!(path.join("b.txt").exists());
+
+        // Deleted by hand, and merged.
+        std::fs::remove_dir_all(&other).unwrap();
+        remove_worktree(repo, &other, Some("feat-a"), true).await.unwrap();
+        assert!(!root.has_branch("feat-a").await.unwrap());
+        assert!(matches!(
+            remove_worktree(repo, repo, None, false).await,
+            Err(NodeError::Invalid(_))
+        ));
+        assert!(repo.join("a.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn worktrees_made_elsewhere_are_found() {
+        let (dir, root) = repository().await;
+        let repo = root.path().as_std_path();
+        let branches = async || list_branches(repo).await.unwrap();
+        assert_eq!(branches().await, ["main"]);
+        // As another tool, or the user, would make them.
+        let other = dir.path().join("elsewhere");
+        let add = ["worktree", "add", "-q", "-b", "feat/x", other.to_str().unwrap()];
+        root.run_git(&add).await.unwrap();
+        root.run_git(&["branch", "loose"]).await.unwrap();
+        let detached = dir.path().join("detached");
+        root.run_git(&["worktree", "add", "-q", "--detach", detached.to_str().unwrap()])
+            .await
+            .unwrap();
+        let gone = dir.path().join("gone");
+        root.run_git(&["worktree", "add", "-q", "-b", "gone", gone.to_str().unwrap()])
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(&gone).unwrap();
+
+        let found = list_worktrees(repo).await.unwrap();
+        let found: Vec<_> = found.iter().map(|w| (w.path.clone(), w.branch.as_str())).collect();
+        assert_eq!(found, [(repo.to_owned(), "main"), (other.canonicalize().unwrap(), "feat/x")]);
+        assert_eq!(branches().await, ["feat/x", "gone", "loose", "main"]);
+        // An existing branch without a checkout gets one.
+        let path = create_worktree(repo, "loose", None).await.unwrap();
+        let found = list_worktrees(repo).await.unwrap();
+        assert!(found.iter().any(|w| (w.path.as_path(), w.branch.as_str()) == (&path, "loose")));
+    }
+
+    #[tokio::test]
+    async fn worktrees_are_merged_or_nothing_happens() {
+        let (_dir, root) = repository().await;
+        let repo = root.path().as_std_path();
+        let path = create_worktree(repo, "feat", None).await.unwrap();
+        let worktree = ProjectRoot::open(utf8(&path).unwrap()).unwrap();
+        commit(&worktree, "b.txt", "b\n").await;
+
+        root.write("dirty", "x".into()).await.unwrap();
+        let refused = merge_worktree_branch(repo, "feat", None).await;
+        assert!(matches!(refused, Err(NodeError::Conflict(_))));
+        std::fs::remove_file(repo.join("dirty")).unwrap();
+        for (branch, target) in [("main", None), ("nope", None), ("feat", Some("nope"))] {
+            let refused = merge_worktree_branch(repo, branch, target).await;
+            assert!(matches!(refused, Err(NodeError::Invalid(_))), "{branch} {target:?}");
+        }
+
+        // Into a branch that is not checked out, which stays so.
+        root.run_git(&["branch", "release"]).await.unwrap();
+        let merged = merge_worktree_branch(repo, "feat", Some("release")).await.unwrap();
+        assert_eq!((merged.merged, merged.target_branch.as_str()), (true, "release"));
+        assert_eq!(root.current_branch().await.as_deref(), Some("main"));
+        assert!(!repo.join("b.txt").exists());
+        root.run_git(&["cat-file", "-e", "release:b.txt"]).await.unwrap();
+        root.run_git(&["switch", "-q", "--detach"]).await.unwrap();
+        assert!(merge_worktree_branch(repo, "feat", None).await.is_err(), "there is no target");
+        merge_worktree_branch(repo, "feat", Some("main")).await.unwrap();
+        assert_eq!(root.current_branch().await, None);
+        root.run_git(&["switch", "-q", "main"]).await.unwrap();
+        assert!(repo.join("b.txt").exists());
+
+        commit(&worktree, "a.txt", "theirs\n").await;
+        commit(&root, "a.txt", "ours\n").await;
+        let head = root.read_git(&["rev-parse", "HEAD"]).await.unwrap();
+        let Err(NodeError::Conflict(message)) = merge_worktree_branch(repo, "feat", None).await
+        else {
+            panic!("there is a conflict");
+        };
+        assert!(message.contains("a.txt"), "{message}");
+        assert_eq!(root.read_git(&["rev-parse", "HEAD"]).await.unwrap(), head);
+        assert_eq!(root.count_changes().await.unwrap(), 0);
+        assert!(!root.is_merging().await.unwrap());
+        assert_eq!(root.read("a.txt").await.unwrap().content, "ours\n");
+    }
+}

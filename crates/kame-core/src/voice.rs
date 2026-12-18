@@ -1,0 +1,404 @@
+//! Speech for the UI and messengers: the settings, and the API keys that the
+//! engine in `kame-voice` works with.
+
+use crate::{
+    error::{AppError, Result},
+    voice_live::LIVE_BACKENDS,
+    AppState, Core,
+};
+use axum::{
+    extract::{DefaultBodyLimit, State},
+    http::StatusCode,
+    routing::{get, post},
+    Json, Router,
+};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use kame_protocol::*;
+use kame_voice::{
+    ApiAccess, ApiKeys, VoiceError, LANGUAGES, STT_BACKENDS, TTS_BACKENDS, VOICE_MODES,
+};
+use sqlx::{sqlite::SqliteRow, Row};
+use std::path::PathBuf;
+
+const MAX_AUDIO_BODY: usize = 24 * 1024 * 1024;
+
+/// Relative to `/api/v1`.
+pub(crate) fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/voice/settings", get(get_settings).put(put_settings))
+        .route("/voice/transcribe", post(transcribe).layer(DefaultBodyLimit::max(MAX_AUDIO_BODY)))
+        .route("/voice/speak", post(speak))
+        .route("/voice/test", post(test))
+        .route("/voice/voices", get(voices))
+}
+
+async fn get_settings(State(core): State<AppState>) -> Result<Json<VoiceSettings>> {
+    Ok(Json(load(&core).await?))
+}
+
+async fn put_settings(
+    State(core): State<AppState>,
+    Json(change): Json<UpdateVoiceSettings>,
+) -> Result<Json<VoiceSettings>> {
+    for (field, value, known) in [
+        ("stt_backend", &change.stt_backend, &STT_BACKENDS[..]),
+        ("tts_backend", &change.tts_backend, &TTS_BACKENDS),
+        ("voice_mode", &change.voice_mode, &VOICE_MODES),
+        ("language", &change.language, &LANGUAGES),
+        ("live_backend", &change.live_backend, &LIVE_BACKENDS),
+    ] {
+        if value.as_deref().is_some_and(|value| !known.contains(&value)) {
+            let known = known.join(", ");
+            return Err(AppError::bad_request(format!("{field} must be one of: {known}")));
+        }
+    }
+    let filled = |value: &'_ Option<String>| value.clone().filter(|v| !v.trim().is_empty());
+    if let Some(url) = filled(&change.custom_tts_url) {
+        kame_voice::check_speech_url(&url)?;
+    }
+    if let Some(template) = filled(&change.custom_tts_cmd) {
+        kame_voice::check_command(&template)?;
+    }
+    seed(&core).await?;
+    sqlx::query(
+        "UPDATE voice_settings SET
+            stt_backend = COALESCE(?1, stt_backend),
+            tts_backend = COALESCE(?2, tts_backend),
+            voice_mode = COALESCE(?3, voice_mode),
+            auto_speak_reply = COALESCE(?4, auto_speak_reply),
+            language = COALESCE(?5, language),
+            voice_id = CASE WHEN ?6 IS NULL THEN voice_id ELSE NULLIF(?6, '') END,
+            speech_rate = COALESCE(?7, speech_rate),
+            custom_tts_url =
+                CASE WHEN ?8 IS NULL THEN custom_tts_url ELSE NULLIF(?8, '') END,
+            custom_tts_cmd =
+                CASE WHEN ?9 IS NULL THEN custom_tts_cmd ELSE NULLIF(?9, '') END,
+            live_backend = COALESCE(?10, live_backend),
+            live_model = CASE WHEN ?11 IS NULL THEN live_model ELSE NULLIF(?11, '') END
+         WHERE id = 'default'",
+    )
+    .bind(change.stt_backend)
+    .bind(change.tts_backend)
+    .bind(change.voice_mode)
+    .bind(change.auto_speak_reply)
+    .bind(change.language)
+    .bind(change.voice_id.as_deref().map(str::trim))
+    .bind(change.speech_rate.map(kame_voice::clamp_rate))
+    .bind(change.custom_tts_url.as_deref().map(str::trim))
+    .bind(change.custom_tts_cmd.as_deref().map(str::trim))
+    .bind(change.live_backend)
+    .bind(change.live_model.as_deref().map(str::trim))
+    .execute(&core.store.db)
+    .await?;
+    Ok(Json(load(&core).await?))
+}
+
+async fn transcribe(
+    State(core): State<AppState>,
+    Json(body): Json<TranscribeRequest>,
+) -> Result<Json<TranscribeResponse>> {
+    let audio = STANDARD
+        .decode(body.audio_base64.trim())
+        .map_err(|_| AppError::bad_request("audio_base64 is not valid Base64"))?;
+    Ok(Json(hear(&core, &audio, &body.mime_type, body.language.as_deref()).await?))
+}
+
+async fn speak(
+    State(core): State<AppState>,
+    Json(body): Json<SpeakRequest>,
+) -> Result<Json<SpeakResponse>> {
+    Ok(Json(say(&core, &body.text, body.voice_id).await?))
+}
+
+async fn test(State(core): State<AppState>) -> Result<Json<VoiceTestResult>> {
+    let (settings, keys) = (load(&core).await?, api_keys(&core).await?);
+    Ok(Json(kame_voice::test(&settings, &keys, &voices_dir(&core)).await))
+}
+
+async fn voices(State(core): State<AppState>) -> Result<Json<VoiceList>> {
+    let dir = std::path::absolute(voices_dir(&core)).map_err(VoiceError::Io)?;
+    // So that there is a place to put models into.
+    tokio::fs::create_dir_all(&dir).await.map_err(VoiceError::Io)?;
+    let voices = kame_voice::voices(&api_keys(&core).await?, &dir).await;
+    Ok(Json(VoiceList { voices, voices_dir: dir.to_string_lossy().into_owned() }))
+}
+
+/// Where the user puts Piper models.
+fn voices_dir(core: &Core) -> PathBuf {
+    core.store.data_dir().join("voices")
+}
+
+/// What is said in a recording, such as a voice message.
+#[allow(dead_code)] // For the Discord gateway.
+pub(crate) async fn transcribe_audio(core: &Core, bytes: &[u8], mime: &str) -> Result<String> {
+    Ok(hear(core, bytes, mime, None).await?.text)
+}
+
+/// The text as audio, with the voice in the settings.
+#[allow(dead_code)] // For the Discord gateway.
+pub(crate) async fn synthesize_speech(core: &Core, text: &str) -> Result<SpeakResponse> {
+    say(core, text, None).await
+}
+
+async fn hear(
+    core: &Core,
+    audio: &[u8],
+    mime_type: &str,
+    language: Option<&str>,
+) -> Result<TranscribeResponse> {
+    let (settings, keys) = (load(core).await?, api_keys(core).await?);
+    Ok(kame_voice::transcribe(&settings, &keys, audio, mime_type, language).await?)
+}
+
+async fn say(core: &Core, text: &str, voice_id: Option<String>) -> Result<SpeakResponse> {
+    let (mut settings, keys) = (load(core).await?, api_keys(core).await?);
+    settings.voice_id = voice_id.filter(|v| !v.trim().is_empty()).or(settings.voice_id);
+    let speech = kame_voice::synthesize(&settings, &keys, &voices_dir(core), text).await?;
+    Ok(SpeakResponse {
+        mime_type: speech.mime_type,
+        audio_base64: STANDARD.encode(&speech.audio),
+        spoken_text: speech.spoken_text,
+        backend: speech.backend.into(),
+    })
+}
+
+/// The keys of the AI providers, each with the server it was saved for. A key of
+/// an OpenAI-compatible server must not reach OpenAI, nor the other way round.
+pub(crate) async fn api_keys(core: &Core) -> Result<ApiKeys> {
+    let access = async |provider| -> Result<ApiAccess> {
+        let saved = core.store.provider_settings(provider).await?;
+        let key = kame_ai::effective_key(core.providers.as_ref(), provider, &saved);
+        Ok(ApiAccess { key, base_url: saved.base_url })
+    };
+    Ok(ApiKeys { openai: access(Provider::Openai).await?, google: access(Provider::Google).await? })
+}
+
+pub(crate) async fn load(core: &Core) -> Result<VoiceSettings> {
+    seed(core).await?;
+    Ok(sqlx::query("SELECT * FROM voice_settings WHERE id = 'default'")
+        .try_map(|r: SqliteRow| {
+            Ok(VoiceSettings {
+                stt_backend: r.try_get("stt_backend")?,
+                tts_backend: r.try_get("tts_backend")?,
+                voice_mode: r.try_get("voice_mode")?,
+                auto_speak_reply: r.try_get("auto_speak_reply")?,
+                language: r.try_get("language")?,
+                voice_id: r.try_get("voice_id")?,
+                speech_rate: r.try_get("speech_rate")?,
+                custom_tts_url: r.try_get("custom_tts_url")?,
+                custom_tts_cmd: r.try_get("custom_tts_cmd")?,
+                live_backend: r.try_get("live_backend")?,
+                live_model: r.try_get("live_model")?,
+            })
+        })
+        .fetch_one(&core.store.db)
+        .await?)
+}
+
+/// Creates the settings with the defaults for this platform if there are none.
+async fn seed(core: &Core) -> Result<()> {
+    let tts = if cfg!(target_os = "macos") { "macos_say" } else { "browser" };
+    sqlx::query(
+        "INSERT OR IGNORE INTO voice_settings (id, stt_backend, tts_backend)
+         VALUES ('default', 'browser', ?)",
+    )
+    .bind(tts)
+    .execute(&core.store.db)
+    .await?;
+    Ok(())
+}
+
+impl From<VoiceError> for AppError {
+    fn from(error: VoiceError) -> Self {
+        let status = match &error {
+            VoiceError::Invalid(_) => StatusCode::BAD_REQUEST,
+            VoiceError::NotAvailable(_) => StatusCode::NOT_IMPLEMENTED,
+            VoiceError::Failed(_) => StatusCode::BAD_GATEWAY,
+            VoiceError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
+            VoiceError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        Self::new(status, error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Bytes, http::HeaderMap};
+    use kame_ai::AiConfig;
+    use serde_json::{json, Value};
+
+    async fn serve(app: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        format!("http://{address}")
+    }
+
+    struct Api(String, AppState, #[allow(dead_code)] tempfile::TempDir);
+
+    impl Api {
+        async fn start() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let ai = AiConfig { secrets: Default::default(), pricing: Default::default() };
+            let core = Core::open(dir.path(), "t".into(), Box::new(ai)).await.unwrap();
+            Self(serve(crate::router(core.clone())).await, core, dir)
+        }
+        async fn call(&self, method: &str, path: &str, body: Value) -> (u16, Value) {
+            let reply = reqwest::Client::new()
+                .request(method.parse().unwrap(), format!("{}/api/v1{path}", self.0))
+                .bearer_auth("t")
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            (reply.status().as_u16(), reply.json().await.unwrap_or_default())
+        }
+    }
+
+    #[tokio::test]
+    async fn settings() {
+        let api = Api::start().await;
+        let tts = if cfg!(target_os = "macos") { "macos_say" } else { "browser" };
+        let mut expected = json!({
+            "stt_backend": "browser", "tts_backend": tts, "voice_mode": "off",
+            "auto_speak_reply": false, "language": "auto", "voice_id": null,
+            "speech_rate": 1.25, "custom_tts_url": null, "custom_tts_cmd": null,
+            "live_backend": "off", "live_model": null,
+        });
+        assert_eq!(api.call("GET", "/voice/settings", json!({})).await, (200, expected.clone()));
+
+        let change = json!({"stt_backend": "google_api", "voice_mode": "push_to_talk",
+            "auto_speak_reply": true, "language": "ko", "voice_id": " Yuna ", "speech_rate": 1.1,
+            "custom_tts_url": "http://localhost:8880/v1/audio/speech",
+            "custom_tts_cmd": "tts --out {out} {text}",
+            "live_backend": "gemini_live", "live_model": "gemini-x"});
+        for (field, value) in change.as_object().unwrap() {
+            expected[field] = value.clone();
+        }
+        expected["voice_id"] = json!("Yuna");
+        assert_eq!(api.call("PUT", "/voice/settings", change).await, (200, expected.clone()));
+        for (field, bad) in [
+            ("stt_backend", "x"),
+            ("tts_backend", ""),
+            ("voice_mode", "on"),
+            ("language", "xx"),
+            ("live_backend", "siri"),
+            ("custom_tts_url", "file:///etc/passwd"),
+            ("custom_tts_cmd", "sh -c 'tts {text}'"),
+        ] {
+            let (status, error) = api.call("PUT", "/voice/settings", json!({field: bad})).await;
+            assert_eq!(status, 400, "{field}");
+            assert!(error["error"].as_str().unwrap().contains(field), "{error}");
+        }
+        let clear = json!({"voice_id": "", "custom_tts_url": " ", "custom_tts_cmd": "",
+            "live_model": "", "speech_rate": 99});
+        let (_, saved) = api.call("PUT", "/voice/settings", clear).await;
+        for field in ["voice_id", "custom_tts_url", "custom_tts_cmd", "live_model"] {
+            expected[field] = Value::Null;
+        }
+        expected["speech_rate"] = json!(2.5);
+        assert_eq!(saved, expected);
+        assert_eq!(api.call("GET", "/voice/settings", json!({})).await.1, expected);
+    }
+
+    #[tokio::test]
+    async fn lists_voices() {
+        let api = Api::start().await;
+        let dir = api.2.path().join("voices");
+        let list = async || {
+            let (status, list) = api.call("GET", "/voice/voices", json!({})).await;
+            assert_eq!(status, 200, "{list}");
+            serde_json::from_value::<VoiceList>(list).unwrap()
+        };
+        let before = list().await;
+        assert_eq!(PathBuf::from(&before.voices_dir), dir);
+        std::fs::write(dir.join("ko_KR-mine.onnx"), "").unwrap();
+        let after = list().await;
+        let find = |list: &VoiceList, backend: &str, id: &str| {
+            list.voices.iter().find(|v| v.backend == backend && v.id == id).cloned()
+        };
+        assert_eq!(find(&before, "local_piper", "ko_KR-mine"), None);
+        let mine = find(&after, "local_piper", "ko_KR-mine").unwrap();
+        assert!(mine.installed && mine.language == "ko_KR");
+        assert_eq!(find(&after, "edge_tts", "ko-KR-SunHiNeural").unwrap().language, "ko_KR");
+        assert!(find(&after, "openai_api", "shimmer").is_some());
+        let first = &after.voices[0];
+        assert!(first.language.starts_with("ko"), "{first:?}");
+        #[cfg(target_os = "macos")]
+        assert_eq!(first.backend, "macos_say");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn speaks_with_a_custom_command() {
+        let api = Api::start().await;
+        let change = json!({"tts_backend": "custom_cmd", "speech_rate": 1.5,
+            "custom_tts_cmd": "sh -c 'echo \"$1 $KAME_TTS_TEXT\" > {out}' tts {rate}"});
+        assert_eq!(api.call("PUT", "/voice/settings", change).await.0, 200);
+        let (status, said) = api.call("POST", "/voice/speak", json!({"text": "**$(id)**"})).await;
+        assert_eq!((status, &said["backend"]), (200, &json!("custom_cmd")), "{said}");
+        let audio = STANDARD.decode(said["audio_base64"].as_str().unwrap()).unwrap();
+        assert_eq!(String::from_utf8(audio).unwrap(), "1.5 $(id)\n");
+    }
+
+    #[tokio::test]
+    async fn speech_uses_the_saved_provider() {
+        let allowed = |headers: &HeaderMap| headers["authorization"] == "Bearer sk-voice";
+        let app = Router::new()
+            .route("/v1/models", get(|| async { "{}" }))
+            .route(
+                "/v1/audio/transcriptions",
+                post(move |headers: HeaderMap, body: Bytes| async move {
+                    assert!(allowed(&headers));
+                    Json(json!({"text": format!("{} bytes", body.len() / 1_000_000)}))
+                })
+                .layer(DefaultBodyLimit::disable()),
+            )
+            .route(
+                "/v1/audio/speech",
+                post(move |headers: HeaderMap, Json(body): Json<Value>| async move {
+                    assert!(allowed(&headers));
+                    format!("{}:{}", body["voice"], body["input"])
+                }),
+            );
+        let base = serve(app).await + "/v1";
+        let api = Api::start().await;
+        let provider = json!({"api_key": "sk-voice", "base_url": base});
+        assert_eq!(api.call("PUT", "/settings/providers/openai", provider).await.0, 200);
+        let backends = json!({"stt_backend": "openai_api", "tts_backend": "openai_api"});
+        assert_eq!(api.call("PUT", "/voice/settings", backends).await.0, 200);
+
+        // Larger than other requests may be.
+        let audio = STANDARD.encode(vec![7; 17_000_000]);
+        let body = json!({"audio_base64": audio, "mime_type": "audio/webm;codecs=opus"});
+        let (status, heard) = api.call("POST", "/voice/transcribe", body).await;
+        assert_eq!((status, heard), (200, json!({"text": "17 bytes", "backend": "openai_api"})));
+
+        let body = json!({"text": "# 안녕", "voice_id": "nova"});
+        let (status, said) = api.call("POST", "/voice/speak", body).await;
+        assert_eq!((status, &said["spoken_text"]), (200, &json!("안녕")), "{said}");
+        assert_eq!(said["mime_type"], "audio/mpeg");
+        let audio = STANDARD.decode(said["audio_base64"].as_str().unwrap()).unwrap();
+        assert_eq!(String::from_utf8(audio).unwrap(), r#""nova":"안녕""#);
+
+        let (status, result) = api.call("POST", "/voice/test", json!({})).await;
+        assert_eq!(
+            (status, &result["stt_ok"], &result["tts_ok"]),
+            (200, &json!(true), &json!(true))
+        );
+
+        // What messengers call.
+        let text = transcribe_audio(&api.1, b"x", "audio/ogg").await.unwrap();
+        assert_eq!(text, "0 bytes");
+        assert_eq!(synthesize_speech(&api.1, "hi").await.unwrap().backend, "openai_api");
+
+        for (path, body) in [
+            ("/voice/transcribe", json!({"audio_base64": "%", "mime_type": "audio/wav"})),
+            ("/voice/transcribe", json!({"audio_base64": "eA==", "mime_type": "text/html"})),
+            ("/voice/speak", json!({"text": "---"})),
+        ] {
+            assert_eq!(api.call("POST", path, body).await.0, 400, "{path}");
+        }
+    }
+}

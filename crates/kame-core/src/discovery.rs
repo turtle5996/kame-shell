@@ -1,0 +1,157 @@
+//! Gives this machine a profile for every AI that can be used on it.
+
+use crate::{
+    error::Result,
+    settings,
+    store::{is_synced, Store},
+    Core,
+};
+use kame_ai::ProviderFactory;
+use kame_protocol::*;
+
+/// A profile that is attached automatically.
+struct Preset {
+    provider: Provider,
+    id: &'static str,
+    name: &'static str,
+    color: &'static str,
+    model: &'static str,
+}
+
+const fn preset(
+    provider: Provider,
+    id: &'static str,
+    name: &'static str,
+    color: &'static str,
+    model: &'static str,
+) -> Preset {
+    Preset { provider, id, name, color, model }
+}
+
+/// Also the order in which the main AI of the node is chosen.
+const PRESETS: [Preset; 7] = [
+    preset(Provider::ClaudeCli, "claude", "Claude", "#f59e0b", ""),
+    preset(Provider::AgyCli, "antigravity", "Antigravity", "#60a5fa", ""),
+    preset(Provider::CodexCli, "codex", "Codex", "#10b981", ""),
+    preset(Provider::OpencodeCli, "opencode", "OpenCode", "#f472b6", ""),
+    preset(Provider::Anthropic, "claude-api", "Claude API", "#f59e0b", "claude-opus-5-5"),
+    preset(Provider::Openai, "openai", "OpenAI", "#10b981", "gpt-5"),
+    preset(Provider::Ollama, "local", "Local LLM", "#a855f7", "qwen3"),
+];
+
+/// Attached by earlier versions, but no longer: the OpenAI API passed for the Codex
+/// CLI, and Antigravity covers Gemini. All can still be set up by hand. The
+/// provider's name was the id when the usual one was taken.
+const RETIRED: [Preset; 6] = [
+    preset(Provider::Openai, "codex", "Codex", "#10b981", "gpt-5"),
+    preset(Provider::GeminiCli, "gemini", "Gemini", "#38bdf8", ""),
+    preset(Provider::GeminiCli, "gemini-cli", "Gemini", "#38bdf8", ""),
+    preset(Provider::Google, "gemini", "Gemini", "#38bdf8", "gemini-flash-latest"),
+    preset(Provider::Google, "gemini-api", "Gemini API", "#38bdf8", "gemini-flash-latest"),
+    preset(Provider::Google, "google", "Gemini API", "#38bdf8", "gemini-flash-latest"),
+];
+
+impl Preset {
+    /// The profile is exactly as it was attached, so the user has no stake in it.
+    fn is_untouched(&self, p: &AiProfile) -> bool {
+        (self.provider, self.id, self.name, self.color, self.model)
+            == (p.provider, p.id.as_str(), p.name.as_str(), p.color.as_str(), p.model.as_str())
+            && p.voice_id.is_none()
+            && p.base_url.is_none()
+            // Holds the persona and memories.
+            && !p.home_dir.as_ref().is_some_and(|dir| std::path::Path::new(dir).exists())
+    }
+
+    fn profile(&self, id: &str, model: Option<&str>, node_id: &str) -> CreateProfile {
+        CreateProfile {
+            id: Some(id.into()),
+            name: self.name.into(),
+            color: Some(self.color.into()),
+            provider: self.provider,
+            model: model.unwrap_or(self.model).into(),
+            default_node_id: Some(node_id.into()),
+            voice_id: None,
+            base_url: None,
+        }
+    }
+}
+
+pub(crate) struct Found {
+    /// Providers that can be used right now.
+    pub detected: Vec<Provider>,
+    /// Profiles or the main AI changed.
+    pub changed: bool,
+}
+
+/// Profiles that run on this machine, as opposed to those copied from others.
+async fn own_profiles(store: &Store, node_id: &str) -> Result<Vec<AiProfile>> {
+    let mut profiles = store.profiles().await?;
+    profiles.retain(|p| !is_synced(&p.id) && p.default_node_id.as_deref() == Some(node_id));
+    Ok(profiles)
+}
+
+/// Attaches detected AIs and drops presets that cannot work here. Profiles that
+/// were edited or are in use always stay as they are.
+pub(crate) async fn run(
+    store: &Store,
+    factory: &dyn ProviderFactory,
+    node_id: &str,
+) -> Result<Found> {
+    let usable: Vec<ProviderStatus> =
+        settings::list(store, factory).await?.into_iter().filter(|s| s.configured).collect();
+    let is_usable = |provider| usable.iter().any(|s| s.provider == provider);
+    // Earlier versions left the node out, so the AIs followed the Main Host around.
+    let mut changed = store.adopt_profiles(node_id).await?;
+
+    for profile in own_profiles(store, node_id).await? {
+        let retired = RETIRED.iter().any(|p| p.is_untouched(&profile));
+        let unusable = !is_usable(profile.provider);
+        if retired || (unusable && PRESETS.iter().any(|p| p.is_untouched(&profile))) {
+            changed |= store.delete_unused_profile(&profile.id).await?;
+        }
+    }
+
+    let own = own_profiles(store, node_id).await?;
+    for preset in &PRESETS {
+        let Some(status) = usable.iter().find(|s| s.provider == preset.provider) else {
+            continue;
+        };
+        if own.iter().any(|p| p.provider == preset.provider) {
+            continue;
+        }
+        // The usual id may belong to a profile with another provider.
+        for id in [preset.id, preset.provider.as_str()] {
+            let model = status.default_model.as_deref();
+            if store.attach_profile(preset.profile(id, model, node_id)).await? {
+                changed = true;
+                break;
+            }
+        }
+    }
+
+    let own = own_profiles(store, node_id).await?;
+    let first = |usable_only: bool| {
+        PRESETS
+            .iter()
+            .map(|preset| preset.provider)
+            .filter(|provider| !usable_only || is_usable(*provider))
+            .find_map(|provider| own.iter().find(|p| p.provider == provider))
+    };
+    if let Some(main) = first(true).or_else(|| first(false)) {
+        changed |= store.set_missing_primary_ai(node_id, &main.id).await?;
+    }
+    Ok(Found { detected: usable.iter().map(|s| s.provider).collect(), changed })
+}
+
+/// Scans this machine and tells clients when something changed.
+pub(crate) async fn run_and_announce(core: &Core) -> Result<DiscoveryResult> {
+    let id = &core.local_node_id;
+    let found = run(&core.store, core.providers.as_ref(), id).await?;
+    let node = core.store.node(id).await?;
+    if found.changed {
+        core.emit(ClientEvent::ProfilesUpdated { node_id: id.clone() });
+        core.emit(ClientEvent::NodeStatus(node.clone()));
+    }
+    let profiles = own_profiles(&core.store, id).await?;
+    Ok(DiscoveryResult { node, detected: found.detected, profiles })
+}

@@ -1,0 +1,91 @@
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import test from 'node:test';
+import prism from 'prism-media';
+import { createAudioResource, StreamType } from '@discordjs/voice';
+import { Readable } from 'node:stream';
+import * as lib from './lib.mjs';
+
+const samples = (...values) => {
+  const out = Buffer.alloc(values.length * 2);
+  values.forEach((v, i) => out.writeInt16LE(v, i * 2));
+  return out;
+};
+
+test('speech becomes 16 kHz mono', () => {
+  const pcm = samples(1, 3, 1, 3, 1, 3, -10, -20, -10, -20, -10, -20, 9);
+  assert.deepEqual(lib.toSpeechPcm(pcm), samples(2, -15));
+  assert.equal(lib.pcmMillis(48_000 * 4), 1000);
+});
+
+test('WAV files are converted for Discord', () => {
+  const wav = lib.encodeWav(samples(0, 300), 16_000);
+  const pcm = lib.wavToDiscordPcm(wav);
+  assert.deepEqual(pcm, samples(0, 0, 100, 100, 200, 200, 300, 300, 300, 300, 300, 300));
+
+  // Other chunks come first, and the size of a stream is not known.
+  const unknown = Buffer.from(wav);
+  unknown.writeUInt32LE(0xffffffff, 40);
+  const filler = Buffer.from('FLLR\x03\x00\x00\x00abc\x00', 'latin1');
+  const odd = Buffer.concat([unknown.subarray(0, 36), filler, unknown.subarray(36)]);
+  assert.deepEqual(lib.wavToDiscordPcm(odd), pcm);
+
+  const float = Buffer.from(wav);
+  float.writeUInt16LE(3, 20);
+  for (const other of [float, Buffer.from('ID3'), Buffer.alloc(0), wav.subarray(0, 30)]) {
+    assert.equal(lib.wavToDiscordPcm(other), null);
+  }
+});
+
+test('long texts are split', () => {
+  assert.deepEqual(lib.splitText('hi', 5), ['hi']);
+  assert.deepEqual(lib.splitText(' \n', 5), []);
+  assert.deepEqual(lib.splitText('1234567', 5), ['12345', '67']);
+  assert.deepEqual(lib.splitText('abcd\n  ef', 6), ['abcd', '  ef']);
+  assert.deepEqual(lib.splitText('abc🐢🐢', 4), ['abc', '🐢🐢']);
+});
+
+test('audio can be encoded and decoded without native modules', async () => {
+  const tone = Buffer.alloc(48_000 * 4);
+  for (let i = 0; i < 48_000; i++) {
+    const value = Math.round(8000 * Math.sin((i * 2 * Math.PI * 440) / 48_000));
+    tone.writeInt16LE(value, i * 4);
+    tone.writeInt16LE(value, i * 4 + 2);
+  }
+  const source = Readable.from(lib.pcmFrames(tone), { objectMode: false });
+  const resource = createAudioResource(source, { inputType: StreamType.Raw });
+  const decoder = new prism.opus.Decoder({ rate: 48_000, channels: 2, frameSize: 960 });
+  const chunks = [];
+  for await (const pcm of resource.playStream.pipe(decoder)) chunks.push(pcm);
+  const heard = Buffer.concat(chunks);
+  assert.equal(Math.round(lib.pcmMillis(heard.length)), 1000);
+  let peak = 0;
+  for (let at = heard.length / 2; at < heard.length; at += 2) {
+    peak = Math.max(peak, heard.readInt16LE(at));
+  }
+  assert.ok(peak > 6000 && peak < 10_000, `${peak}`);
+});
+
+test('the API is asked with the token', async (t) => {
+  const server = http.createServer((request, response) => {
+    const chunks = [];
+    request.on('data', (chunk) => chunks.push(chunk));
+    request.on('end', () => {
+      const { url, headers } = request;
+      response.statusCode = url.endsWith('/busy') ? 409 : 200;
+      const body = JSON.parse(Buffer.concat(chunks));
+      const error = response.statusCode === 409 ? 'busy' : undefined;
+      response.end(JSON.stringify({ url, auth: headers.authorization, body, error }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const api = lib.kameApi(`http://127.0.0.1:${server.address().port}/`, 'secret');
+  const body = { text: '거북이' };
+  assert.deepEqual(await api('/voice/speak', body), {
+    url: '/api/v1/voice/speak',
+    auth: 'Bearer secret',
+    body,
+  });
+  await assert.rejects(api('/busy', {}), { status: 409, message: 'busy' });
+});

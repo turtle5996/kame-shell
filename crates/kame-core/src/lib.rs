@@ -1,0 +1,271 @@
+//! Main Host server: REST + WebSocket gateway over SQLite.
+//!
+//! Usable as the `kame-core` binary or embedded (the desktop app does this).
+
+mod activity;
+mod attachments;
+mod automations;
+mod bootstrap;
+mod browse;
+mod browser;
+mod chat;
+mod checkpoints;
+mod compact;
+mod db;
+mod discord;
+mod discord_gateway;
+mod discord_voice;
+mod discovery;
+mod error;
+mod failover;
+mod mesh;
+mod pair;
+mod permissions;
+mod persona;
+mod ping;
+mod preview;
+mod quota;
+mod remote;
+mod remote_exec;
+mod routes;
+mod settings;
+mod shared_memory;
+mod store;
+mod tasks;
+mod terminal;
+mod transfer;
+mod update;
+mod voice;
+mod voice_live;
+mod workers;
+mod worktrees;
+
+use anyhow::{Context, Result};
+use discord::DiscordAdapter;
+use discord_gateway::DiscordGatewayManager;
+use discord_voice::DiscordVoiceManager;
+use kame_ai::{AiConfig, Pricing, ProviderFactory};
+use kame_browser::Browser;
+use kame_node::{computer_use, ComputerUseDriver, Machine};
+use kame_protocol::ClientEvent;
+use std::{
+    collections::HashMap,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+};
+use tokio::{net::TcpListener, sync::broadcast};
+
+pub use failover::{remote_main_host, RemoteMainHost};
+pub use routes::router;
+pub use store::Store;
+
+/// Events a slow WebSocket client may fall behind before it loses some.
+const EVENT_BUFFER: usize = 256;
+
+pub struct Core {
+    pub store: Store,
+    /// The node this process runs on; work on other nodes goes to their own server.
+    pub local_node_id: String,
+    events: broadcast::Sender<ClientEvent>,
+    pub(crate) providers: Box<dyn ProviderFactory>,
+    pub(crate) computer: Box<dyn ComputerUseDriver>,
+    pub(crate) browser: Browser,
+    pub(crate) discord: DiscordAdapter,
+    pub(crate) discord_gateway: DiscordGatewayManager,
+    pub(crate) discord_voice: DiscordVoiceManager,
+    token: String,
+    /// The address it is served on, once it is.
+    bound: OnceLock<SocketAddr>,
+    /// Sessions with a reply in progress.
+    busy: Mutex<HashMap<String, chat::ActiveTurn>>,
+    pub(crate) failover: failover::Failover,
+    /// Held while looking up and adding servers, so that none is added twice.
+    pub(crate) registering: tokio::sync::Mutex<()>,
+    pub(crate) workers: workers::Workers,
+    pub(crate) quotas: quota::Quotas,
+    pub(crate) grants: permissions::Grants,
+    pub(crate) updates: update::Updates,
+}
+
+pub type AppState = Arc<Core>;
+
+impl Core {
+    /// Opens (creating if needed) the database in `data_dir` and registers this machine.
+    pub async fn open(
+        data_dir: &Path,
+        token: String,
+        providers: Box<dyn ProviderFactory>,
+    ) -> Result<AppState> {
+        let machine = Machine::current();
+        Self::open_on(data_dir, token, providers, &machine, computer_use::platform_driver()).await
+    }
+
+    /// Like [`Core::open`], for a given machine identity and desktop driver.
+    pub async fn open_on(
+        data_dir: &Path,
+        token: String,
+        providers: Box<dyn ProviderFactory>,
+        machine: &Machine,
+        computer: Box<dyn ComputerUseDriver>,
+    ) -> Result<AppState> {
+        std::fs::create_dir_all(data_dir)
+            .with_context(|| format!("cannot create {}", data_dir.display()))?;
+        let store = Store::new(db::open(&data_dir.join("kame.db")).await?, data_dir.to_owned());
+        let local_node_id = bootstrap::run(&store, machine, providers.as_ref()).await?;
+        store.fail_interrupted_transfers().await?;
+        automations::fail_interrupted(&store).await?;
+        workers::fail_interrupted(&store).await?;
+        let (events, _) = broadcast::channel(EVENT_BUFFER);
+        let browser = Browser::new({
+            let events = events.clone();
+            move |state| {
+                let _ = events.send(ClientEvent::BrowserUpdated(state));
+            }
+        });
+        Ok(Arc::new(Self {
+            store,
+            local_node_id,
+            events,
+            providers,
+            computer,
+            browser,
+            discord: DiscordAdapter::new()?,
+            discord_gateway: Default::default(),
+            discord_voice: Default::default(),
+            token,
+            bound: OnceLock::new(),
+            busy: Mutex::default(),
+            failover: Default::default(),
+            registering: Default::default(),
+            workers: Default::default(),
+            quotas: Default::default(),
+            grants: Default::default(),
+            updates: Default::default(),
+        }))
+    }
+
+    /// Sends bot requests to another server than Discord's, such as a proxy or a
+    /// stand-in. Only the first call has an effect.
+    pub fn set_discord_api(&self, base_url: &str) {
+        self.discord.set_api(base_url);
+    }
+
+    /// Runs the Discord voice bridge from another directory than the default one,
+    /// such as a stand-in. Only the first call has an effect.
+    pub fn set_discord_voice_bridge(&self, dir: &Path) {
+        self.discord_voice.set_bridge_dir(dir);
+    }
+
+    /// Looks for the session logs of agent CLIs in another home directory than
+    /// the user's. Only the first call has an effect.
+    pub fn set_cli_home(&self, home: &Path) {
+        self.quotas.set_home(home);
+    }
+
+    /// Updates this server with another command than `KAME_UPDATE_CMD`. Only the
+    /// first call has an effect.
+    pub fn set_update_command(&self, command: &str) {
+        self.updates.set_command(command);
+    }
+
+    /// The address this is served on, or the default one before it is.
+    fn address(&self) -> SocketAddr {
+        let default = SocketAddr::from((Ipv4Addr::LOCALHOST, kame_protocol::DEFAULT_PORT));
+        self.bound.get().copied().unwrap_or(default)
+    }
+
+    /// The environment in which the `kame` CLI talks to this server.
+    fn cli_env(&self) -> Vec<(String, String)> {
+        let url = local_url(self.address());
+        // `KAME_SERVER` is the name the CLI has always used for the address.
+        [("KAME_URL", url.clone()), ("KAME_SERVER", url), ("KAME_TOKEN", self.token.clone())]
+            .map(|(name, value)| (name.to_owned(), value))
+            .into()
+    }
+
+    fn emit(&self, event: ClientEvent) {
+        // An error only means that no client is connected.
+        let _ = self.events.send(event);
+    }
+}
+
+/// Provider configuration: `<data_dir>/kame.env` for keys, `KAME_PRICING` for prices.
+pub fn ai_config(data_dir: &Path) -> Result<AiConfig> {
+    let secrets = match std::fs::read_to_string(data_dir.join("kame.env")) {
+        Ok(text) => parse_env(&text),
+        Err(_) => HashMap::new(),
+    };
+    let pricing = match std::env::var_os("KAME_PRICING").map(PathBuf::from) {
+        Some(path) => Pricing::from_toml(
+            &std::fs::read_to_string(&path)
+                .with_context(|| format!("cannot read {}", path.display()))?,
+        )?,
+        None => Pricing::default(),
+    };
+    Ok(AiConfig { secrets, pricing })
+}
+
+fn parse_env(text: &str) -> HashMap<String, String> {
+    text.lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .filter_map(|line| line.trim().trim_start_matches("export ").split_once('='))
+        .map(|(k, v)| (k.trim().to_owned(), v.trim().trim_matches(['"', '\'']).to_owned()))
+        .collect()
+}
+
+/// Opens the core with the user's configuration, ready for [`serve`].
+pub async fn open_default(data_dir: &Path) -> Result<AppState> {
+    let token = kame_node::paths::ensure_token(data_dir)?;
+    Core::open(data_dir, token, Box::new(ai_config(data_dir)?)).await
+}
+
+/// The URL for connecting to a listener from the same machine.
+fn local_url(mut address: SocketAddr) -> String {
+    if address.ip().is_unspecified() {
+        address.set_ip(match address {
+            SocketAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
+            SocketAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
+        });
+    }
+    format!("http://{address}")
+}
+
+/// Serves until the listener fails or the future is dropped.
+pub async fn serve(listener: TcpListener, core: AppState) -> Result<()> {
+    let address: SocketAddr = listener.local_addr()?;
+    let _ = core.bound.set(address);
+    tracing::info!(%address, node = core.local_node_id, "kame-core listening");
+    let app = router(core.clone());
+    let _monitor = failover::spawn_failover_monitor(core.clone());
+    let _shared_memory = shared_memory::spawn_sync(core.clone());
+    // Stops when it is dropped.
+    let _scheduler = automations::spawn_automation_scheduler(core.clone());
+    let _bots = discord_gateway::StopOnDrop(core.clone());
+    core.discord_gateway.sync(&core).await;
+    tokio::select! {
+        result = axum::serve(listener, app) => result.map_err(Into::into),
+        () = bootstrap::expire_heartbeats(core) => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_url_is_reachable() {
+        let url = |address: &str| local_url(address.parse().unwrap());
+        assert_eq!(url("0.0.0.0:7878"), "http://127.0.0.1:7878");
+        assert_eq!(url("[::]:1"), "http://[::1]:1");
+        assert_eq!(url("100.64.0.1:7878"), "http://100.64.0.1:7878");
+    }
+
+    #[test]
+    fn env_file() {
+        let env = parse_env("# keys\nexport A=\"1\"\nB = two=2\n\nnonsense");
+        assert_eq!(env["A"], "1");
+        assert_eq!(env["B"], "two=2");
+        assert_eq!(env.len(), 2);
+    }
+}

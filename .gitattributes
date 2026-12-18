@@ -1,0 +1,3 @@
+# Migrations are checksummed by sqlx: a CRLF checkout on Windows would make
+# existing databases refuse to start. Keep every text file LF everywhere.
+*.sql text eol=lf

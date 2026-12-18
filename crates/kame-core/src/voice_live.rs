@@ -1,0 +1,461 @@
+//! Talking with an AI in real time on `/ws/voice/live`. Audio goes through this
+//! server to the model and back, which keeps the API key here and lets the model
+//! use the other machines.
+
+mod gemini;
+mod openai;
+#[cfg(test)]
+mod tests;
+
+use crate::{
+    chat,
+    discord::shorten,
+    error::{AppError, Result as CoreResult},
+    voice, workers, AppState, Core,
+};
+use axum::{
+    extract::{
+        ws::{Message as ClientFrame, WebSocket, WebSocketUpgrade},
+        State,
+    },
+    response::Response,
+};
+use futures::{SinkExt, StreamExt};
+use kame_protocol::*;
+use kame_voice::ApiAccess;
+use reqwest::Url;
+use serde_json::{json, Value};
+use std::time::Duration;
+use tokio::{
+    net::TcpStream,
+    sync::mpsc,
+    time::{sleep_until, timeout, Instant},
+};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{self, Message as Frame},
+    MaybeTlsStream, WebSocketStream,
+};
+
+pub(crate) const LIVE_BACKENDS: [&str; 3] = ["off", "gemini_live", "openai_realtime"];
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// The user waits in silence for a tool. What takes longer goes on in its chat.
+const TOOL_TIMEOUT: Duration = Duration::from_secs(180);
+const MAX_CLIENT_MESSAGE: usize = 1024 * 1024;
+/// What the model gets to read out or sum up.
+const MAX_ANSWER_BYTES: usize = 6 * 1024;
+const MAX_SUMMARY_CHARS: usize = 200;
+/// Both backends speak with this many samples per second.
+const OUTPUT_RATE: u32 = 24_000;
+const SESSION_SOURCE: &str = "voice";
+const ASK_NODE: &str = "kame_ask_node";
+const SPAWN_WORKER: &str = "kame_spawn_worker";
+
+type Upstream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+// ---- what the backends have in common ----
+
+/// How to talk to one of the backends.
+trait Dialect: Send {
+    /// Sent first.
+    fn setup(&self, instructions: &str) -> Value;
+    fn on_client(&mut self, message: LiveClientMsg) -> Result<Vec<Value>, String>;
+    fn on_server(&mut self, event: &Value) -> Vec<Action>;
+    /// Hands over the result of a tool, which the model then speaks about.
+    fn tool_result(&mut self, call: &ToolCall, result: &ToolResult) -> Vec<Value>;
+}
+
+/// What to do about an event of a backend.
+#[derive(Debug, PartialEq)]
+enum Action {
+    /// The setup was accepted.
+    Ready,
+    Tell(LiveServerMsg),
+    Reply(Value),
+    Call(ToolCall),
+    /// The session cannot go on.
+    Fail(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ToolCall {
+    id: String,
+    name: String,
+    arguments: Value,
+}
+
+type ToolResult = Result<String, String>;
+
+struct Tool {
+    name: &'static str,
+    description: &'static str,
+    /// Names and descriptions; all are required text.
+    parameters: [(&'static str, &'static str); 2],
+}
+
+const TOOLS: [Tool; 2] = [
+    Tool {
+        name: ASK_NODE,
+        description: "클러스터의 다른 서버(노드)에 있는 AI에게 메시지나 명령을 보내고 답을 받는다.",
+        parameters: [
+            ("node", "노드의 이름 또는 ID"),
+            ("message", "그 노드의 AI에게 전할 내용. 맥락 없이도 이해되도록 완전하게 쓴다."),
+        ],
+    },
+    Tool {
+        name: SPAWN_WORKER,
+        description:
+            "백그라운드에서 일하는 코딩 워커를 시작한다. 완료를 기다리지 않고 바로 돌아온다.",
+        parameters: [
+            ("ai", "일을 맡을 AI: claude 또는 antigravity"),
+            ("prompt", "워커가 할 일. 맥락 없이도 이해되도록 완전하게 쓴다."),
+        ],
+    },
+];
+
+impl Tool {
+    /// The parameters as a schema. The backends spell the types differently.
+    fn schema(&self, object: &str, string: &str) -> Value {
+        let properties: serde_json::Map<_, _> = self
+            .parameters
+            .iter()
+            .map(|(name, about)| {
+                ((*name).to_owned(), json!({"type": string, "description": about}))
+            })
+            .collect();
+        let required = self.parameters.map(|(name, _)| name);
+        json!({"type": object, "properties": properties, "required": required})
+    }
+}
+
+fn transcript(role: Role, text: &str) -> Option<Action> {
+    let text = text.trim();
+    (!text.is_empty())
+        .then(|| Action::Tell(LiveServerMsg::Transcript { role, text: text.to_owned() }))
+}
+
+fn speech(data: &str) -> Action {
+    Action::Tell(LiveServerMsg::Audio { data: data.to_owned(), sample_rate: OUTPUT_RATE })
+}
+
+/// The WebSocket address for a provider's base URL.
+fn socket_url(base: &str, path: &str, query: (&str, &str)) -> Result<Url, String> {
+    let invalid = || "the base URL of the provider is not an http(s) address".to_owned();
+    let mut url =
+        Url::parse(&format!("{}{path}", base.trim_end_matches('/'))).map_err(|_| invalid())?;
+    let scheme = match url.scheme() {
+        "https" => "wss",
+        "http" => "ws",
+        _ => return Err(invalid()),
+    };
+    url.set_scheme(scheme).map_err(|()| invalid())?;
+    url.query_pairs_mut().append_pair(query.0, query.1);
+    Ok(url)
+}
+
+// ---- the session ----
+
+struct Session {
+    backend: &'static str,
+    /// For people.
+    service: &'static str,
+    model: String,
+    request: tungstenite::handshake::client::Request,
+    dialect: Box<dyn Dialect>,
+}
+
+impl Session {
+    fn new(settings: &VoiceSettings, keys: &kame_voice::ApiKeys) -> Result<Self, String> {
+        let model = |default: &str| settings.live_model.clone().unwrap_or_else(|| default.into());
+        let key = |access: &ApiAccess, missing: &str| access.key.clone().ok_or(missing.to_owned());
+        match settings.live_backend.as_str() {
+            gemini::BACKEND => {
+                let key = key(
+                    &keys.google,
+                    "Gemini Live에는 Google API 키가 필요합니다. 설정에서 Google 키를 저장하거나 \
+                     GEMINI_API_KEY를 지정하세요.",
+                )?;
+                let model = gemini::model_name(&model(gemini::DEFAULT_MODEL));
+                let request = gemini::request(keys.google.base_url.as_deref(), &key)?;
+                let dialect = Box::new(gemini::Gemini::new(&model));
+                Ok(Self { backend: gemini::BACKEND, service: "Gemini", model, request, dialect })
+            }
+            openai::BACKEND => {
+                let key = key(
+                    &keys.openai,
+                    "OpenAI Realtime에는 OpenAI API 키가 필요합니다. 설정에서 OpenAI 키를 저장하거나 \
+                     OPENAI_API_KEY를 지정하세요.",
+                )?;
+                let model = model(openai::DEFAULT_MODEL);
+                let request = openai::request(keys.openai.base_url.as_deref(), &key, &model)?;
+                let dialect = Box::new(openai::OpenAi::new(&model));
+                Ok(Self { backend: openai::BACKEND, service: "OpenAI", model, request, dialect })
+            }
+            _ => Err("실시간 음성 대화가 꺼져 있습니다. 설정에서 백엔드를 선택하세요.".into()),
+        }
+    }
+}
+
+/// `GET /ws/voice/live`
+pub(crate) async fn connect(State(core): State<AppState>, upgrade: WebSocketUpgrade) -> Response {
+    upgrade.max_message_size(MAX_CLIENT_MESSAGE).on_upgrade(move |mut client| async move {
+        if let Err(message) = run(&core, &mut client).await {
+            tracing::warn!(message, "live voice ended");
+            // Fails if it is the client who is gone.
+            let _ = tell(&mut client, LiveServerMsg::Error { message }).await;
+        }
+        let _ = client.send(ClientFrame::Close(None)).await;
+    })
+}
+
+async fn run(core: &AppState, client: &mut WebSocket) -> Result<(), String> {
+    let text = |error: AppError| error.message;
+    let settings = voice::load(core).await.map_err(text)?;
+    let session = Session::new(&settings, &voice::api_keys(core).await.map_err(text)?)?;
+    let instructions = instructions(core).await.map_err(text)?;
+    converse(core, client, session, &instructions).await
+}
+
+/// Who the model is and what it can reach.
+async fn instructions(core: &Core) -> CoreResult<String> {
+    let (nodes, profiles) = (core.store.nodes().await?, core.store.profiles().await?);
+    let nodes: Vec<_> = nodes
+        .iter()
+        .map(|n| format!("{}{}", n.name, if n.is_main_host { "(메인 호스트)" } else { "" }))
+        .collect();
+    let mut ais: Vec<_> = profiles.iter().map(|p| p.name.as_str()).collect();
+    ais.sort_unstable();
+    ais.dedup();
+    let shared = core.store.shared_memory().await?;
+    let shared = match shared.content.trim() {
+        "" => String::new(),
+        content => format!("\n\n모든 AI에게 사용자가 적어 둔 공통 메모리:\n{content}"),
+    };
+    Ok(format!(
+        "너는 여러 서버를 하나로 묶는 개발 셸 kame-shell의 음성 비서다. 사용자가 다른 언어를 쓰지 \
+         않는 한 자연스러운 한국어로, 말하듯 짧고 명확하게 답한다. 코드, 긴 경로, 마크다운은 소리 \
+         내어 읽지 말고 요약한다.\n\
+         다른 서버에 묻거나 시킬 일은 {ASK_NODE}, 오래 걸리는 코딩 작업은 {SPAWN_WORKER} 도구를 \
+         쓴다. 사용자가 분명히 요청했을 때만 실행하고, 실행 전에 무엇을 하는지 한마디로 알린다. \
+         결과는 핵심만 전하고, 도구가 실패하면 지어내지 말고 실패했다고 말한다.\n\
+         노드: {}\nAI: {}{shared}",
+        nodes.join(", "),
+        ais.join(", ")
+    ))
+}
+
+/// Passes everything on until one side leaves. An error ends the session.
+async fn converse(
+    core: &AppState,
+    client: &mut WebSocket,
+    session: Session,
+    instructions: &str,
+) -> Result<(), String> {
+    let Session { backend, service, model, request, mut dialect } = session;
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    let too_slow = || format!("{service}이(가) 제때 응답하지 않았습니다.");
+    let (mut upstream, _) = timeout(CONNECT_TIMEOUT, connect_async(request))
+        .await
+        .map_err(|_| too_slow())?
+        .map_err(|error| refused(service, &error))?;
+    send(&mut upstream, service, dialect.setup(instructions)).await?;
+
+    let mut ready = false;
+    let (finished, mut results) = mpsc::unbounded_channel::<(ToolCall, ToolResult)>();
+    loop {
+        tokio::select! {
+            frame = client.recv(), if ready => {
+                let text = match frame {
+                    Some(Ok(ClientFrame::Text(text))) => text,
+                    Some(Ok(ClientFrame::Close(_)) | Err(_)) | None => break,
+                    Some(Ok(_)) => continue,
+                };
+                let message = serde_json::from_str(&text).map_err(|e| e.to_string());
+                match message.and_then(|message| dialect.on_client(message)) {
+                    Ok(events) => for event in events {
+                        send(&mut upstream, service, event).await?;
+                    },
+                    // Its own mistake, which does not have to end the talk.
+                    Err(error) => {
+                        let message = format!("잘못된 메시지입니다: {error}");
+                        if tell(client, LiveServerMsg::Error { message }).await.is_err() { break }
+                    }
+                }
+            }
+            frame = upstream.next() => {
+                let Some(event) = parse(service, frame)? else { continue };
+                for action in dialect.on_server(&event) {
+                    let message = match action {
+                        Action::Ready => {
+                            ready = true;
+                            let (backend, model) = (backend.to_owned(), model.clone());
+                            LiveServerMsg::Ready { backend, model, sample_rate: OUTPUT_RATE }
+                        }
+                        Action::Tell(message) => message,
+                        Action::Reply(event) => {
+                            send(&mut upstream, service, event).await?;
+                            continue;
+                        }
+                        Action::Call(call) => {
+                            let name = call.name.clone();
+                            start_tool(core, call, finished.clone());
+                            LiveServerMsg::ToolStatus { name, status: "running".into(), summary: None }
+                        }
+                        Action::Fail(message) => return Err(format!("{service}: {message}")),
+                    };
+                    if tell(client, message).await.is_err() { return Ok(()) }
+                }
+            }
+            Some((call, result)) = results.recv() => {
+                let (Ok(text) | Err(text)) = &result;
+                let done = LiveServerMsg::ToolStatus {
+                    name: call.name.clone(),
+                    status: "done".into(),
+                    summary: Some(shorten(text, MAX_SUMMARY_CHARS)),
+                };
+                if tell(client, done).await.is_err() { break }
+                for event in dialect.tool_result(&call, &result) {
+                    send(&mut upstream, service, event).await?;
+                }
+            }
+            () = sleep_until(deadline), if !ready => return Err(too_slow()),
+        }
+    }
+    let _ = upstream.close(None).await;
+    Ok(())
+}
+
+async fn tell(client: &mut WebSocket, message: LiveServerMsg) -> Result<(), axum::Error> {
+    let json = serde_json::to_string(&message).map_err(axum::Error::new)?;
+    client.send(ClientFrame::text(json)).await
+}
+
+async fn send(upstream: &mut Upstream, service: &str, event: Value) -> Result<(), String> {
+    match upstream.send(Frame::text(event.to_string())).await {
+        Ok(()) => Ok(()),
+        // It may have said why before it hung up.
+        Err(error) => loop {
+            match timeout(Duration::from_secs(1), upstream.next()).await {
+                Ok(Some(Ok(Frame::Close(reason)))) => break Err(closed(service, reason.as_ref())),
+                Ok(Some(Ok(_))) => {}
+                _ => break Err(format!("{service} 연결이 끊어졌습니다: {error}")),
+            }
+        },
+    }
+}
+
+/// The event in a frame, if there is one. Gemini sends its JSON as binary.
+fn parse(
+    service: &str,
+    frame: Option<Result<Frame, tungstenite::Error>>,
+) -> Result<Option<Value>, String> {
+    match frame {
+        Some(Ok(Frame::Close(reason))) => Err(closed(service, reason.as_ref())),
+        Some(Ok(frame @ (Frame::Text(_) | Frame::Binary(_)))) => {
+            Ok(serde_json::from_slice(&frame.into_data()).ok())
+        }
+        Some(Ok(_)) => Ok(None),
+        Some(Err(error)) => Err(format!("{service} 연결이 끊어졌습니다: {error}")),
+        None => Err(closed(service, None)),
+    }
+}
+
+fn closed(service: &str, reason: Option<&tungstenite::protocol::CloseFrame>) -> String {
+    match reason.filter(|r| !r.reason.is_empty()) {
+        Some(reason) => format!("{service}이(가) 연결을 닫았습니다: {}", reason.reason),
+        None => format!("{service}이(가) 연결을 닫았습니다."),
+    }
+}
+
+/// Why there is no connection. The address is left out, as it can have the key.
+fn refused(service: &str, error: &tungstenite::Error) -> String {
+    let tungstenite::Error::Http(response) = error else {
+        return format!("{service}에 연결할 수 없습니다: {error}");
+    };
+    let body = response.body().as_deref().unwrap_or_default();
+    let body: Value = serde_json::from_slice(body).unwrap_or_default();
+    let detail = body["error"]["message"].as_str().unwrap_or_default();
+    let status = response.status();
+    format!("{service}이(가) 연결을 거부했습니다: {status} {detail}").trim_end().to_owned()
+}
+
+// ---- tools ----
+
+/// Runs apart from the session: work that was asked for is not left half done
+/// when the user hangs up, and the talk goes on meanwhile.
+fn start_tool(
+    core: &AppState,
+    call: ToolCall,
+    finished: mpsc::UnboundedSender<(ToolCall, ToolResult)>,
+) {
+    let core = core.clone();
+    tokio::spawn(async move {
+        let result = run_tool(&core, &call).await.map_err(|error| error.message);
+        let _ = finished.send((call, result));
+    });
+}
+
+async fn run_tool(core: &AppState, call: &ToolCall) -> CoreResult<String> {
+    let argument = |name: &str| {
+        let value = call.arguments[name].as_str().map(str::trim).filter(|v| !v.is_empty());
+        value.map(str::to_owned).ok_or_else(|| AppError::bad_request(format!("{name} is required")))
+    };
+    match call.name.as_str() {
+        ASK_NODE => ask_node(core, &argument("node")?, argument("message")?).await,
+        SPAWN_WORKER => {
+            let new = SpawnWorkerRequest {
+                ai_profile_id: Some(argument("ai")?),
+                prompt: argument("prompt")?,
+                ..Default::default()
+            };
+            let worker = workers::spawn(core, new).await?;
+            Ok(format!("워커를 시작했습니다: {} (ID {})", worker.title, worker.id))
+        }
+        other => Err(AppError::bad_request(format!("there is no tool `{other}`"))),
+    }
+}
+
+/// Continues the voice chat with the main AI of a node.
+async fn ask_node(core: &AppState, name: &str, message: String) -> CoreResult<String> {
+    let nodes = core.store.nodes().await?;
+    let node = find_node(&nodes, name)?;
+    let ai = node.primary_ai_profile_id.as_deref();
+    let ai = ai.ok_or_else(|| AppError::conflict(format!("{} has no primary AI", node.name)))?;
+    let thread = format!("voice:{}", node.id);
+    let session = core.store.thread_session(SESSION_SOURCE, &thread, &node.id, ai).await?;
+    let reply = chat::send(core.clone(), session.id, message, Vec::new());
+    let Ok(reply) = timeout(TOOL_TIMEOUT, reply).await else {
+        return Ok(format!(
+            "{}에서 아직 작업 중입니다. 답은 나중에 그 노드의 채팅에서 볼 수 있습니다.",
+            node.name
+        ));
+    };
+    let answer = reply?.assistant_message.content;
+    if kame_ai::is_blank(&answer) {
+        return Err(AppError::bad_request(format!("{} sent an empty reply", node.name)));
+    }
+    Ok(kame_ai::truncate_middle(answer, MAX_ANSWER_BYTES))
+}
+
+/// Names are heard, not typed, so case, spaces and punctuation do not matter.
+fn find_node<'a>(nodes: &'a [Node], wanted: &str) -> CoreResult<&'a Node> {
+    let plain = |text: &str| -> String {
+        text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+    };
+    let exact = nodes.iter().find(|n| n.id == wanted || n.name == wanted);
+    let key = plain(wanted);
+    let similar = |test: &dyn Fn(&str) -> bool| {
+        let mut found = nodes.iter().filter(|n| test(&plain(&n.name)) || test(&plain(&n.id)));
+        // Never a guess between several machines.
+        found.next().filter(|_| found.next().is_none())
+    };
+    exact
+        .or_else(|| similar(&|name| name == key))
+        .or_else(|| similar(&|name| !key.is_empty() && name.contains(&key)))
+        .ok_or_else(|| {
+            let names: Vec<_> = nodes.iter().map(|n| n.name.as_str()).collect();
+            let names = names.join(", ");
+            AppError::bad_request(format!("no single node matches `{wanted}`; there are: {names}"))
+        })
+}

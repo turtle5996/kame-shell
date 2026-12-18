@@ -1,0 +1,151 @@
+//! Seeing and controlling the desktop of this machine.
+
+#[cfg(target_os = "macos")]
+mod macos;
+
+use crate::{NodeError, Result};
+use async_trait::async_trait;
+use kame_protocol::{ComputerUseAction, ComputerUseResult, Node, Screenshot, WindowInfo};
+
+/// Typing is meant for form fields and commands, not for whole documents.
+pub const MAX_TEXT_CHARS: usize = 4096;
+
+/// The desktop of one operating system. Anything not implemented is refused.
+///
+/// Drivers do not check permissions; go through [`execute`].
+#[async_trait]
+pub trait ComputerUseDriver: Send + Sync {
+    async fn screenshot(&self) -> Result<Screenshot> {
+        unsupported("screenshot")
+    }
+    async fn list_windows(&self) -> Result<Vec<WindowInfo>> {
+        unsupported("list_windows")
+    }
+    async fn click(&self, _x: i32, _y: i32) -> Result<()> {
+        unsupported("click")
+    }
+    async fn type_text(&self, _text: &str) -> Result<()> {
+        unsupported("type_text")
+    }
+    async fn hotkey(&self, _keys: &[String]) -> Result<()> {
+        unsupported("hotkey")
+    }
+}
+
+fn unsupported<T>(action: &str) -> Result<T> {
+    let os = std::env::consts::OS;
+    Err(NodeError::Unsupported(format!("Computer Use `{action}` is not supported on {os} yet")))
+}
+
+/// Windows and Linux, until they get drivers of their own.
+#[cfg(any(test, not(target_os = "macos")))]
+struct UnsupportedDriver;
+
+#[cfg(any(test, not(target_os = "macos")))]
+impl ComputerUseDriver for UnsupportedDriver {}
+
+/// The driver for the operating system this was built for.
+pub fn platform_driver() -> Box<dyn ComputerUseDriver> {
+    #[cfg(target_os = "macos")]
+    return Box::new(macos::MacDriver);
+    #[cfg(not(target_os = "macos"))]
+    return Box::new(UnsupportedDriver);
+}
+
+/// Computer Use needs a desktop and the user's explicit consent.
+pub fn authorize(node: &Node) -> Result<()> {
+    if !node.has_gui {
+        return Err(NodeError::NoGui(node.id.clone()));
+    }
+    if !node.computer_use_enabled {
+        return Err(NodeError::ComputerUseDisabled(node.id.clone()));
+    }
+    Ok(())
+}
+
+/// Runs `action` on this machine, which must be `node`.
+pub async fn execute(
+    driver: &dyn ComputerUseDriver,
+    node: &Node,
+    action: ComputerUseAction,
+) -> Result<ComputerUseResult> {
+    authorize(node)?;
+    match action {
+        ComputerUseAction::Screenshot => {
+            return Ok(ComputerUseResult::Screenshot(driver.screenshot().await?));
+        }
+        ComputerUseAction::ListWindows => {
+            return Ok(ComputerUseResult::Windows { windows: driver.list_windows().await? });
+        }
+        ComputerUseAction::Click { x, y } => driver.click(x, y).await?,
+        ComputerUseAction::TypeText { text } => {
+            if text.is_empty() || text.chars().count() > MAX_TEXT_CHARS {
+                return Err(NodeError::Invalid(format!(
+                    "text must have 1 to {MAX_TEXT_CHARS} characters"
+                )));
+            }
+            driver.type_text(&text).await?;
+        }
+        ComputerUseAction::Hotkey { keys } => driver.hotkey(&keys).await?,
+    }
+    Ok(ComputerUseResult::Done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kame_protocol::{NodeMode, Os};
+
+    struct FakeDriver;
+    #[async_trait]
+    impl ComputerUseDriver for FakeDriver {
+        async fn click(&self, _x: i32, _y: i32) -> Result<()> {
+            Ok(())
+        }
+        async fn type_text(&self, _text: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn node(has_gui: bool, computer_use_enabled: bool) -> Node {
+        Node {
+            id: "n".into(),
+            name: "n".into(),
+            os: Os::current(),
+            is_main_host: true,
+            mode: NodeMode::Hub,
+            accent_color: "#fff".into(),
+            address: None,
+            last_seen_at: None,
+            has_gui,
+            computer_use_enabled,
+            primary_ai_profile_id: None,
+            has_api_token: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn needs_a_desktop_and_consent() {
+        let click = || ComputerUseAction::Click { x: 1, y: 2 };
+        let run = async |gui, enabled| execute(&FakeDriver, &node(gui, enabled), click()).await;
+        assert!(matches!(run(false, false).await, Err(NodeError::NoGui(_))));
+        assert!(matches!(run(false, true).await, Err(NodeError::NoGui(_))));
+        assert!(matches!(run(true, false).await, Err(NodeError::ComputerUseDisabled(_))));
+        assert_eq!(run(true, true).await.unwrap(), ComputerUseResult::Done);
+    }
+
+    #[tokio::test]
+    async fn text_length_is_limited() {
+        for (length, ok) in [(0, false), (MAX_TEXT_CHARS, true), (MAX_TEXT_CHARS + 1, false)] {
+            let action = ComputerUseAction::TypeText { text: "a".repeat(length) };
+            assert_eq!(execute(&FakeDriver, &node(true, true), action).await.is_ok(), ok);
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_platform_support_is_reported() {
+        let error =
+            execute(&UnsupportedDriver, &node(true, true), ComputerUseAction::Screenshot).await;
+        assert!(matches!(error, Err(NodeError::Unsupported(m)) if m.contains("screenshot")));
+    }
+}

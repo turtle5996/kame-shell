@@ -1,0 +1,463 @@
+@import "tailwindcss";
+
+@theme {
+  --color-ink: #090c0d;
+  --color-panel: #0d1213;
+  --color-raised: #131a1a;
+  --color-line: #1e2927;
+  --color-text: #d9e4df;
+  --color-muted: #84968f;
+  --color-shell: #4db08c;
+  --color-shell-deep: #1c5f49;
+  --color-danger: #f08a7c;
+  --font-sans:
+    system-ui, -apple-system, "Segoe UI", "Apple SD Gothic Neo", "Malgun Gothic",
+    "Noto Sans KR", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", Consolas, "Noto Sans Mono", monospace;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  /* Pinned, so focusing a field can never scroll the status bar out of view. */
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  background: var(--color-ink);
+  color: var(--color-text);
+  font-size: 13px;
+  line-height: 1.5;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.selectable {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+button:not(:disabled) {
+  cursor: pointer;
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-shell);
+  outline-offset: 2px;
+}
+
+input:focus-visible,
+textarea:focus-visible,
+.composer-input:focus-visible {
+  outline-width: 1px;
+  outline-offset: -1px;
+}
+
+/* Has the focus only to take the arrow keys; what they choose is highlighted. */
+[role="menu"]:focus,
+[role="menu"]:focus-visible {
+  outline: none;
+  box-shadow: 0 25px 50px -12px rgb(0 0 0 / 0.25);
+}
+
+/*
+ * Hub <-> workspace zoom. Only transform and opacity change, so the compositor
+ * does the work. `visibility` flips at the far end, which stops the hidden
+ * layer from painting and takes it out of the tab order.
+ */
+.layer {
+  position: absolute;
+  inset: 0;
+  transition:
+    transform 480ms cubic-bezier(0.3, 0, 0.1, 1),
+    opacity 320ms ease-out,
+    visibility 0s;
+}
+
+.layer[data-hidden="true"] {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    transform 480ms cubic-bezier(0.3, 0, 0.1, 1),
+    opacity 320ms ease-out,
+    visibility 0s 480ms;
+}
+
+.workspace-layer[data-hidden="true"] {
+  transform: scale(0.9);
+}
+
+/* Behind the hub's canvas: barely visible nebulae on deep space. */
+.cosmos {
+  position: absolute;
+  inset: 0;
+  transition: opacity 320ms ease-out;
+  background:
+    radial-gradient(50% 60% at 18% 16%, rgb(38 48 112 / 0.26), transparent 72%),
+    radial-gradient(48% 58% at 86% 80%, rgb(72 34 92 / 0.2), transparent 72%),
+    radial-gradient(60% 50% at 56% 44%, rgb(14 46 66 / 0.34), transparent 74%),
+    #04060b;
+}
+
+.cosmos[data-hidden="true"] {
+  opacity: 0;
+}
+
+/* One zoom level's text and hit areas. galaxy.ts moves it along with the canvas. */
+.hub-level {
+  position: absolute;
+  inset: 0;
+  transform-origin: 0 0;
+  pointer-events: none;
+}
+
+/* Text and hit area on top of a drawn server or AI. */
+.orb {
+  position: absolute;
+  display: flex;
+  translate: -50% -50%;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  text-align: center;
+  pointer-events: auto;
+}
+
+.orb[aria-disabled="true"] {
+  cursor: default;
+}
+
+/* Moved along its orbit by galaxy.ts through `transform`. */
+.orb-planet {
+  will-change: transform;
+}
+
+.orb-label {
+  position: absolute;
+  top: 100%;
+  left: 50%;
+  display: flex;
+  translate: -50% 0;
+  flex-direction: column;
+  align-items: center;
+  padding-top: 10px;
+  text-shadow:
+    0 0 3px #04060b,
+    0 0 8px #04060b;
+}
+
+.orb::after {
+  content: "";
+  position: absolute;
+  inset: -22%;
+  border-radius: 50%;
+  border: 1px solid var(--orb, var(--color-shell));
+  opacity: 0;
+  transform: scale(0.94);
+  transition:
+    opacity 180ms,
+    transform 180ms ease-out;
+  pointer-events: none;
+}
+
+.orb:not(:disabled, [aria-disabled="true"]):hover::after {
+  opacity: 0.6;
+  transform: none;
+}
+
+.orb[data-offline="true"] > * {
+  opacity: 0.7;
+  filter: saturate(0.2);
+}
+
+.hub-tool {
+  transition: opacity 200ms;
+}
+
+.hub-tool[data-hidden="true"] {
+  visibility: hidden;
+  opacity: 0;
+}
+
+.project-pills {
+  scrollbar-width: none;
+}
+
+.host-chat {
+  container-type: size;
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 0 16px 14px;
+  pointer-events: none;
+  transition:
+    transform 320ms cubic-bezier(0.3, 0, 0.1, 1),
+    opacity 240ms ease-out,
+    visibility 0s;
+}
+
+.host-chat[data-hidden="true"] {
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(24px);
+  transition:
+    transform 320ms cubic-bezier(0.3, 0, 0.1, 1),
+    opacity 240ms ease-out,
+    visibility 0s 320ms;
+}
+
+.host-chat[data-hidden="true"] * {
+  pointer-events: none;
+}
+
+.host-chat-log {
+  animation: rise 220ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+/* Folds back into the bar; the height it starts from is set on the element. */
+.host-chat-log[data-closing="true"] {
+  overflow: hidden;
+  animation: fold 260ms cubic-bezier(0.3, 0, 0.1, 1) forwards;
+}
+
+@keyframes fold {
+  to {
+    height: 0;
+    border-color: transparent;
+    opacity: 0;
+  }
+}
+
+@keyframes rise {
+  from {
+    transform: translateY(16px);
+    opacity: 0;
+  }
+}
+
+.modal {
+  width: min(480px, calc(100vw - 48px));
+  margin: auto;
+  overflow: visible;
+  border: 1px solid var(--color-line);
+  border-radius: 14px;
+  background: var(--color-raised);
+  color: var(--color-text);
+  box-shadow: 0 24px 80px rgb(0 0 0 / 0.7);
+  animation: rise 180ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.modal-wide {
+  width: min(600px, calc(100vw - 48px));
+}
+
+.modal::backdrop {
+  background: rgb(2 4 6 / 0.65);
+}
+
+.slide-in {
+  animation: slide-in 260ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+@keyframes slide-in {
+  from {
+    transform: translateX(32px);
+    opacity: 0;
+  }
+}
+
+.spinner {
+  animation: kame-spin 900ms linear infinite;
+}
+
+@keyframes kame-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Choices from the settings; see preferences.ts. */
+html[data-compact="true"] {
+  --spacing: 0.21rem;
+}
+
+html[data-compact="true"] body {
+  font-size: 12px;
+}
+
+html[data-motion="false"] *,
+html[data-motion="false"] *::before,
+html[data-motion="false"] *::after {
+  animation-duration: 1ms !important;
+  transition-duration: 1ms !important;
+  transition-delay: 0s !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 1ms !important;
+    transition-duration: 1ms !important;
+    transition-delay: 0s !important;
+  }
+}
+
+/* Shortened like the others, a spinner would flicker instead of resting. */
+html[data-motion="false"] .spinner {
+  animation: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spinner {
+    animation: none !important;
+  }
+}
+
+/* Files dragged over a conversation. Drawn on top, so nothing moves. */
+.drop-zone {
+  position: relative;
+}
+
+.drop-zone::after {
+  content: "";
+  position: absolute;
+  z-index: 20;
+  inset: 0;
+  border: 1.5px solid var(--color-shell);
+  border-radius: inherit;
+  box-shadow:
+    inset 0 0 28px rgb(77 176 140 / 0.22),
+    0 0 18px rgb(77 176 140 / 0.25);
+  opacity: 0;
+  transition: opacity 160ms ease-out;
+  pointer-events: none;
+}
+
+.drop-zone[data-dragging="true"]::after {
+  opacity: 1;
+}
+
+/* The message being written. It grows up to eight lines, then scrolls. */
+.composer-input {
+  min-height: calc(1.5em + 1rem + 2px);
+  max-height: calc(12em + 1rem + 2px);
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  cursor: text;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+/* An image mentioned in the text. Fits into a line without making it taller. */
+.image-pill {
+  display: inline-block;
+  margin: 0 1px;
+  padding: 0 6px;
+  border: 1px solid #2b3a37;
+  border-radius: 6px;
+  background: #0a0f10;
+  color: var(--color-text);
+  font-size: 0.88em;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+  vertical-align: baseline;
+  cursor: pointer;
+}
+
+.image-pill:hover {
+  border-color: #3d534e;
+}
+
+.composer-input .image-pill {
+  cursor: grab;
+  -webkit-user-drag: element;
+}
+
+.image-pill[data-selected] {
+  border-color: var(--color-shell);
+  outline: 1px solid var(--color-shell);
+}
+
+/* The number an image is mentioned by, in its corner. */
+.image-number {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgb(4 8 9 / 0.82);
+  color: var(--color-text);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 14px;
+  pointer-events: none;
+}
+
+/* Where a dragged thumbnail would land. */
+.pending-file[data-drop="before"] {
+  box-shadow: -3px 0 0 -1px var(--color-shell);
+}
+
+.pending-file[data-drop="after"] {
+  box-shadow: 3px 0 0 -1px var(--color-shell);
+}
+
+/* An image at full size, or a page; larger ones scroll. */
+.lightbox {
+  max-width: calc(100vw - 48px);
+  max-height: calc(100vh - 48px);
+  margin: auto;
+  overflow: auto;
+  border: 1px solid var(--color-line);
+  border-radius: 10px;
+  background: var(--color-ink);
+  cursor: zoom-out;
+}
+
+.lightbox::backdrop {
+  background: rgb(2 4 6 / 0.82);
+}
+
+.lightbox img {
+  display: block;
+  max-width: none;
+}
+
+.lightbox .lightbox-page {
+  width: calc(100vw - 96px);
+  height: calc(100vh - 112px);
+}
+
+.lightbox-close {
+  position: fixed;
+  top: 12px;
+  right: 12px;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  background: var(--color-raised);
+  color: var(--color-text);
+  font-size: 18px;
+}
+
+.live-bar {
+  animation: live-bar 220ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+@keyframes live-bar {
+  from {
+    margin-top: -12px;
+    opacity: 0;
+  }
+}

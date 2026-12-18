@@ -1,0 +1,168 @@
+// What the bridge does without Discord: audio conversion, text, and kame-core's API.
+
+import http from 'node:http';
+import https from 'node:https';
+
+/** What Discord sends and plays: 16-bit stereo at 48 kHz. */
+export const DISCORD_RATE = 48_000;
+/** What speech recognition works with internally; anything more is only larger. */
+export const SPEECH_RATE = 16_000;
+
+const FACTOR = DISCORD_RATE / SPEECH_RATE;
+const BYTES_PER_FRAME = 4;
+
+/** How long a piece of Discord's PCM lasts. */
+export function pcmMillis(bytes) {
+  return (bytes / BYTES_PER_FRAME / DISCORD_RATE) * 1000;
+}
+
+/** 48 kHz stereo to 16 kHz mono, averaging the samples that become one. */
+export function toSpeechPcm(pcm) {
+  const frames = Math.floor(pcm.length / BYTES_PER_FRAME / FACTOR);
+  const out = Buffer.alloc(frames * 2);
+  for (let i = 0; i < frames; i++) {
+    let sum = 0;
+    for (let j = 0; j < FACTOR * 2; j++) {
+      sum += pcm.readInt16LE(i * FACTOR * BYTES_PER_FRAME + j * 2);
+    }
+    out.writeInt16LE(Math.round(sum / (FACTOR * 2)), i * 2);
+  }
+  return out;
+}
+
+/** A WAV file with 16-bit mono samples. */
+export function encodeWav(pcm, rate) {
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + pcm.length, 4);
+  header.write('WAVEfmt ', 8);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(1, 22);
+  header.writeUInt32LE(rate, 24);
+  header.writeUInt32LE(rate * 2, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write('data', 36);
+  header.writeUInt32LE(pcm.length, 40);
+  return Buffer.concat([header, pcm]);
+}
+
+/**
+ * A WAV file as PCM for Discord, so that the usual voices need no ffmpeg.
+ * `null` if it is something else than 16-bit PCM with one or two channels.
+ */
+export function wavToDiscordPcm(wav) {
+  if (wav.length < 12 || wav.toString('latin1', 0, 4) !== 'RIFF') return null;
+  if (wav.toString('latin1', 8, 12) !== 'WAVE') return null;
+  let format = null;
+  let data = null;
+  for (let at = 12; at + 8 <= wav.length && !data; ) {
+    const id = wav.toString('latin1', at, at + 4);
+    const size = wav.readUInt32LE(at + 4);
+    const start = at + 8;
+    if (id === 'fmt ' && start + 16 <= wav.length) {
+      let tag = wav.readUInt16LE(start);
+      // WAVE_FORMAT_EXTENSIBLE has the actual format further back.
+      if (tag === 0xfffe && size >= 26 && start + 26 <= wav.length) {
+        tag = wav.readUInt16LE(start + 24);
+      }
+      format = {
+        tag,
+        channels: wav.readUInt16LE(start + 2),
+        rate: wav.readUInt32LE(start + 4),
+        bits: wav.readUInt16LE(start + 14),
+      };
+    }
+    // Programs that stream do not know the size in advance, hence the clamping.
+    if (id === 'data') data = wav.subarray(start, Math.min(start + size, wav.length));
+    at = start + size + (size % 2);
+  }
+  if (!format || !data || format.tag !== 1 || format.bits !== 16 || !format.rate) return null;
+  const { channels, rate } = format;
+  if (channels !== 1 && channels !== 2) return null;
+
+  const frames = Math.floor(data.length / 2 / channels);
+  const sample = (frame, channel) =>
+    data.readInt16LE((Math.min(frame, frames - 1) * channels + (channel % channels)) * 2);
+  const total = Math.floor((frames * DISCORD_RATE) / rate);
+  const out = Buffer.alloc(total * BYTES_PER_FRAME);
+  for (let i = 0; i < total; i++) {
+    const position = (i * rate) / DISCORD_RATE;
+    const before = Math.floor(position);
+    const part = position - before;
+    for (let channel = 0; channel < 2; channel++) {
+      const value = sample(before, channel) * (1 - part) + sample(before + 1, channel) * part;
+      out.writeInt16LE(Math.round(value), i * BYTES_PER_FRAME + channel * 2);
+    }
+  }
+  return out;
+}
+
+/** Pieces of 20 ms, so that encoding a long answer does not block everything else. */
+export function* pcmFrames(pcm) {
+  const size = (DISCORD_RATE / 50) * BYTES_PER_FRAME;
+  for (let at = 0; at < pcm.length; at += size) yield pcm.subarray(at, at + size);
+}
+
+/** Parts of at most `max` characters, preferably whole lines or else words. */
+export function splitText(text, max) {
+  const parts = [];
+  let rest = text.trim();
+  while (rest.length > max) {
+    const window = rest.slice(0, max + 1);
+    const at = [window.lastIndexOf('\n'), window.lastIndexOf(' ')].find((i) => i >= max / 2);
+    let end = at ?? max;
+    // Not in the middle of an emoji.
+    if (at === undefined && /[\uD800-\uDBFF]/.test(rest[end - 1])) end -= 1;
+    parts.push(rest.slice(0, end).trimEnd());
+    rest = rest.slice(end).replace(/^[\n ]/, '');
+  }
+  parts.push(rest);
+  return parts.filter((part) => part.trim());
+}
+
+export class ApiError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+/**
+ * Posts JSON to kame-core. Not with `fetch`, which gives up after five minutes
+ * without an answer, while an AI may work for longer.
+ */
+export function kameApi(baseUrl, token) {
+  const base = baseUrl.replace(/\/+$/, '');
+  return (path, body, signal) =>
+    new Promise((resolve, reject) => {
+      const url = new URL(`${base}/api/v1${path}`);
+      const payload = Buffer.from(JSON.stringify(body));
+      const headers = {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+        'content-length': payload.length,
+      };
+      const client = url.protocol === 'https:' ? https : http;
+      const request = client.request(url, { method: 'POST', headers, signal }, (response) => {
+        const chunks = [];
+        response.on('error', reject);
+        response.on('data', (chunk) => chunks.push(chunk));
+        response.on('end', () => {
+          let reply = null;
+          try {
+            reply = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          } catch {
+            // Reported below.
+          }
+          const { statusCode } = response;
+          if (statusCode >= 200 && statusCode < 300 && reply) return resolve(reply);
+          const reason = reply?.error ?? `kame-core answered with status ${statusCode}`;
+          return reject(new ApiError(statusCode, reason));
+        });
+      });
+      request.on('error', reject);
+      request.end(payload);
+    });
+}

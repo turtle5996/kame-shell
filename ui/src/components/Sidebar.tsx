@@ -1,0 +1,799 @@
+import { useEffect, useState, type FormEvent, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
+import { api } from "../api";
+import { FILE_MANAGER, revealInFinder } from "../finder";
+import type { AiProfile, Node, Project, Worktree } from "../types";
+import { clearWorkspaceStatus, useWorkspaceStatus, type WorkspaceStatus } from "../useChat";
+import { branchError, childWorktrees, workspaceKey } from "../useWorktrees";
+import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
+import { ExternalFolderIcon, SettingsIcon, TerminalIcon } from "./Icons";
+
+/** How long a note about something that worked stays. A failure stays until it is closed. */
+const NOTE_MS = 4000;
+
+/** Pinned projects first; otherwise the order stays. */
+export function pinnedFirst<T extends { id: string }>(projects: readonly T[], pinnedIds: readonly string[]): T[] {
+  const pinned = new Set(pinnedIds);
+  return [...projects.filter((p) => pinned.has(p.id)), ...projects.filter((p) => !pinned.has(p.id))];
+}
+
+interface Props {
+  projects: Project[];
+  nodes: Node[];
+  profiles: AiProfile[];
+  selectedId?: string;
+  /** By project id, the main checkouts included. */
+  worktrees: Readonly<Record<string, Worktree[]>>;
+  /** The branch workspace that is open; null for the main checkout. */
+  activeWorktreeId: string | null;
+  /** Without a worktree, the main checkout is opened. */
+  onSelect: (project: Project, worktree?: Worktree) => void;
+  /** Makes a branch workspace and opens it. */
+  onCreateWorktree: (project: Project, branch: string) => Promise<void>;
+  /** Deletes a branch workspace together with its branch. */
+  onDeleteWorktree: (worktree: Worktree) => Promise<void>;
+  /** Opens a workspace with its terminal; without a worktree, that of the main checkout. */
+  onTerminal: (project: Project, worktree?: Worktree) => void;
+  /** Whether the files of a project can be shown in the Finder of this machine. */
+  inFinder: (project: Project) => boolean;
+  pinnedIds: readonly string[];
+  onPin: (project: Project, pinned: boolean) => void;
+  onAdd: () => void;
+  onDelete: (project: Project) => Promise<void>;
+  onSettings: () => void;
+  onAutomations: () => void;
+  onOpenTasks: () => void;
+  /** The task board is showing. */
+  tasksOpen: boolean;
+  /** Tasks that are not done yet. */
+  taskCount: number;
+  /** Automations that are switched on. */
+  automationCount: number;
+}
+
+export function Sidebar(props: Props) {
+  const { projects, nodes, profiles, selectedId, onSelect, onAdd, onDelete } = props;
+  const { worktrees, activeWorktreeId, onCreateWorktree, onDeleteWorktree } = props;
+  const { onTerminal, inFinder, pinnedIds, onPin } = props;
+  const { onSettings, onAutomations, automationCount } = props;
+  const { onOpenTasks, tasksOpen, taskCount } = props;
+  const statuses = useWorkspaceStatus();
+  const [collapsed, setCollapsed] = useState(false);
+  const [query, setQuery] = useState("");
+
+  if (collapsed) {
+    return (
+      <nav className="flex w-10 shrink-0 flex-col justify-between border-r border-line bg-panel p-1.5">
+        <IconButton label="사이드바 펼치기" onClick={() => setCollapsed(false)}>
+          »
+        </IconButton>
+        <IconButton label="설정" onClick={onSettings}>
+          <SettingsIcon />
+        </IconButton>
+      </nav>
+    );
+  }
+
+  const wanted = query.trim().toLowerCase();
+  const visible = pinnedFirst(projects, pinnedIds).filter((p) =>
+    `${p.name} ${p.root_path}`.toLowerCase().includes(wanted),
+  );
+
+  return (
+    <nav className="flex w-60 shrink-0 flex-col border-r border-line bg-panel">
+      <div className="flex items-center gap-1 p-2">
+        <input
+          type="search"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="프로젝트 검색"
+          aria-label="프로젝트 검색"
+          className="min-w-0 flex-1 rounded-md border border-line bg-ink px-2 py-1 placeholder:text-muted"
+        />
+        <IconButton label="사이드바 접기" onClick={() => setCollapsed(true)}>
+          «
+        </IconButton>
+      </div>
+      <div className="px-2 text-muted">
+        <button
+          type="button"
+          aria-current={tasksOpen ? "page" : undefined}
+          onClick={onOpenTasks}
+          className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 hover:text-text ${
+            tasksOpen ? "bg-shell-deep/50 text-text" : "hover:bg-raised"
+          }`}
+        >
+          작업
+          {taskCount > 0 && (
+            <span className="text-[11px] tabular-nums" aria-label={`남은 작업 ${taskCount}개`}>
+              {taskCount}
+            </span>
+          )}
+        </button>
+        <button
+          type="button"
+          onClick={onAutomations}
+          className="flex w-full items-center justify-between rounded-md px-2 py-1.5 hover:bg-raised hover:text-text"
+        >
+          자동화
+          {automationCount > 0 && (
+            <span className="text-[11px] tabular-nums" aria-label={`켜진 자동화 ${automationCount}개`}>
+              {automationCount}
+            </span>
+          )}
+        </button>
+      </div>
+
+      <div className="mt-3 flex items-center justify-between pr-2 pl-4">
+        <h2 className="font-semibold text-muted">프로젝트</h2>
+        <IconButton label="프로젝트 추가" onClick={onAdd}>
+          +
+        </IconButton>
+      </div>
+      <ul className="min-h-0 flex-1 overflow-y-auto p-2">
+        {visible.map((project) => (
+          <ProjectRow
+            key={project.id}
+            project={project}
+            node={nodes.find((n) => n.id === project.node_id)}
+            profile={profiles.find((p) => p.id === project.default_ai_profile_id)}
+            selected={project.id === selectedId}
+            worktrees={childWorktrees(project, worktrees[project.id])}
+            activeWorktreeId={project.id === selectedId ? activeWorktreeId : null}
+            statusOf={(worktree) => statuses[workspaceKey(project.id, worktree?.id)]?.status}
+            onSelect={(worktree) => {
+              clearWorkspaceStatus(project.id, worktree?.id);
+              onSelect(project, worktree);
+            }}
+            onCreateWorktree={(branch) => onCreateWorktree(project, branch)}
+            onDeleteWorktree={onDeleteWorktree}
+            onTerminal={(worktree) => onTerminal(project, worktree)}
+            inFinder={inFinder(project)}
+            pinned={pinnedIds.includes(project.id)}
+            onPin={(pinned) => onPin(project, pinned)}
+            onDelete={() => onDelete(project)}
+          />
+        ))}
+        {visible.length === 0 && (
+          <li className="px-2 text-muted">
+            {wanted ? "일치하는 프로젝트가 없습니다." : "+ 를 눌러 프로젝트를 추가하세요."}
+          </li>
+        )}
+      </ul>
+      <div className="border-t border-line p-2">
+        <button
+          type="button"
+          onClick={onSettings}
+          className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-muted hover:bg-raised hover:text-text"
+        >
+          <SettingsIcon />
+          설정
+        </button>
+      </div>
+    </nav>
+  );
+}
+
+function IconButton(props: { label: string; onClick: () => void; children: ReactNode }) {
+  return (
+    <button
+      type="button"
+      aria-label={props.label}
+      title={props.label}
+      onClick={props.onClick}
+      className="grid size-7 shrink-0 place-items-center rounded-md text-base leading-none text-muted hover:bg-raised hover:text-text"
+    >
+      {props.children}
+    </button>
+  );
+}
+
+const STATUS_LABEL = { running: "AI 작업 중", done: "작업 완료", error: "작업 오류" };
+
+/** Whether an AI is at work in a workspace, or how that ended. */
+export function StatusMark({ status }: { status?: WorkspaceStatus["status"] }) {
+  if (!status) return null;
+  const color = { running: "text-emerald-400", done: "text-emerald-400", error: "text-red-400" }[status];
+  return (
+    <span
+      role="img"
+      aria-label={STATUS_LABEL[status]}
+      title={STATUS_LABEL[status]}
+      data-status={status}
+      className={`shrink-0 ${color}`}
+    >
+      <svg
+        width={12}
+        height={12}
+        viewBox="0 0 12 12"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth={status === "running" ? 1.5 : 1.75}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden
+        className={`block ${status === "running" ? "spinner" : ""}`}
+      >
+        {status === "running" && (
+          <>
+            <circle cx="6" cy="6" r="4.75" opacity="0.25" />
+            <path d="M6 1.25A4.75 4.75 0 0 1 10.75 6" />
+          </>
+        )}
+        {status === "done" && <path d="M2 6.5 4.75 9.25 10 3.25" />}
+        {status === "error" && <path d="M2.75 2.75l6.5 6.5M9.25 2.75l-6.5 6.5" />}
+      </svg>
+    </span>
+  );
+}
+
+interface Note {
+  ok: boolean;
+  message: string;
+}
+
+/** The menu of a row, and the note below it about what came of a choice. */
+function useRowMenu(label: string, items: () => ContextMenuItem[]) {
+  const [menu, setMenu] = useState<{ x: number; y: number; items: ContextMenuItem[] }>();
+  const [note, setNote] = useState<Note>();
+
+  useEffect(() => {
+    if (!note?.ok) return;
+    const timer = setTimeout(() => setNote(undefined), NOTE_MS);
+    return () => clearTimeout(timer);
+  }, [note]);
+
+  return {
+    open: (e: MouseEvent) => {
+      e.preventDefault();
+      setMenu({ x: e.clientX, y: e.clientY, items: items() });
+    },
+    setNote,
+    menu: menu && <ContextMenu {...menu} label={label} onClose={() => setMenu(undefined)} />,
+    note: note && (
+      <div
+        role={note.ok ? "status" : "alert"}
+        className={`my-0.5 flex items-start gap-1 rounded-md px-2 py-1 text-[11px] ${
+          note.ok ? "bg-shell/10 text-shell" : "bg-danger/10 text-danger"
+        }`}
+      >
+        <p className="selectable min-w-0 flex-1 break-words whitespace-pre-wrap">{note.message}</p>
+        <button type="button" aria-label="알림 닫기" onClick={() => setNote(undefined)} className="px-0.5">
+          ✕
+        </button>
+      </div>
+    ),
+  };
+}
+
+/** What can be done with the folder of a project or a worktree. */
+function folderItems(path: string, inFinder: boolean, setNote: (note: Note) => void): ContextMenuItem[] {
+  const failed = (e: unknown) => setNote({ ok: false, message: e instanceof Error ? e.message : String(e) });
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(path);
+      setNote({ ok: true, message: "경로를 복사했습니다." });
+    } catch {
+      setNote({ ok: false, message: "경로를 복사하지 못했습니다." });
+    }
+  };
+  return [
+    ...(inFinder
+      ? [
+          {
+            label: `${FILE_MANAGER}에서 보기`,
+            icon: <ExternalFolderIcon size={14} />,
+            onClick: () => void revealInFinder(path).catch(failed),
+          },
+        ]
+      : []),
+    { label: "경로 복사", icon: <CopyIcon />, onClick: () => void copy() },
+  ];
+}
+
+interface ConfirmProps {
+  title: string;
+  text: string;
+  /** Names the button that goes ahead. */
+  action: string;
+  danger?: boolean;
+  working: boolean;
+  error: string;
+  onCancel: () => void;
+  onConfirm: () => void;
+}
+
+/** Takes the place of a row until it is answered. */
+function InlineConfirm({ title, text, action, danger, working, error, onCancel, onConfirm }: ConfirmProps) {
+  return (
+    <div
+      role="group"
+      aria-label={`${title} ${action}`}
+      className="my-0.5 rounded-md border border-line bg-raised px-2 py-1.5"
+      onKeyDown={(e: KeyboardEvent) => {
+        if (e.key !== "Escape") return;
+        e.preventDefault(); // Escape also leaves the workspace
+        if (!working) onCancel();
+      }}
+    >
+      <p className="truncate font-medium">{title}</p>
+      <p className="text-[11px] text-muted">{text}</p>
+      {error && (
+        <p role="alert" className="selectable text-[11px] break-words text-danger">
+          {error}
+        </p>
+      )}
+      <div className="mt-1.5 flex justify-end gap-1.5 text-xs">
+        <button
+          type="button"
+          autoFocus
+          disabled={working}
+          onClick={onCancel}
+          className="rounded-md px-2 py-0.5 text-muted hover:bg-line hover:text-text disabled:opacity-40"
+        >
+          취소
+        </button>
+        <button
+          type="button"
+          disabled={working}
+          onClick={onConfirm}
+          className={`rounded-md border px-2 py-0.5 disabled:opacity-40 ${
+            danger ? "border-danger/50 text-danger hover:bg-danger/10" : "border-shell/50 text-shell hover:bg-shell/10"
+          }`}
+        >
+          {working ? `${action} 중…` : action}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+interface RowProps {
+  project: Project;
+  node?: Node;
+  /** The AI assigned to the project. */
+  profile?: AiProfile;
+  /** Open, in its main checkout or in one of its worktrees. */
+  selected: boolean;
+  /** Without the main checkout. */
+  worktrees: Worktree[];
+  activeWorktreeId: string | null;
+  /** Without a worktree, that of the main checkout. */
+  statusOf: (worktree?: Worktree) => WorkspaceStatus["status"] | undefined;
+  onSelect: (worktree?: Worktree) => void;
+  onCreateWorktree: (branch: string) => Promise<void>;
+  onDeleteWorktree: (worktree: Worktree) => Promise<void>;
+  onTerminal: (worktree?: Worktree) => void;
+  inFinder: boolean;
+  pinned: boolean;
+  onPin: (pinned: boolean) => void;
+  onDelete: () => Promise<void>;
+}
+
+function ProjectRow(props: RowProps) {
+  const { project, node, profile, selected, worktrees, activeWorktreeId } = props;
+  const { statusOf, onSelect, onCreateWorktree, onDeleteWorktree, onDelete } = props;
+  const { onTerminal, inFinder, pinned, onPin } = props;
+  const isGit = project.kind === "git";
+  const mainSelected = selected && activeWorktreeId === null;
+  const [naming, setNaming] = useState(false);
+  const [step, setStep] = useState<"idle" | "asking" | "deleting">("idle");
+  const [error, setError] = useState("");
+
+  // A shell runs on the server of the project.
+  const terminalReady = node !== undefined && node.mode !== "offline";
+  const row = useRowMenu(`${project.name} 메뉴`, () => [
+    ...(isGit
+      ? [{ label: "새 브랜치 작업공간", icon: <BranchIcon size={14} />, onClick: () => setNaming(true) }]
+      : []),
+    {
+      label: "터미널 열기",
+      icon: <TerminalIcon size={14} />,
+      disabled: !terminalReady,
+      onClick: () => onTerminal(),
+    },
+    ...folderItems(project.root_path, inFinder, row.setNote),
+    { label: pinned ? "고정 해제" : "상단 고정", icon: <PinIcon size={14} />, onClick: () => onPin(!pinned) },
+    { type: "separator" },
+    {
+      label: "kame-shell에서 프로젝트 제거",
+      icon: <TrashIcon />,
+      danger: true,
+      onClick: () => setStep("asking"),
+    },
+  ]);
+
+  const cancel = () => {
+    setStep("idle");
+    setError("");
+  };
+  // The row goes away with the project, so only a failure needs an answer here.
+  const remove = () => {
+    setStep("deleting");
+    setError("");
+    onDelete().catch((e: Error) => {
+      setError(e.message);
+      setStep("asking");
+    });
+  };
+
+  if (step !== "idle") {
+    return (
+      <li>
+        <InlineConfirm
+          title={project.name}
+          text="목록에서 제거할까요? 파일은 그대로 남습니다."
+          action="제거"
+          danger
+          working={step === "deleting"}
+          error={error}
+          onCancel={cancel}
+          onConfirm={remove}
+        />
+      </li>
+    );
+  }
+
+  return (
+    <li>
+      <div className="group relative" onContextMenu={row.open}>
+        <button
+          type="button"
+          aria-current={mainSelected || undefined}
+          title={project.root_path}
+          onClick={() => onSelect()}
+          className={`w-full rounded-md px-2 py-1.5 text-left ${
+            mainSelected ? "bg-shell-deep/50" : "hover:bg-raised"
+          }`}
+        >
+          <span className={`flex items-center gap-2 ${isGit ? "pr-12" : "pr-6"}`}>
+            {profile && (
+              <span
+                role="img"
+                aria-label={`에이전트 ${profile.name}`}
+                title={profile.name}
+                className="size-2 shrink-0 rounded-full"
+                style={{ background: profile.color }}
+              />
+            )}
+            <span className="truncate font-medium">{project.name}</span>
+            <StatusMark status={statusOf()} />
+            {pinned && (
+              <span role="img" aria-label="고정됨" title="상단에 고정됨" className="shrink-0 text-muted">
+                <PinIcon size={11} />
+              </span>
+            )}
+          </span>
+          <span className="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted">
+            {node && (
+              <span
+                className="max-w-28 shrink-0 truncate rounded-sm border px-1 text-[10px] leading-4"
+                style={{ borderColor: `color-mix(in srgb, ${node.accent_color} 45%, transparent)` }}
+              >
+                {node.name}
+              </span>
+            )}
+            <span className="truncate">{project.default_branch || "폴더"}</span>
+          </span>
+        </button>
+        {isGit && (
+          <button
+            type="button"
+            aria-label={`${project.name} 새 브랜치 작업공간`}
+            aria-expanded={naming}
+            title="새 브랜치 작업공간"
+            onClick={() => setNaming(!naming)}
+            className="absolute top-1 right-7 size-6 rounded-md text-base leading-none text-muted opacity-50 group-hover:opacity-100 hover:bg-line hover:text-text focus-visible:opacity-100 aria-expanded:text-shell aria-expanded:opacity-100"
+          >
+            +
+          </button>
+        )}
+        <button
+          type="button"
+          aria-label={`${project.name} 제거`}
+          title="목록에서 제거"
+          onClick={() => setStep("asking")}
+          className="absolute top-1 right-1 size-6 rounded-md text-base leading-none text-muted opacity-0 group-hover:opacity-100 hover:bg-line hover:text-text focus-visible:opacity-100"
+        >
+          ×
+        </button>
+      </div>
+      {row.menu}
+      {row.note}
+      {naming && (
+        <NewWorktree
+          projectId={project.id}
+          taken={[project.default_branch ?? "", ...worktrees.map((w) => w.branch)]}
+          onCreate={onCreateWorktree}
+          onClose={() => setNaming(false)}
+        />
+      )}
+      {worktrees.length > 0 && (
+        <ul aria-label={`${project.name} 브랜치 작업공간`} className="mb-1 ml-3.5 border-l border-line pl-1.5">
+          {worktrees.map((worktree) => (
+            <WorktreeRow
+              key={worktree.id}
+              project={project}
+              worktree={worktree}
+              open={worktree.id === activeWorktreeId}
+              status={statusOf(worktree)}
+              terminalReady={terminalReady}
+              inFinder={inFinder}
+              onSelect={() => onSelect(worktree)}
+              onTerminal={() => onTerminal(worktree)}
+              onDelete={() => onDeleteWorktree(worktree)}
+            />
+          ))}
+        </ul>
+      )}
+    </li>
+  );
+}
+
+interface WorktreeRowProps {
+  project: Project;
+  worktree: Worktree;
+  /** On screen. */
+  open: boolean;
+  status?: WorkspaceStatus["status"];
+  terminalReady: boolean;
+  inFinder: boolean;
+  onSelect: () => void;
+  onTerminal: () => void;
+  onDelete: () => Promise<void>;
+}
+
+function WorktreeRow(props: WorktreeRowProps) {
+  const { project, worktree, open, status, terminalReady, inFinder, onSelect, onTerminal, onDelete } = props;
+  const [asking, setAsking] = useState<"merge" | "delete">();
+  const [working, setWorking] = useState(false);
+  const [error, setError] = useState("");
+  const target = project.default_branch || "main";
+
+  const ask = (what: "merge" | "delete") => {
+    row.setNote(undefined);
+    setError("");
+    setAsking(what);
+  };
+  const row = useRowMenu(`${worktree.branch} 메뉴`, () => [
+    {
+      label: "터미널 열기",
+      icon: <TerminalIcon size={14} />,
+      disabled: !terminalReady,
+      onClick: onTerminal,
+    },
+    ...folderItems(worktree.path, inFinder, row.setNote),
+    { label: "메인 브랜치에 병합", icon: <MergeIcon />, onClick: () => ask("merge") },
+    { type: "separator" },
+    { label: "워크트리 삭제", icon: <TrashIcon />, danger: true, onClick: () => ask("delete") },
+  ]);
+
+  const confirm = async () => {
+    setWorking(true);
+    setError("");
+    try {
+      if (asking === "delete") {
+        // The row goes away with the worktree.
+        await onDelete();
+      } else {
+        const result = await api.mergeWorktree(project.id, worktree.id, target);
+        row.setNote({
+          ok: result.merged,
+          message:
+            result.message ||
+            (result.merged
+              ? `${result.branch} 브랜치를 ${result.target_branch}에 병합했습니다.`
+              : "병합하지 못했습니다."),
+        });
+      }
+      setAsking(undefined);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setWorking(false);
+    }
+  };
+
+  if (asking) {
+    return (
+      <li>
+        <InlineConfirm
+          title={worktree.branch}
+          text={
+            asking === "merge"
+              ? `${target} 브랜치에 병합할까요?`
+              : "작업공간과 브랜치를 삭제할까요? 커밋하지 않은 변경은 사라집니다."
+          }
+          action={asking === "merge" ? "병합" : "삭제"}
+          danger={asking === "delete"}
+          working={working}
+          error={error}
+          onCancel={() => setAsking(undefined)}
+          onConfirm={() => void confirm()}
+        />
+      </li>
+    );
+  }
+
+  return (
+    <li>
+      <button
+        type="button"
+        aria-current={open || undefined}
+        title={`${worktree.branch}\n${worktree.path}`}
+        onClick={onSelect}
+        onContextMenu={row.open}
+        className={`flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left text-xs ${
+          open ? "bg-shell-deep/50 text-text" : "text-muted hover:bg-raised hover:text-text"
+        }`}
+      >
+        <BranchIcon size={13} />
+        <span className="truncate">{worktree.branch}</span>
+        <StatusMark status={status} />
+      </button>
+      {row.menu}
+      {row.note}
+    </li>
+  );
+}
+
+interface NewWorktreeProps {
+  projectId: string;
+  /** Branches that are checked out already. */
+  taken: string[];
+  onCreate: (branch: string) => Promise<void>;
+  onClose: () => void;
+}
+
+/** Right below a project: the name of the branch to work on, new or existing. */
+function NewWorktree({ projectId, taken, onCreate, onClose }: NewWorktreeProps) {
+  const [branch, setBranch] = useState("");
+  const [working, setWorking] = useState(false);
+  const [error, setError] = useState("");
+  /** Branches in git without a workspace, such as ones made by hand or by other tools. */
+  const [existing, setExisting] = useState<string[]>([]);
+
+  useEffect(() => {
+    let current = true;
+    api.branches(projectId).then(
+      (names) => current && setExisting(names),
+      // Typing a name still works.
+      () => undefined,
+    );
+    return () => {
+      current = false;
+    };
+  }, [projectId]);
+
+  const typed = branch.trim().toLowerCase();
+  const offered = existing.filter((name) => !taken.includes(name) && name.toLowerCase().includes(typed));
+
+  const open = async (name: string) => {
+    if (working) return;
+    const invalid = branchError(name, taken);
+    setError(invalid);
+    if (invalid) return;
+    setWorking(true);
+    try {
+      await onCreate(name);
+      onClose();
+    } catch (e) {
+      setError((e as Error).message);
+      setWorking(false);
+    }
+  };
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    void open(branch.trim());
+  };
+
+  return (
+    <form onSubmit={submit} className="my-1 ml-3.5 pl-1.5">
+      <input
+        autoFocus
+        value={branch}
+        readOnly={working}
+        onChange={(e) => {
+          setBranch(e.target.value);
+          setError("");
+        }}
+        onKeyDown={(e) => {
+          if (e.key !== "Escape" || e.nativeEvent.isComposing) return;
+          e.preventDefault(); // Escape also leaves the workspace
+          if (!working) onClose();
+        }}
+        maxLength={200}
+        spellCheck={false}
+        autoCapitalize="off"
+        autoCorrect="off"
+        aria-label="새 브랜치 이름"
+        aria-invalid={error !== ""}
+        placeholder={existing.length > 0 ? "새 브랜치 이름 또는 아래에서 선택" : "브랜치 이름 (예: feat-ui)"}
+        className="w-full rounded-md border border-line bg-ink px-2 py-1 text-xs placeholder:text-muted read-only:opacity-60"
+      />
+      {offered.length > 0 && !working && (
+        <ul aria-label="기존 브랜치" className="mt-1 max-h-40 overflow-y-auto">
+          <li className="px-1 pt-0.5 text-[10px] text-muted">기존 브랜치 열기</li>
+          {offered.map((name) => (
+            <li key={name}>
+              <button
+                type="button"
+                title={name}
+                onClick={() => void open(name)}
+                className="flex w-full items-center gap-1.5 rounded-md px-1.5 py-0.5 text-left text-xs text-muted hover:bg-raised hover:text-text"
+              >
+                <BranchIcon size={12} />
+                <span className="truncate">{name}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {working && (
+        <p role="status" className="mt-1 text-[11px] text-muted">
+          만드는 중…
+        </p>
+      )}
+      {error && (
+        <p role="alert" className="selectable mt-1 text-[11px] break-words text-danger">
+          {error}
+        </p>
+      )}
+    </form>
+  );
+}
+
+function LineIcon({ size = 14, children }: { size?: number; children: ReactNode }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={(1.25 * 24) / size}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden
+      className="shrink-0"
+    >
+      {children}
+    </svg>
+  );
+}
+
+export const BranchIcon = ({ size }: { size?: number }) => (
+  <LineIcon size={size}>
+    <circle cx="6" cy="5.5" r="2.5" />
+    <circle cx="6" cy="18.5" r="2.5" />
+    <circle cx="18" cy="7.5" r="2.5" />
+    <path d="M6 8v8M18 10c0 4-4 4.5-7 4.5-2.5 0-5 .5-5 1.5" />
+  </LineIcon>
+);
+
+const MergeIcon = () => (
+  <LineIcon>
+    <circle cx="6" cy="5.5" r="2.5" />
+    <circle cx="6" cy="18.5" r="2.5" />
+    <circle cx="18" cy="14.5" r="2.5" />
+    <path d="M6 8v8M6 8c0 4 4 6.5 9.5 6.5" />
+  </LineIcon>
+);
+
+const PinIcon = ({ size }: { size?: number }) => (
+  <LineIcon size={size}>
+    <path d="M8.5 3.5h7M9.5 3.5v6L6 14.5h12l-3.5-5v-6M12 14.5v6.5" />
+  </LineIcon>
+);
+
+const CopyIcon = () => (
+  <LineIcon>
+    <rect x="8.5" y="8.5" width="12" height="12" rx="2" />
+    <path d="M15.5 8.5v-3a2 2 0 0 0-2-2h-8a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h3" />
+  </LineIcon>
+);
+
+const TrashIcon = () => (
+  <LineIcon>
+    <path d="M4 6.5h16M9 6.5v-3h6v3M6 6.5l1 14h10l1-14M10 10.5v6M14 10.5v6" />
+  </LineIcon>
+);

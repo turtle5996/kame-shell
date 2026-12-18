@@ -1,0 +1,207 @@
+use crate::Role;
+use serde::{Deserialize, Serialize};
+
+/// How speech is turned into text and back.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoiceSettings {
+    /// `browser`, `local_whisper`, `openai_api` or `google_api`.
+    pub stt_backend: String,
+    /// `browser`, `macos_say`, `local_piper`, `openai_api`, `edge_tts`,
+    /// `custom_http` or `custom_cmd`.
+    pub tts_backend: String,
+    /// `off`, `push_to_talk` or `hands_free_vad`.
+    pub voice_mode: String,
+    pub auto_speak_reply: bool,
+    /// `ko`, `en` or `auto`.
+    pub language: String,
+    /// A voice of the TTS backend; `None` is its default.
+    pub voice_id: Option<String>,
+    /// 1.0 is the normal speed of a voice; from 0.5 to 2.5.
+    #[serde(default = "default_speech_rate")]
+    pub speech_rate: f32,
+    /// An endpoint that takes the same requests as OpenAI's `/v1/audio/speech`.
+    #[serde(default)]
+    pub custom_tts_url: Option<String>,
+    /// A program with arguments that writes an audio file, with the placeholders
+    /// `{text}`, `{out}`, `{rate}` and `{voice}`. It is not run by a shell.
+    #[serde(default)]
+    pub custom_tts_cmd: Option<String>,
+    /// Who talks on `/ws/voice/live`: `off`, `gemini_live` or `openai_realtime`.
+    #[serde(default = "default_live_backend")]
+    pub live_backend: String,
+    /// A model of the live backend; `None` is its default.
+    #[serde(default)]
+    pub live_model: Option<String>,
+}
+
+fn default_speech_rate() -> f32 {
+    1.25
+}
+
+fn default_live_backend() -> String {
+    "off".into()
+}
+
+/// Fields left out are unchanged; an empty `voice_id`, `custom_tts_url`,
+/// `custom_tts_cmd` or `live_model` clears it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UpdateVoiceSettings {
+    pub stt_backend: Option<String>,
+    pub tts_backend: Option<String>,
+    pub voice_mode: Option<String>,
+    pub auto_speak_reply: Option<bool>,
+    pub language: Option<String>,
+    pub voice_id: Option<String>,
+    /// Values outside of 0.5 to 2.5 are moved to the nearest one allowed.
+    pub speech_rate: Option<f32>,
+    pub custom_tts_url: Option<String>,
+    pub custom_tts_cmd: Option<String>,
+    pub live_backend: Option<String>,
+    pub live_model: Option<String>,
+}
+
+/// A voice that can be chosen for a TTS backend.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoiceOption {
+    /// The `voice_id` to save.
+    pub id: String,
+    pub name: String,
+    /// Such as `ko_KR`; `multi` for any, empty if not known.
+    pub language: String,
+    /// The `tts_backend` it belongs to.
+    pub backend: String,
+    /// Whether the voice is on this machine or, for an online one, what it needs:
+    /// the `edge-tts` program or the API key.
+    pub installed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoiceList {
+    pub voices: Vec<VoiceOption>,
+    /// Where to put Piper models (`.onnx` with its `.onnx.json`).
+    pub voices_dir: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TranscribeRequest {
+    pub audio_base64: String,
+    /// Such as `audio/webm;codecs=opus`.
+    pub mime_type: String,
+    /// Defaults to the language in the settings.
+    pub language: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TranscribeResponse {
+    pub text: String,
+    /// The backend that did the work.
+    pub backend: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpeakRequest {
+    /// May be Markdown; code is not read out.
+    pub text: String,
+    /// Defaults to the voice in the settings.
+    pub voice_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpeakResponse {
+    pub mime_type: String,
+    pub audio_base64: String,
+    /// What is actually said, which may be shorter than the text.
+    pub spoken_text: String,
+    /// The backend that did the work.
+    pub backend: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoiceTestResult {
+    pub stt_ok: bool,
+    pub stt_message: String,
+    pub tts_ok: bool,
+    pub tts_message: String,
+}
+
+/// Client → server messages on `/ws/voice/live`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum LiveClientMsg {
+    /// Base64 of 16-bit little-endian PCM, 16 kHz mono.
+    Audio { data: String },
+    /// Something typed instead of said. It is answered right away.
+    Text { text: String },
+    /// Nothing more is said for now, such as when the microphone is turned off.
+    EndTurn,
+}
+
+/// Server → client messages on `/ws/voice/live`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum LiveServerMsg {
+    /// The first message, unless it is an `error`. Audio is heard from now on.
+    Ready { backend: String, model: String, sample_rate: u32 },
+    /// Base64 of 16-bit little-endian PCM, mono.
+    Audio { data: String, sample_rate: u32 },
+    /// All that was said in a turn, or until it was interrupted.
+    Transcript { role: Role, text: String },
+    /// The user began to speak: audio that was not played yet is to be dropped.
+    Interrupted,
+    ToolStatus {
+        name: String,
+        /// `running` or `done`.
+        status: String,
+        /// The result or error, once it is `done`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
+    /// The connection is closed afterwards if it cannot go on.
+    Error { message: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn live_messages_are_tagged() {
+        for (message, expected) in [
+            (
+                json!({"type": "audio", "data": "AAA="}),
+                LiveClientMsg::Audio { data: "AAA=".into() },
+            ),
+            (json!({"type": "text", "text": "hi"}), LiveClientMsg::Text { text: "hi".into() }),
+            (json!({"type": "end_turn"}), LiveClientMsg::EndTurn),
+        ] {
+            assert_eq!(serde_json::from_value::<LiveClientMsg>(message).unwrap(), expected);
+        }
+        let tool = |status: &str, summary: Option<&str>| LiveServerMsg::ToolStatus {
+            name: "t".into(),
+            status: status.into(),
+            summary: summary.map(Into::into),
+        };
+        let to_json = |message: LiveServerMsg| -> Value { serde_json::to_value(message).unwrap() };
+        assert_eq!(to_json(LiveServerMsg::Interrupted), json!({"type": "interrupted"}));
+        assert_eq!(
+            to_json(LiveServerMsg::Transcript { role: Role::Assistant, text: "네".into() }),
+            json!({"type": "transcript", "role": "assistant", "text": "네"})
+        );
+        assert_eq!(
+            to_json(tool("running", None)),
+            json!({"type": "tool_status", "name": "t", "status": "running"})
+        );
+        assert_eq!(to_json(tool("done", Some("ok")))["summary"], "ok");
+    }
+
+    #[test]
+    fn settings_of_older_servers_have_no_live_backend() {
+        let settings: VoiceSettings = serde_json::from_value(json!({
+            "stt_backend": "browser", "tts_backend": "browser", "voice_mode": "off",
+            "auto_speak_reply": false, "language": "auto", "voice_id": null,
+        }))
+        .unwrap();
+        assert_eq!((settings.live_backend.as_str(), settings.live_model), ("off", None));
+    }
+}

@@ -1,0 +1,110 @@
+/** What both live backends take from the microphone. */
+export const MIC_RATE = 16_000;
+/** What both of them answer with, unless the event says otherwise. */
+export const VOICE_RATE = 24_000;
+
+export type LiveBackend = "gemini_live" | "openai_realtime";
+
+export const LIVE_NAMES: Record<LiveBackend, string> = {
+  gemini_live: "Gemini Live",
+  openai_realtime: "OpenAI Realtime",
+};
+
+export const isLiveBackend = (value: unknown): value is LiveBackend =>
+  typeof value === "string" && Object.hasOwn(LIVE_NAMES, value);
+
+/** Loudness (RMS) of samples from -1 to 1. */
+export function rms(samples: Float32Array): number {
+  let sum = 0;
+  for (const v of samples) sum += v * v;
+  return samples.length ? Math.sqrt(sum / samples.length) : 0;
+}
+
+/** Speech is rarely louder than an RMS of 0.2, which fills the meter. */
+export const toLevel = (loudness: number) => Math.min(1, loudness * 5);
+
+/**
+ * Turns a stream of microphone samples into 16-bit chunks at another rate. Each
+ * output sample is the average of the time it covers, across calls too.
+ */
+export function pcmChunker(from: number, to: number, chunkSize: number, onChunk: (pcm: Int16Array<ArrayBuffer>) => void) {
+  const span = from / to;
+  let sum = 0;
+  let covered = 0;
+  let chunk = new Int16Array(chunkSize);
+  let length = 0;
+  return (samples: Float32Array) => {
+    for (const sample of samples) {
+      let left = 1;
+      while (covered + left >= span) {
+        const used = span - covered;
+        const value = Math.max(-1, Math.min(1, (sum + sample * used) / span));
+        chunk[length++] = Math.round(value * 0x7fff);
+        left -= used;
+        sum = 0;
+        covered = 0;
+        if (length === chunkSize) {
+          onChunk(chunk);
+          chunk = new Int16Array(chunkSize);
+          length = 0;
+        }
+      }
+      sum += sample * left;
+      covered += left;
+    }
+  };
+}
+
+/** Every platform this runs on is little-endian, as the format is. */
+export function encodePcm(pcm: Int16Array<ArrayBuffer>): string {
+  let binary = "";
+  for (const byte of new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength)) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
+export function decodePcm(base64: string): Float32Array<ArrayBuffer> {
+  const binary = atob(base64);
+  const samples = new Float32Array(binary.length >> 1);
+  for (let i = 0; i < samples.length; i++) {
+    const value = binary.charCodeAt(2 * i) | (binary.charCodeAt(2 * i + 1) << 8);
+    samples[i] = (value >= 0x8000 ? value - 0x10000 : value) / 0x8000;
+  }
+  return samples;
+}
+
+/** What was said in one turn. */
+export interface TranscriptLine {
+  role: "user" | "assistant";
+  text: string;
+}
+
+/** Messages of the server on `/ws/voice/live`; LiveServerMsg in kame-protocol. */
+export type LiveEvent =
+  /** The first one, unless it is an error. Nothing is heard before it. */
+  | { type: "ready"; backend: string; model: string; sample_rate: number }
+  | { type: "audio"; data: string; sample_rate: number }
+  | ({ type: "transcript" } & TranscriptLine)
+  | { type: "interrupted" }
+  | { type: "tool_status"; name: string; status: "running" | "done"; summary?: string }
+  /** The connection closes afterwards if the call cannot go on. */
+  | { type: "error"; message: string };
+
+const TOOL_TEXT: Record<string, string> = {
+  kame_ask_node: "⚡ 서버에 요청 중…",
+  kame_spawn_worker: "⚡ 워커 시작 중…",
+};
+
+/** Tools can run at the same time, even the same one twice. */
+export function trackTools(running: string[], name: string, done: boolean): string[] {
+  if (!done) return [...running, name];
+  const at = running.indexOf(name);
+  return at < 0 ? running : running.toSpliced(at, 1);
+}
+
+/** What the AI is doing right now; empty when it is nothing. */
+export function toolText(running: string[]): string {
+  const last = running.at(-1);
+  if (!last) return "";
+  const more = running.length > 1 ? ` (${running.length})` : "";
+  return `${TOOL_TEXT[last] ?? `⚡ ${last} 실행 중…`}${more}`;
+}

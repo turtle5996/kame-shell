@@ -1,0 +1,514 @@
+use super::{gemini::Gemini, openai::OpenAi, *};
+use async_trait::async_trait;
+use axum::{extract::Request, routing::any, Router};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use kame_ai::{AiProvider, ProviderFactory, ProviderSettings};
+use std::sync::Arc;
+
+// ---- framing ----
+
+fn call(id: &str, name: &str, arguments: Value) -> ToolCall {
+    ToolCall { id: id.into(), name: name.into(), arguments }
+}
+
+fn said(role: Role, text: &str) -> Action {
+    Action::Tell(LiveServerMsg::Transcript { role, text: text.into() })
+}
+
+fn audio(data: &str) -> LiveClientMsg {
+    LiveClientMsg::Audio { data: data.into() }
+}
+
+#[test]
+fn gemini_setup() {
+    let setup = Gemini::new(&gemini::model_name("x")).setup("be brief")["setup"].clone();
+    assert_eq!(setup["model"], "models/x");
+    assert_eq!(gemini::model_name(gemini::DEFAULT_MODEL), gemini::DEFAULT_MODEL);
+    assert_eq!(setup["generationConfig"], json!({"responseModalities": ["AUDIO"]}));
+    assert_eq!(setup["systemInstruction"]["parts"][0]["text"], "be brief");
+    let tools = setup["tools"][0]["functionDeclarations"].as_array().unwrap();
+    assert_eq!((&tools[0]["name"], &tools[1]["name"]), (&json!(ASK_NODE), &json!(SPAWN_WORKER)));
+    let parameters = &tools[0]["parameters"];
+    assert_eq!(parameters["type"], "OBJECT");
+    assert_eq!(parameters["properties"]["node"]["type"], "STRING");
+    assert_eq!(parameters["required"], json!(["node", "message"]));
+    assert_eq!(tools[1]["parameters"]["required"], json!(["ai", "prompt"]));
+}
+
+#[test]
+fn gemini_input() {
+    let mut gemini = Gemini::new("m");
+    assert_eq!(
+        gemini.on_client(audio("AAA=")).unwrap(),
+        [json!({"realtimeInput": {"audio": {"mimeType": "audio/pcm;rate=16000", "data": "AAA="}}})]
+    );
+    assert!(gemini.on_client(audio("%")).is_err());
+    assert_eq!(
+        gemini.on_client(LiveClientMsg::Text { text: "hi".into() }).unwrap(),
+        [json!({"realtimeInput": {"text": "hi"}})]
+    );
+    assert_eq!(
+        gemini.on_client(LiveClientMsg::EndTurn).unwrap(),
+        [json!({"realtimeInput": {"audioStreamEnd": true}})]
+    );
+}
+
+#[test]
+fn gemini_output() {
+    let mut gemini = Gemini::new("m");
+    let mut on = |event: Value| gemini.on_server(&event);
+    let content = |content: Value| json!({"serverContent": content});
+    assert_eq!(on(json!({"setupComplete": {}})), [Action::Ready]);
+    assert_eq!(on(content(json!({"inputTranscription": {"text": " 안녕"}}))), []);
+    assert_eq!(on(content(json!({"inputTranscription": {"text": "하세요"}}))), []);
+    let part = json!({"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AQI="}});
+    assert_eq!(
+        on(content(json!({"modelTurn": {"parts": [{"text": "thinking"}, part]}}))),
+        [said(Role::User, "안녕하세요"), speech("AQI=")]
+    );
+    assert_eq!(on(content(json!({"outputTranscription": {"text": "네, "}}))), []);
+    assert_eq!(on(content(json!({"outputTranscription": {"text": "반가워요"}}))), []);
+    assert_eq!(
+        on(content(json!({"generationComplete": true}))),
+        [said(Role::Assistant, "네, 반가워요")]
+    );
+    assert_eq!(on(content(json!({"turnComplete": true}))), []);
+
+    on(content(json!({"outputTranscription": {"text": "그건"}})));
+    on(content(json!({"inputTranscription": {"text": "잠깐"}})));
+    assert_eq!(
+        on(content(json!({"interrupted": true}))),
+        [Action::Tell(LiveServerMsg::Interrupted), said(Role::Assistant, "그건")]
+    );
+    on(content(json!({"inputTranscription": {"text": "만"}})));
+    assert_eq!(on(content(json!({"turnComplete": true}))), [said(Role::User, "잠깐만")]);
+}
+
+#[test]
+fn gemini_tools() {
+    let mut gemini = Gemini::new("m");
+    let calls = gemini.on_server(&json!({"toolCall": {"functionCalls": [
+        {"id": "1", "name": ASK_NODE, "args": {"node": "nas", "message": "hi"}},
+        {"id": "2", "name": SPAWN_WORKER, "args": {"ai": "claude", "prompt": "fix"}},
+    ]}}));
+    let first = call("1", ASK_NODE, json!({"node": "nas", "message": "hi"}));
+    let second = call("2", SPAWN_WORKER, json!({"ai": "claude", "prompt": "fix"}));
+    assert_eq!(calls, [Action::Call(first.clone()), Action::Call(second.clone())]);
+    assert_eq!(
+        gemini.tool_result(&first, &Ok("done".into())),
+        [json!({"toolResponse": {"functionResponses": [
+            {"id": "1", "name": ASK_NODE, "response": {"output": "done"}},
+        ]}})]
+    );
+    gemini.on_server(&json!({"toolCallCancellation": {"ids": ["2"]}}));
+    assert!(gemini.tool_result(&second, &Err("no".into())).is_empty());
+}
+
+#[test]
+fn openai_setup() {
+    let update = OpenAi::new("gpt-x").setup("be brief");
+    assert_eq!(update["type"], "session.update");
+    let session = &update["session"];
+    assert_eq!((&session["type"], &session["model"]), (&json!("realtime"), &json!("gpt-x")));
+    assert_eq!(session["instructions"], "be brief");
+    assert_eq!(session["output_modalities"], json!(["audio"]));
+    let pcm = json!({"type": "audio/pcm", "rate": 24000});
+    assert_eq!(session["audio"]["input"]["format"], pcm);
+    assert_eq!(session["audio"]["input"]["turn_detection"], json!({"type": "server_vad"}));
+    assert_eq!(session["audio"]["output"]["format"], pcm);
+    assert_eq!(session["tools"][0]["type"], "function");
+    assert_eq!(session["tools"][0]["name"], ASK_NODE);
+    assert_eq!(session["tools"][1]["parameters"]["type"], "object");
+    assert_eq!(session["tools"][1]["parameters"]["properties"]["ai"]["type"], "string");
+}
+
+#[test]
+fn openai_audio_is_resampled() {
+    // A ramp, split in the middle of a sample.
+    let ramp: Vec<u8> = (1..=8i16).flat_map(|n| (n * 300).to_le_bytes()).collect();
+    let mut openai = OpenAi::new("m");
+    let mut output = Vec::new();
+    for piece in [&ramp[..5], &ramp[5..6], &ramp[6..]] {
+        for event in openai.on_client(audio(&STANDARD.encode(piece))).unwrap() {
+            assert_eq!(event["type"], "input_audio_buffer.append");
+            output.extend(STANDARD.decode(event["audio"].as_str().unwrap()).unwrap());
+        }
+    }
+    let samples: Vec<_> = output.chunks(2).map(|s| i16::from_le_bytes([s[0], s[1]])).collect();
+    assert_eq!(samples, (0..12).map(|n| n * 200).collect::<Vec<i16>>());
+
+    let loud: Vec<u8> =
+        [i16::MIN, i16::MAX, i16::MIN, i16::MIN].iter().flat_map(|s| s.to_le_bytes()).collect();
+    assert_eq!(openai.on_client(audio(&STANDARD.encode(loud))).unwrap().len(), 1);
+    assert!(openai.on_client(audio("%")).is_err());
+}
+
+#[test]
+fn openai_output() {
+    let mut openai = OpenAi::new("m");
+    let mut on = |event: Value| openai.on_server(&event);
+    let refused = json!({"type": "error", "error": {"message": "no such model"}});
+    assert_eq!(on(json!({"type": "session.created"})), []);
+    assert_eq!(on(refused.clone()), [Action::Fail("no such model".into())]);
+    assert_eq!(on(json!({"type": "session.updated"})), [Action::Ready]);
+    let error = LiveServerMsg::Error { message: "OpenAI: no such model".into() };
+    assert_eq!(on(refused), [Action::Tell(error)]);
+    assert_eq!(
+        on(json!({"type": "response.output_audio.delta", "delta": "AQI="})),
+        [speech("AQI=")]
+    );
+    assert_eq!(
+        on(json!({"type": "response.output_audio_transcript.done", "transcript": "네"})),
+        [said(Role::Assistant, "네")]
+    );
+    let heard = "conversation.item.input_audio_transcription.completed";
+    assert_eq!(on(json!({"type": heard, "transcript": "응\n"})), [said(Role::User, "응")]);
+    assert_eq!(
+        on(json!({"type": "input_audio_buffer.speech_started"})),
+        [Action::Tell(LiveServerMsg::Interrupted)]
+    );
+}
+
+#[test]
+fn openai_responds_once_all_tools_are_done() {
+    let mut openai = OpenAi::new("m");
+    let respond = json!({"type": "response.create"});
+    openai.on_server(&json!({"type": "response.created"}));
+    let mut called = |id: &str, status: &str| {
+        openai.on_server(&json!({"type": "response.output_item.done", "item": {
+            "type": "function_call", "status": status, "call_id": id, "name": SPAWN_WORKER,
+            "arguments": r#"{"ai": "claude", "prompt": "fix"}"#,
+        }}))
+    };
+    let first = call("a", SPAWN_WORKER, json!({"ai": "claude", "prompt": "fix"}));
+    assert_eq!(called("a", "completed"), [Action::Call(first.clone())]);
+    let second = ToolCall { id: "b".into(), ..first.clone() };
+    assert_eq!(called("b", "completed"), [Action::Call(second.clone())]);
+    assert_eq!(called("c", "incomplete"), []);
+
+    let events = openai.tool_result(&first, &Ok("started".into()));
+    assert_eq!(
+        events,
+        [json!({"type": "conversation.item.create", "item": {
+            "type": "function_call_output", "call_id": "a", "output": r#"{"output":"started"}"#,
+        }})]
+    );
+    assert_eq!(openai.on_server(&json!({"type": "response.done"})), []);
+    let events = openai.tool_result(&second, &Err("no".into()));
+    assert_eq!(events[0]["item"]["output"], r#"{"error":"no"}"#);
+    assert_eq!(events[1..], [json!({"type": "response.create"})]);
+
+    // Typed while it still speaks.
+    let text = LiveClientMsg::Text { text: "hi".into() };
+    assert_eq!(openai.on_client(text).unwrap().len(), 1);
+    openai.on_server(&json!({"type": "response.created"}));
+    assert_eq!(openai.on_server(&json!({"type": "response.done"})), [Action::Reply(respond)]);
+}
+
+#[test]
+fn requests_go_to_the_provider_the_key_is_for() {
+    let request = gemini::request(None, "a&b").unwrap();
+    assert_eq!(
+        request.uri().to_string(),
+        "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.\
+         GenerativeService.BidiGenerateContent?key=a%26b"
+    );
+    let request = openai::request(None, "sk-1", "gpt-x").unwrap();
+    assert_eq!(request.uri().to_string(), "wss://api.openai.com/v1/realtime?model=gpt-x");
+    assert_eq!(request.headers()["authorization"], "Bearer sk-1");
+    let request = openai::request(Some("http://box:1/v1/"), "sk-1", "m").unwrap();
+    assert_eq!(request.uri().to_string(), "ws://box:1/v1/realtime?model=m");
+    assert!(openai::request(Some("file:///x"), "sk-1", "m").is_err());
+}
+
+#[test]
+fn nodes_are_found_by_what_was_heard() {
+    let node = |id: &str, name: &str| -> Node {
+        serde_json::from_value(json!({
+            "id": id, "name": name, "os": "linux", "is_main_host": false, "mode": "connected",
+            "accent_color": "#fff", "address": null, "last_seen_at": null,
+            "primary_ai_profile_id": null,
+        }))
+        .unwrap()
+    };
+    let nodes = [node("n1", "GPU-Box 1"), node("n2", "GPU-Box 2"), node("n3", "Home NAS")];
+    let find = |name: &str| find_node(&nodes, name).map(|n| n.id.as_str());
+    for (name, id) in [("n2", "n2"), ("gpu box 1", "n1"), ("nas", "n3"), ("home nas", "n3")] {
+        assert_eq!(find(name).unwrap(), id, "{name}");
+    }
+    for name in ["gpu box", "?", "mac"] {
+        assert!(find(name).unwrap_err().message.contains("Home NAS"), "{name}");
+    }
+}
+
+// ---- the whole way, with stand-ins for the backends ----
+
+struct Echo(AiProfile);
+#[async_trait]
+impl AiProvider for Echo {
+    fn backend_type(&self) -> BackendType {
+        self.0.backend_type
+    }
+    async fn stream_chat(
+        &self,
+        request: ChatRequest,
+        tx: mpsc::Sender<StreamEvent>,
+    ) -> anyhow::Result<TokenUsageRecord> {
+        let text = format!("echo:{}", request.messages.last().unwrap().content);
+        tx.send(StreamEvent::Delta { text }).await?;
+        Ok(TokenUsageRecord {
+            backend_type: self.0.backend_type,
+            provider: self.0.provider,
+            model: request.model,
+            input_tokens: 1,
+            output_tokens: 1,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            estimated_cost_usd: 0.0,
+        })
+    }
+}
+
+/// Has no keys, whatever the environment of the tests.
+struct NoKeys;
+impl ProviderFactory for NoKeys {
+    fn create(&self, p: &AiProfile, _: &ProviderSettings) -> anyhow::Result<Arc<dyn AiProvider>> {
+        Ok(Arc::new(Echo(p.clone())))
+    }
+    fn detect_binary(&self, _: Provider) -> Option<std::path::PathBuf> {
+        Some("/fake/bin".into())
+    }
+}
+
+async fn serve(app: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    address.to_string()
+}
+
+struct Server {
+    address: String,
+    core: AppState,
+    _dir: tempfile::TempDir,
+}
+
+impl Server {
+    async fn start() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open(dir.path(), "t".into(), Box::new(NoKeys)).await.unwrap();
+        Self { address: serve(crate::router(core.clone())).await, core, _dir: dir }
+    }
+
+    async fn configure(&self, backend: &str) {
+        let reply = reqwest::Client::new()
+            .put(format!("http://{}/api/v1/voice/settings", self.address))
+            .bearer_auth("t")
+            .json(&json!({"live_backend": backend}))
+            .send();
+        assert_eq!(reply.await.unwrap().status(), 200);
+    }
+
+    async fn save_key(&self, provider: Provider, base_url: String) {
+        let saved = ProviderSettings {
+            api_key: Some("secret-key".into()),
+            base_url: Some(base_url),
+            ..Default::default()
+        };
+        self.core.store.save_provider_settings(provider, &saved).await.unwrap();
+    }
+
+    async fn open(&self) -> Client {
+        let url = format!("ws://{}/ws/voice/live?token=t", self.address);
+        Client(connect_async(url).await.unwrap().0)
+    }
+}
+
+struct Client(Upstream);
+
+impl Client {
+    async fn send(&mut self, message: Value) {
+        self.0.send(Frame::text(message.to_string())).await.unwrap();
+    }
+    /// `None` once the connection is closed.
+    async fn next(&mut self) -> Option<Value> {
+        let frame = timeout(Duration::from_secs(10), self.0.next()).await.expect("in time");
+        match frame? {
+            Ok(Frame::Text(text)) => Some(serde_json::from_str(&text).unwrap()),
+            _ => None,
+        }
+    }
+    async fn expect(&mut self, message: Value) {
+        assert_eq!(self.next().await, Some(message));
+    }
+}
+
+/// A backend that checks what it gets and answers from a script: each step is what
+/// has to be in the next message, and what is sent then.
+async fn backend(path: &'static str, steps: Vec<(&'static str, Vec<Value>)>) -> String {
+    let app = Router::new().route(
+        path,
+        any(move |request: Request| async move {
+            let uri = request.uri().to_string();
+            let key = request.headers().get("authorization").map(|v| v.to_str().unwrap());
+            assert!(uri.contains("key=secret-key") || key == Some("Bearer secret-key"), "{uri}");
+            assert!(!request.headers().contains_key("openai-beta"));
+            let upgrade =
+                axum::RequestExt::extract_parts::<WebSocketUpgrade>(&mut { request }).await;
+            upgrade.unwrap().on_upgrade(move |mut socket| async move {
+                for (wanted, events) in steps {
+                    let Some(Ok(ClientFrame::Text(got))) = socket.recv().await else { return };
+                    if !got.contains(wanted) {
+                        let wrong = format!("wanted {wanted}, got {got}");
+                        let close = axum::extract::ws::CloseFrame {
+                            code: 1008,
+                            reason: shorten(&wrong, 100).into(),
+                        };
+                        let _ = socket.send(ClientFrame::Close(Some(close))).await;
+                        return;
+                    }
+                    for event in events {
+                        // As Gemini does.
+                        let frame = ClientFrame::Binary(event.to_string().into());
+                        socket.send(frame).await.unwrap();
+                    }
+                }
+                let _ = socket
+                    .send(ClientFrame::Close(Some(axum::extract::ws::CloseFrame {
+                        code: 1000,
+                        reason: "script over".into(),
+                    })))
+                    .await;
+            })
+        }),
+    );
+    format!("http://{}", serve(app).await)
+}
+
+#[tokio::test]
+async fn missing_keys_are_explained() {
+    let server = Server::start().await;
+    for (backend, hint) in
+        [("off", "꺼져"), ("gemini_live", "GEMINI_API_KEY"), ("openai_realtime", "OPENAI_API_KEY")]
+    {
+        server.configure(backend).await;
+        let mut client = server.open().await;
+        let error = client.next().await.unwrap();
+        assert_eq!(error["type"], "error");
+        assert!(error["message"].as_str().unwrap().contains(hint), "{error}");
+        assert_eq!(client.next().await, None);
+    }
+}
+
+#[tokio::test]
+async fn the_token_is_required() {
+    let server = Server::start().await;
+    for query in ["", "?token=x"] {
+        let url = format!("ws://{}/ws/voice/live{query}", server.address);
+        let Err(tungstenite::Error::Http(reply)) = connect_async(url).await else { panic!() };
+        assert_eq!(reply.status(), 401);
+    }
+}
+
+#[tokio::test]
+async fn refusals_do_not_reveal_the_key() {
+    let server = Server::start().await;
+    server.configure("gemini_live").await;
+    let base = format!("http://{}", serve(Router::new()).await);
+    server.save_key(Provider::Google, base).await;
+    let error = server.open().await.next().await.unwrap();
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("404") && !message.contains("secret-key"), "{message}");
+}
+
+#[tokio::test]
+async fn gemini_asks_a_node() {
+    let server = Server::start().await;
+    server.configure("gemini_live").await;
+    let node = server.core.store.node(&server.core.local_node_id).await.unwrap();
+    let base = backend(
+        "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+        vec![
+            ("functionDeclarations", vec![json!({"setupComplete": {}})]),
+            (
+                r#""data":"AAA=""#,
+                vec![json!({"toolCall": {"functionCalls": [
+                    {"id": "1", "name": ASK_NODE, "args": {"node": node.name, "message": "hi"}},
+                ]}})],
+            ),
+            (
+                r#""response":{"output":"echo:hi"}"#,
+                vec![json!({"serverContent": {"modelTurn": {"parts": [
+                    {"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AQI="}},
+                ]}}})],
+            ),
+        ],
+    );
+    server.save_key(Provider::Google, base.await).await;
+
+    let mut client = server.open().await;
+    client
+        .expect(json!({"type": "ready", "backend": "gemini_live",
+            "model": gemini::DEFAULT_MODEL, "sample_rate": 24000}))
+        .await;
+    client.send(json!({"type": "nonsense"})).await;
+    assert_eq!(client.next().await.unwrap()["type"], "error");
+    client.send(json!({"type": "audio", "data": "AAA="})).await;
+    client.expect(json!({"type": "tool_status", "name": ASK_NODE, "status": "running"})).await;
+    client
+        .expect(json!({"type": "tool_status", "name": ASK_NODE, "status": "done",
+            "summary": "echo:hi"}))
+        .await;
+    client.expect(json!({"type": "audio", "data": "AQI=", "sample_rate": 24000})).await;
+    let end = client.next().await.unwrap();
+    assert!(end["message"].as_str().unwrap().contains("script over"), "{end}");
+    assert_eq!(client.next().await, None);
+
+    let sessions = server.core.store.sessions(None, None).await.unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].node_id, node.id);
+}
+
+#[tokio::test]
+async fn openai_spawns_a_worker() {
+    let server = Server::start().await;
+    server.configure("openai_realtime").await;
+    let spawn = json!({"type": "response.output_item.done", "item": {
+        "type": "function_call", "status": "completed", "call_id": "c", "name": SPAWN_WORKER,
+        "arguments": r#"{"ai": "claude", "prompt": "fix it"}"#,
+    }});
+    let base = backend(
+        "/v1/realtime",
+        vec![
+            (r#""type":"session.update""#, vec![json!({"type": "session.updated"})]),
+            ("conversation.item.create", vec![]),
+            (
+                "response.create",
+                vec![json!({"type": "response.created"}), spawn, json!({"type": "response.done"})],
+            ),
+            ("function_call_output", vec![]),
+            (
+                "response.create",
+                vec![json!({"type": "response.output_audio.delta", "delta": "AQI="})],
+            ),
+        ],
+    );
+    server.save_key(Provider::Openai, base.await + "/v1").await;
+
+    let mut client = server.open().await;
+    client
+        .expect(json!({"type": "ready", "backend": "openai_realtime",
+            "model": openai::DEFAULT_MODEL, "sample_rate": 24000}))
+        .await;
+    client.send(json!({"type": "text", "text": "fix it"})).await;
+    client.expect(json!({"type": "tool_status", "name": SPAWN_WORKER, "status": "running"})).await;
+    let done = client.next().await.unwrap();
+    assert!(done["summary"].as_str().unwrap().contains("fix it"), "{done}");
+    client.expect(json!({"type": "audio", "data": "AQI=", "sample_rate": 24000})).await;
+
+    let workers: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM workers")
+        .fetch_one(&server.core.store.db)
+        .await
+        .unwrap();
+    assert_eq!(workers, 1);
+}

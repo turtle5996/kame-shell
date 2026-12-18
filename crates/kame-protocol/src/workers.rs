@@ -1,0 +1,37 @@
+use serde::{Deserialize, Serialize};
+
+/// Hands a prompt to another AI, which works on it in the background.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SpawnWorkerRequest {
+    /// Defaults to the first line of the prompt.
+    pub title: Option<String>,
+    pub prompt: String,
+    /// Id or name of an AI of the node, in any case. Defaults to the node's main AI.
+    pub ai_profile_id: Option<String>,
+    /// Defaults to the node of the project or of the AI, then to the Main Host.
+    pub node_id: Option<String>,
+    pub project_id: Option<String>,
+    /// Work in a git worktree of this name instead of the project's own checkout.
+    /// It is created on first use.
+    pub worktree_name: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+/// A worker has the same id as its card on the task board.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkerInfo {
+    pub id: String,
+    pub title: String,
+    /// `running`, `done`, `failed` or `canceled`.
+    pub status: String,
+    pub node_id: String,
+    pub ai_profile_id: String,
+    pub project_id: Option<String>,
+    pub worktree_path: Option<String>,
+    /// The AI's answer, once it is `done`.
+    pub output: Option<String>,
+    pub error: Option<String>,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+}
