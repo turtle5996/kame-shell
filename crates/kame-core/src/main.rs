@@ -28,11 +28,33 @@ async fn main() -> Result<()> {
     // Bind first, so a second instance fails before touching the database.
     let listener =
         listen(args.bind).await.with_context(|| format!("cannot listen on {}", args.bind))?;
+    let loopback = loopback_too(args.bind).await;
     let core = kame_core::open_default(&data_dir).await?;
     tracing::info!(data_dir = %data_dir.display(), "API token is in the `token` file there");
     tokio::select! {
-        result = kame_core::serve(listener, core) => result,
+        result = kame_core::serve_also(listener, loopback, core) => result,
         _ = tokio::signal::ctrl_c() => Ok(()),
+    }
+}
+
+/// The loopback address, too, when only a network address was given, so that
+/// the app on this machine finds this server instead of starting its own.
+async fn loopback_too(bind: SocketAddr) -> Option<tokio::net::TcpListener> {
+    let ip = bind.ip();
+    if ip.is_loopback() || ip.is_unspecified() {
+        return None;
+    }
+    let local: std::net::IpAddr = if ip.is_ipv4() {
+        std::net::Ipv4Addr::LOCALHOST.into()
+    } else {
+        std::net::Ipv6Addr::LOCALHOST.into()
+    };
+    match listen(SocketAddr::new(local, bind.port())).await {
+        Ok(listener) => Some(listener),
+        Err(error) => {
+            tracing::warn!(%error, "cannot listen on the loopback address as well");
+            None
+        }
     }
 }
 

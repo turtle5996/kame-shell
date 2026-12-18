@@ -229,6 +229,7 @@ async fn node_works_alone_and_catches_up_with_its_main_host() {
         source_node_id: "b".into(),
         source_node: None,
         messages: vec![message.clone(), message],
+        projects: vec![],
     };
     let again = a.call(Method::POST, "/failover/resync", json!(batch)).await;
     assert_eq!(again, (StatusCode::OK, json!({"accepted": 0})));
@@ -254,6 +255,53 @@ async fn heartbeat_recovers_by_itself() {
     b.wait_for("connected").await;
     assert_eq!(b.status().await.unsynced_messages, 0);
     assert_eq!(a.core.store.messages(&session, 10).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn projects_added_while_alone_reach_the_main_host_with_their_chats() {
+    let mut a = Instance::start("a", "A").await;
+    let b = Instance::start("b", "B").await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap().to_owned();
+    let before =
+        CreateProject { name: "early".into(), root_path: root.clone(), ..Default::default() };
+    b.core.store.create_project(before, "b").await.unwrap();
+    b.follow(&a, 1).await;
+    b.wait_for("connected").await;
+    let on_b = |a: &Instance| {
+        let core = a.core.clone();
+        async move {
+            let all = core.store.projects().await.unwrap();
+            all.into_iter().filter(|p| p.node_id == "b").map(|p| p.name).collect::<Vec<_>>()
+        }
+    };
+    eventually("the early project", async || on_b(&a).await == ["early"]).await;
+
+    a.stop().await;
+    b.wait_for("standalone").await;
+    let inner = dir.path().join("late");
+    std::fs::create_dir(&inner).unwrap();
+    let late = CreateProject {
+        name: "late".into(),
+        root_path: inner.to_str().unwrap().into(),
+        ..Default::default()
+    };
+    let project = b.core.store.create_project(late, "b").await.unwrap();
+    let new = CreateSession {
+        ai_profile_id: "claude".into(),
+        project_id: Some(project.id),
+        ..Default::default()
+    };
+    let session = b.core.store.create_session(new).await.unwrap().id;
+    b.say(&session, "hi").await;
+    a.restart().await;
+    b.wait_for("connected").await;
+
+    assert_eq!(on_b(&a).await, ["early", "late"]);
+    let there = a.core.store.projects().await.unwrap();
+    let late = there.iter().find(|p| p.name == "late").unwrap();
+    let copy = a.core.store.session(&session).await.unwrap();
+    assert_eq!(copy.project_id.as_deref(), Some(late.id.as_str()));
 }
 
 #[tokio::test]
@@ -322,6 +370,7 @@ async fn chats_with_ais_of_other_servers_do_not_duplicate_them() {
                     created_at: message.created_at.clone(),
                 }),
             }],
+            projects: vec![],
         };
         let reply = a.call(Method::POST, "/failover/resync", json!(batch)).await;
         let accepted = usize::from(expected.is_some());

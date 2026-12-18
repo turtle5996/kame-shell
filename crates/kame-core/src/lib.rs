@@ -236,6 +236,16 @@ fn local_url(mut address: SocketAddr) -> String {
 
 /// Serves until the listener fails or the future is dropped.
 pub async fn serve(listener: TcpListener, core: AppState) -> Result<()> {
+    serve_also(listener, None, core).await
+}
+
+/// Like [`serve`], answering on `loopback` as well: the address that the app and
+/// the CLI on this machine try, when `listener` has only a network address.
+pub async fn serve_also(
+    listener: TcpListener,
+    loopback: Option<TcpListener>,
+    core: AppState,
+) -> Result<()> {
     let address: SocketAddr = listener.local_addr()?;
     let _ = core.bound.set(address);
     tracing::info!(%address, node = core.local_node_id, "kame-core listening");
@@ -247,8 +257,15 @@ pub async fn serve(listener: TcpListener, core: AppState) -> Result<()> {
     let _scheduler = automations::spawn_automation_scheduler(core.clone());
     let _bots = discord_gateway::StopOnDrop(core.clone());
     core.discord_gateway.sync(&core).await;
+    let local = async {
+        match loopback {
+            Some(listener) => axum::serve(listener, app.clone()).await,
+            None => std::future::pending().await,
+        }
+    };
     tokio::select! {
-        result = axum::serve(listener, app) => result.map_err(Into::into),
+        result = axum::serve(listener, app.clone()) => result.map_err(Into::into),
+        result = local => result.map_err(Into::into),
         () = bootstrap::expire_heartbeats(core) => Ok(()),
     }
 }

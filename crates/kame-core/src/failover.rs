@@ -10,6 +10,7 @@ use crate::{
         api_token, attachments_json, color, is_synced, message, new_id, node, node_address, now,
         timestamp, Store,
     },
+    worktrees::same_path,
     AppState, Core,
 };
 use axum::{
@@ -23,7 +24,7 @@ use kame_protocol::*;
 use reqwest::Method;
 use sqlx::{sqlite::SqliteRow, Row, SqliteConnection};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -58,6 +59,8 @@ pub(crate) struct Failover {
     sending: tokio::sync::Mutex<()>,
     /// Interrupts the monitor when the configuration was changed.
     changed: Notify,
+    /// Ids of the projects of this machine that the Main Host has.
+    shared_projects: Mutex<HashSet<String>>,
 }
 
 impl Default for Failover {
@@ -67,6 +70,7 @@ impl Default for Failover {
             resyncing: AtomicBool::new(false),
             sending: tokio::sync::Mutex::default(),
             changed: Notify::new(),
+            shared_projects: Mutex::default(),
         }
     }
 }
@@ -244,6 +248,9 @@ async fn receive(
     Json(batch): Json<ResyncBatch>,
 ) -> Result<Json<ResyncResult>> {
     let source = source_node(&core, &batch).await?;
+    if add_projects(&core, &source, batch.projects).await? {
+        core.emit(ClientEvent::ProjectsUpdated {});
+    }
     let (accepted, new_profiles) =
         core.store.merge_messages(&core.local_node_id, &source, batch.messages).await?;
     let (source, changed) = core.store.heartbeat(&source.id).await?;
@@ -254,6 +261,40 @@ async fn receive(
         core.emit(ClientEvent::ProfilesUpdated { node_id: source.id });
     }
     Ok(Json(ResyncResult { accepted }))
+}
+
+/// Registers the projects of `source` that are not known here. Returns whether
+/// there were any.
+async fn add_projects(core: &Core, source: &Node, projects: Vec<ResyncProject>) -> Result<bool> {
+    if projects.is_empty() {
+        return Ok(false);
+    }
+    let known = core.store.projects().await?;
+    let mut added = false;
+    for p in projects {
+        if known.iter().any(|k| k.node_id == source.id && same_path(&k.root_path, &p.root_path)) {
+            continue;
+        }
+        let new = CreateProject {
+            name: p.name,
+            root_path: p.root_path,
+            node_id: Some(source.id.clone()),
+            kind: Some(p.kind),
+            default_branch: p.default_branch,
+            ..Default::default()
+        };
+        match core.store.create_project(new, &core.local_node_id).await {
+            Ok(project) => {
+                tracing::info!(project = %project.name, node = %source.id, "added a project of a node");
+                added = true;
+            }
+            // Such as one that is there under another spelling of its path.
+            Err(error) => {
+                tracing::warn!(node = %source.id, error = %error.message, "cannot add a project of a node")
+            }
+        }
+    }
+    Ok(added)
 }
 
 async fn resync_now(State(core): State<AppState>) -> Result<Json<ResyncResult>> {
@@ -369,24 +410,48 @@ async fn resync(core: &Core, upstream: &Remote) -> Result<usize> {
     let _sending = core.failover.sending.lock().await;
     let mut accepted = 0;
     let mut resyncing = None;
+    // With the first batch, so that its messages find their projects there.
+    let mut projects = unshared_projects(core).await?;
     loop {
         let messages = core.store.unsynced_batch().await?;
-        if messages.is_empty() {
+        if messages.is_empty() && projects.is_empty() {
             return Ok(accepted);
         }
         resyncing.get_or_insert_with(|| Resyncing::begin(&core.failover.resyncing));
         let ids: Vec<String> = messages.iter().map(|m| m.message.id.clone()).collect();
+        let sent: Vec<String> = projects.iter().map(|p| p.id.clone()).collect();
         let batch = ResyncBatch {
             source_node_id: core.local_node_id.clone(),
             source_node: Some(core.store.node(&core.local_node_id).await?),
             messages,
+            projects: std::mem::take(&mut projects).into_iter().map(resync_project).collect(),
         };
         let request = upstream.request(Method::POST, "/failover/resync").timeout(BATCH_TIMEOUT);
         let reply = upstream.send(request.json(&batch)).await?;
         let result: ResyncResult =
             serde_json::from_value(reply).map_err(|_| upstream.unrecognized())?;
         core.store.mark_synced(&ids).await?;
+        core.failover.shared_projects.lock().unwrap().extend(sent);
         accepted += result.accepted;
+    }
+}
+
+/// Projects of this machine that were not sent since this server started.
+async fn unshared_projects(core: &Core) -> Result<Vec<Project>> {
+    let all = core.store.projects().await?;
+    let shared = core.failover.shared_projects.lock().unwrap();
+    Ok(all
+        .into_iter()
+        .filter(|p| p.node_id == core.local_node_id && !shared.contains(&p.id))
+        .collect())
+}
+
+fn resync_project(project: Project) -> ResyncProject {
+    ResyncProject {
+        name: project.name,
+        root_path: project.root_path,
+        kind: project.kind,
+        default_branch: project.default_branch,
     }
 }
 

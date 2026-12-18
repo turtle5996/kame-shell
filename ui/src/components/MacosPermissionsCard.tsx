@@ -69,7 +69,7 @@ export function MacosPermissionsCard() {
   return (
     <Card
       title="macOS 시스템 권한"
-      hint="시스템 설정에서 켠 뒤에도 미허용으로 보이면 앱을 다시 시작하세요."
+      hint="켜져 있는데도 미허용이면 예전 버전의 항목입니다. 목록에서 kame-shell을 −로 지우고 +로 다시 추가한 뒤 앱을 다시 시작하세요."
       keywords="전체 디스크 접근 권한 손쉬운 사용 화면 기록 마이크"
       action={
         <button type="button" onClick={() => void check()} className={`${BUTTON} text-xs`}>

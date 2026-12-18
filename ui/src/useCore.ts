@@ -203,7 +203,10 @@ export function useCore() {
       let stopped = false;
       const check = async () => {
         const found = await isReachable(remote_url, remote_token ?? undefined);
-        if (!stopped) setRemoteAvailable(found);
+        if (stopped) return;
+        setRemoteAvailable(found);
+        // Back by itself, so that every app shows the same projects and chats again.
+        if (found) await recheckConnection().catch(() => undefined);
       };
       void check();
       const timer = setInterval(check, HUB_CHECK_MS);

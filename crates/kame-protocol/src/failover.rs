@@ -47,6 +47,19 @@ pub struct ResyncBatch {
     #[serde(default)]
     pub source_node: Option<Node>,
     pub messages: Vec<ResyncMessage>,
+    /// Projects of the node, so that every app connected to the Main Host shows
+    /// them, also ones added while it was away. Added there unless known.
+    #[serde(default)]
+    pub projects: Vec<ResyncProject>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResyncProject {
+    pub name: String,
+    pub root_path: String,
+    pub kind: crate::ProjectKind,
+    #[serde(default)]
+    pub default_branch: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
