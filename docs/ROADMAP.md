@@ -42,7 +42,7 @@
 - [ ] **macOS**: Main Host + 데스크톱 앱 전체 기능 점검
 - [ ] **Linux / NAS (`homeserver`)**: 헤드리스 `kame-core` 상시 실행, 페어링, 원격 채팅 · 파일 전송, 재부팅 후 재연결
 - [ ] **Windows (`game-pc`)**: 아래 항목을 실제 기기에서 확인
-  - [x] 설치 스크립트 작성 ([`scripts/install-windows.ps1`](../scripts/install-windows.ps1))
+  - [x] 설치 스크립트 작성 ([`scripts/install.ps1`](../scripts/install.ps1))
   - [ ] 스크립트로 빌드 · 설치 후 Tailscale 주소로 실행, MacBook 허브에 페어링
   - [ ] 원격 채팅(CLI AI) · 파일 전송 · 헤드리스 브라우저
   - [ ] Computer Use 드라이버 (현재 macOS만 지원, Windows/Linux는 `501`)

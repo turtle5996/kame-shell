@@ -222,6 +222,8 @@ async fn is_kame_core(url: &str) -> bool {
 pub fn run() {
     tauri::Builder::default()
         .manage(Core::default())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .invoke_handler(tauri::generate_handler![
             core_connection,
             resolve_connection,

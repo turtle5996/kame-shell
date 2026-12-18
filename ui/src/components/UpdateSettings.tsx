@@ -6,6 +6,7 @@ import {
   type Link,
   type NodeUpdateStatus,
 } from "../api";
+import { AppUpdate } from "./AppUpdate";
 import { RefreshIcon } from "./Icons";
 import { BUTTON, Block, Card, Empty, LoadError, PRIMARY, Row, formatTime } from "./SettingsParts";
 
@@ -215,6 +216,7 @@ export function UpdateSettings({ updates, mainHostId, online, active }: Props) {
 
   return (
     <>
+      <AppUpdate active={active} />
       <Card title="현재 버전" keywords="업데이트 확인 허브 빌드">
         <Row
           title={

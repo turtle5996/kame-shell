@@ -23,7 +23,20 @@ macOS · Windows · Linux를 모두 지원하는 **Main Host 중심 멀티서버
 [Releases](https://github.com/turtle5996/kame-shell/releases/latest)에서 받습니다.
 
 - **Windows 앱**: `kame-shell-windows-x64-setup.exe`
-- **서버만** (화면 없는 기기): `kame-server-<os>-<arch>` 압축을 풀어 `kame-core`, `kame`을 원하는 폴더에 두고 `kame-core`를 실행합니다.
+- **macOS 앱** (Apple Silicon): `kame-shell-macos-aarch64.app.tar.gz`를 풀어 `kame-shell.app`을 응용 프로그램 폴더로 옮깁니다. 서명되지 않은 앱이라 처음 한 번은 `xattr -cr /Applications/kame-shell.app` 후 실행합니다.
+- **서버만** (화면 없는 기기): 아래 한 줄이면 최신 릴리스를 받아 체크섬을 확인하고, 로그인/부팅 때 자동 실행되게 등록한 뒤 페어링 코드를 출력합니다. Tailscale이 있으면 그 주소로 엽니다.
+
+```sh
+# Linux (x86_64, arm64) · macOS
+curl -fsSL https://raw.githubusercontent.com/turtle5996/kame-shell/main/scripts/install.sh | sh
+```
+
+```powershell
+# Windows
+irm https://raw.githubusercontent.com/turtle5996/kame-shell/main/scripts/install.ps1 | iex
+```
+
+출력된 `kame://pair?...` 코드를 앱의 **설정 → 서버 → 서버 추가**에 붙여 넣으면 연결됩니다. 앱은 설정의 **업데이트**에서 새 버전을 받아 다시 시작합니다.
 
 릴리스에서 받은 `kame-core`는 앱의 **업데이트** 버튼으로 최신 릴리스를 받아 스스로 교체하고 다시 시작합니다(체크섬 확인 포함). 소스에서 빌드한 서버는 `git pull` 후 다시 빌드하며, `KAME_UPDATE_CMD`를 지정하면 그 명령을 대신 실행합니다.
 

@@ -24,6 +24,15 @@ jobs:
   draft:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+      # The apps compare versions, so the tag has to be the version they get.
+      - name: Check the version
+        run: |
+          app=$(jq -r .version ui/src-tauri/tauri.conf.json)
+          if [ "v$app" != "$TAG" ]; then
+            echo "::error::Tag $TAG differs from the app version $app in tauri.conf.json"
+            exit 1
+          fi
       - name: Create the draft
         run: |
           if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
@@ -38,7 +47,9 @@ jobs:
       matrix:
         include:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, name: linux-x86_64 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, name: linux-aarch64 }
           - { os: macos-latest, target: aarch64-apple-darwin, name: macos-aarch64 }
+          - { os: macos-latest, target: x86_64-apple-darwin, name: macos-x86_64 }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, name: windows-x86_64 }
     runs-on: ${{ matrix.os }}
     steps:
@@ -92,24 +103,70 @@ jobs:
       - name: Build the desktop installer
         working-directory: ui
         run: npx tauri build --bundles nsis
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
       - name: Upload
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           $installer = Get-ChildItem ui/src-tauri/target/release/bundle/nsis/*.exe | Select-Object -First 1
           Copy-Item $installer.FullName "dist/kame-shell-windows-x64-setup.exe"
-          gh release upload $env:TAG dist/kame-shell-windows-x64-setup.exe --clobber -R $env:GITHUB_REPOSITORY
+          Copy-Item "$($installer.FullName).sig" "dist/kame-shell-windows-x64-setup.exe.sig"
+          gh release upload $env:TAG (Get-ChildItem dist/*).FullName --clobber -R $env:GITHUB_REPOSITORY
+
+  macos-app:
+    needs: draft
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ui/src-tauri -> target
+      - name: Install UI dependencies
+        working-directory: ui
+        run: npm ci
+      - name: Build the app
+        working-directory: ui
+        run: npx tauri build --bundles app
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+      - name: Upload
+        run: |
+          mkdir dist
+          bundle=ui/src-tauri/target/release/bundle/macos
+          cp "$bundle/kame-shell.app.tar.gz" dist/kame-shell-macos-aarch64.app.tar.gz
+          cp "$bundle/kame-shell.app.tar.gz.sig" dist/kame-shell-macos-aarch64.app.tar.gz.sig
+          gh release upload "$TAG" dist/* --clobber -R "$GITHUB_REPOSITORY"
 
   publish:
-    needs: [server, windows-app]
+    needs: [server, windows-app, macos-app]
     runs-on: ubuntu-latest
     steps:
       - name: Add checksums and publish
         run: |
           mkdir files && cd files
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" --pattern 'kame-*'
-          sha256sum kame-* > SHA256SUMS
+          sha256sum $(ls kame-* | grep -v '\.sig$') > SHA256SUMS
           cat SHA256SUMS
-          gh release upload "$TAG" SHA256SUMS --clobber -R "$GITHUB_REPOSITORY"
-          notes="$(printf 'Servers update themselves from this release.\n\n- Windows app: kame-shell-windows-x64-setup.exe\n- Servers: kame-server-<os>-<arch> (kame-core, kame)\n\ncommit: %s' "$GITHUB_SHA")"
+          # What the desktop apps look for to update themselves.
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
+          jq -n --arg version "${TAG#v}" --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg mac_sig "$(cat kame-shell-macos-aarch64.app.tar.gz.sig)" \
+            --arg mac_url "$url/kame-shell-macos-aarch64.app.tar.gz" \
+            --arg win_sig "$(cat kame-shell-windows-x64-setup.exe.sig)" \
+            --arg win_url "$url/kame-shell-windows-x64-setup.exe" \
+            '{version: $version, pub_date: $date, platforms: {
+              "darwin-aarch64": {signature: $mac_sig, url: $mac_url},
+              "windows-x86_64": {signature: $win_sig, url: $win_url}}}' > latest.json
+          cat latest.json
+          gh release upload "$TAG" SHA256SUMS latest.json --clobber -R "$GITHUB_REPOSITORY"
+          notes="$(printf 'Servers update themselves from this release.\n\n- Windows app: kame-shell-windows-x64-setup.exe\n- macOS app (Apple Silicon): kame-shell-macos-aarch64.app.tar.gz\n- Servers: kame-server-<os>-<arch> (kame-core, kame)\n\ncommit: %s' "$GITHUB_SHA")"
           gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false --latest --notes "$notes"
