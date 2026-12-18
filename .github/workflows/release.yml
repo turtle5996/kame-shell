@@ -138,22 +138,38 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
-          # Always the same certificate, so that macOS keeps the permissions
-          # it gave the app across updates. Self-signed: there is no notarizing.
+      # Always the same certificate, so that macOS keeps the permissions it gave
+      # the app across updates. Tauri only signs with trusted certificates, and
+      # this one is self-signed, so codesign is run here.
+      - name: Sign the app
+        env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-      - name: Check the signature
         run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/signing.p12"
+          security create-keychain -p ci "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p ci "$keychain"
+          security import "$RUNNER_TEMP/signing.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k ci "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
           app=ui/src-tauri/target/release/bundle/macos/kame-shell.app
+          codesign --force --deep --sign "$APPLE_SIGNING_IDENTITY" "$app"
           codesign -dr - "$app" 2>&1 | tee /dev/stderr | grep -q "certificate leaf"
-      - name: Upload
+      - name: Pack the update
+        working-directory: ui
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
         run: |
-          mkdir dist
-          bundle=ui/src-tauri/target/release/bundle/macos
-          cp "$bundle/kame-shell.app.tar.gz" dist/kame-shell-macos-aarch64.app.tar.gz
-          cp "$bundle/kame-shell.app.tar.gz.sig" dist/kame-shell-macos-aarch64.app.tar.gz.sig
-          gh release upload "$TAG" dist/* --clobber -R "$GITHUB_REPOSITORY"
+          mkdir ../dist
+          tar -czf ../dist/kame-shell-macos-aarch64.app.tar.gz -C src-tauri/target/release/bundle/macos kame-shell.app
+          npx tauri signer sign ../dist/kame-shell-macos-aarch64.app.tar.gz
+          ls -l ../dist
+      - name: Upload
+        run: gh release upload "$TAG" dist/* --clobber -R "$GITHUB_REPOSITORY"
 
   publish:
     needs: [server, windows-app, macos-app]
