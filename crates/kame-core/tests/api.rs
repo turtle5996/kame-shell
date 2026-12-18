@@ -2624,6 +2624,15 @@ async fn workers_run_in_parallel_and_record_their_output() {
 }
 
 #[tokio::test]
+async fn ended_workers_ask_for_nothing() {
+    let server = Server::start().await;
+    let worker = server.spawn_worker(json!({"prompt": "use Bash"})).await;
+    assert_eq!(server.ended(&worker).await["status"], "failed");
+    let (_, pending) = server.get("/permissions/pending").await;
+    assert_eq!(pending, json!([]));
+}
+
+#[tokio::test]
 async fn worker_updates_are_announced() {
     let server = Server::start().await;
     let mut ws = server.events().await;

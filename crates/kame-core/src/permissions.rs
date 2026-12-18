@@ -214,6 +214,30 @@ pub(crate) async fn adopt(core: &Core, session: &Session, request: PermissionReq
     }
 }
 
+/// Refuses what a session still asks for. For workers that have ended: nobody
+/// looks at their chat, so their requests would wait forever.
+pub(crate) async fn close(core: &Core, session_id: &str) -> Result<()> {
+    let open: Vec<PermissionRequest> = sqlx::query(
+        "UPDATE permission_requests SET status = ?, decided_at = ?
+         WHERE session_id = ? AND status = 'pending' RETURNING *",
+    )
+    .bind(PermissionDecision::Deny.status())
+    .bind(now())
+    .bind(session_id)
+    .try_map(request_row)
+    .fetch_all(&core.store.db)
+    .await?;
+    for request in open {
+        core.emit(ClientEvent::PermissionDecided {
+            id: request.id,
+            session_id: request.session_id,
+            tool_name: request.tool_name,
+            decision: PermissionDecision::Deny,
+        });
+    }
+    Ok(())
+}
+
 // ---- handlers ----
 
 /// Newest first.

@@ -365,7 +365,10 @@ fn start(core: &AppState, id: &str, session_id: String, prompt: String, made: Op
     core.workers.running.lock().unwrap().insert(id.to_owned(), handle);
     let (core, id) = (core.clone(), id.to_owned());
     tokio::spawn(async move {
-        let outcome = work(&core, session_id, prompt, canceled).await;
+        let outcome = work(&core, session_id.clone(), prompt, canceled).await;
+        if let Err(error) = crate::permissions::close(&core, &session_id).await {
+            tracing::warn!(%error, id, "cannot close the permission requests of a worker");
+        }
         match finish(&core.store, &id, outcome).await {
             Ok(Some(task)) => core.emit(ClientEvent::TaskStatus(task)),
             Ok(None) => {}
