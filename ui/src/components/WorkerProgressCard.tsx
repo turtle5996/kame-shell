@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useMotion } from "../preferences";
 import type { WorkerInfo } from "../types";
 import { useWorkers, workerElapsed, workerState, workerSummary, type WorkerState } from "../useWorkers";
 import { StopIcon } from "./Icons";
@@ -35,15 +36,16 @@ function Line({ d, className = "" }: { d: string; className?: string }) {
 const Chevron = ({ open }: { open: boolean }) => (
   <Line
     d="M5 3l4 4-4 4"
-    className={`text-muted transition-transform motion-reduce:transition-none ${open ? "rotate-90" : ""}`}
+    className={`text-muted transition-transform ${open ? "rotate-90" : ""}`}
   />
 );
 
 function StateIcon({ state }: { state: WorkerState }) {
+  const motion = useMotion();
   if (state === "running") {
     return (
       <span aria-hidden className="grid size-3.5 shrink-0 place-items-center">
-        <span className="size-2 animate-pulse rounded-full bg-shell motion-reduce:animate-none" />
+        <span className={`size-2 rounded-full bg-shell ${motion ? "animate-pulse" : ""}`} />
       </span>
     );
   }
@@ -53,7 +55,7 @@ function StateIcon({ state }: { state: WorkerState }) {
 }
 
 const DOT: Record<WorkerState, string> = {
-  running: "animate-pulse bg-emerald-400 motion-reduce:animate-none",
+  running: "bg-emerald-400",
   done: "bg-emerald-400",
   failed: "bg-red-400",
   canceled: "bg-neutral-500",
@@ -61,13 +63,16 @@ const DOT: Record<WorkerState, string> = {
 
 /** Which AI it is, with how its work stands in the corner. */
 function WorkerBadge({ id, name, state }: { id: string; name?: string; state: WorkerState }) {
+  const pulse = useMotion() && state === "running" ? "animate-pulse" : "";
   return (
     <span
       aria-hidden
       className="relative grid size-[22px] shrink-0 place-items-center rounded-md border border-white/[0.08] bg-white/[0.04]"
     >
       <ProviderLogo id={id} name={name} size={14} />
-      <span className={`absolute -right-0.5 -bottom-0.5 size-2 rounded-full ring-2 ring-raised ${DOT[state]}`} />
+      <span
+        className={`absolute -right-0.5 -bottom-0.5 size-2 rounded-full ring-2 ring-raised ${pulse} ${DOT[state]}`}
+      />
     </span>
   );
 }

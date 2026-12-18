@@ -293,9 +293,9 @@ html[data-compact="true"] body {
   font-size: 12px;
 }
 
-html[data-motion="false"] *,
-html[data-motion="false"] *::before,
-html[data-motion="false"] *::after {
+html[data-motion="off"] *,
+html[data-motion="off"] *::before,
+html[data-motion="off"] *::after {
   animation-duration: 1ms !important;
   transition-duration: 1ms !important;
   transition-delay: 0s !important;
@@ -312,7 +312,7 @@ html[data-motion="false"] *::after {
 }
 
 /* Shortened like the others, a spinner would flicker instead of resting. */
-html[data-motion="false"] .spinner {
+html[data-motion="off"] .spinner {
   animation: none !important;
 }
 

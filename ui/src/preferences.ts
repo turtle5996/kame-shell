@@ -129,7 +129,7 @@ const subscribe = (listener: () => void) => {
 /** For code outside of components. */
 export const getPreferences = () => current;
 
-export const usePreferences = () => useSyncExternalStore(subscribe, () => current);
+export const usePreferences = () => useSyncExternalStore(subscribe, () => current, () => current);
 
 /** Windows asks for it when "Animation effects" is off, macOS with "Reduce motion". */
 const reduced = typeof matchMedia === "function" ? matchMedia("(prefers-reduced-motion: reduce)") : undefined;
@@ -139,7 +139,8 @@ const subscribeReduced = (listener: () => void) => {
 };
 
 /** The system asks for less motion. */
-export const useSystemReducesMotion = () => useSyncExternalStore(subscribeReduced, () => reduced?.matches ?? false);
+export const useSystemReducesMotion = () =>
+  useSyncExternalStore(subscribeReduced, () => reduced?.matches ?? false, () => false);
 
 /** Whether things move, after the setting and the system. */
 export function useMotion(): boolean {
