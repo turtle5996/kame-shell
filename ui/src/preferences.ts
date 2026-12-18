@@ -2,6 +2,9 @@ import { useSyncExternalStore } from "react";
 import { isSoundId, type SoundId } from "./sound";
 import { applyFontScale, clampFontScale, DEFAULT_FONT_SCALE } from "./useFontScale";
 
+/** Animations: as the system asks for, or always on or off. */
+export type MotionMode = "system" | "on" | "off";
+
 /** Whether quotas are told by what is left or by what is used. */
 export type QuotaDisplayMode = "remaining" | "used";
 
@@ -10,7 +13,7 @@ export interface Preferences {
   /** Server that is chosen first in forms; the Main Host when empty, as it is after changing that. */
   defaultHostId: string;
   density: "low" | "normal" | "high";
-  motion: boolean;
+  motion: MotionMode;
   compact: boolean;
   /** Text size in percent, from MIN_FONT_SCALE to MAX_FONT_SCALE. */
   fontScale: number;
@@ -43,7 +46,7 @@ const KEY = "kame.preferences";
 const DEFAULTS: Preferences = {
   defaultHostId: "",
   density: "normal",
-  motion: true,
+  motion: "system",
   compact: false,
   fontScale: DEFAULT_FONT_SCALE,
   soundId: "chime",
@@ -58,13 +61,19 @@ const DEFAULTS: Preferences = {
   pinnedProjects: [],
 };
 
+/** Older versions stored a switch, whose "on" did not overrule the system. */
+function motionMode(stored: unknown): MotionMode {
+  if (stored === "on" || stored === "off" || stored === "system") return stored;
+  return stored === false ? "off" : "system";
+}
+
 function load(): Preferences {
   try {
     const stored = JSON.parse(localStorage.getItem(KEY) ?? "{}") as Partial<Preferences>;
     return {
       defaultHostId: typeof stored.defaultHostId === "string" ? stored.defaultHostId : "",
       density: stored.density && Object.hasOwn(DENSITY, stored.density) ? stored.density : "normal",
-      motion: stored.motion !== false,
+      motion: motionMode(stored.motion),
       compact: stored.compact === true,
       fontScale: clampFontScale(stored.fontScale),
       soundId: isSoundId(stored.soundId) ? stored.soundId : DEFAULTS.soundId,
@@ -121,3 +130,20 @@ const subscribe = (listener: () => void) => {
 export const getPreferences = () => current;
 
 export const usePreferences = () => useSyncExternalStore(subscribe, () => current);
+
+/** Windows asks for it when "Animation effects" is off, macOS with "Reduce motion". */
+const reduced = typeof matchMedia === "function" ? matchMedia("(prefers-reduced-motion: reduce)") : undefined;
+const subscribeReduced = (listener: () => void) => {
+  reduced?.addEventListener("change", listener);
+  return () => reduced?.removeEventListener("change", listener);
+};
+
+/** The system asks for less motion. */
+export const useSystemReducesMotion = () => useSyncExternalStore(subscribeReduced, () => reduced?.matches ?? false);
+
+/** Whether things move, after the setting and the system. */
+export function useMotion(): boolean {
+  const { motion } = usePreferences();
+  const systemReduces = useSystemReducesMotion();
+  return motion === "on" || (motion === "system" && !systemReduces);
+}

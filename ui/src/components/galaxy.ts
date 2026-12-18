@@ -258,10 +258,10 @@ interface Nerve {
 
 export function createGalaxy(canvas: HTMLCanvasElement, { onPlace, onCamera }: Hooks) {
   const ctx = canvas.getContext("2d")!;
-  const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+  /** Already after the system's wish; see `useMotion`. */
   let motion = true;
   /** One still picture instead of an animation. */
-  const still = () => reduced.matches || !motion;
+  const still = () => !motion;
   /** Particles relative to the normal amount. */
   let density = 1;
   let ring = RING.filter((m) => m.rank < RING_SIZE);
@@ -761,7 +761,6 @@ export function createGalaxy(canvas: HTMLCanvasElement, { onPlace, onCamera }: H
   }
 
   document.addEventListener("visibilitychange", refresh);
-  reduced.addEventListener("change", refresh);
 
   return {
     setScene(next: Scene) {
@@ -825,7 +824,6 @@ export function createGalaxy(canvas: HTMLCanvasElement, { onPlace, onCamera }: H
     destroy() {
       cancelAnimationFrame(frame);
       document.removeEventListener("visibilitychange", refresh);
-      reduced.removeEventListener("change", refresh);
     },
   };
 }

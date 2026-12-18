@@ -26,7 +26,7 @@ import {
   SparklesIcon,
   TerminalIcon,
 } from "./Icons";
-import { DENSITY, usePreferences } from "../preferences";
+import { DENSITY, useMotion, usePreferences } from "../preferences";
 import type { UpdateResult } from "./UpdateSettings";
 import { createGalaxy, type Galaxy, type View } from "./galaxy";
 import {
@@ -231,7 +231,8 @@ interface Props {
 
 export const Hub = memo(function Hub(props: Props) {
   const { link, error, activity, serverId, focusId, chatOpen, covered } = props;
-  const { density, motion } = usePreferences();
+  const { density } = usePreferences();
+  const motion = useMotion();
   const { onVisit, onOpen, onChat, onAddAi, onProject, onAddProject, onTerminal } = props;
   const { onCloseChat, onServers, onPersona, onSetMainHost, onPrimaryAi, onRefresh } = props;
   const { onUpdateNode, onOpenUpdateSettings } = props;
@@ -799,10 +800,10 @@ function nodeStatus(node: Node, link: Link, working: boolean): string {
 
 /** Pulses, unless motion is off: the global 1ms override would make it flicker. */
 function WorkingDot({ color }: { color: string }) {
-  const { motion } = usePreferences();
+  const motion = useMotion();
   return (
     <span
-      className={`size-1.5 shrink-0 rounded-full ${motion ? "motion-safe:animate-pulse" : ""}`}
+      className={`size-1.5 shrink-0 rounded-full ${motion ? "animate-pulse" : ""}`}
       style={{ background: color, boxShadow: `0 0 6px ${color}` }}
     />
   );

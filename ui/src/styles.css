@@ -302,9 +302,9 @@ html[data-motion="false"] *::after {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
+  html:not([data-motion="on"]) *,
+  html:not([data-motion="on"]) *::before,
+  html:not([data-motion="on"]) *::after {
     animation-duration: 1ms !important;
     transition-duration: 1ms !important;
     transition-delay: 0s !important;
@@ -317,7 +317,7 @@ html[data-motion="false"] .spinner {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .spinner {
+  html:not([data-motion="on"]) .spinner {
     animation: none !important;
   }
 }

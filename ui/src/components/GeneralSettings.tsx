@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { setPreferences, usePreferences } from "../preferences";
+import { setPreferences, usePreferences, useSystemReducesMotion, type MotionMode } from "../preferences";
 import type { Node } from "../types";
 import { changeFontScale, DEFAULT_FONT_SCALE, MAX_FONT_SCALE, MIN_FONT_SCALE } from "../useFontScale";
 import { MacosPermissionsCard } from "./MacosPermissionsCard";
@@ -17,6 +17,7 @@ interface Props {
 
 export function GeneralSettings({ nodes, online, onSetMainHost }: Props) {
   const { defaultHostId, density, motion, compact, fontScale } = usePreferences();
+  const systemReduces = useSystemReducesMotion();
   const { working, outcome, run } = useJob<"main">();
   const [pending, setPending] = useState("");
   const mainId = nodes.find((n) => n.is_main_host)?.id ?? "";
@@ -83,8 +84,29 @@ export function GeneralSettings({ nodes, online, onSetMainHost }: Props) {
             onChange={(value) => setPreferences({ density: value })}
           />
         </Row>
-        <Row title="모션" hint="끄면 허브가 정지 화면이 되고 전환 효과가 사라집니다.">
-          <Switch label="모션" checked={motion} onChange={(value) => setPreferences({ motion: value })} />
+        <Row
+          title="모션"
+          hint={
+            motion === "system" && systemReduces ? (
+              <span className="text-amber-300">
+                시스템이 애니메이션을 줄이도록 설정되어 허브와 작업 표시가 멈춰 있습니다(Windows: 설정 → 접근성 →
+                시각 효과 → 애니메이션 효과). 여기서 &lsquo;켜기&rsquo;를 고르면 앱에서는 움직입니다.
+              </span>
+            ) : (
+              "끄면 허브가 정지 화면이 되고 전환 효과가 사라집니다. 시스템 설정은 OS의 애니메이션 줄이기를 따릅니다."
+            )
+          }
+        >
+          <Segmented<MotionMode>
+            label="모션"
+            value={motion}
+            options={[
+              ["system", "시스템 설정"],
+              ["on", "켜기"],
+              ["off", "끄기"],
+            ]}
+            onChange={(value) => setPreferences({ motion: value })}
+          />
         </Row>
         <Row title="텍스트 크기" hint="화면의 글자 크기를 조절합니다. 단축키: ⌘+ / ⌘- / ⌘0">
           <div role="group" aria-label="텍스트 크기" className="flex shrink-0 items-center gap-2">
