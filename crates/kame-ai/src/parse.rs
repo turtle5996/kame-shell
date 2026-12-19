@@ -31,6 +31,8 @@ pub(crate) struct Turn {
     pub rate_limits: Vec<QuotaBucket>,
     /// The session in which the CLI keeps the conversation (`claude`).
     pub cli_session_id: Option<String>,
+    /// Tokens of the prompt of the latest step (`claude`).
+    pub context: Option<i64>,
 }
 
 impl Turn {
@@ -243,7 +245,17 @@ pub(crate) fn claude_cli(v: &Value, turn: &mut Turn) -> Result<Option<String>> {
         Some("stream_event") if v["parent_tool_use_id"].is_null() => {
             let event = &v["event"];
             match event["type"].as_str() {
-                Some("message_start") => turn.model = text(&event["message"]["model"]),
+                Some("message_start") => {
+                    turn.model = text(&event["message"]["model"]);
+                    let usage = &event["message"]["usage"];
+                    if usage.is_object() {
+                        turn.context = Some(
+                            int(&usage["input_tokens"])
+                                + int(&usage["cache_read_input_tokens"])
+                                + int(&usage["cache_creation_input_tokens"]),
+                        );
+                    }
+                }
                 // Separate the text around tool calls into paragraphs.
                 Some("content_block_start")
                     if event["content_block"]["type"] == "text" && turn.has_text() =>
@@ -518,6 +530,16 @@ data: {"candidates":[{"content":{"parts":[{"text":"!"}]},"finishReason":"STOP"}]
         assert_eq!(reply, "hi");
         assert_eq!(counts(&turn), (2, 4, 9673, 12798));
         assert_eq!(turn.reported_cost, Some(0.0027));
+    }
+
+    #[test]
+    fn claude_cli_context_is_the_prompt_of_the_last_main_step() {
+        let (_, turn) = run(claude_cli, r#"
+{"type":"stream_event","event":{"type":"message_start","message":{"usage":{"input_tokens":5,"cache_read_input_tokens":100,"cache_creation_input_tokens":10}}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"message_start","message":{"usage":{"input_tokens":3,"cache_read_input_tokens":200,"cache_creation_input_tokens":20}}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"message_start","message":{"usage":{"input_tokens":9,"cache_read_input_tokens":9000}}},"parent_tool_use_id":"toolu_1"}
+{"type":"result","result":"hi","usage":{"input_tokens":8,"cache_read_input_tokens":300,"output_tokens":4}}"#).unwrap();
+        assert_eq!(turn.context, Some(223));
     }
 
     #[test]

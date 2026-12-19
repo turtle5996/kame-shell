@@ -50,7 +50,13 @@ impl AiProvider for LocalProvider {
         };
         let turn = http::stream(request, parser, &tx).await?;
         let usage = turn.into_record(BackendType::Local, self.provider, &req.model, |_, _| 0.0);
-        let _ = tx.send(StreamEvent::Done { usage: usage.clone(), cli_session_id: None }).await;
+        let _ = tx
+            .send(StreamEvent::Done {
+                usage: usage.clone(),
+                cli_session_id: None,
+                context_tokens: None,
+            })
+            .await;
         Ok(usage)
     }
 }

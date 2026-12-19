@@ -109,7 +109,13 @@ impl AiProvider for ApiProvider {
         let usage = turn.into_record(BackendType::Api, self.provider, &req.model, |model, t| {
             self.pricing.estimate(model, t)
         });
-        let _ = tx.send(StreamEvent::Done { usage: usage.clone(), cli_session_id: None }).await;
+        let _ = tx
+            .send(StreamEvent::Done {
+                usage: usage.clone(),
+                cli_session_id: None,
+                context_tokens: None,
+            })
+            .await;
         Ok(usage)
     }
 }

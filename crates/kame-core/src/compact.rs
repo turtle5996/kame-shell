@@ -58,7 +58,7 @@ async fn run_slash(core: &Core, session: &Session, command: &str) -> Result<Post
 }
 
 /// The caller holds the session's [`Turn`].
-async fn compact(core: &Core, session: &Session) -> Result<CompactResponse> {
+pub(crate) async fn compact(core: &Core, session: &Session) -> Result<CompactResponse> {
     // The AI of another machine reads the history kept there, not this copy.
     if let Some(id) = core.store.remote_session_id(&session.id).await? {
         if let Some(remote) = remote::of(core, &session.node_id).await? {

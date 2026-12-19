@@ -65,6 +65,9 @@ pub enum StreamEvent {
         /// What [`ChatRequest::cli_session_id`] continues the conversation.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cli_session_id: Option<String>,
+        /// Tokens the model was given at its last step, as far as it is known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_tokens: Option<i64>,
     },
 }
 

@@ -78,14 +78,32 @@ impl AiProvider for FakeAi {
             tx.send(StreamEvent::Delta { text: resumed.into() }).await?;
             let usage = self.usage(req.model);
             let cli_session_id = Some(format!("after {prompt}"));
-            tx.send(StreamEvent::Done { usage: usage.clone(), cli_session_id }).await?;
+            tx.send(StreamEvent::Done {
+                usage: usage.clone(),
+                cli_session_id,
+                context_tokens: None,
+            })
+            .await?;
+            return Ok(usage);
+        }
+        if prompt == "huge" {
+            tx.send(StreamEvent::Delta { text: "big".into() }).await?;
+            let usage = self.usage(req.model);
+            let (cli_session_id, context_tokens) = (Some("huge".into()), Some(150_000));
+            tx.send(StreamEvent::Done { usage: usage.clone(), cli_session_id, context_tokens })
+                .await?;
             return Ok(usage);
         }
         if prompt.contains("session prompt ") {
             tx.send(StreamEvent::Delta { text: prompt.clone() }).await?;
             let usage = self.usage(req.model);
             let cli_session_id = Some("kept".into());
-            tx.send(StreamEvent::Done { usage: usage.clone(), cli_session_id }).await?;
+            tx.send(StreamEvent::Done {
+                usage: usage.clone(),
+                cli_session_id,
+                context_tokens: None,
+            })
+            .await?;
             return Ok(usage);
         }
         if prompt == "in parts" {
@@ -2494,6 +2512,27 @@ async fn canceling_reaches_the_server_of_the_ai() {
     });
     assert_eq!(said.0.as_u16(), 499, "{}", said.1);
     assert_eq!(a.say(&id, "next").await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn conversations_are_compacted_once_the_context_is_large() {
+    let server = Server::start().await;
+    let id = server.session(json!({"ai_profile_id": "claude"})).await;
+    let messages = format!("/sessions/{id}/messages");
+    for prompt in ["first", "second", "third"] {
+        server.say(&id, prompt).await;
+    }
+    assert_eq!(server.get(&messages).await.1.as_array().unwrap().len(), 6);
+    let (status, reply) = server.say(&id, "huge").await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let after = server.get(&messages).await.1;
+    let after = after.as_array().unwrap();
+    assert_eq!(after.len(), 5, "{after:?}");
+    assert_eq!(after[0]["role"], "system");
+    assert_eq!(after[4]["content"], "big");
+    // The CLI's session, which holds the whole context, is not resumed.
+    let (_, reply) = server.say(&id, "session").await;
+    assert_eq!(reply["assistant_message"]["content"], "new");
 }
 
 #[tokio::test]

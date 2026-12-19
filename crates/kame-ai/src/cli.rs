@@ -506,10 +506,13 @@ impl AiProvider for CliProvider {
         }
 
         let cli_session_id = turn.cli_session_id.take();
+        let context_tokens = turn.context;
         let usage = turn.into_record(BackendType::Cli, self.provider, &req.model, |model, t| {
             self.pricing.estimate(model, t)
         });
-        let _ = tx.send(StreamEvent::Done { usage: usage.clone(), cli_session_id }).await;
+        let _ = tx
+            .send(StreamEvent::Done { usage: usage.clone(), cli_session_id, context_tokens })
+            .await;
         Ok(usage)
     }
 }

@@ -26,6 +26,9 @@ const OLD_REPLY_TAIL: usize = 300;
 /// Characters of all earlier messages together, without the summary.
 const MAX_HISTORY: usize = 24_000;
 
+/// A conversation that the AI is given this many tokens of is compacted after the turn.
+const AUTO_COMPACT_TOKENS: i64 = 100_000;
+
 /// The error of a turn that ended without a result.
 const INTERRUPTED: &str = "작업이 완료되기 전에 중단되었습니다.";
 
@@ -250,6 +253,27 @@ pub async fn send(
     })?
 }
 
+/// Lets the next message start a fresh CLI session, with older messages digested.
+async fn auto_compact(core: &Core, session: &Session, context_tokens: Option<i64>) {
+    let result = match compact::compact(core, session).await {
+        Ok(done) if done.compacted => Ok(done.removed_messages),
+        // Too few messages to digest: they are all resent as they are.
+        Ok(_) => core.store.set_cli_session_id(session, None).await.map(|()| 0),
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(removed) => {
+            tracing::info!(
+                session_id = session.id,
+                context_tokens,
+                removed,
+                "compacted the context"
+            )
+        }
+        Err(error) => tracing::warn!(%error, session_id = session.id, "cannot compact the context"),
+    }
+}
+
 /// Shortens the context of a prompt, which is the last message and never touched.
 fn trim_history_for_budget(mut messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
     let Some(prompt) = messages.pop() else { return messages };
@@ -293,6 +317,7 @@ struct Answer {
     /// Tools the AI was refused.
     denied: Vec<String>,
     cli_session_id: Option<String>,
+    context_tokens: Option<i64>,
 }
 
 /// Asks the AI and passes on its reply as it is written.
@@ -307,6 +332,7 @@ async fn ask(
     let mut reply = String::new();
     let mut denied = Vec::new();
     let mut cli_session = None;
+    let mut context_tokens = None;
     let forward = async {
         while let Some(event) = rx.recv().await {
             match event {
@@ -320,12 +346,15 @@ async fn ask(
                 }
                 StreamEvent::RateLimit { buckets } => quota::record(core, provider, buckets).await,
                 StreamEvent::Denied { tools } => denied.extend(tools),
-                StreamEvent::Done { cli_session_id, .. } => cli_session = cli_session_id,
+                StreamEvent::Done { cli_session_id, context_tokens: tokens, .. } => {
+                    cli_session = cli_session_id;
+                    context_tokens = tokens;
+                }
             }
         }
     };
     let (result, ()) = tokio::join!(ai.stream_chat(request, tx), forward);
-    Answer { result, reply, denied, cli_session_id: cli_session }
+    Answer { result, reply, denied, cli_session_id: cli_session, context_tokens }
 }
 
 async fn run(
@@ -439,7 +468,7 @@ async fn run(
         ask(core, session, message_id, ai, request).await
     };
     let answer = cancel.guard(answer).await.ok_or_else(canceled)?;
-    let Answer { result, reply, denied, cli_session_id } = answer;
+    let Answer { result, reply, denied, cli_session_id, context_tokens } = answer;
     if denied.is_empty() {
         if result.is_ok() {
             core.grants.finish(&session.id);
@@ -456,6 +485,9 @@ async fn run(
     store.record_usage(session, &usage).await?;
     core.emit(ClientEvent::MessageDone(assistant_message.clone()));
     core.emit(ClientEvent::UsageRecorded { session_id: session.id.clone(), usage: usage.clone() });
+    if context_tokens.is_some_and(|tokens| tokens >= AUTO_COMPACT_TOKENS) {
+        auto_compact(core, session, context_tokens).await;
+    }
     Ok(PostMessageResponse { user_message, assistant_message, usage })
 }
 
