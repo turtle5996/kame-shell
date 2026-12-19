@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { api, type Effort, type ModelChange } from "../api";
 import type { AiProfile } from "../types";
+import { baseModel, modelEntries, modelLabel, type ModelEntry } from "../modelList";
 import { Badge } from "./Badge";
 
 interface Family {
@@ -12,7 +13,7 @@ interface Family {
 
 const CLAUDE: Family = {
   name: "Claude",
-  models: ["claude-opus-5-5", "claude-sonnet-4-6", "claude-haiku-4-5"],
+  models: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
   icon: <path d="M8 1.5v13M1.5 8h13M3.4 3.4l9.2 9.2M12.6 3.4l-9.2 9.2" />,
 };
 const CODEX: Family = {
@@ -126,7 +127,7 @@ export function ModelSwitcher(props: Props) {
     setPlace({ up: goesUp, height: Math.min(wanted, goesUp ? above : below) });
   };
 
-  const name = model || profile.name;
+  const name = model ? modelLabel(baseModel(profile.provider, model)).label : profile.name;
   const level = EFFORTS.find((e) => e.value === effort)?.label ?? effort;
 
   return (
@@ -202,14 +203,17 @@ function Picker({ profile, nodeId, model, effort, onSwitch, className, style, on
     return () => void latest.current++;
   }, [load]);
 
-  // An empty name is the AI's own default.
   const known = liveModels.get(key) ?? familyOf(profile).models;
-  const models = [...new Set(["", ...(model && !known.includes(model) ? [model] : []), ...known])];
+  const current = model ? baseModel(provider, model) : "";
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-  const matches = models.filter((m) => {
-    const text = (m || `기본 모델 ${profile.model}`).toLowerCase();
+  const matches = modelEntries(provider, [...(current ? [current] : []), ...known]).filter((e) => {
+    const text = `${e.id} ${e.label}`.toLowerCase();
     return words.every((word) => text.includes(word));
   });
+  const fallback = profile.model ? modelLabel(baseModel(provider, profile.model)).label : "";
+  const showDefault = words.every((word) => `기본 모델 ${fallback}`.toLowerCase().includes(word));
+  const newer = matches.filter((e) => !e.older);
+  const older = matches.filter((e) => e.older);
 
   const choose = (next: string) => {
     onDone();
@@ -261,32 +265,27 @@ function Picker({ profile, nodeId, model, effort, onSwitch, className, style, on
             최신 목록을 가져오지 못해 저장된 목록을 표시합니다.
           </p>
         )}
-        {matches.map((m) => {
-          const selected = m === (model ?? "");
-          return (
-            <button
-              key={m}
-              type="button"
-              aria-pressed={selected}
-              onClick={() => choose(m)}
-              title={m || undefined}
-              className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left hover:bg-line ${
-                selected ? "bg-line/60" : ""
-              }`}
-            >
-              <span className="min-w-0 truncate">
-                {m || "기본 모델"}
-                {!m && profile.model && <span className="ml-1.5 text-xs text-muted">{profile.model}</span>}
-              </span>
-              {selected && (
-                <span aria-hidden className="ml-auto shrink-0 font-semibold text-shell">
-                  ✓
-                </span>
-              )}
-            </button>
-          );
-        })}
-        {matches.length === 0 && <p className="px-2 py-3 text-muted">일치하는 모델이 없습니다.</p>}
+        {showDefault && (
+          <ModelRow
+            entry={{ id: "", label: "기본 모델", hint: fallback, older: false }}
+            selected={current === ""}
+            onChoose={choose}
+          />
+        )}
+        {newer.map((e) => (
+          <ModelRow key={e.id} entry={e} selected={e.id === current} onChoose={choose} />
+        ))}
+        {older.length > 0 && (
+          <details open={words.length > 0 || older.some((e) => e.id === current)} className="mt-1">
+            <summary className="cursor-pointer px-2 py-1 text-xs text-muted hover:text-text">
+              이전 모델 {older.length}개
+            </summary>
+            {older.map((e) => (
+              <ModelRow key={e.id} entry={e} selected={e.id === current} onChoose={choose} />
+            ))}
+          </details>
+        )}
+        {matches.length === 0 && !showDefault && <p className="px-2 py-3 text-muted">일치하는 모델이 없습니다.</p>}
         <form
           className="p-1"
           onSubmit={(e) => {
@@ -310,6 +309,38 @@ function Picker({ profile, nodeId, model, effort, onSwitch, className, style, on
         onChange={(next) => onSwitch({ ai_profile_id: profile.id, model: model ?? "", effort: next })}
       />
     </div>
+  );
+}
+
+function ModelRow({
+  entry,
+  selected,
+  onChoose,
+}: {
+  entry: ModelEntry;
+  selected: boolean;
+  onChoose: (model: string) => void;
+}) {
+  return (
+    <button
+      type="button"
+      aria-pressed={selected}
+      onClick={() => onChoose(entry.id)}
+      title={entry.id || undefined}
+      className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left hover:bg-line ${
+        selected ? "bg-line/60" : ""
+      }`}
+    >
+      <span className="min-w-0 truncate">
+        {entry.label}
+        {entry.hint && <span className="ml-1.5 text-xs text-muted">{entry.hint}</span>}
+      </span>
+      {selected && (
+        <span aria-hidden className="ml-auto shrink-0 font-semibold text-shell">
+          ✓
+        </span>
+      )}
+    </button>
   );
 }
 
