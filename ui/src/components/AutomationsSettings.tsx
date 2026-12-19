@@ -21,18 +21,13 @@ import {
   useJob,
 } from "./SettingsParts";
 import { NodeOptions } from "./TransferSettings";
+import { DAY_LABELS, fromCron, toCron, type PickedSchedule } from "../cronPicker";
 
 const TRIGGERS = [
   ["cron", "반복"],
   ["once", "한 번"],
   ["webhook", "Webhook"],
 ] as const satisfies readonly (readonly [TriggerType, string])[];
-const PRESETS = [
-  ["0 * * * *", "매시간"],
-  ["0 9 * * *", "매일 9시"],
-  ["0 9 * * MON-FRI", "평일 9시"],
-  ["0 9 * * MON", "매주 월요일 9시"],
-] as const;
 /** Runs listed below all automations together. */
 const RECENT = 20;
 const RUNNING_CHECK_MS = 5_000;
@@ -204,33 +199,7 @@ function AutomationForm({ systems, automations, online, onDone, editing: e }: Fo
           <Segmented label="실행 조건" value={trigger} options={TRIGGERS} onChange={setTrigger} />
           <div className="min-w-0 flex-1">
             {trigger === "cron" && (
-              <>
-                <input
-                  aria-label="Cron 식"
-                  value={cron}
-                  onChange={(e) => setCron(e.target.value)}
-                  placeholder={`분 시 일 월 요일 (${ZONE} 기준)`}
-                  title={`${ZONE} 시간 기준`}
-                  spellCheck={false}
-                  autoCapitalize="off"
-                  autoCorrect="off"
-                  className={MONO_FIELD}
-                />
-                <div className="mt-1.5 flex flex-wrap gap-1.5">
-                  {PRESETS.map(([value, label]) => (
-                    <button
-                      key={value}
-                      type="button"
-                      aria-pressed={cron === value}
-                      onClick={() => setCron(value)}
-                      className="rounded-full border border-line px-2.5 text-xs leading-5.5 text-muted hover:text-text aria-pressed:border-shell aria-pressed:text-shell"
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-                <p className="mt-1 text-xs text-muted">{ZONE} 시간 기준</p>
-              </>
+              <CronPicker cron={cron} onChange={setCron} />
             )}
             {trigger === "once" && (
               <input
@@ -280,6 +249,117 @@ function AutomationForm({ systems, automations, online, onDone, editing: e }: Fo
         </button>
       </div>
     </form>
+  );
+}
+
+const CHIP =
+  "rounded-full border border-line px-2.5 text-xs leading-5.5 text-muted hover:text-text aria-pressed:border-shell aria-pressed:text-shell";
+const pad = (n: number) => String(n).padStart(2, "0");
+
+/** Picks a time and weekdays; cron by hand only when asked for. */
+function CronPicker({ cron, onChange }: { cron: string; onChange: (cron: string) => void }) {
+  const picked = fromCron(cron);
+  const [manual, setManual] = useState(!picked);
+  if (manual || !picked) {
+    return (
+      <>
+        <input
+          aria-label="Cron 식"
+          value={cron}
+          onChange={(e) => onChange(e.target.value)}
+          placeholder="분 시 일 월 요일"
+          spellCheck={false}
+          autoCapitalize="off"
+          autoCorrect="off"
+          className={MONO_FIELD}
+        />
+        <p className="mt-1 text-xs text-muted">
+          {ZONE} 시간 기준 ·{" "}
+          <button
+            type="button"
+            className="underline hover:text-text"
+            onClick={() => {
+              if (!fromCron(cron)) onChange("0 9 * * *");
+              setManual(false);
+            }}
+          >
+            시간 고르기로
+          </button>
+        </p>
+      </>
+    );
+  }
+  const set = (change: Partial<PickedSchedule>) => onChange(toCron({ ...picked, ...change }));
+  const everyDay = picked.days.length === 7;
+  return (
+    <>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <button type="button" aria-pressed={picked.hourly} onClick={() => set({ hourly: true })} className={CHIP}>
+          매시간
+        </button>
+        <button
+          type="button"
+          aria-pressed={!picked.hourly && everyDay}
+          onClick={() => set({ hourly: false, days: [0, 1, 2, 3, 4, 5, 6] })}
+          className={CHIP}
+        >
+          매일
+        </button>
+        <span className="mx-0.5 h-4 border-l border-line" />
+        {DAY_LABELS.map((label, d) => (
+          <button
+            key={label}
+            type="button"
+            aria-pressed={!picked.hourly && !everyDay && picked.days.includes(d)}
+            onClick={() => {
+              const from = picked.hourly || everyDay ? [] : picked.days;
+              const days = from.includes(d) ? from.filter((x) => x !== d) : [...from, d];
+              set({ hourly: false, days: days.length ? days : [0, 1, 2, 3, 4, 5, 6] });
+            }}
+            className={`${CHIP} px-2`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      <div className="mt-1.5 flex items-center gap-2 text-xs text-muted">
+        {picked.hourly ? (
+          <label className="flex items-center gap-1.5">
+            매시
+            <select
+              aria-label="분"
+              value={picked.minute}
+              onChange={(e) => set({ minute: Number(e.target.value) })}
+              className={`${FIELD} w-auto`}
+            >
+              {Array.from({ length: 12 }, (_, i) => i * 5)
+                .concat(picked.minute % 5 ? [picked.minute] : [])
+                .sort((a, b) => a - b)
+                .map((m) => (
+                  <option key={m} value={m}>
+                    {pad(m)}분
+                  </option>
+                ))}
+            </select>
+          </label>
+        ) : (
+          <input
+            type="time"
+            aria-label="실행 시각"
+            value={`${pad(picked.hour)}:${pad(picked.minute)}`}
+            onChange={(e) => {
+              const [h, m] = e.target.value.split(":").map(Number);
+              if (!Number.isNaN(h) && !Number.isNaN(m)) set({ hour: h, minute: m });
+            }}
+            className={`${FIELD} w-auto`}
+          />
+        )}
+        <span>{ZONE} 시간 기준</span>
+        <button type="button" className="ml-auto underline hover:text-text" onClick={() => setManual(true)}>
+          직접 입력
+        </button>
+      </div>
+    </>
   );
 }
 
