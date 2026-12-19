@@ -37,7 +37,8 @@ const PRESETS = [
 const RECENT = 20;
 const RUNNING_CHECK_MS = 5_000;
 
-const isRunning = (run: AutomationRun) => !run.finished_at && !/fail|error|done|success|complete|skip|cancel/i.test(run.status);
+const isRunning = (run: AutomationRun) =>
+  !run.finished_at && !/fail|error|done|success|complete|skip|cancel/i.test(run.status);
 
 interface Props {
   systems: System[];
@@ -67,11 +68,11 @@ export function AutomationsSettings({ systems, automations, online, active }: Pr
         }
       >
         {creating && (
-          <CreateForm
+          <AutomationForm
             systems={systems}
             automations={automations}
             online={online}
-            onCreated={() => setCreating(false)}
+            onDone={() => setCreating(false)}
           />
         )}
         {error && <LoadError what="자동화를" error={error} onRetry={() => void reload()} />}
@@ -87,42 +88,49 @@ export function AutomationsSettings({ systems, automations, online, active }: Pr
   );
 }
 
-interface CreateProps {
+interface FormProps {
   systems: System[];
   automations: Automations;
   online: boolean;
-  onCreated: () => void;
+  onDone: () => void;
+  /** Edits this automation instead of making a new one. */
+  editing?: Automation;
 }
 
-function CreateForm({ systems, automations, online, onCreated }: CreateProps) {
+/** An ISO time as a `datetime-local` value in local time. */
+const toLocalInput = (iso?: string | null) => {
+  const d = iso ? new Date(iso) : undefined;
+  if (!d || Number.isNaN(d.getTime())) return "";
+  return new Date(d.getTime() - d.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+};
+
+function AutomationForm({ systems, automations, online, onDone, editing: e }: FormProps) {
   const { defaultHostId } = usePreferences();
-  const [name, setName] = useState("");
+  const [name, setName] = useState(e?.name ?? "");
   // Empty until chosen, so the defaults follow the lists.
-  const [nodeId, setNodeId] = useState("");
-  const [profileId, setProfileId] = useState("");
-  const [trigger, setTrigger] = useState<TriggerType>("cron");
-  const [cron, setCron] = useState("0 9 * * *");
-  const [once, setOnce] = useState("");
-  const [prompt, setPrompt] = useState("");
-  const [notify, setNotify] = useState(false);
-  const { working, outcome, run, clear } = useJob<"create">();
+  const [nodeId, setNodeId] = useState(e?.node_id ?? "");
+  const [profileId, setProfileId] = useState(e?.ai_profile_id ?? "");
+  const [trigger, setTrigger] = useState<TriggerType>(e?.trigger_type ?? "cron");
+  const [cron, setCron] = useState(e?.trigger_type === "cron" ? (e.schedule ?? "") : "0 9 * * *");
+  const [once, setOnce] = useState(e?.trigger_type === "once" ? toLocalInput(e.schedule) : "");
+  const [prompt, setPrompt] = useState(e?.prompt ?? "");
+  const [notify, setNotify] = useState(e?.notify_discord ?? false);
+  const { working, outcome, run, clear } = useJob<"save">();
 
   const system =
-    systems.find((s) => s.node.id === nodeId) ??
-    systems.find((s) => s.node.id === defaultHostId) ??
-    systems[0];
+    systems.find((s) => s.node.id === nodeId) ?? systems.find((s) => s.node.id === defaultHostId) ?? systems[0];
   const ais = system ? (system.sun ? [system.sun, ...system.planets] : system.planets) : [];
   const profile = ais.find((p) => p.id === profileId) ?? ais[0];
   const scheduled = trigger === "webhook" || (trigger === "cron" ? cron.trim() !== "" : once !== "");
   const ready = Boolean(online && name.trim() && prompt.trim() && profile && scheduled) && !working;
 
   const create = () =>
-    run("create", async () => {
+    run("save", async () => {
       const at = new Date(once);
       if (trigger === "once" && !(at.getTime() > Date.now())) {
         return { ok: false, message: "실행 시각은 지금보다 뒤여야 합니다." };
       }
-      await automations.create({
+      const fields = {
         name: name.trim(),
         node_id: system!.node.id,
         ai_profile_id: profile!.id,
@@ -131,14 +139,15 @@ function CreateForm({ systems, automations, online, onCreated }: CreateProps) {
         ...(trigger === "once" && { schedule: at.toISOString() }),
         prompt: prompt.trim(),
         notify_discord: notify,
-        enabled: true,
-      });
-      onCreated();
+      };
+      if (e) await automations.update(e.id, fields);
+      else await automations.create({ ...fields, enabled: true });
+      onDone();
     });
 
   return (
     <form
-      aria-label="새 자동화"
+      aria-label={e ? `${e.name} 수정` : "새 자동화"}
       className="space-y-3 px-4 py-4"
       onChange={clear}
       onSubmit={(e: FormEvent) => {
@@ -255,8 +264,13 @@ function CreateForm({ systems, automations, online, onCreated }: CreateProps) {
           결과를 Discord로 알림
         </label>
         <OutcomeText outcome={outcome} className="min-w-0 flex-1" />
+        {e && (
+          <button type="button" onClick={onDone} className={BUTTON}>
+            취소
+          </button>
+        )}
         <button type="submit" disabled={!ready} className={PRIMARY}>
-          {working ? "만드는 중…" : "만들기"}
+          {e ? (working ? "저장 중…" : "저장") : working ? "만드는 중…" : "만들기"}
         </button>
       </div>
     </form>
@@ -272,6 +286,7 @@ interface RowProps {
 
 function AutomationRow({ automation: a, systems, automations, online }: RowProps) {
   const [confirming, setConfirming] = useState(false);
+  const [editing, setEditing] = useState(false);
   const { working, outcome, run } = useJob<"toggle" | "run" | "delete">();
   const busy = !online || working !== undefined;
   const system = systems.find((s) => s.node.id === a.node_id);
@@ -284,6 +299,18 @@ function AutomationRow({ automation: a, systems, automations, online }: RowProps
       : a.trigger_type === "once"
         ? `한 번 · ${formatTime(a.schedule)}`
         : `반복 · ${a.schedule ?? ""}`;
+
+  if (editing) {
+    return (
+      <AutomationForm
+        systems={systems}
+        automations={automations}
+        online={online}
+        editing={a}
+        onDone={() => setEditing(false)}
+      />
+    );
+  }
 
   return (
     <div className="px-4 py-3">
@@ -298,26 +325,43 @@ function AutomationRow({ automation: a, systems, automations, online }: RowProps
         {confirming ? (
           <>
             <span className="shrink-0 text-xs">삭제할까요?</span>
-            <button type="button" autoFocus disabled={working !== undefined} onClick={() => setConfirming(false)} className={BUTTON}>
+            <button
+              type="button"
+              autoFocus
+              disabled={working !== undefined}
+              onClick={() => setConfirming(false)}
+              className={BUTTON}
+            >
               취소
             </button>
           </>
         ) : (
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() =>
-              void run("run", async () => {
-                const { status } = await automations.runNow(a.id);
-                return /fail|error/i.test(status)
-                  ? { ok: false, message: "실행하지 못했습니다. 아래 실행 기록을 확인하세요." }
-                  : { ok: true, message: "실행했습니다. 결과는 아래 실행 기록에 표시됩니다." };
-              })
-            }
-            className={BUTTON}
-          >
-            {working === "run" ? "실행 중…" : "지금 실행"}
-          </button>
+          <>
+            <button type="button" disabled={busy} onClick={() => setEditing(true)} className={BUTTON}>
+              수정
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() =>
+                void run("run", async () => {
+                  const { status } = await automations.runNow(a.id);
+                  return /fail|error/i.test(status)
+                    ? {
+                        ok: false,
+                        message: "실행하지 못했습니다. 아래 실행 기록을 확인하세요.",
+                      }
+                    : {
+                        ok: true,
+                        message: "실행했습니다. 결과는 아래 실행 기록에 표시됩니다.",
+                      };
+                })
+              }
+              className={BUTTON}
+            >
+              {working === "run" ? "실행 중…" : "지금 실행"}
+            </button>
+          </>
         )}
         <button
           type="button"
