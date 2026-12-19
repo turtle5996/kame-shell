@@ -290,6 +290,7 @@ export function Workspace(props: Props) {
         <Composer
           chat={chat}
           inputRef={input}
+          draftKey={`${entry.id}:${projectId ?? ""}:${worktreeId ?? ""}`}
           placeholder="메시지 입력 (Shift+Enter로 줄바꿈)"
           className="mx-auto w-full max-w-3xl px-6 pb-4"
         />

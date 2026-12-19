@@ -152,12 +152,29 @@ interface WriteOptions {
  * as Korean working; the draft is read back from it. Everything the browser
  * would not get right is done on the draft and written into the input.
  */
+/** Unsent drafts by chat, for as long as the app runs. */
+const keptDrafts = new Map<string, string>();
+
 export function useDraft(
   inputRef: RefObject<HTMLDivElement | null>,
   files: PendingFile[],
   onOpenImage: (key: number) => void,
+  keepAs?: string,
 ) {
   const [draft, setDraft] = useState("");
+  // What was being written survives leaving the chat; its images do not.
+  useEffect(() => {
+    if (!keepAs) return;
+    const kept = keptDrafts.get(keepAs);
+    if (kept) write({ text: kept, cursor: kept.length });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [keepAs]);
+  useEffect(() => {
+    if (!keepAs) return;
+    const text = withoutPills(draft);
+    if (text.trim()) keptDrafts.set(keepAs, text);
+    else keptDrafts.delete(keepAs);
+  }, [keepAs, draft]);
   const numbers = useMemo(() => numberImages(files), [files]);
   const mentioned = useMemo(() => mentionedKeys(draft), [draft]);
   const history = useRef(new DraftHistory());

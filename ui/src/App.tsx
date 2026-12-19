@@ -30,6 +30,25 @@ interface Target {
   worktree: Worktree | null;
 }
 
+/** The AI last used in each project and branch, picked again on coming back. */
+const LAST_AI = "kame.lastAi";
+const aiKey = (projectId: string, worktreeId: string | null) => `${projectId}:${worktreeId ?? ""}`;
+function lastAi(projectId: string, worktreeId: string | null): string | undefined {
+  try {
+    return JSON.parse(localStorage.getItem(LAST_AI) ?? "{}")[aiKey(projectId, worktreeId)];
+  } catch {
+    return undefined;
+  }
+}
+function rememberAi(projectId: string, worktreeId: string | null, profileId: string) {
+  let all: Record<string, string> = {};
+  try {
+    all = JSON.parse(localStorage.getItem(LAST_AI) ?? "{}");
+  } catch {}
+  all[aiKey(projectId, worktreeId)] = profileId;
+  localStorage.setItem(LAST_AI, JSON.stringify(all));
+}
+
 export function App() {
   const core = useCore();
   const tasks = useTasks(core.link);
@@ -107,6 +126,7 @@ export function App() {
   );
   const enter = useCallback(
     (next: Target) => {
+      if (next.project) rememberAi(next.project.id, next.worktree?.id ?? null, next.profileId);
       setTasksOpen(false);
       setTarget(next);
       setShown(next);
@@ -152,6 +172,7 @@ export function App() {
       if (project.kind === "git") reloadWorktrees(project.id);
       const offered = core.profiles.filter(isOffered);
       const profile =
+        offered.find((p) => p.id === lastAi(project.id, worktree?.id ?? null)) ??
         offered.find((p) => p.id === project.default_ai_profile_id) ??
         offered.find((p) => p.id === target?.profileId) ??
         offered.find((p) => p.default_node_id === project.node_id) ??

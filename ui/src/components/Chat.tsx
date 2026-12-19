@@ -339,9 +339,11 @@ interface ComposerProps {
   inputRef: RefObject<HTMLDivElement | null>;
   onSend?: () => void;
   className?: string;
+  /** Keeps the unsent draft under this name when the composer goes away. */
+  draftKey?: string;
 }
 
-export function Composer({ chat, placeholder, inputRef, onSend, className = "" }: ComposerProps) {
+export function Composer({ chat, placeholder, inputRef, onSend, className = "", draftKey }: ComposerProps) {
   const picker = useRef<HTMLInputElement>(null);
   const { attachments } = chat;
   const { files } = attachments;
@@ -350,6 +352,7 @@ export function Composer({ chat, placeholder, inputRef, onSend, className = "" }
     inputRef,
     files,
     (key) => setOpened(files.find((f) => f.key === key)?.uploaded),
+    draftKey,
   );
   // Only once the image is gone can anything behind it have the focus.
   useEffect(() => {
