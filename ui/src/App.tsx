@@ -13,7 +13,7 @@ import { TerminalView } from "./components/TerminalView";
 import { outdatedCount, useClusterUpdate } from "./components/UpdateSettings";
 import { Workspace } from "./components/Workspace";
 import { isDesktopFinderAvailable, isLocalProject } from "./finder";
-import { TERMINAL_TAB, useOpenTabs, type TabTarget } from "./openTabs";
+import { BROWSER_TAB, TERMINAL_TAB, useOpenTabs, type TabTarget } from "./openTabs";
 import { getPreferences, setPreferences, usePreferences } from "./preferences";
 import { hasAi, isOffered, toSystems, withMainHost } from "./systems";
 import type { Project, Worktree } from "./types";
@@ -66,8 +66,6 @@ export function App() {
     cancelListening();
   }, [live.active, phase, endLoop, cancelListening]);
   const [chatOpen, setChatOpen] = useState(false);
-  /** The right panel shows the browser instead of the project's files. */
-  const [browserOpen, setBrowserOpen] = useState(false);
   const openTabs = useOpenTabs();
   const hostInput = useRef<HTMLDivElement>(null);
   const remoteInput = useRef<HTMLDivElement>(null);
@@ -174,13 +172,28 @@ export function App() {
   const activeWorktreeId = target?.worktree?.id ?? null;
   /** Open files belong to one checkout, so those of two branches never mix. */
   const tabsKey = target?.project ? workspaceKey(target.project.id, activeWorktreeId) : undefined;
-  const shownKey = shown?.project ? workspaceKey(shown.project.id, shown.worktree?.id) : undefined;
+  /** A chat without a project keeps its tabs (only the browser) per AI. */
+  const shownKey = shown
+    ? shown.project
+      ? workspaceKey(shown.project.id, shown.worktree?.id)
+      : `ai:${shown.profileId}`
+    : undefined;
   const { open: openTab, refresh: refreshTabs } = openTabs;
   const openFile = useCallback(
     (file: TabTarget) => {
       if (tabsKey) openTab(tabsKey, file);
     },
     [tabsKey, openTab],
+  );
+  const { open: openPage } = core.browser;
+  /** A page of the project's server, in the AI's Chromium. */
+  const openBrowserUrl = useCallback(
+    (url: string) => {
+      if (!tabsKey) return;
+      void openPage(url);
+      openTab(tabsKey, BROWSER_TAB);
+    },
+    [tabsKey, openTab, openPage],
   );
   const refreshFiles = useCallback(() => {
     if (tabsKey) refreshTabs(tabsKey);
@@ -356,8 +369,7 @@ export function App() {
                   onBack={leave}
                   onSelectProfile={(next) => enter({ ...shown, profileId: next.id })}
                   onPersona={openPersona}
-                  browserOpen={browserOpen}
-                  onBrowser={() => setBrowserOpen((open) => !open)}
+                  browser={core.browser}
                   files={openTabs.of(shownKey)}
                   onOpenTab={(tab) => shownKey && openTabs.open(shownKey, tab)}
                   onSelectTab={(id) => shownKey && openTabs.select(shownKey, id)}
@@ -375,7 +387,7 @@ export function App() {
               />
             )}
           </main>
-          {target && (target.project || browserOpen) && (
+          {target?.project && (
             <RightPanel
               key={`${core.generation}:${tabsKey ?? ""}`}
               project={target.project}
@@ -383,9 +395,7 @@ export function App() {
               finderRoot={finderRoot(target)}
               nodes={nodes}
               transfers={core.transfers}
-              browser={core.browser}
-              browserOpen={browserOpen}
-              onBrowser={setBrowserOpen}
+              onOpenBrowserUrl={openBrowserUrl}
               selectedPath={activeTab?.kind === "file" ? activeTab.path : undefined}
               onOpenFile={openFile}
               onRefreshFiles={refreshFiles}

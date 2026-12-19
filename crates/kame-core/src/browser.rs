@@ -6,13 +6,19 @@ use crate::{
     AppState,
 };
 use axum::{
-    extract::State,
+    extract::{
+        ws::{Message as Frame, WebSocket, WebSocketUpgrade},
+        State,
+    },
     http::StatusCode,
+    response::Response,
     routing::{get, post},
     Json, Router,
 };
-use kame_browser::{BrowserError, ViewportChange};
+use kame_browser::{BrowserError, BrowserFrame, ViewportChange};
 use kame_protocol::*;
+use std::sync::Arc;
+use tokio::sync::watch;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -101,6 +107,43 @@ async fn console(State(core): State<AppState>) -> Json<Vec<BrowserConsoleEntry>>
 
 async fn close(State(core): State<AppState>) -> Json<BrowserState> {
     Json(core.browser.close().await)
+}
+
+/// `/ws/browser`: the page as it is repainted, each frame one binary message
+/// with the JPEG, and `{"type":"closed"}` while the browser is not running.
+/// Starts with what is there now.
+pub async fn connect(State(core): State<AppState>, upgrade: WebSocketUpgrade) -> Response {
+    // Clients only ever send control frames; input goes through the routes above.
+    let frames = core.browser.frames();
+    upgrade.max_message_size(4096).on_upgrade(move |socket| push_frames(frames, socket))
+}
+
+async fn push_frames(
+    mut frames: watch::Receiver<Option<Arc<BrowserFrame>>>,
+    mut socket: WebSocket,
+) {
+    frames.mark_changed();
+    loop {
+        tokio::select! {
+            changed = frames.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                // Frames that came while the last one was sent are skipped.
+                let message = match frames.borrow_and_update().clone() {
+                    Some(frame) => Frame::binary(frame.jpeg.clone()),
+                    None => Frame::text(r#"{"type":"closed"}"#),
+                };
+                if socket.send(message).await.is_err() {
+                    return;
+                }
+            }
+            frame = socket.recv() => match frame {
+                Some(Ok(Frame::Close(_)) | Err(_)) | None => return,
+                Some(Ok(_)) => {}
+            },
+        }
+    }
 }
 
 impl From<BrowserError> for AppError {

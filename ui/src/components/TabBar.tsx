@@ -5,7 +5,7 @@ import type { Project } from "../types";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { FileIcon } from "./FileIcon";
 import { useDirty } from "./FileTabView";
-import { CopyIcon, ExternalFolderIcon, TerminalIcon } from "./Icons";
+import { CopyIcon, ExternalFolderIcon, GlobeIcon, TerminalIcon } from "./Icons";
 
 interface TabMenuActions {
   onClose: (id: string) => void;
@@ -49,14 +49,15 @@ export function tabMenuItems(
 }
 
 interface Props extends TabMenuActions {
-  project: Project;
+  /** Null in a chat without a project, which can only have the browser open. */
+  project: Project | null;
   worktreeId?: string | null;
   files: ProjectTabs;
   /** Shows a tab; null for the chat. */
   onSelect: (id: string | null) => void;
 }
 
-/** Below the header of a workspace: the chat, and the files and the terminal open next to it. */
+/** Below the header of a workspace: the chat, and the files, the terminal and the browser open next to it. */
 export function TabBar({ project, worktreeId, files, onSelect, onClose, onCopyPath, onReveal }: Props) {
   const [menu, setMenu] = useState<{ x: number; y: number; items: ContextMenuItem[] }>();
   const openMenu = (e: MouseEvent, id: string | null) => {
@@ -86,7 +87,7 @@ export function TabBar({ project, worktreeId, files, onSelect, onClose, onCopyPa
           worktreeId={worktreeId}
           tab={tab}
           folder={
-            tab.kind !== "terminal" && files.tabs.some((t) => t !== tab && t.label === tab.label)
+            (tab.kind === "file" || tab.kind === "diff") && files.tabs.some((t) => t !== tab && t.label === tab.label)
               ? folderOf(tab.path)
               : ""
           }
@@ -105,7 +106,7 @@ export function TabBar({ project, worktreeId, files, onSelect, onClose, onCopyPa
 const folderOf = (path: string) => path.split(/[/\\]/).at(-2) ?? "/";
 
 interface FileTabProps {
-  project: Project;
+  project: Project | null;
   worktreeId?: string | null;
   tab: OpenTab;
   folder: string;
@@ -118,16 +119,23 @@ interface FileTabProps {
 function FileTab({ project, worktreeId, tab, folder, active, onSelect, onClose, onContextMenu }: FileTabProps) {
   const dirty = useDirty(project, worktreeId, tab);
   const terminal = tab.kind === "terminal";
+  const browser = tab.kind === "browser";
   return (
     <Tab active={active} onMiddleClick={onClose} onContextMenu={onContextMenu}>
       <button
         type="button"
         aria-pressed={active}
-        title={terminal ? "터미널 (Ctrl+`)" : tab.path || "커밋되지 않은 변경"}
+        title={terminal ? "터미널 (Ctrl+`)" : browser ? "AI 브라우저" : tab.path || "커밋되지 않은 변경"}
         onClick={onSelect}
         className="flex items-center gap-1.5 py-1.5 pl-3 -outline-offset-2"
       >
-        {terminal ? <TerminalIcon size={13} /> : <FileIcon name={tab.kind === "diff" ? ".git" : tab.label} />}
+        {terminal ? (
+          <TerminalIcon size={13} />
+        ) : browser ? (
+          <GlobeIcon size={13} />
+        ) : (
+          <FileIcon name={tab.kind === "diff" ? ".git" : tab.label} />
+        )}
         <span className="max-w-48 truncate">{tab.label}</span>
         {folder && <span className="max-w-24 truncate text-muted/70">{folder}</span>}
         {dirty && (

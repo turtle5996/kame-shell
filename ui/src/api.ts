@@ -481,6 +481,11 @@ export const api = {
     connected
       ? `${connected.url}/api/v1/preview?path=${encodeURIComponent(filePath)}&token=${encodeURIComponent(connected.token)}`
       : "",
+  /** For `new WebSocket`: JPEG frames of the AI's Chromium page, as it repaints. */
+  browserWsUrl: (): string =>
+    connected
+      ? `${connected.url.replace(/^http/, "ws")}/ws/browser?${new URLSearchParams({ token: connected.token })}`
+      : "",
   /** For `new WebSocket`: a shell on that server, in the folder of the project or its worktree if given. */
   terminalWsUrl: (
     nodeId: string,

@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { diffGutters, diffRuns } from "../src/diff.ts";
 import { fileKind } from "../src/fileKind.ts";
 import { insertMention } from "../src/mention.ts";
-import { closeTab, NO_TABS, openTab } from "../src/openTabs.ts";
+import { BROWSER_TAB, closeTab, NO_TABS, openTab, TERMINAL_TAB } from "../src/openTabs.ts";
 
 const file = (path: string) => ({ kind: "file" as const, path, label: path });
 
@@ -21,6 +21,16 @@ test("closing the tab on screen shows its neighbor, and the chat after the last"
   state = closeTab(state, "file:c");
   assert.equal(state.activeId, "file:a");
   assert.equal(closeTab(state, "file:a").activeId, null);
+});
+
+test("the browser has one tab, which the header button brings back", () => {
+  let state = [BROWSER_TAB, file("a"), TERMINAL_TAB, BROWSER_TAB].reduce(openTab, NO_TABS);
+  assert.deepEqual(state.tabs.map((t) => t.kind), ["browser", "file", "terminal"]);
+  assert.equal(state.activeId, BROWSER_TAB.id);
+  state = closeTab(state, BROWSER_TAB.id);
+  assert.equal(state.activeId, "file:a");
+  state = openTab(state, BROWSER_TAB);
+  assert.deepEqual(state.tabs.map((t) => t.id), ["file:a", "terminal:", "browser:"]);
 });
 
 test("whole names win over extensions", () => {

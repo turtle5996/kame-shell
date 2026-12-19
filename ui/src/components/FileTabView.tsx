@@ -151,10 +151,10 @@ const draftKey = (project: Project, worktreeId: string | null | undefined, path:
   `${workspaceKey(project.id, worktreeId)}:${path}`;
 
 /** Whether the file of a tab has unsaved edits. */
-export const useDirty = (project: Project, worktreeId: string | null | undefined, tab: OpenTab) =>
+export const useDirty = (project: Project | null, worktreeId: string | null | undefined, tab: OpenTab) =>
   useSyncExternalStore(
     subscribeDrafts,
-    () => tab.kind === "file" && drafts.has(draftKey(project, worktreeId, tab.path)),
+    () => tab.kind === "file" && project !== null && drafts.has(draftKey(project, worktreeId, tab.path)),
   );
 
 /** A textarea only knows `\n`. */

@@ -1,8 +1,8 @@
 import { useCallback, useState } from "react";
 
-/** A file of a project, its uncommitted changes, or a shell in its folder. */
+/** A file of a project, its uncommitted changes, a shell in its folder, or the AI's browser. */
 export interface TabTarget {
-  kind: "file" | "diff" | "terminal";
+  kind: "file" | "diff" | "terminal" | "browser";
   path: string;
   label: string;
 }
@@ -21,6 +21,9 @@ export interface ProjectTabs {
 
 /** Each workspace has one terminal, so opening it again shows the running shell. */
 export const TERMINAL_TAB: OpenTab = { id: "terminal:", kind: "terminal", path: "", label: "터미널" };
+
+/** There is one AI browser, so each workspace has one tab for it. */
+export const BROWSER_TAB: OpenTab = { id: "browser:", kind: "browser", path: "", label: "브라우저" };
 
 export const NO_TABS: ProjectTabs = { tabs: [], activeId: null, revision: 0 };
 

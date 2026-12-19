@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { FILE_MANAGER, joinProjectPath, revealInFinder } from "../finder";
-import { TERMINAL_TAB, type ProjectTabs, type TabTarget } from "../openTabs";
+import { BROWSER_TAB, TERMINAL_TAB, type ProjectTabs, type TabTarget } from "../openTabs";
 import type { AiProfile, Node, Project, Worktree } from "../types";
+import type { Browser } from "../useBrowser";
 import { clearWorkspaceStatus, useChat, useWorkspaceStatus } from "../useChat";
 import { workspaceKey } from "../useWorktrees";
 import { isOffered } from "../systems";
 import { AiSwitcher } from "./AiSwitcher";
+import { BrowserPanel } from "./BrowserPanel";
 import { RoleBadge } from "./Badge";
 import { CompactButton, Composer, MessageLog } from "./Chat";
 import { FileTabView } from "./FileTabView";
@@ -42,9 +44,9 @@ interface Props {
   onSelectProfile: (profile: AiProfile) => void;
   /** Opens the role and memory of an AI in the settings. */
   onPersona: (profileId: string) => void;
-  browserOpen: boolean;
-  onBrowser: () => void;
-  /** The files, the diffs and the terminal open next to the chat. */
+  /** The AI's Chromium, shown in a tab of its own. */
+  browser: Browser;
+  /** The files, the diffs, the terminal and the browser open next to the chat. */
   files: ProjectTabs;
   onOpenTab: (target: TabTarget) => void;
   /** Shows a tab; null for the chat. */
@@ -53,7 +55,7 @@ interface Props {
 }
 
 export function Workspace(props: Props) {
-  const { profile: entry, project, profiles, nodes, active, onBack, onSelectProfile, onPersona, browserOpen, onBrowser } = props;
+  const { profile: entry, project, profiles, nodes, active, onBack, onSelectProfile, onPersona, browser } = props;
   const { files, onOpenTab, onSelectTab, onCloseTab, activeWorktree, finderRoot, onDeleteWorktree } = props;
   const worktreeId = activeWorktree?.id ?? null;
   const chat = useChat(entry.id, project?.id ?? null, active, worktreeId);
@@ -82,6 +84,7 @@ export function Workspace(props: Props) {
 
   const chatShown = files.activeId === null;
   const terminalShown = files.activeId === TERMINAL_TAB.id;
+  const browserShown = files.activeId === BROWSER_TAB.id;
 
   useEffect(() => {
     if (!merge?.ok) return;
@@ -201,11 +204,11 @@ export function Workspace(props: Props) {
           )}
           <button
             type="button"
-            aria-pressed={browserOpen}
-            onClick={onBrowser}
-            title="웹 미리보기와 AI 브라우저 화면"
+            aria-pressed={browserShown}
+            onClick={() => onOpenTab(BROWSER_TAB)}
+            title="AI 브라우저 화면을 보고 직접 조작합니다"
             className={`flex items-center gap-1.5 rounded-md px-2 py-1 hover:bg-raised hover:text-text ${
-              browserOpen ? "bg-raised text-text" : "text-muted"
+              browserShown ? "bg-raised text-text" : "text-muted"
             }`}
           >
             <GlobeIcon size={14} /> 브라우저
@@ -252,14 +255,14 @@ export function Workspace(props: Props) {
         </div>
       )}
 
-      {project && (
+      {(project || files.tabs.length > 0) && (
         <TabBar
           project={project}
           worktreeId={worktreeId}
           files={files}
           onSelect={onSelectTab}
           onClose={onCloseTab}
-          onCopyPath={(path) => void copyPath(finderRoot ?? activeWorktree?.path ?? project.root_path, path)}
+          onCopyPath={(path) => project && void copyPath(finderRoot ?? activeWorktree?.path ?? project.root_path, path)}
           onReveal={finderRoot ? (path) => void openFinder(joinProjectPath(finderRoot, path)) : undefined}
         />
       )}
@@ -286,30 +289,33 @@ export function Workspace(props: Props) {
           className="mx-auto w-full max-w-3xl px-6 pb-4"
         />
       </div>
-      {project &&
-        files.tabs.map((tab) =>
-          tab.kind === "terminal" ? (
-            <TerminalView
-              key={tab.id}
-              nodeId={project.node_id}
-              nodeName={terminalNode?.name ?? project.node_id}
-              projectId={project.id}
-              worktreeId={activeWorktree?.id}
-              active={active && terminalShown}
-              focusRequest={terminalCalls}
-            />
-          ) : (
-            <FileTabView
-              key={tab.id}
-              project={project}
-              worktreeId={worktreeId}
-              tab={tab}
-              active={active && tab.id === files.activeId}
-              revision={files.revision}
-              finderRoot={finderRoot}
-            />
-          ),
-        )}
+      {files.tabs.map((tab) =>
+        tab.kind === "browser" ? (
+          <div key={tab.id} className={`min-h-0 flex-1 flex-col ${browserShown ? "flex" : "hidden"}`}>
+            <BrowserPanel browser={browser} visible={active && browserShown} />
+          </div>
+        ) : !project ? null : tab.kind === "terminal" ? (
+          <TerminalView
+            key={tab.id}
+            nodeId={project.node_id}
+            nodeName={terminalNode?.name ?? project.node_id}
+            projectId={project.id}
+            worktreeId={activeWorktree?.id}
+            active={active && terminalShown}
+            focusRequest={terminalCalls}
+          />
+        ) : (
+          <FileTabView
+            key={tab.id}
+            project={project}
+            worktreeId={worktreeId}
+            tab={tab}
+            active={active && tab.id === files.activeId}
+            revision={files.revision}
+            finderRoot={finderRoot}
+          />
+        ),
+      )}
     </section>
   );
 }

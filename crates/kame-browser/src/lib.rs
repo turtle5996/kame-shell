@@ -19,7 +19,10 @@ use process::Process;
 use serde_json::{json, Value};
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex as StdMutex, MutexGuard, PoisonError, Weak,
+    },
     time::Duration,
 };
 use tokio::{
@@ -53,6 +56,8 @@ const FOLLOW_TIMEOUT: Duration = Duration::from_secs(3);
 
 const PAGE_JS: &str = include_str!("page.js");
 const NEW_TABS_JS: &str = include_str!("new_tabs.js");
+/// Of the pictures streamed while the page is open.
+const FRAME_QUALITY: u32 = 70;
 
 #[derive(Debug, thiserror::Error)]
 pub enum BrowserError {
@@ -137,6 +142,17 @@ impl ViewportChange {
     }
 }
 
+/// A picture of the viewport, streamed while the page is open.
+pub struct BrowserFrame {
+    pub jpeg: Vec<u8>,
+    /// The size of the viewport in CSS pixels.
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The newest frame, or `None` while the browser is not running.
+type Frames = watch::Sender<Option<Arc<BrowserFrame>>>;
+
 /// One browser with one page. Operations on it run one after another.
 pub struct Browser(Arc<Inner>);
 
@@ -147,6 +163,7 @@ struct Inner {
     session: Mutex<Option<Session>>,
     state: StdMutex<BrowserState>,
     console: Arc<Console>,
+    frames: Arc<Frames>,
 }
 
 impl Browser {
@@ -169,6 +186,7 @@ impl Browser {
             session: Mutex::default(),
             state: StdMutex::default(),
             console: Arc::default(),
+            frames: Arc::new(watch::channel(None).0),
         }))
     }
 
@@ -176,6 +194,12 @@ impl Browser {
     pub fn state(&self) -> BrowserState {
         let state = self.0.state().clone();
         BrowserState { error_count: self.0.console.errors(), ..state }
+    }
+
+    /// What the page looks like, whenever it is repainted. New receivers see
+    /// the last frame first.
+    pub fn frames(&self) -> watch::Receiver<Option<Arc<BrowserFrame>>> {
+        self.0.frames.subscribe()
     }
 
     /// The last entries, oldest first. Kept until the browser is started again.
@@ -195,7 +219,8 @@ impl Browser {
             None => {
                 let program = (self.0.program)()?;
                 self.0.console.clear();
-                let session = Session::start(&program, self.0.console.clone()).await?;
+                let (console, frames) = (self.0.console.clone(), self.0.frames.clone());
+                let session = Session::start(&program, console, frames).await?;
                 tokio::spawn(supervise(Arc::downgrade(&self.0), session.page.clone()));
                 slot.insert(session)
             }
@@ -368,6 +393,8 @@ impl Inner {
         if let Some(session) = session {
             session.close().await;
         }
+        // Nothing changes for viewers if it was not running.
+        self.frames.send_if_modified(|frame| frame.take().is_some());
         (self.on_update)(state.clone());
         state
     }
@@ -467,13 +494,38 @@ struct Session {
     page: watch::Receiver<Page>,
     viewport: Viewport,
     last_used: Instant,
+    /// Cleared when it shuts down, after which its frames are not shown.
+    live: Arc<AtomicBool>,
 }
 
 impl Session {
-    async fn start(program: &std::path::Path, console: Arc<Console>) -> Result<Self> {
+    async fn start(
+        program: &std::path::Path,
+        console: Arc<Console>,
+        frames: Arc<Frames>,
+    ) -> Result<Self> {
         let (process, url) = Process::start(program).await?;
         let (sender, page) = watch::channel(Page::default());
+        let live = Arc::new(AtomicBool::new(true));
+        let alive = live.clone();
         let on_event = move |method: &str, params: &Value| -> Answer {
+            if method == "Page.screencastFrame" {
+                if let Some(frame) = frame(params) {
+                    // Checked while holding the channel, so it cannot come after `None`.
+                    frames.send_if_modified(|newest| {
+                        let live = alive.load(Ordering::SeqCst);
+                        if live {
+                            *newest = Some(Arc::new(frame));
+                        }
+                        live
+                    });
+                }
+                // The browser sends no more until this one is acknowledged.
+                return Some((
+                    "Page.screencastFrameAck",
+                    json!({"sessionId": params["sessionId"]}),
+                ));
+            }
             sender.send_modify(|page| page.update(method, params));
             if let Some(entry) = console::entry(method, params) {
                 console.push(entry);
@@ -493,7 +545,7 @@ impl Session {
             .ok_or_else(|| BrowserError::Protocol("it gave no session".into()))?
             .to_owned();
         let (viewport, last_used) = (DEFAULT_VIEWPORT, Instant::now());
-        let session = Self { cdp, id, process, page, viewport, last_used };
+        let session = Self { cdp, id, process, page, viewport, last_used, live };
         for method in ["Page.enable", "Network.enable", "Runtime.enable", "Log.enable"] {
             session.call(method, json!({})).await?;
         }
@@ -528,6 +580,15 @@ impl Session {
             json!({"width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile});
         self.call("Emulation.setDeviceMetricsOverride", params).await?;
         self.viewport = viewport;
+        // The stream is of the viewport's size; it is only for watching, so it
+        // failing is no reason to fail.
+        let params = json!({"format": "jpeg", "quality": FRAME_QUALITY,
+            "maxWidth": width, "maxHeight": height, "everyNthFrame": 1});
+        // Started again without stopping, it often sends nothing more.
+        let _ = self.call("Page.stopScreencast", json!({})).await;
+        if let Err(error) = self.call("Page.startScreencast", params).await {
+            tracing::debug!(%error, "cannot stream the browser");
+        }
         Ok(())
     }
 
@@ -740,9 +801,17 @@ impl Session {
     }
 
     async fn close(self) {
+        self.live.store(false, Ordering::SeqCst);
         let _ = self.cdp.call(None, "Browser.close", json!({}), Duration::from_secs(2)).await;
         self.process.finish().await;
     }
+}
+
+/// The picture in a `Page.screencastFrame` event.
+fn frame(params: &Value) -> Option<BrowserFrame> {
+    let jpeg = BASE64_STANDARD.decode(params["data"].as_str()?).ok()?;
+    let size = |key: &str| Some(params["metadata"][key].as_f64()?.round() as u32);
+    Some(BrowserFrame { jpeg, width: size("deviceWidth")?, height: size("deviceHeight")? })
 }
 
 /// The size in the header of a PNG image.
@@ -829,6 +898,19 @@ mod tests {
         assert!(page.is_settled());
         page.update("Page.lifecycleEvent", &lifecycle("F", "3", "init"));
         assert_eq!(page.status, None);
+    }
+
+    #[test]
+    fn screencast_frames() {
+        let params = json!({"data": BASE64_STANDARD.encode(b"\xff\xd8jpeg"), "sessionId": 3,
+            "metadata": {"deviceWidth": 799.6, "deviceHeight": 600, "pageScaleFactor": 1}});
+        let frame = frame(&params).unwrap();
+        assert_eq!(
+            (frame.jpeg.as_slice(), frame.width, frame.height),
+            (&b"\xff\xd8jpeg"[..], 800, 600)
+        );
+        assert!(super::frame(&json!({"data": "!", "metadata": params["metadata"]})).is_none());
+        assert!(super::frame(&json!({"data": "", "metadata": {}})).is_none());
     }
 
     #[test]

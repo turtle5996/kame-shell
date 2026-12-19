@@ -10,7 +10,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
-    time::{sleep, Instant},
+    time::{sleep, timeout, Instant},
 };
 
 const SAME: ViewportChange = ViewportChange { width: None, height: None, mobile: None };
@@ -327,4 +327,35 @@ async fn is_used_by_hand() {
     let state = browser.click_at(x, y, None).await.unwrap();
     assert_eq!((state.title.as_str(), state.loading), ("Next", false));
     browser.close().await;
+}
+
+#[tokio::test]
+async fn streams_the_viewport() {
+    let Some((browser, _)) = browser(IDLE_TIMEOUT) else { return };
+    let mut frames = browser.frames();
+    assert!(frames.borrow().is_none());
+    let mut next = async |width| {
+        let wait = frames.wait_for(|f| f.as_ref().is_some_and(|f| f.width == width));
+        let frame = timeout(Duration::from_secs(5), wait).await.expect("frame in time");
+        frame.unwrap().clone().unwrap()
+    };
+    // A page that never changes still shows up.
+    browser.open("data:text/html,<body style='background:red'>a", size(400, 300)).await.unwrap();
+    let frame = next(400).await;
+    assert_eq!(frame.height, 300);
+    assert!(frame.jpeg.starts_with(b"\xff\xd8"));
+
+    browser.open("data:text/html,b", size(500, 200)).await.unwrap();
+    assert_eq!(next(500).await.height, 200);
+    // A new viewer gets the last one first.
+    assert_eq!(browser.frames().borrow().as_ref().unwrap().width, 500);
+    // Each repaint is another frame, as each one is acknowledged.
+    for color in ["red", "blue", "green"] {
+        frames.borrow_and_update();
+        browser.eval(&format!("document.body.style.background = '{color}'")).await.unwrap();
+        timeout(Duration::from_secs(5), frames.changed()).await.expect("frame in time").unwrap();
+    }
+
+    browser.close().await;
+    assert!(browser.frames().borrow().is_none());
 }

@@ -368,7 +368,7 @@ async fn requests_need_the_token() {
     let client = &server.client;
     let health = client.get(url("/api/v1/health")).send().await.unwrap();
     assert_eq!(health.status(), StatusCode::OK);
-    for path in ["/api/v1/nodes", "/api/v1/nodes?token=test-token", "/ws/client"] {
+    for path in ["/api/v1/nodes", "/api/v1/nodes?token=test-token", "/ws/client", "/ws/browser"] {
         let response = client.get(url(path)).send().await.unwrap();
         assert_eq!(status(response), StatusCode::UNAUTHORIZED, "{path}");
     }
@@ -2020,6 +2020,23 @@ async fn browser_without_a_page() {
     assert_eq!(server.post("/browser/close", json!(null)).await.0, StatusCode::OK);
     let ClientEvent::BrowserUpdated(state) = next_event(&mut events).await else { panic!() };
     assert_eq!((state.active, state.last_action), (false, Some(BrowserAction::Close)));
+
+    let url = format!("ws://{}/ws/browser?token=wrong", server.address);
+    assert!(tokio_tungstenite::connect_async(url).await.is_err());
+    let mut frames = server.browser_frames().await;
+    assert_eq!(next_frame(&mut frames).await, Frame::text(r#"{"type":"closed"}"#));
+}
+
+impl Server {
+    async fn browser_frames(&self) -> Events {
+        let url = format!("ws://{}/ws/browser?token={TOKEN}", self.address);
+        tokio_tungstenite::connect_async(url).await.unwrap().0
+    }
+}
+
+async fn next_frame(ws: &mut Events) -> Frame {
+    let frame = tokio::time::timeout(Duration::from_secs(5), ws.next()).await;
+    frame.expect("frame in time").unwrap().unwrap()
 }
 
 /// With a real browser, so only where one is installed.
@@ -2035,6 +2052,8 @@ async fn browser_shows_a_page() {
         ClientEvent::BrowserUpdated(state) => state.last_action.unwrap(),
         other => panic!("{other:?}"),
     };
+    let mut frames = server.browser_frames().await;
+    assert!(next_frame(&mut frames).await.is_text());
     let url = "data:text/html,<title>hi</title><input><button onclick='console.log(1)'>b</button>";
     let (status, state) = server.post("/browser/open", json!({"url": url, "width": 400})).await;
     assert_eq!((status, &state["title"]), (StatusCode::OK, &json!("hi")), "{state}");
@@ -2066,8 +2085,12 @@ async fn browser_shows_a_page() {
     assert_eq!((status, &image["width"]), (StatusCode::OK, &json!(400)));
     assert!(image["data_base64"].as_str().unwrap().starts_with("iVBORw0KGgo"));
     assert_eq!(action().await, BrowserAction::Screenshot);
+    let Frame::Binary(jpeg) = next_frame(&mut frames).await else { panic!() };
+    assert!(jpeg.starts_with(b"\xff\xd8"));
     server.post("/browser/close", json!({})).await;
     assert_eq!(action().await, BrowserAction::Close);
+    // Frames painted before it closed may come first.
+    while next_frame(&mut frames).await.is_binary() {}
 }
 
 #[tokio::test]
