@@ -29,6 +29,7 @@ sqlx.workspace = true
 tokio.workspace = true
 # TLS for Discord's gateway, with the same roots as `reqwest`.
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
+tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

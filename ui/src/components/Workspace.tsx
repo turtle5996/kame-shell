@@ -124,6 +124,11 @@ export function Workspace(props: Props) {
   const profile = profiles.find((p) => p.id === session?.ai_profile_id) ?? entry;
   const nodeId = session?.node_id ?? project?.node_id ?? profile.default_node_id;
   const node = nodes.find((n) => (nodeId ? n.id === nodeId : n.is_main_host));
+  // The browser tab shows the Chromium of the machine the AI works on, which its `kame browser` uses.
+  const { setNode: setBrowserNode } = browser;
+  useEffect(() => {
+    if (active) setBrowserNode(node?.id);
+  }, [active, node?.id, setBrowserNode]);
 
   // The AIs of the project's server; the current one may have come from elsewhere.
   const choices = profiles.filter(

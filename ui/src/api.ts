@@ -101,6 +101,7 @@ function adopt(next: ConnectionInfo): boolean {
   connection = Promise.resolve(next);
   if (switched) {
     generation++;
+    browserOfNodes = true;
     knownSessions.clear();
     lookups.clear();
     const unanswered = reads;
@@ -343,20 +344,39 @@ function toLogs(data: unknown): BrowserLog[] {
   return ((list ?? []) as (Json | string)[]).map(toLog);
 }
 
+/** False once the server turned out to be from before the browsers of nodes; it only has its own. */
+let browserOfNodes = true;
+
+const browserPath = (nodeId: string | undefined, prefix: string, action: string) =>
+  `${prefix}${nodeId && browserOfNodes ? `/nodes/${encodeURIComponent(nodeId)}` : ""}/browser${action && `/${action}`}`;
+
+/** `/browser/{action}` of a node. A server that does not know the route answers 404 without a reason. */
+async function browserCall<T>(nodeId: string | undefined, method: string, action: string, body?: unknown): Promise<T> {
+  const onNode = Boolean(nodeId && browserOfNodes);
+  try {
+    return await call<T>(method, browserPath(nodeId, "", action), body);
+  } catch (error) {
+    if (!onNode || (error as Error).message !== "HTTP 404") throw error;
+    browserOfNodes = false;
+    return call<T>(method, browserPath(undefined, "", action), body);
+  }
+}
+
 export const api = {
-  browserState: () => call<BrowserState>("GET", "/browser/state"),
-  browserOpen: (url: string, viewport: BrowserViewport) =>
-    call<unknown>("POST", "/browser/open", { url, ...viewport }),
+  browserState: (nodeId?: string) => browserCall<BrowserState>(nodeId, "GET", "state"),
+  browserOpen: (nodeId: string | undefined, url: string, viewport: BrowserViewport) =>
+    browserCall<unknown>(nodeId, "POST", "open", { url, ...viewport }),
   /** A data URL of the page as the AI sees it, one pixel for each CSS pixel of its viewport. */
-  browserScreenshot: () => call<Json>("POST", "/browser/screenshot", {}).then(toImage),
+  browserScreenshot: (nodeId?: string) => browserCall<Json>(nodeId, "POST", "screenshot", {}).then(toImage),
   /** In CSS pixels of the page's viewport, like everything below. */
-  browserClickAt: (x: number, y: number, button: "left" | "right" = "left") =>
-    call<BrowserState>("POST", "/browser/click-at", { x, y, button }),
-  browserScroll: (x: number, y: number, delta_x: number, delta_y: number) =>
-    call<BrowserState>("POST", "/browser/scroll", { x, y, delta_x, delta_y }),
-  browserKey: (input: BrowserKeyInput) => call<BrowserState>("POST", "/browser/key", input),
-  browserConsole: () => call<unknown>("GET", "/browser/console").then(toLogs),
-  browserClose: () => call<unknown>("POST", "/browser/close"),
+  browserClickAt: (nodeId: string | undefined, x: number, y: number, button: "left" | "right" = "left") =>
+    browserCall<BrowserState>(nodeId, "POST", "click-at", { x, y, button }),
+  browserScroll: (nodeId: string | undefined, x: number, y: number, delta_x: number, delta_y: number) =>
+    browserCall<BrowserState>(nodeId, "POST", "scroll", { x, y, delta_x, delta_y }),
+  browserKey: (nodeId: string | undefined, input: BrowserKeyInput) =>
+    browserCall<BrowserState>(nodeId, "POST", "key", input),
+  browserConsole: (nodeId?: string) => browserCall<unknown>(nodeId, "GET", "console").then(toLogs),
+  browserClose: (nodeId?: string) => browserCall<unknown>(nodeId, "POST", "close"),
   /** The machine running the kame-core this window is connected to. */
   ownNode: () => call<Node>("GET", "/node"),
   nodes: () => call<Node[]>("GET", "/nodes"),
@@ -481,10 +501,10 @@ export const api = {
     connected
       ? `${connected.url}/api/v1/preview?path=${encodeURIComponent(filePath)}&token=${encodeURIComponent(connected.token)}`
       : "",
-  /** For `new WebSocket`: JPEG frames of the AI's Chromium page, as it repaints. */
-  browserWsUrl: (): string =>
+  /** For `new WebSocket`: JPEG frames of the Chromium page of that node (or the server's), as it repaints. */
+  browserWsUrl: (nodeId?: string): string =>
     connected
-      ? `${connected.url.replace(/^http/, "ws")}/ws/browser?${new URLSearchParams({ token: connected.token })}`
+      ? `${connected.url.replace(/^http/, "ws")}${browserPath(nodeId, "/ws", "")}?${new URLSearchParams({ token: connected.token })}`
       : "",
   /** For `new WebSocket`: a shell on that server, in the folder of the project or its worktree if given. */
   terminalWsUrl: (

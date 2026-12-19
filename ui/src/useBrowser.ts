@@ -7,15 +7,23 @@ const CLOSED: BrowserState = { url: "", title: "", active: false, error_count: 0
 
 export type Browser = ReturnType<typeof useBrowser>;
 
-const send = (input: PageInput) =>
+const send = (nodeId: string | undefined, input: PageInput) =>
   "click" in input
-    ? api.browserClickAt(input.click.x, input.click.y, input.button)
+    ? api.browserClickAt(nodeId, input.click.x, input.click.y, input.button)
     : "scroll" in input
-      ? api.browserScroll(input.scroll.x, input.scroll.y, input.deltaX, input.deltaY)
-      : api.browserKey(input);
+      ? api.browserScroll(nodeId, input.scroll.x, input.scroll.y, input.deltaX, input.deltaY)
+      : api.browserKey(nodeId, input);
 
-/** The AI's Chromium. Its page is watched through `usePageFrames`. */
+/** At most this often, what the frames show is also read as the address, title and console. */
+const REFRESH_GAP = 1000;
+
+/**
+ * The AI's Chromium, on the node the AI works on (`setNode`, the server's own
+ * until one is set). Its page is watched through `usePageFrames`.
+ */
 export function useBrowser(link: Link) {
+  const [nodeId, setNodeId] = useState<string>();
+  const node = useRef<string | undefined>(undefined);
   const [state, setState] = useState(CLOSED);
   const [logs, setLogs] = useState<BrowserLog[]>([]);
   /** Only for servers without a stream of frames: a picture taken after each request. */
@@ -32,6 +40,19 @@ export function useBrowser(link: Link) {
   const queue = useRef<PageInput[]>([]);
   const sending = useRef(false);
 
+  /** Shows the browser of another node; what is shown of the one before is dropped. */
+  const setNode = useCallback((id?: string) => {
+    if (id === node.current) return;
+    node.current = id;
+    turn.current++;
+    queue.current = [];
+    setNodeId(id);
+    setState(CLOSED);
+    setLogs([]);
+    setShot(undefined);
+    setError("");
+  }, []);
+
   useEffect(() => {
     if (link !== "online") return;
     let closed = false;
@@ -41,29 +62,31 @@ export function useBrowser(link: Link) {
       const fresh = () => !closed && mine === latest;
       if (next) setState(next);
       // Servers without a browser answer 404; the panel reports that once it is used.
-      else api.browserState().then((s) => fresh() && setState(s ?? CLOSED), () => undefined);
-      api.browserConsole().then((l) => fresh() && setLogs(l), () => undefined);
+      else api.browserState(nodeId).then((s) => fresh() && setState(s ?? CLOSED), () => undefined);
+      api.browserConsole(nodeId).then((l) => fresh() && setLogs(l), () => undefined);
     };
     load();
     const stop = onEvent((event) => {
-      if (event.type === "browser.updated") load(event.data);
+      // Events only tell of the server's own browser, which may not be the one shown.
+      if (event.type === "browser.updated") load(nodeId ? undefined : event.data);
     });
     return () => {
       closed = true;
       stop();
     };
-  }, [link]);
+  }, [link, nodeId]);
 
   /** Reads back what a request may have changed, and without frames a picture of the page. */
   const reload = useCallback(async (fresh: () => boolean) => {
-    const [next, list] = await Promise.allSettled([api.browserState(), api.browserConsole()]);
+    const at = node.current;
+    const [next, list] = await Promise.allSettled([api.browserState(at), api.browserConsole(at)]);
     if (!fresh()) return;
     if (next.status === "fulfilled") setState(next.value ?? CLOSED);
     if (list.status === "fulfilled") setLogs(list.value);
     if (streams.current) return;
     const active = next.status === "fulfilled" && next.value?.active;
     try {
-      const image = active ? await api.browserScreenshot() : undefined;
+      const image = active ? await api.browserScreenshot(at) : undefined;
       if (fresh()) setShot(image);
     } catch {
       // the picture before is still good
@@ -94,12 +117,12 @@ export function useBrowser(link: Link) {
     (url: string, asMobile = mobile) => {
       setMobile(asMobile);
       setState((s) => ({ ...s, url }));
-      return run(() => api.browserOpen(url, viewportOf(asMobile)));
+      return run(() => api.browserOpen(node.current, url, viewportOf(asMobile)));
     },
     [run, mobile],
   );
   const capture = useCallback(() => run(() => Promise.resolve()), [run]);
-  const close = useCallback(() => run(() => api.browserClose()), [run]);
+  const close = useCallback(() => run(() => api.browserClose(node.current)), [run]);
 
   /** Sends input to the page in order. What is typed while a request is out goes along with the next one. */
   const input = useCallback(
@@ -110,7 +133,7 @@ export function useBrowser(link: Link) {
       void (async () => {
         for (let next = queue.current.shift(); next; next = queue.current.shift()) {
           try {
-            await send(next);
+            await send(node.current, next);
             setError("");
           } catch (e) {
             setError((e as Error).message);
@@ -129,8 +152,26 @@ export function useBrowser(link: Link) {
     setStreamingState(next);
   }, []);
 
+  /** The page changed, maybe by the AI, whose actions only the node itself announces. */
+  const lastRefresh = useRef(0);
+  const refreshTimer = useRef(0);
+  const refresh = useCallback(() => {
+    if (refreshTimer.current) return;
+    const wait = Math.max(0, lastRefresh.current + REFRESH_GAP - Date.now());
+    refreshTimer.current = window.setTimeout(() => {
+      refreshTimer.current = 0;
+      lastRefresh.current = Date.now();
+      const mine = turn.current;
+      void reload(() => mine === turn.current && !sending.current);
+    }, wait);
+  }, [reload]);
+  useEffect(() => () => clearTimeout(refreshTimer.current), []);
+
   return {
     link,
+    nodeId,
+    setNode,
+    refresh,
     state,
     logs,
     shot,
@@ -155,7 +196,10 @@ const RETRY_LONGEST = 10_000;
  * Frames of the AI's page while `watching`: an object URL of the newest, or
  * undefined while there is none. Older servers without a stream fall back to pictures.
  */
-export function usePageFrames({ link, setStreaming }: Browser, watching: boolean): string | undefined {
+export function usePageFrames(
+  { link, nodeId, setStreaming, refresh }: Browser,
+  watching: boolean,
+): string | undefined {
   const [frame, setFrame] = useState<string>();
   const shown = useRef<string | undefined>(undefined);
   const show = useCallback((url?: string) => {
@@ -164,6 +208,8 @@ export function usePageFrames({ link, setStreaming }: Browser, watching: boolean
     setFrame(url);
   }, []);
   useEffect(() => () => show(undefined), [show]);
+  // What another node's browser showed.
+  useEffect(() => show(undefined), [nodeId, show]);
 
   useEffect(() => {
     if (!watching || link !== "online") return;
@@ -172,7 +218,7 @@ export function usePageFrames({ link, setStreaming }: Browser, watching: boolean
     let stopped = false;
     let delay = RETRY_FIRST;
     const connect = () => {
-      const url = api.browserWsUrl();
+      const url = api.browserWsUrl(nodeId);
       if (!url) return;
       let opened = false;
       const ws = new WebSocket(url);
@@ -186,6 +232,8 @@ export function usePageFrames({ link, setStreaming }: Browser, watching: boolean
         if (stopped) return;
         if (data instanceof Blob) show(URL.createObjectURL(data.slice(0, data.size, "image/jpeg")));
         else if (/"type"\s*:\s*"closed"/.test(data as string)) show(undefined);
+        else return;
+        refresh();
       };
       ws.onclose = () => {
         if (stopped) return;
@@ -201,7 +249,7 @@ export function usePageFrames({ link, setStreaming }: Browser, watching: boolean
       clearTimeout(timer);
       socket?.close();
     };
-  }, [watching, link, setStreaming, show]);
+  }, [watching, link, nodeId, setStreaming, refresh, show]);
 
   return frame;
 }

@@ -518,6 +518,8 @@ async fn sessions_can_switch_model_and_profile() {
     switch(json!({"effort": "low"})).await;
     // Older conversations of that AI come after the one handed to it.
     server.post("/sessions", json!({"ai_profile_id": "local"})).await;
+    // Times are in milliseconds.
+    tokio::time::sleep(Duration::from_millis(5)).await;
     let (_, switched) = switch(json!({"ai_profile_id": "local"})).await;
     assert_eq!(switched["effort"], Value::Null);
     let (_, latest) = server.get("/sessions?ai_profile_id=local").await;
@@ -2037,6 +2039,69 @@ impl Server {
 async fn next_frame(ws: &mut Events) -> Frame {
     let frame = tokio::time::timeout(Duration::from_secs(5), ws.next()).await;
     frame.expect("frame in time").unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn browser_of_a_node() {
+    let (a, b) = paired().await;
+    let here = a.get("/node").await.1["id"].as_str().unwrap().to_owned();
+    for node in [here.as_str(), "myserver"] {
+        let path = |action: &str| format!("/nodes/{node}/browser/{action}");
+        let (status, state) = a.get(&path("state")).await;
+        assert_eq!((status, &state["active"]), (StatusCode::OK, &json!(false)), "{node}");
+        assert_eq!(a.get(&path("console")).await, (StatusCode::OK, json!([])));
+        for (action, body) in [("click-at", json!({"x": 1, "y": 2})), ("screenshot", json!(null))] {
+            let (status, error) = a.post(&path(action), body).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{node} {action}: {error}");
+            assert!(error["error"].as_str().unwrap().contains("kame browser open"), "{error}");
+        }
+        assert_eq!(a.post(&path("key"), json!({})).await.0, StatusCode::BAD_REQUEST, "{node}");
+        // Only what the app does.
+        assert_eq!(a.post(&path("eval"), json!({"js": "1"})).await.0, StatusCode::NOT_FOUND);
+
+        let url = format!("ws://{}/ws/nodes/{node}/browser?token={TOKEN}", a.address);
+        let mut frames = tokio_tungstenite::connect_async(url).await.unwrap().0;
+        assert_eq!(next_frame(&mut frames).await, Frame::text(r#"{"type":"closed"}"#));
+    }
+    assert_eq!(a.get("/nodes/nowhere/browser/state").await.0, StatusCode::NOT_FOUND);
+    let url = format!("ws://{}/ws/nodes/myserver/browser?token=wrong", a.address);
+    assert!(tokio_tungstenite::connect_async(url).await.is_err());
+
+    // It is the other server's browser that is closed.
+    let mut events = b.events().await;
+    assert_eq!(a.post("/nodes/myserver/browser/close", json!(null)).await.0, StatusCode::OK);
+    loop {
+        if let ClientEvent::BrowserUpdated(state) = next_event(&mut events).await {
+            assert_eq!(state.last_action, Some(BrowserAction::Close));
+            break;
+        }
+    }
+}
+
+/// With a real browser, so only where one is installed.
+#[tokio::test]
+async fn browser_of_another_node_shows_its_page() {
+    if let Err(error) = kame_browser::find_browser() {
+        eprintln!("skipped: {error}");
+        return;
+    }
+    let (a, b) = paired().await;
+    let url = format!("ws://{}/ws/nodes/myserver/browser?token={TOKEN}", a.address);
+    let mut frames = tokio_tungstenite::connect_async(url).await.unwrap().0;
+    assert!(next_frame(&mut frames).await.is_text());
+    let page = json!({"url": "data:text/html,<title>hi</title><p>there", "width": 400});
+    let (status, state) = a.post("/nodes/myserver/browser/open", page).await;
+    assert_eq!((status, &state["title"]), (StatusCode::OK, &json!("hi")), "{state}");
+    assert_eq!(b.get("/browser/state").await.1, state);
+    assert_eq!(a.get("/browser/state").await.1["active"], false);
+    loop {
+        if let Frame::Binary(jpeg) = next_frame(&mut frames).await {
+            assert!(jpeg.starts_with(b"\xff\xd8"));
+            break;
+        }
+    }
+    a.post("/nodes/myserver/browser/close", json!({})).await;
+    assert_eq!(b.get("/browser/state").await.1["active"], false);
 }
 
 /// With a real browser, so only where one is installed.

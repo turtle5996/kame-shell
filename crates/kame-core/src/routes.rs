@@ -118,6 +118,7 @@ pub fn router(core: AppState) -> Router {
         .nest("/api/v1", api)
         .route("/ws/client", get(client_ws))
         .route("/ws/browser", get(browser::connect))
+        .route("/ws/nodes/{id}/browser", get(browser::connect_node))
         .route("/ws/voice/live", get(voice_live::connect))
         .route("/ws/nodes/{id}/terminal", get(terminal::connect))
         .route_layer(middleware::from_fn_with_state(core.clone(), authenticate))
