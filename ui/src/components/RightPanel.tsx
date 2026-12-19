@@ -5,6 +5,16 @@ import type { TabTarget } from "../openTabs";
 import type { Node, Project } from "../types";
 import type { Transfers } from "../useTransfers";
 import { FilePanel } from "./FilePanel";
+import { FolderIcon } from "./Icons";
+
+const OPEN_KEY = "kame.rightPanelOpen";
+const loadOpen = () => {
+  try {
+    return localStorage.getItem(OPEN_KEY) !== "0";
+  } catch {
+    return true;
+  }
+};
 
 interface Props {
   project: Project;
@@ -36,6 +46,16 @@ export function RightPanel(props: Props) {
       stale = true;
     };
   }, []);
+
+  const [open, setOpen] = useState(loadOpen);
+  const toggle = (next: boolean) => {
+    setOpen(next);
+    try {
+      localStorage.setItem(OPEN_KEY, next ? "1" : "0");
+    } catch {
+      // Without storage it lasts until the app restarts.
+    }
+  };
 
   /** The width the user chose. A small window only limits what is shown. */
   const [preferred, setPreferred] = useState(loadWidth);
@@ -80,6 +100,23 @@ export function RightPanel(props: Props) {
     choose(clampWidth(width + step, windowWidth));
   };
 
+  if (!open) {
+    return (
+      <aside aria-label="파일" className="flex shrink-0 flex-col items-center border-l border-line bg-panel px-1 py-1.5">
+        <button
+          type="button"
+          title="파일 열기"
+          aria-label="파일 열기"
+          aria-expanded={false}
+          onClick={() => toggle(true)}
+          className="rounded p-1.5 text-muted hover:bg-line/60 hover:text-text"
+        >
+          <FolderIcon />
+        </button>
+      </aside>
+    );
+  }
+
   return (
     <aside
       className="slide-in relative flex shrink-0 flex-col border-l border-line bg-panel"
@@ -109,6 +146,16 @@ export function RightPanel(props: Props) {
       </div>
       <div className="flex items-center border-b border-line px-1">
         <h2 className="-mb-px border-b-2 border-shell px-3 py-2 font-normal text-text">파일</h2>
+        <button
+          type="button"
+          title="파일 닫기"
+          aria-label="파일 닫기"
+          aria-expanded
+          onClick={() => toggle(false)}
+          className="ml-auto rounded px-2 py-1 text-muted hover:bg-line/60 hover:text-text"
+        >
+          ×
+        </button>
       </div>
       <div className="min-h-0 flex-1">
         <FilePanel
