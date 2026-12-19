@@ -16,6 +16,7 @@ use axum::{
     Json, Router,
 };
 use chrono::{DateTime, Datelike, Days, Duration, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono_tz::Tz;
 use kame_protocol::*;
 use reqwest::{Method, RequestBuilder};
 use serde::Serialize;
@@ -201,14 +202,36 @@ fn parse_once(text: &str) -> Result<DateTime<Utc>, String> {
         .ok_or_else(|| format!("`{text}` is not a time like 2026-01-31T09:00:00Z"))
 }
 
+/// The zone of this server, by its IANA name.
+fn local_zone() -> Option<String> {
+    iana_time_zone::get_timezone().ok().filter(|zone| zone.parse::<Tz>().is_ok())
+}
+
+/// When a cron schedule is next due, read in `zone` or else the server's.
+fn next_due(schedule: &Schedule, zone: Option<&str>) -> Result<Option<DateTime<Utc>>> {
+    match zone {
+        Some(zone) => {
+            let zone: Tz = zone.parse().map_err(|_| {
+                AppError::bad_request(format!("`{zone}` is not a time zone like Asia/Seoul"))
+            })?;
+            Ok(schedule.next(Utc::now().with_timezone(&zone)))
+        }
+        None => Ok(schedule.next(Local::now())),
+    }
+}
+
 /// Checks the schedule and returns when it is next due.
-fn first_run(trigger: AutomationTrigger, schedule: Option<&str>) -> Result<Option<DateTime<Utc>>> {
+fn first_run(
+    trigger: AutomationTrigger,
+    schedule: Option<&str>,
+    zone: Option<&str>,
+) -> Result<Option<DateTime<Utc>>> {
     let missing = || AppError::bad_request(format!("schedule is required for `{trigger}`"));
     match trigger {
         AutomationTrigger::Webhook => Ok(None),
         AutomationTrigger::Cron => {
             let schedule = Schedule::parse(schedule.ok_or_else(missing)?);
-            match schedule.map_err(AppError::bad_request)?.next(Local::now()) {
+            match next_due(&schedule.map_err(AppError::bad_request)?, zone)? {
                 Some(time) => Ok(Some(time)),
                 None => Err(AppError::bad_request("the schedule never comes due")),
             }
@@ -232,6 +255,7 @@ fn automation(r: SqliteRow) -> sqlx::Result<Automation> {
         schedule: r.try_get("schedule")?,
         prompt: r.try_get("prompt")?,
         notify_discord: r.try_get("notify_discord")?,
+        timezone: r.try_get("timezone")?,
         last_run_at: r.try_get("last_run_at")?,
         next_run_at: r.try_get("next_run_at")?,
         created_at: r.try_get("created_at")?,
@@ -278,7 +302,8 @@ async fn create(core: &Core, new: CreateAutomation) -> Result<Automation> {
     };
     let node_id = node_id.or(profile.default_node_id).unwrap_or_else(|| core.local_node_id.clone());
     let schedule = trimmed(new.schedule.as_deref());
-    let next = first_run(new.trigger_type, schedule.as_deref())?;
+    let timezone = trimmed(new.timezone.as_deref()).or_else(local_zone);
+    let next = first_run(new.trigger_type, schedule.as_deref(), timezone.as_deref())?;
     let enabled = new.enabled.unwrap_or(true);
     let created = Automation {
         id: new_id(),
@@ -290,6 +315,7 @@ async fn create(core: &Core, new: CreateAutomation) -> Result<Automation> {
         schedule: schedule.filter(|_| new.trigger_type != AutomationTrigger::Webhook),
         prompt: new.prompt,
         notify_discord: new.notify_discord,
+        timezone,
         last_run_at: None,
         next_run_at: next.filter(|_| enabled).map(timestamp),
         created_at: now(),
@@ -300,8 +326,8 @@ async fn create(core: &Core, new: CreateAutomation) -> Result<Automation> {
     check(store, &created).await?;
     sqlx::query(
         "INSERT INTO automations (id, name, node_id, ai_profile_id, enabled, trigger_type,
-            schedule, prompt, notify_discord, next_run_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            schedule, prompt, notify_discord, timezone, next_run_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&created.id)
     .bind(&created.name)
@@ -312,6 +338,7 @@ async fn create(core: &Core, new: CreateAutomation) -> Result<Automation> {
     .bind(&created.schedule)
     .bind(&created.prompt)
     .bind(created.notify_discord)
+    .bind(&created.timezone)
     .bind(&created.next_run_at)
     .bind(&created.created_at)
     .execute(&store.db)
@@ -354,13 +381,17 @@ async fn update(store: &Store, id: &str, change: UpdateAutomation) -> Result<Aut
     if let Some(schedule) = change.schedule {
         new.schedule = trimmed(Some(&schedule));
     }
+    if let Some(zone) = change.timezone {
+        new.timezone = trimmed(Some(&zone));
+    }
     if new.trigger_type == AutomationTrigger::Webhook {
         new.schedule = None;
     }
     // Other changes must not put off the next run.
-    let timing = |a: &Automation| (a.enabled, a.trigger_type, a.schedule.clone());
+    let timing =
+        |a: &Automation| (a.enabled, a.trigger_type, a.schedule.clone(), a.timezone.clone());
     if timing(&new) != timing(&old) {
-        let next = first_run(new.trigger_type, new.schedule.as_deref())?;
+        let next = first_run(new.trigger_type, new.schedule.as_deref(), new.timezone.as_deref())?;
         if new.enabled {
             refuse_past(new.trigger_type, next)?;
         }
@@ -373,7 +404,7 @@ async fn update(store: &Store, id: &str, change: UpdateAutomation) -> Result<Aut
     sqlx::query(
         "UPDATE automations SET name = ?2, node_id = ?3, ai_profile_id = ?4, prompt = ?5,
             notify_discord = ?6, enabled = iif(?7, ?8, enabled), trigger_type = ?9,
-            schedule = ?10, next_run_at = iif(?7, ?11, next_run_at)
+            schedule = ?10, next_run_at = iif(?7, ?11, next_run_at), timezone = ?12
          WHERE id = ?1 RETURNING *",
     )
     .bind(id)
@@ -387,6 +418,7 @@ async fn update(store: &Store, id: &str, change: UpdateAutomation) -> Result<Aut
     .bind(new.trigger_type.as_str())
     .bind(&new.schedule)
     .bind(&new.next_run_at)
+    .bind(&new.timezone)
     .try_map(automation)
     .fetch_optional(&store.db)
     .await?
@@ -549,7 +581,8 @@ async fn run_scheduled(core: &AppState, automation: &Automation) -> Result<()> {
         None
     } else {
         let schedule = Schedule::parse(automation.schedule.as_deref().unwrap_or_default());
-        schedule.ok().and_then(|schedule| schedule.next(Local::now()))
+        let zone = automation.timezone.as_deref();
+        schedule.ok().and_then(|schedule| next_due(&schedule, zone).ok().flatten())
     };
     // Unless the user has changed it just now. Without a next time it is done.
     sqlx::query(
@@ -697,6 +730,8 @@ async fn create_there(host: &Remote, core: &Core, new: &CreateAutomation) -> Res
         node_id: Some(node_id),
         ai_profile_id,
         schedule: with_offset(new.trigger_type, new.schedule.clone())?,
+        // The Main Host may be in another zone, too.
+        timezone: trimmed(new.timezone.as_deref()).or_else(local_zone),
         ..new.clone()
     };
     // From here on a failure is final, as it may have been created regardless.
@@ -880,6 +915,15 @@ mod tests {
         let after = DateTime::parse_from_rfc3339(after).unwrap();
         let next = Schedule::parse(schedule).unwrap().next(after).unwrap();
         next.with_timezone(&after.timezone()).format("%Y-%m-%d %H:%M").to_string()
+    }
+
+    #[test]
+    fn cron_reads_in_its_zone() {
+        let schedule = Schedule::parse("0 0 * * mon").unwrap();
+        let next = next_due(&schedule, Some("Asia/Seoul")).unwrap().unwrap();
+        let seoul = next.with_timezone(&"Asia/Seoul".parse::<Tz>().unwrap());
+        assert_eq!(seoul.format("%a %H:%M").to_string(), "Mon 00:00");
+        assert!(next_due(&schedule, Some("Mars/Base")).is_err());
     }
 
     #[test]

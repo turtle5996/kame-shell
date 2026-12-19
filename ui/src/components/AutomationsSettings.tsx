@@ -37,6 +37,9 @@ const PRESETS = [
 const RECENT = 20;
 const RUNNING_CHECK_MS = 5_000;
 
+/** Cron fields are read in the zone of whoever sets them. */
+const ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone;
+
 const isRunning = (run: AutomationRun) =>
   !run.finished_at && !/fail|error|done|success|complete|skip|cancel/i.test(run.status);
 
@@ -139,6 +142,7 @@ function AutomationForm({ systems, automations, online, onDone, editing: e }: Fo
         ...(trigger === "once" && { schedule: at.toISOString() }),
         prompt: prompt.trim(),
         notify_discord: notify,
+        timezone: ZONE,
       };
       if (e) await automations.update(e.id, fields);
       else await automations.create({ ...fields, enabled: true });
@@ -205,7 +209,8 @@ function AutomationForm({ systems, automations, online, onDone, editing: e }: Fo
                   aria-label="Cron 식"
                   value={cron}
                   onChange={(e) => setCron(e.target.value)}
-                  placeholder="분 시 일 월 요일"
+                  placeholder={`분 시 일 월 요일 (${ZONE} 기준)`}
+                  title={`${ZONE} 시간 기준`}
                   spellCheck={false}
                   autoCapitalize="off"
                   autoCorrect="off"
@@ -224,6 +229,7 @@ function AutomationForm({ systems, automations, online, onDone, editing: e }: Fo
                     </button>
                   ))}
                 </div>
+                <p className="mt-1 text-xs text-muted">{ZONE} 시간 기준</p>
               </>
             )}
             {trigger === "once" && (
@@ -298,7 +304,7 @@ function AutomationRow({ automation: a, systems, automations, online }: RowProps
       ? "Webhook 요청"
       : a.trigger_type === "once"
         ? `한 번 · ${formatTime(a.schedule)}`
-        : `반복 · ${a.schedule ?? ""}`;
+        : `반복 · ${a.schedule ?? ""}${a.timezone === ZONE ? "" : ` (${a.timezone ?? "서버 시간"})`}`;
 
   if (editing) {
     return (

@@ -52,6 +52,10 @@ pub struct Automation {
     pub prompt: String,
     /// Posts the outcome with the Discord binding of the node.
     pub notify_discord: bool,
+    /// The IANA zone, like `Asia/Seoul`, that cron fields are read in.
+    /// Without one, the server's.
+    #[serde(default)]
+    pub timezone: Option<String>,
     pub last_run_at: Option<String>,
     pub next_run_at: Option<String>,
     pub created_at: String,
@@ -73,6 +77,9 @@ pub struct CreateAutomation {
     pub prompt: String,
     #[serde(default)]
     pub notify_discord: bool,
+    /// Defaults to the zone of the server that is asked.
+    #[serde(default)]
+    pub timezone: Option<String>,
 }
 
 /// Fields left out are unchanged.
@@ -86,6 +93,7 @@ pub struct UpdateAutomation {
     pub schedule: Option<String>,
     pub prompt: Option<String>,
     pub notify_discord: Option<bool>,
+    pub timezone: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

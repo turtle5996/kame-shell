@@ -473,6 +473,8 @@ export interface Automation {
   schedule?: string | null;
   prompt: string;
   notify_discord: boolean;
+  /** The IANA zone cron fields are read in; without one, the server's. */
+  timezone?: string | null;
   last_run_at?: string | null;
   next_run_at?: string | null;
   created_at: string;
@@ -486,6 +488,7 @@ export interface CreateAutomationRequest {
   schedule?: string;
   prompt: string;
   notify_discord?: boolean;
+  timezone?: string;
   enabled?: boolean;
 }
 

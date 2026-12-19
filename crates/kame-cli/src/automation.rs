@@ -77,6 +77,7 @@ pub async fn run(client: &Client, command: AutomationCommand, json: bool) -> Res
                 schedule,
                 prompt,
                 notify_discord: discord,
+                timezone: None,
             };
             let made: Automation =
                 send(client.request(Method::POST, "/automations").json(&body)).await?;
