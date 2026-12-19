@@ -1,3 +1,5 @@
+import { isTauri } from "@tauri-apps/api/core";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { memo, useEffect, useMemo, useState, type ReactNode } from "react";
 import { api } from "../api";
 import { parseMarkdown, type Block, type Inline } from "../markdown";
@@ -156,7 +158,18 @@ function InlineView({ node }: { node: Inline }): ReactNode {
       );
     case "link":
       return (
-        <a href={node.href} title={node.href} target="_blank" rel="noreferrer" className={LINK}>
+        <a
+          href={node.href}
+          title={node.href}
+          target="_blank"
+          rel="noreferrer"
+          className={LINK}
+          onClick={(e) => {
+            if (!isTauri()) return;
+            e.preventDefault();
+            void openUrl(node.href);
+          }}
+        >
           <Inlines nodes={node.children} />
         </a>
       );

@@ -258,6 +258,7 @@ pub fn run() {
         .manage(Core::default())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             core_connection,
             resolve_connection,
