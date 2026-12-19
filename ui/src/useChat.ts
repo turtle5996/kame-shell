@@ -532,6 +532,7 @@ export function useChat(
     });
   }, [next, held, busy, compacting, ready, active]);
 
+  /** Whether it was switched. */
   const switchModel = async (change: ModelChange) => {
     try {
       setError("");
@@ -541,8 +542,10 @@ export function useChat(
       if (change.effort && effortOf(next) === undefined) {
         setError("이 서버는 아직 추론 강도 설정을 지원하지 않습니다.");
       }
+      return true;
     } catch (e) {
       setError((e as Error).message);
+      return false;
     }
   };
 

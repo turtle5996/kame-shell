@@ -1342,7 +1342,9 @@ impl Store {
         let model = if change.model.is_some() { non_empty(change.model) } else { inherited };
         let effort = if new_effort.is_some() { non_empty(new_effort) } else { inherited_effort };
         Ok(sqlx::query(
+            // Handed to another AI, it is the latest conversation of that one.
             "UPDATE sessions SET ai_profile_id = ?1, model = ?2, node_id = ?3, effort = ?5,
+                updated_at = iif(ai_profile_id = ?1, updated_at, ?6),
                 remote_session_id = iif(node_id = ?3, remote_session_id, NULL),
                 cli_session_id =
                     iif(ai_profile_id = ?1 AND node_id = ?3, cli_session_id, NULL)
@@ -1353,6 +1355,7 @@ impl Store {
         .bind(node_id)
         .bind(id)
         .bind(effort)
+        .bind(now())
         .try_map(session)
         .fetch_one(&self.db)
         .await?)

@@ -516,8 +516,12 @@ async fn sessions_can_switch_model_and_profile() {
     assert!(context.contains("EFFORT=high"), "{context}");
     assert_eq!(switch(json!({"effort": ""})).await.1["effort"], Value::Null);
     switch(json!({"effort": "low"})).await;
+    // Older conversations of that AI come after the one handed to it.
+    server.post("/sessions", json!({"ai_profile_id": "local"})).await;
     let (_, switched) = switch(json!({"ai_profile_id": "local"})).await;
     assert_eq!(switched["effort"], Value::Null);
+    let (_, latest) = server.get("/sessions?ai_profile_id=local").await;
+    assert_eq!(latest[0]["id"], id);
 }
 
 #[tokio::test]

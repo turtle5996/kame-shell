@@ -155,7 +155,10 @@ export function Workspace(props: Props) {
           onSelect={(next) => {
             // Already this workspace's own AI: only its session had moved to another one.
             if (next.id === entry.id) void chat.switchModel({ ai_profile_id: next.id });
-            else onSelectProfile(next);
+            // The conversation goes along, so that the other AI carries on with it.
+            else if (session && chat.messages.length > 0 && !chat.busy && !chat.compacting) {
+              void chat.switchModel({ ai_profile_id: next.id }).then((moved) => moved && onSelectProfile(next));
+            } else onSelectProfile(next);
           }}
         />
         <RoleBadge role={profile.role_title} color={profile.color} />
