@@ -26,6 +26,11 @@ fn gemini_setup() {
     assert_eq!(gemini::model_name(gemini::DEFAULT_MODEL), gemini::DEFAULT_MODEL);
     assert_eq!(
         setup["generationConfig"],
+        json!({"responseModalities": ["AUDIO"], "thinkingConfig": {"thinkingLevel": "MINIMAL"}})
+    );
+    let legacy = Gemini::new(gemini::DEFAULT_MODEL).setup("be brief")["setup"].clone();
+    assert_eq!(
+        legacy["generationConfig"],
         json!({"responseModalities": ["AUDIO"], "thinkingConfig": {"thinkingBudget": 0}})
     );
     assert_eq!(setup["contextWindowCompression"], json!({"slidingWindow": {}}));

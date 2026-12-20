@@ -87,6 +87,18 @@ impl Gemini {
     }
 }
 
+/// No thinking (or minimal) keeps answers fast and cheap. Gemini 2.5 uses
+/// `thinkingBudget`; newer models (e.g. `gemini-live-1`, `gemini-4-live`)
+/// reject it and expect `thinkingLevel` instead.
+fn thinking_config(model: &str) -> Value {
+    let name = model.strip_prefix("models/").unwrap_or(model);
+    if name.starts_with("gemini-2.5") {
+        json!({"thinkingBudget": 0})
+    } else {
+        json!({"thinkingLevel": "MINIMAL"})
+    }
+}
+
 impl Dialect for Gemini {
     fn setup(&self, instructions: &str) -> Value {
         let tools: Vec<_> = TOOLS
@@ -101,10 +113,9 @@ impl Dialect for Gemini {
             .collect();
         json!({"setup": {
             "model": self.model,
-            // No thinking: it is paid for and makes the answer later.
             "generationConfig": {
                 "responseModalities": ["AUDIO"],
-                "thinkingConfig": {"thinkingBudget": 0},
+                "thinkingConfig": thinking_config(&self.model),
             },
             // Drops the oldest turns instead of paying for an ever longer context.
             "contextWindowCompression": {"slidingWindow": {}},
