@@ -256,8 +256,8 @@ pub(crate) async fn connect(State(core): State<AppState>, upgrade: WebSocketUpgr
 
 async fn run(core: &AppState, client: &mut WebSocket) -> Result<(), String> {
     let text = |error: AppError| error.message;
-    let settings = voice::load(core).await.map_err(text)?;
-    let session = Session::new(&settings, &voice::live_api_keys(core).await.map_err(text)?)?;
+    let (settings, keys) = voice::effective_live(core).await.map_err(text)?;
+    let session = Session::new(&settings, &keys)?;
     let instructions = instructions(core).await.map_err(text)?;
     let mut log = CallLog::new(&core.store.db);
     let result = converse(core, client, session, &instructions, &mut log).await;

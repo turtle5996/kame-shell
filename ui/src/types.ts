@@ -579,6 +579,8 @@ export interface VoiceSettings {
   live_google_key_set?: boolean;
   /** Whether a key only for OpenAI Realtime calls is saved; the key itself is never sent. */
   live_openai_key_set?: boolean;
+  /** On a non-hub node: whether its own live settings replace the hub's. */
+  live_override?: boolean;
 }
 
 /** Fields left out are unchanged; an empty key clears it. */

@@ -69,6 +69,7 @@ fn settings(stt: &str, tts: &str) -> VoiceSettings {
         live_idle_minutes: 10,
         live_google_key_set: false,
         live_openai_key_set: false,
+        live_override: false,
     }
 }
 

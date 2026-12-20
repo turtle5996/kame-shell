@@ -396,8 +396,8 @@ pub(crate) async fn join(
     let (dir, node) = ensure_bridge_installed(core).await?;
     let text_channel_id = text_channel_id.or(bot.channel_id).unwrap_or_else(|| channel_id.clone());
     let (_, session) = discord_gateway::session(core, node_id, &text_channel_id).await?;
-    let live_voice = match crate::voice::load(core).await {
-        Ok(settings) if settings.live_backend != "off" => "1",
+    let live_voice = match crate::voice::effective_live(core).await {
+        Ok((settings, _)) if settings.live_backend != "off" => "1",
         _ => "0",
     };
 

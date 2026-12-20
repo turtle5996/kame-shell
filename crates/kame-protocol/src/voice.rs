@@ -41,6 +41,9 @@ pub struct VoiceSettings {
     /// Whether a key only for OpenAI Realtime calls is saved; the key is never sent.
     #[serde(default)]
     pub live_openai_key_set: bool,
+    /// Whether this node uses its own live settings rather than the Main Host's.
+    #[serde(default)]
+    pub live_override: bool,
 }
 
 /// The longest wait that can be set before an idle live call is ended.
@@ -83,6 +86,8 @@ pub struct UpdateVoiceSettings {
     /// Used by OpenAI Realtime calls before the key of the OpenAI provider.
     #[serde(default)]
     pub live_openai_api_key: Option<String>,
+    #[serde(default)]
+    pub live_override: Option<bool>,
 }
 
 /// A voice that can be chosen for a TTS backend.
@@ -266,5 +271,6 @@ mod tests {
         assert_eq!((settings.live_backend.as_str(), settings.live_model), ("off", None));
         assert_eq!(settings.live_idle_minutes, 10);
         assert!(!settings.live_google_key_set && !settings.live_openai_key_set);
+        assert!(!settings.live_override);
     }
 }

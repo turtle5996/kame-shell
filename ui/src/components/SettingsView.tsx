@@ -284,7 +284,7 @@ export function SettingsView(props: Props) {
         onRefresh={context.onRefresh}
       />
     ),
-    voice: (active) => <VoiceSettings online={online} active={active} />,
+    voice: (active) => <VoiceSettings nodes={nodes} online={online} active={active} />,
     computer: () => (
       <ComputerUseSettings nodes={nodes} online={online} onComputerUse={context.onComputerUse} />
     ),

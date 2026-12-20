@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, call } from "../api";
 import type {
+  Node,
   VoiceInfo,
   VoiceList,
   VoiceMode,
@@ -423,42 +424,37 @@ function LiveKeyRow({ backend, config, disabled, onChange }: LiveKeyRowProps) {
   );
 }
 
-interface LiveCardProps {
+interface LiveFieldsProps {
   config: VoiceConfig;
-  online: boolean;
-  busy: boolean;
+  disabled: boolean;
   onChange: (update: VoiceSettingsChange) => void;
+  children?: ReactNode;
 }
 
-/** Speech-to-speech calls, which use neither the STT nor the TTS backend below. */
-function LiveCard({ config, online, busy, onChange }: LiveCardProps) {
-  const live = useLiveVoiceContext();
+/** The engine, its key, model and idle time; children show only while an engine is on. */
+function LiveFields({ config, disabled, onChange, children }: LiveFieldsProps) {
   const backend = isLiveBackend(config.live_backend) ? config.live_backend : "off";
   return (
-    <Card
-      title="실시간 네이티브 음성 통화 (초저지연)"
-      hint="아래에 통화 엔진의 API 키를 저장하면 0.3초 지연으로 사람처럼 실시간 통화하며 kame-shell 서버 작업을 지시할 수 있습니다."
-      keywords="라이브 통화 실시간 live call gemini openai realtime 전화"
-    >
+    <>
       <Row title="통화 엔진">
         <Segmented
           label="통화 엔진"
           value={backend}
           options={LIVE}
-          disabled={busy}
+          disabled={disabled}
           // The model was one of the other backend; empty is the default one.
           onChange={(live_backend) => onChange({ live_backend, live_model: "" })}
         />
       </Row>
       {backend !== "off" && (
         <>
-          <LiveKeyRow backend={backend} config={config} disabled={busy} onChange={onChange} />
+          <LiveKeyRow backend={backend} config={config} disabled={disabled} onChange={onChange} />
           <TextRow
             title="모델 (선택)"
             hint="비워 두면 기본 모델을 사용합니다. Enter로 저장합니다."
             placeholder={LIVE_MODELS[backend]}
             value={config.live_model ?? ""}
-            disabled={busy}
+            disabled={disabled}
             onSave={(live_model) => onChange({ live_model })}
           />
           <Row title="자동 종료 대기 시간" hint="이 시간 동안 대화가 없으면 통화를 끊어 요금을 아낍니다.">
@@ -466,33 +462,159 @@ function LiveCard({ config, online, busy, onChange }: LiveCardProps) {
               label="자동 종료 대기 시간"
               value={String(config.live_idle_minutes ?? 10)}
               options={LIVE_IDLE}
-              disabled={busy}
+              disabled={disabled}
               onChange={(minutes) => onChange({ live_idle_minutes: Number(minutes) })}
             />
           </Row>
+          {children}
+        </>
+      )}
+    </>
+  );
+}
+
+/** What a node inherits from the hub, in one line. */
+function liveSummary(hub: VoiceConfig): string {
+  const backend = isLiveBackend(hub.live_backend) ? hub.live_backend : "off";
+  if (backend === "off") return "허브: 끄기";
+  const idle = hub.live_idle_minutes ?? 10;
+  return [
+    `허브: ${LIVE.find(([id]) => id === backend)?.[1]}`,
+    hub.live_model || "기본 모델",
+    idle ? `${idle}분 후 종료` : "자동 종료 끄기",
+    hub[LIVE_KEYS[backend].saved] ? "전용 키 저장됨" : "전용 키 없음",
+  ].join(" · ");
+}
+
+interface LiveCardProps {
+  config: VoiceConfig;
+  nodes: Node[];
+  online: boolean;
+  busy: boolean;
+  onChange: (update: VoiceSettingsChange) => void;
+}
+
+/** Speech-to-speech calls, which use neither the STT nor the TTS backend below. */
+function LiveCard({ config, nodes, online, busy, onChange }: LiveCardProps) {
+  const live = useLiveVoiceContext();
+  const backend = isLiveBackend(config.live_backend) ? config.live_backend : "off";
+  // The hub's own settings are the default of every other node.
+  const others = useMemo(() => nodes.filter((n) => n.mode !== "hub" && n.mode !== "offline"), [nodes]);
+  const [nodeId, setNodeId] = useState("");
+  const [nodeConfigs, setNodeConfigs] = useState<Record<string, VoiceConfig>>({});
+  const [nodeError, setNodeError] = useState("");
+  const saving = useJob<"save">();
+  const selected = others.find((n) => n.id === nodeId);
+  const nodeConfig = selected && nodeConfigs[selected.id];
+
+  const loadNode = useCallback(
+    (id: string) =>
+      api.nodeVoiceSettings(id).then(
+        (found) => setNodeConfigs((now) => ({ ...now, [id]: found })),
+        (e: Error) => setNodeError(e.message),
+      ),
+    [],
+  );
+  useEffect(() => {
+    if (!online) return;
+    for (const n of others) void loadNode(n.id).catch(() => undefined);
+  }, [online, others, loadNode]);
+  useEffect(() => setNodeError(""), [nodeId]);
+
+  const changeNode = (update: VoiceSettingsChange) => {
+    if (!selected || !nodeConfig) return;
+    const id = selected.id;
+    const before = nodeConfig;
+    const { live_google_api_key: _google, live_openai_api_key: _openai, ...shown } = update;
+    const merge = (part?: Partial<VoiceConfig>) =>
+      setNodeConfigs((now) => ({ ...now, [id]: { ...(now[id] ?? before), ...part } }));
+    merge(shown);
+    void saving.run("save", async () => {
+      try {
+        const saved = await api.saveNodeVoiceSettings(id, update);
+        merge(saved);
+      } catch (e) {
+        setNodeConfigs((now) => ({ ...now, [id]: before }));
+        throw e;
+      }
+    });
+  };
+  const nodeBusy = busy || saving.working !== undefined;
+  const inherits = nodeConfig?.live_override !== true;
+
+  return (
+    <Card
+      title="실시간 네이티브 음성 통화 (초저지연)"
+      hint="아래에 통화 엔진의 API 키를 저장하면 0.3초 지연으로 사람처럼 실시간 통화하며 kame-shell 서버 작업을 지시할 수 있습니다."
+      keywords="라이브 통화 실시간 live call gemini openai realtime 전화 서버 노드 허브 기본값"
+    >
+      {others.length > 0 && (
+        <Row title="서버" hint="허브 설정이 다른 서버의 기본값입니다.">
+          <select
+            aria-label="서버"
+            value={selected?.id ?? ""}
+            onChange={(e) => setNodeId(e.target.value)}
+            className={`${FIELD} max-w-60`}
+          >
+            <option value="">허브 (기본값)</option>
+            {others.map((n) => (
+              <option key={n.id} value={n.id}>
+                {n.name}
+                {nodeConfigs[n.id]?.live_override && " (별도 설정)"}
+              </option>
+            ))}
+          </select>
+        </Row>
+      )}
+      {!selected ? (
+        <LiveFields config={config} disabled={busy} onChange={onChange}>
           <Row title="라이브 통화" hint="말하는 도중에 끼어들 수 있습니다. 통화 요금은 API 키의 계정에 청구됩니다.">
             <button
               type="button"
               disabled={!online || busy || live.active}
-              onClick={() => live.start(backend)}
+              onClick={() => backend !== "off" && live.start(backend)}
               className={`${PRIMARY} flex items-center gap-1.5`}
             >
               <PhoneIcon size={14} />
               {live.active ? "통화 중" : "라이브 통화 시작"}
             </button>
           </Row>
+        </LiveFields>
+      ) : !nodeConfig ? (
+        nodeError ? (
+          <LoadError what="이 서버의 음성 설정을" error={nodeError} onRetry={() => void loadNode(selected.id)} />
+        ) : (
+          <Empty>불러오는 중…</Empty>
+        )
+      ) : (
+        <>
+          <Row title="허브 기본값 사용" hint={inherits ? liveSummary(config) : "이 서버만의 설정을 사용합니다."}>
+            <Switch
+              label="허브 기본값 사용"
+              checked={inherits}
+              disabled={nodeBusy}
+              onChange={(use) => changeNode({ live_override: !use })}
+            />
+          </Row>
+          {!inherits && <LiveFields config={nodeConfig} disabled={nodeBusy} onChange={changeNode} />}
         </>
+      )}
+      {saving.outcome && (
+        <Block>
+          <OutcomeText outcome={saving.outcome} />
+        </Block>
       )}
     </Card>
   );
 }
 
 interface Props {
+  nodes: Node[];
   online: boolean;
   active: boolean;
 }
 
-export function VoiceSettings({ online, active }: Props) {
+export function VoiceSettings({ nodes, online, active }: Props) {
   const [config, setConfig] = useState<VoiceConfig>();
   const [error, setError] = useState("");
   const saving = useJob<"save">();
@@ -575,7 +697,7 @@ export function VoiceSettings({ online, active }: Props) {
 
   return (
     <>
-      <LiveCard config={config} online={online} busy={busy} onChange={change} />
+      <LiveCard config={config} nodes={nodes} online={online} busy={busy} onChange={change} />
       <LiveCallHistory />
       <Card title="음성 대화" keywords="음성 모드 push to talk option space 핸즈프리 vad 언어 한국어 영어">
         <Row title="음성 모드" hint={MODE_HINTS[config.voice_mode]}>

@@ -3,11 +3,12 @@
 
 use crate::{
     error::{AppError, Result},
+    failover, remote,
     voice_live::LIVE_BACKENDS,
     AppState, Core,
 };
 use axum::{
-    extract::{DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, Path as UrlPath, State},
     http::StatusCode,
     routing::{get, post},
     Json, Router,
@@ -17,6 +18,8 @@ use kame_protocol::*;
 use kame_voice::{
     ApiAccess, ApiKeys, VoiceError, LANGUAGES, STT_BACKENDS, TTS_BACKENDS, VOICE_MODES,
 };
+use reqwest::Method;
+use serde::{Deserialize, Serialize};
 use sqlx::{sqlite::SqliteRow, Row};
 use std::path::PathBuf;
 
@@ -30,6 +33,104 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/voice/speak", post(speak))
         .route("/voice/test", post(test))
         .route("/voice/voices", get(voices))
+        .route("/voice/live-defaults", get(live_defaults))
+        .route("/nodes/{id}/voice/settings", get(get_node_settings).put(put_node_settings))
+}
+
+async fn get_node_settings(
+    State(core): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<VoiceSettings>> {
+    match remote::of(&core, &id).await? {
+        Some(remote) => {
+            let reply = remote.send(remote.request(Method::GET, "/voice/settings")).await?;
+            Ok(Json(remote.decode(reply)?))
+        }
+        None => get_settings(State(core)).await,
+    }
+}
+
+async fn put_node_settings(
+    State(core): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+    Json(change): Json<UpdateVoiceSettings>,
+) -> Result<Json<VoiceSettings>> {
+    match remote::of(&core, &id).await? {
+        Some(remote) => {
+            let request = remote.request(Method::PUT, "/voice/settings").json(&change);
+            Ok(Json(remote.decode(remote.send(request).await?)?))
+        }
+        None => put_settings(State(core), Json(change)).await,
+    }
+}
+
+/// What a node without its own live settings takes from the Main Host.
+#[derive(Serialize, Deserialize)]
+struct LiveDefaults {
+    settings: VoiceSettings,
+    google: LiveAccess,
+    openai: LiveAccess,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LiveAccess {
+    key: Option<String>,
+    base_url: Option<String>,
+}
+
+impl From<ApiAccess> for LiveAccess {
+    fn from(access: ApiAccess) -> Self {
+        Self { key: access.key, base_url: access.base_url }
+    }
+}
+
+impl From<LiveAccess> for ApiAccess {
+    fn from(access: LiveAccess) -> Self {
+        Self { key: access.key, base_url: access.base_url }
+    }
+}
+
+/// For other nodes only: carries this node's live API keys.
+async fn live_defaults(State(core): State<AppState>) -> Result<Json<LiveDefaults>> {
+    let keys = live_api_keys(&core).await?;
+    Ok(Json(LiveDefaults {
+        settings: load(&core).await?,
+        google: keys.google.into(),
+        openai: keys.openai.into(),
+    }))
+}
+
+/// The live settings and keys in use here: this node's own if it overrides
+/// them, else those of the Main Host it follows.
+pub(crate) async fn effective_live(core: &Core) -> Result<(VoiceSettings, ApiKeys)> {
+    let local = load(core).await?;
+    if !local.live_override {
+        if let Some(hub) = failover::followed(core).await? {
+            let fetched = async {
+                let reply = hub.send(hub.request(Method::GET, "/voice/live-defaults")).await?;
+                hub.decode::<LiveDefaults>(reply)
+            };
+            match fetched.await {
+                Ok(hub) => {
+                    let settings = VoiceSettings {
+                        live_backend: hub.settings.live_backend,
+                        live_model: hub.settings.live_model,
+                        live_idle_minutes: hub.settings.live_idle_minutes,
+                        live_google_key_set: hub.settings.live_google_key_set,
+                        live_openai_key_set: hub.settings.live_openai_key_set,
+                        ..local
+                    };
+                    let keys = ApiKeys { google: hub.google.into(), openai: hub.openai.into() };
+                    return Ok((settings, keys));
+                }
+                Err(error) => tracing::warn!(
+                    "cannot get the live voice settings of the Main Host, using our own: {}",
+                    error.message
+                ),
+            }
+        }
+    }
+    Ok((local, live_api_keys(core).await?))
 }
 
 async fn get_settings(State(core): State<AppState>) -> Result<Json<VoiceSettings>> {
@@ -79,7 +180,8 @@ async fn put_settings(
             live_google_api_key =
                 CASE WHEN ?13 IS NULL THEN live_google_api_key ELSE NULLIF(?13, '') END,
             live_openai_api_key =
-                CASE WHEN ?14 IS NULL THEN live_openai_api_key ELSE NULLIF(?14, '') END
+                CASE WHEN ?14 IS NULL THEN live_openai_api_key ELSE NULLIF(?14, '') END,
+            live_override = COALESCE(?15, live_override)
          WHERE id = 'default'",
     )
     .bind(change.stt_backend)
@@ -96,6 +198,7 @@ async fn put_settings(
     .bind(change.live_idle_minutes.map(|minutes| minutes.min(MAX_LIVE_IDLE_MINUTES)))
     .bind(change.live_google_api_key.as_deref().map(str::trim))
     .bind(change.live_openai_api_key.as_deref().map(str::trim))
+    .bind(change.live_override)
     .execute(&core.store.db)
     .await?;
     Ok(Json(load(&core).await?))
@@ -229,6 +332,7 @@ pub(crate) async fn load(core: &Core) -> Result<VoiceSettings> {
                 live_openai_key_set: r
                     .try_get::<Option<String>, _>("live_openai_api_key")?
                     .is_some(),
+                live_override: r.try_get("live_override")?,
             })
         })
         .fetch_one(&core.store.db)
@@ -306,6 +410,7 @@ mod tests {
             "speech_rate": 1.25, "custom_tts_url": null, "custom_tts_cmd": null,
             "live_backend": "off", "live_model": null, "live_idle_minutes": 10,
             "live_google_key_set": false, "live_openai_key_set": false,
+            "live_override": false,
         });
         assert_eq!(api.call("GET", "/voice/settings", json!({})).await, (200, expected.clone()));
 
@@ -342,6 +447,35 @@ mod tests {
         expected["live_idle_minutes"] = json!(120);
         assert_eq!(saved, expected);
         assert_eq!(api.call("GET", "/voice/settings", json!({})).await.1, expected);
+    }
+
+    #[tokio::test]
+    async fn live_override_round_trips_through_the_node_route() {
+        let api = Api::start().await;
+        let path = format!("/nodes/{}/voice/settings", api.1.local_node_id);
+        assert_eq!(api.call("GET", &path, json!({})).await.1["live_override"], false);
+        let change = json!({"live_override": true, "live_backend": "openai_realtime",
+            "live_openai_api_key": "o-live"});
+        let (status, saved) = api.call("PUT", &path, change).await;
+        assert_eq!((status, &saved["live_override"]), (200, &json!(true)));
+        assert_eq!(api.call("GET", &path, json!({})).await.1, saved);
+        assert_eq!(api.call("GET", "/voice/settings", json!({})).await.1, saved);
+
+        let (settings, keys) = effective_live(&api.1).await.unwrap();
+        assert_eq!(
+            (settings.live_backend.as_str(), settings.live_override),
+            ("openai_realtime", true)
+        );
+        assert_eq!(keys.openai.key.as_deref(), Some("o-live"));
+        let (_, defaults) = api.call("GET", "/voice/live-defaults", json!({})).await;
+        assert_eq!(defaults["openai"]["key"], "o-live");
+        assert_eq!(defaults["settings"]["live_backend"], "openai_realtime");
+
+        let (_, saved) = api.call("PUT", &path, json!({"live_override": false})).await;
+        assert_eq!(saved["live_override"], false);
+        // Without a Main Host to follow, this node's own settings are used.
+        let (settings, _) = effective_live(&api.1).await.unwrap();
+        assert_eq!(settings.live_backend, "openai_realtime");
     }
 
     #[tokio::test]

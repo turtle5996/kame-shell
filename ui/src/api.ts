@@ -61,6 +61,7 @@ import type {
   UpdateNodeRequest,
   UsageSummary,
   VoiceSettings,
+  VoiceSettingsChange,
   VoiceTestResult,
   LiveCallDetail,
   LiveCallSummary,
@@ -642,6 +643,11 @@ export const api = {
   /** Omitted fields keep their value. */
   saveVoiceSettings: (update: Partial<VoiceSettings>) =>
     call<unknown>("PUT", "/voice/settings", update),
+  /** A node's own voice settings, through the hub. */
+  nodeVoiceSettings: (nodeId: string) =>
+    call<VoiceSettings>("GET", `/nodes/${encodeURIComponent(nodeId)}/voice/settings`),
+  saveNodeVoiceSettings: (nodeId: string, update: VoiceSettingsChange) =>
+    call<Partial<VoiceSettings> | undefined>("PUT", `/nodes/${encodeURIComponent(nodeId)}/voice/settings`, update),
   /** The voices installed on the server or offered by its TTS backends. */
   voiceList: async () => toVoiceList(await call<unknown>("GET", "/voice/voices")),
   testVoice: () => call<VoiceTestResult>("POST", "/voice/test"),
