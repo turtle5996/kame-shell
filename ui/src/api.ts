@@ -466,6 +466,8 @@ export const api = {
     if (projectId) query.set("project_id", projectId);
     return listSessions(`?${query}`);
   },
+  /** Every AI's conversations in a project, latest first. */
+  projectSessions: (projectId: string) => listSessions(`?${new URLSearchParams({ project_id: projectId })}`),
   createSession: (ai_profile_id: string, project_id: string | null, worktreeId?: string | null) =>
     call<Session>("POST", "/sessions", {
       ai_profile_id,

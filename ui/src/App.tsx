@@ -1,3 +1,5 @@
+import { api } from "./api";
+import { inWorkspace } from "./useWorktrees";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { HostChat } from "./components/HostChat";
 import { Hub } from "./components/Hub";
@@ -171,13 +173,24 @@ export function App() {
     (project: Project, worktree: Worktree | null = null) => {
       if (project.kind === "git") reloadWorktrees(project.id);
       const offered = core.profiles.filter(isOffered);
-      const profile =
-        offered.find((p) => p.id === lastAi(project.id, worktree?.id ?? null)) ??
+      const worktreeId = worktree?.id ?? null;
+      const pick = (talkedWith?: string) =>
+        offered.find((p) => p.id === lastAi(project.id, worktreeId)) ??
+        offered.find((p) => p.id === talkedWith) ??
         offered.find((p) => p.id === project.default_ai_profile_id) ??
         offered.find((p) => p.id === target?.profileId) ??
         offered.find((p) => p.default_node_id === project.node_id) ??
         offered[0];
-      if (profile) enter({ profileId: profile.id, project, worktree });
+      const go = (talkedWith?: string) => {
+        const profile = pick(talkedWith);
+        if (profile) enter({ profileId: profile.id, project, worktree });
+      };
+      if (lastAi(project.id, worktreeId)) return go();
+      // Not opened here before: the AI of the latest conversation in it carries on.
+      api
+        .projectSessions(project.id)
+        .then((sessions) => go(sessions.find((s) => inWorkspace(s, project.id, worktreeId))?.ai_profile_id))
+        .catch(() => go());
     },
     [core.profiles, target?.profileId, enter, reloadWorktrees],
   );
