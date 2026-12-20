@@ -90,12 +90,12 @@ export function useClusterUpdate(link: Link, generation: number) {
   /** Counts the reads, so that an answer overtaken by a later one is dropped. */
   const turn = useRef(0);
   const unanswered = useRef(0);
-  const reload = useCallback(async () => {
+  const reload = useCallback(async (force = false) => {
     const own = ++turn.current;
     unanswered.current++;
     setLoading(true);
     try {
-      const next = await api.clusterUpdateStatus();
+      const next = await api.clusterUpdateStatus(force);
       if (turn.current === own) {
         setStatus(next);
         setError("");
@@ -247,7 +247,7 @@ export function UpdateSettings({ updates, mainHostId, online, active }: Props) {
           <button
             type="button"
             disabled={!online || loading}
-            onClick={() => void reload()}
+            onClick={() => void reload(true)}
             className={`${BUTTON} flex items-center gap-1.5`}
           >
             <RefreshIcon size={13} className={loading ? "animate-spin" : ""} />

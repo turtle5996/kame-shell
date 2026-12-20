@@ -5,7 +5,7 @@ use crate::{
     release, remote, AppState, Core,
 };
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     routing::{get, post},
     Json, Router,
@@ -83,16 +83,32 @@ impl Updates {
 
 // ---- status ----
 
-async fn own_status(State(core): State<AppState>) -> Result<Json<NodeUpdateStatus>> {
-    release::refresh(&core).await;
+#[derive(serde::Deserialize, Default)]
+struct StatusQuery {
+    #[serde(default)]
+    refresh: bool,
+}
+
+async fn own_status(
+    State(core): State<AppState>,
+    Query(query): Query<StatusQuery>,
+) -> Result<Json<NodeUpdateStatus>> {
+    release::refresh(&core, query.refresh).await;
     Ok(Json(local_status(&core).await?))
 }
 
-/// The build to update to: as set by the user, or else the latest release.
-fn latest_sha(core: &Core) -> Option<String> {
+/// The build to update to: as set by the user, or else the latest release
+/// with its tag when known.
+fn latest_target(core: &Core) -> Option<(String, Option<String>)> {
     let sha = std::env::var("KAME_LATEST_SHA").ok();
     let sha = sha.map(|sha| sha.trim().to_owned()).filter(|sha| !sha.is_empty());
-    sha.or_else(|| core.releases.latest().map(|r| r.sha).filter(|sha| !sha.is_empty()))
+    if let Some(sha) = sha {
+        return Some((sha, None));
+    }
+    core.releases
+        .latest()
+        .filter(|r| !r.sha.is_empty())
+        .map(|r| (r.sha, Some(r.tag)))
 }
 
 async fn local_status(core: &Core) -> Result<NodeUpdateStatus> {
@@ -115,7 +131,9 @@ async fn local_status(core: &Core) -> Result<NodeUpdateStatus> {
         last_message,
         release: core.releases.latest().map(|r| r.tag),
     };
-    compare(&mut status, (GIT_SHA, BUILT_AT), latest_sha(core).as_deref());
+    let latest = latest_target(core);
+    let latest = latest.as_ref().map(|(sha, tag)| (sha.as_str(), tag.as_deref()));
+    compare(&mut status, (GIT_SHA, BUILT_AT), latest);
     Ok(status)
 }
 
@@ -124,10 +142,12 @@ async fn local_status(core: &Core) -> Result<NodeUpdateStatus> {
 fn compare(
     node: &mut NodeUpdateStatus,
     (hub_sha, hub_built_at): (&str, &str),
-    latest: Option<&str>,
+    latest: Option<(&str, Option<&str>)>,
 ) {
     let target = match latest {
-        Some(latest) => Some(latest),
+        // A node running a higher release version is not to be downgraded.
+        Some((sha, Some(tag))) => is_not_older(tag, &node.version).then_some(sha),
+        Some((sha, None)) => Some(sha),
         None if hub_sha == UNKNOWN => None,
         // A node that is ahead of the hub is not to be set back.
         None => is_newer(hub_built_at, &node.built_at).then_some(hub_sha),
@@ -135,6 +155,22 @@ fn compare(
     let target = target.filter(|sha| node.online && !same_commit(sha, &node.git_sha));
     node.update_available = target.is_some();
     node.latest_sha = target.map(str::to_owned);
+}
+
+/// False when `target` is a lower `major.minor.patch` version than `node`.
+fn is_not_older(target: &str, node: &str) -> bool {
+    match (parse_version(target), parse_version(node)) {
+        (Some(target), Some(node)) => target >= node,
+        _ => true,
+    }
+}
+
+fn parse_version(value: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = value.trim().trim_start_matches(['v', 'V']).split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.split('-').next()?.parse().ok()?;
+    Some((major, minor, patch))
 }
 
 /// A build without a known time is taken for an old one.
@@ -151,18 +187,27 @@ fn same_commit(a: &str, b: &str) -> bool {
     a.starts_with(&b) || b.starts_with(&a)
 }
 
-async fn cluster_status(State(core): State<AppState>) -> Result<Json<ClusterUpdateStatus>> {
-    let latest = latest_sha(&core);
+async fn cluster_status(
+    State(core): State<AppState>,
+    Query(query): Query<StatusQuery>,
+) -> Result<Json<ClusterUpdateStatus>> {
+    if query.refresh {
+        release::refresh(&core, true).await;
+    }
+    let latest = latest_target(&core);
+    let latest = latest.as_ref().map(|(sha, tag)| (sha.as_str(), tag.as_deref()));
     let nodes = core.store.nodes().await?;
     let statuses = nodes.iter().map(async |node| {
         if node.id == core.local_node_id {
-            release::refresh(&core).await;
+            if !query.refresh {
+                release::refresh(&core, false).await;
+            }
             return local_status(&core).await;
         }
-        let mut status = remote_status(&core, node).await;
+        let mut status = remote_status(&core, node, query.refresh).await;
         // One that follows the releases knows best whether it is outdated.
         if status.release.is_none() {
-            compare(&mut status, (GIT_SHA, BUILT_AT), latest.as_deref());
+            compare(&mut status, (GIT_SHA, BUILT_AT), latest);
         }
         Ok(status)
     });
@@ -171,7 +216,7 @@ async fn cluster_status(State(core): State<AppState>) -> Result<Json<ClusterUpda
     Ok(Json(ClusterUpdateStatus { hub_sha, hub_version, nodes }))
 }
 
-async fn remote_status(core: &Core, node: &Node) -> NodeUpdateStatus {
+async fn remote_status(core: &Core, node: &Node, refresh: bool) -> NodeUpdateStatus {
     let unknown = |online: bool, message: String| NodeUpdateStatus {
         node_id: node.id.clone(),
         node_name: node.name.clone(),
@@ -193,7 +238,8 @@ async fn remote_status(core: &Core, node: &Node) -> NodeUpdateStatus {
         let remote = remote::of(core, &node.id)
             .await?
             .ok_or_else(|| AppError::not_found("node", &node.id))?;
-        let request = remote.request(Method::GET, "/update/status").timeout(STATUS_TIMEOUT);
+        let path = if refresh { "/update/status?refresh=true" } else { "/update/status" };
+        let request = remote.request(Method::GET, path).timeout(STATUS_TIMEOUT);
         let response =
             request.send().await.map_err(|_| remote.failed("응답이 없거나 연결할 수 없습니다."))?;
         match response.status() {
@@ -450,9 +496,22 @@ mod tests {
         let offline = NodeUpdateStatus { online: false, ..node("aaaaaaa", old) };
         assert_eq!(target(offline, hub, None), None);
         // A known latest build counts more than the hub's, also in full length.
-        let latest = Some("ccccccc0123");
-        assert_eq!(target(node("bbbbbbb", old), hub, latest).as_deref(), latest);
+        let latest = Some(("ccccccc0123", None));
+        assert_eq!(target(node("bbbbbbb", old), hub, latest).as_deref(), Some("ccccccc0123"));
         assert_eq!(target(node("ccccccc", new), hub, latest), None);
+        // A node already on a newer release version is not offered a downgrade.
+        let ahead = NodeUpdateStatus { version: "0.2.23".into(), ..node("10bc6fb", new) };
+        assert_eq!(target(ahead, hub, Some(("940033e", Some("v0.2.22")))), None);
+        let behind = NodeUpdateStatus { version: "0.2.22".into(), ..node("940033e", old) };
+        assert_eq!(
+            target(behind, hub, Some(("10bc6fb", Some("v0.2.23")))).as_deref(),
+            Some("10bc6fb"),
+        );
+        let unknown = NodeUpdateStatus { version: UNKNOWN.into(), ..node("940033e", old) };
+        assert_eq!(
+            target(unknown, hub, Some(("10bc6fb", Some("v0.2.23")))).as_deref(),
+            Some("10bc6fb"),
+        );
     }
 
     #[test]

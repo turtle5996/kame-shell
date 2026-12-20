@@ -23,7 +23,6 @@ import { Client, Events, GatewayIntentBits } from 'discord.js';
 import prism from 'prism-media';
 import {
   SPEECH_RATE,
-  createTranscriptBuffer,
   encodeWav,
   kameApi,
   liveWsUrl,
@@ -75,7 +74,6 @@ const NODE_ID = env('NODE_ID');
 const KAME_URL = env('KAME_URL');
 const KAME_TOKEN = env('KAME_TOKEN');
 const api = kameApi(KAME_URL, KAME_TOKEN);
-const TRANSCRIPT_FLUSH_MS = 1200;
 const LIVE_CHUNK_ALIGN = 12;
 
 const client = new Client({
@@ -91,8 +89,6 @@ let leaving = false;
 let liveMode = false;
 let liveWs = null;
 let liveOutStream = null;
-const liveTranscripts = createTranscriptBuffer();
-let transcriptTimer = null;
 
 // ---- leaving ----
 
@@ -100,7 +96,6 @@ async function leave(code = 0) {
   if (leaving) return;
   leaving = true;
   interrupt();
-  await flushTranscript();
   if (liveWs) {
     try {
       liveWs.close();
@@ -347,29 +342,6 @@ function playLiveAudio(base64) {
   liveOutStream.write(pcm48k);
 }
 
-async function postTranscript(entry) {
-  if (!entry || !textChannel) return;
-  const prefix = entry.role === 'user' ? '🎙️ ' : '';
-  await post(`${prefix}${entry.text}`);
-}
-
-async function flushTranscript() {
-  if (transcriptTimer) {
-    clearTimeout(transcriptTimer);
-    transcriptTimer = null;
-  }
-  const entry = liveTranscripts.flush();
-  if (entry) await postTranscript(entry);
-}
-
-function scheduleTranscriptFlush() {
-  if (transcriptTimer) clearTimeout(transcriptTimer);
-  transcriptTimer = setTimeout(() => {
-    transcriptTimer = null;
-    flushTranscript().catch((error) => log('cannot post transcript', error));
-  }, TRANSCRIPT_FLUSH_MS);
-}
-
 async function onLiveMessage(raw) {
   let msg;
   try {
@@ -384,18 +356,13 @@ async function onLiveMessage(raw) {
     case 'audio':
       playLiveAudio(msg.data);
       break;
-    case 'transcript': {
-      const flushed = liveTranscripts.push(msg.role, msg.text);
-      if (flushed) await postTranscript(flushed);
-      scheduleTranscriptFlush();
+    case 'transcript':
+      // Live call transcripts are saved in kame-shell's live call history; don't spam Discord text chat.
       break;
-    }
     case 'interrupted':
       interrupt();
-      await flushTranscript();
       break;
     case 'ended':
-      await flushTranscript();
       await leave(0);
       break;
     case 'error':
@@ -444,7 +411,6 @@ async function startLiveVoice() {
   ws.addEventListener('close', (event) => {
     if (liveWs === ws) liveWs = null;
     stopLivePlayback();
-    flushTranscript().catch((error) => log('cannot post transcript', error));
     if (!leaving && liveMode) {
       log('live voice closed, falling back', `code ${event.code}`);
       liveMode = false;

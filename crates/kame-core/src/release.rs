@@ -94,11 +94,11 @@ pub(crate) fn spawn_check(core: AppState) -> Option<JoinSet<()>> {
     Some(tasks)
 }
 
-/// Looks up the latest release unless that was done within `RECHECK`, so that
-/// one that just came out shows when the user checks for updates.
-pub(crate) async fn refresh(core: &Core) {
+/// Looks up the latest release unless that was done within `RECHECK`, or
+/// immediately when `force` is true (the user explicitly clicked check).
+pub(crate) async fn refresh(core: &Core, force: bool) {
     let checked = *core.releases.checked.lock().unwrap();
-    if installed_dir().is_some() && checked.is_none_or(|at| at.elapsed() > RECHECK) {
+    if installed_dir().is_some() && (force || checked.is_none_or(|at| at.elapsed() > RECHECK)) {
         // The hub asks for the status with a short timeout.
         let _ = tokio::time::timeout(RECHECK_TIMEOUT, look_up(core)).await;
     }

@@ -399,8 +399,10 @@ export const api = {
   /** Makes all paired servers know each other. */
   meshBroadcast: () => call<MeshBroadcast>("POST", "/nodes/mesh-broadcast"),
   /** Of the server this window is connected to. */
-  updateStatus: () => call<NodeUpdateStatus>("GET", "/update/status"),
-  clusterUpdateStatus: () => call<ClusterUpdateStatus>("GET", "/update/cluster"),
+  updateStatus: (refresh = false) =>
+    call<NodeUpdateStatus>("GET", refresh ? "/update/status?refresh=true" : "/update/status"),
+  clusterUpdateStatus: (refresh = false) =>
+    call<ClusterUpdateStatus>("GET", refresh ? "/update/cluster?refresh=true" : "/update/cluster"),
   /** Refused while an AI works on that server, unless forced. */
   triggerNodeUpdate: (nodeId: string, force = false) =>
     call<{ accepted: boolean; node_id: string; message: string }>(
