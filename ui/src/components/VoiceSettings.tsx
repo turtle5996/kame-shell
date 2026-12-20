@@ -13,6 +13,7 @@ import { useLiveVoiceContext } from "../useLiveVoice";
 import { playThroughSpeaker } from "../useVoice";
 import { isKorean, MAX_RATE, MIN_RATE, sortVoices, speechRate } from "../voices";
 import { AudioDevices } from "./AudioDevices";
+import { LiveCallHistory } from "./LiveCallHistory";
 import { FolderIcon, MicIcon, PhoneIcon, SparklesIcon, VolumeIcon } from "./Icons";
 import {
   Block,
@@ -575,6 +576,7 @@ export function VoiceSettings({ online, active }: Props) {
   return (
     <>
       <LiveCard config={config} online={online} busy={busy} onChange={change} />
+      <LiveCallHistory />
       <Card title="음성 대화" keywords="음성 모드 push to talk option space 핸즈프리 vad 언어 한국어 영어">
         <Row title="음성 모드" hint={MODE_HINTS[config.voice_mode]}>
           <Segmented<VoiceMode>

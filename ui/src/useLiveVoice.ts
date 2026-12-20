@@ -11,6 +11,7 @@ import {
   toolText,
   trackTools,
   VOICE_RATE,
+  type CallLine,
   type LiveBackend,
   type LiveEvent,
   type TranscriptLine,
@@ -40,6 +41,8 @@ interface Call {
 
 interface Handlers {
   onEvent: (event: LiveEvent) => void;
+  /** The server ended the call cleanly. */
+  onEnd: () => void;
   /** The call is over without the user having ended it. */
   onFail: (message: string) => void;
 }
@@ -108,7 +111,7 @@ function createPlayer(context: AudioContext) {
 }
 
 /** Call it from a click: browsers keep audio that starts by itself silent. */
-function openCall({ onEvent, onFail }: Handlers): Call {
+function openCall({ onEvent, onEnd, onFail }: Handlers): Call {
   // At the rate of the answers, so that no piece is resampled on its own, which would click.
   const output = new AudioContext({ sampleRate: VOICE_RATE });
   // At the rate of the device: not every browser resamples a microphone.
@@ -185,6 +188,11 @@ function openCall({ onEvent, onFail }: Handlers): Call {
     ws.onmessage = (frame) => {
       if (ended) return;
       const event = JSON.parse(frame.data as string) as LiveEvent;
+      if (event.type === "ended") {
+        end();
+        onEnd();
+        return;
+      }
       problem = event.type === "error" ? event.message : "";
       if (event.type === "audio") player.play(decodePcm(event.data), event.sample_rate);
       else if (event.type === "interrupted") player.stop();
@@ -220,7 +228,17 @@ export function useLiveVoice() {
   const [status, setStatus] = useState<LiveStatus>("idle");
   const [muted, setMuted] = useState(false);
   const [backend, setBackend] = useState<LiveBackend | null>(null);
-  const [transcript, setTranscript] = useState<TranscriptLine[]>([]);
+  /** All of the current call, kept until the next one starts. */
+  const [log, setLog] = useState<CallLine[]>([]);
+  /** The last lines said, for a glance. */
+  const transcript = useMemo(
+    () =>
+      log
+        .filter((line) => line.kind === "transcript")
+        .slice(-2)
+        .map((line) => ({ role: line.role, text: line.text }) as TranscriptLine),
+    [log],
+  );
   const [tools, setTools] = useState<string[]>([]);
   const toolStatus = toolText(tools);
   const [error, setError] = useState("");
@@ -239,7 +257,7 @@ export function useLiveVoice() {
     setStatus("connecting");
     setMuted(false);
     setBackend(wanted);
-    setTranscript([]);
+    setLog([]);
     setTools([]);
     setError("");
     const onFail = (message: string) => {
@@ -250,6 +268,12 @@ export function useLiveVoice() {
     };
     try {
       call.current = openCall({
+        onEnd: () => {
+          call.current = null;
+          setStatus("idle");
+          setTools([]);
+          setError("");
+        },
         onFail,
         onEvent: (event) => {
           switch (event.type) {
@@ -258,11 +282,17 @@ export function useLiveVoice() {
               setStatus("live");
               break;
             case "transcript":
-              setTranscript((lines) => [...lines, { role: event.role, text: event.text }].slice(-2));
+              setLog((lines) => [...lines, { kind: "transcript", role: event.role, text: event.text }]);
               setError("");
               break;
             case "tool_status":
               setTools((running) => trackTools(running, event.name, event.status === "done"));
+              setLog((lines) => [
+                ...lines,
+                event.status === "done"
+                  ? { kind: "tool", role: "result", tool_name: event.name, text: event.summary ?? "" }
+                  : { kind: "tool", role: "call", tool_name: event.name, text: "실행 중…" },
+              ]);
               break;
             case "error":
               setError(event.message);
@@ -298,8 +328,8 @@ export function useLiveVoice() {
 
   const active = status === "connecting" || status === "live";
   return useMemo(
-    () => ({ status, active, muted, backend, transcript, toolStatus, error, level, levels, start, stop, toggleMute }),
-    [status, active, muted, backend, transcript, toolStatus, error, level, levels, start, stop, toggleMute],
+    () => ({ status, active, muted, backend, transcript, log, toolStatus, error, level, levels, start, stop, toggleMute }),
+    [status, active, muted, backend, transcript, log, toolStatus, error, level, levels, start, stop, toggleMute],
   );
 }
 

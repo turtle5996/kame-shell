@@ -15,6 +15,7 @@ use crate::{
 };
 use axum::{
     extract::State,
+    http::StatusCode,
     routing::{get, post, put},
     Json, Router,
 };
@@ -48,6 +49,7 @@ pub fn routes() -> Router<AppState> {
         .route("/failover/config", put(put_config))
         .route("/failover/resync", post(receive))
         .route("/failover/resync-now", post(resync_now))
+        .route("/failover/deleted-projects", post(receive_deleted))
         .route("/failover/main-host", get(get_main_host))
 }
 
@@ -279,9 +281,51 @@ async fn receive(
         core.emit(ClientEvent::NodeStatus(source.clone()));
     }
     if new_profiles {
-        core.emit(ClientEvent::ProfilesUpdated { node_id: source.id });
+        core.emit(ClientEvent::ProfilesUpdated { node_id: source.id.clone() });
     }
-    Ok(Json(ResyncResult { accepted }))
+    let deleted_projects = core.store.deleted_projects(&source.id).await?;
+    Ok(Json(ResyncResult { accepted, deleted_projects }))
+}
+
+/// The Main Host deleted projects of this node: removes the copies here.
+async fn receive_deleted(
+    State(core): State<AppState>,
+    Json(body): Json<DeletedProjects>,
+) -> Result<StatusCode> {
+    remove_local_projects(&core, &body.root_paths).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn remove_local_projects(core: &Core, root_paths: &[String]) -> Result<()> {
+    if root_paths.is_empty() {
+        return Ok(());
+    }
+    let mut removed = false;
+    for p in core.store.projects().await? {
+        if p.node_id == core.local_node_id && root_paths.iter().any(|r| same_path(r, &p.root_path))
+        {
+            core.store.delete_project(&p.id).await?;
+            removed = true;
+        }
+    }
+    if removed {
+        core.emit(ClientEvent::ProjectsUpdated {});
+    }
+    Ok(())
+}
+
+/// Tells the node, if it is there, to drop its copy of a project that was
+/// deleted here. One that is away learns of it by its next resync.
+pub(crate) async fn notify_deleted(core: &Core, node_id: &str, root_path: &str) {
+    let result = async {
+        let Some(remote) = crate::remote::of(core, node_id).await? else { return Ok(()) };
+        let body = DeletedProjects { root_paths: vec![root_path.to_owned()] };
+        let request = remote.request(Method::POST, "/failover/deleted-projects").json(&body);
+        remote.send(request).await.map(drop)
+    };
+    if let Err::<(), AppError>(error) = result.await {
+        tracing::debug!(node = node_id, error = %error.message, "cannot tell a node of a deleted project");
+    }
 }
 
 /// Registers the projects of `source` that are not known here. Returns whether
@@ -295,6 +339,15 @@ async fn add_projects(core: &Core, source: &Node, projects: Vec<ResyncProject>) 
     for p in projects {
         if known.iter().any(|k| k.node_id == source.id && same_path(&k.root_path, &p.root_path)) {
             continue;
+        }
+        // Deleted here: only a project made since then may come back.
+        if let Some((path, deleted_at)) =
+            core.store.deleted_project_at(&source.id, &p.root_path).await?
+        {
+            if p.created_at.is_empty() || !is_later(&p.created_at, &deleted_at) {
+                continue;
+            }
+            core.store.forget_deleted_project(&source.id, &path).await?;
         }
         let new = CreateProject {
             name: p.name,
@@ -318,6 +371,13 @@ async fn add_projects(core: &Core, source: &Node, projects: Vec<ResyncProject>) 
     Ok(added)
 }
 
+fn is_later(a: &str, b: &str) -> bool {
+    match (DateTime::parse_from_rfc3339(a), DateTime::parse_from_rfc3339(b)) {
+        (Ok(a), Ok(b)) => a > b,
+        _ => a > b,
+    }
+}
+
 /// How the apps of this machine reach its Main Host, which they would rather
 /// not look up in a database that this server has open: Windows may not let
 /// them. Only for those that may use this server anyway.
@@ -333,7 +393,7 @@ async fn resync_now(State(core): State<AppState>) -> Result<Json<ResyncResult>> 
     ping(&core, &upstream, MAX_PING).await?;
     let accepted = resync(&core, &upstream).await?;
     set_mode(&core, NodeMode::Connected).await?;
-    Ok(Json(ResyncResult { accepted }))
+    Ok(Json(ResyncResult { accepted, deleted_projects: Vec::new() }))
 }
 
 // ---- the node's side ----
@@ -462,6 +522,7 @@ async fn resync(core: &Core, upstream: &Remote) -> Result<usize> {
         let result: ResyncResult =
             serde_json::from_value(reply).map_err(|_| upstream.unrecognized())?;
         core.store.mark_synced(&ids).await?;
+        remove_local_projects(core, &result.deleted_projects).await?;
         core.failover.shared_projects.lock().unwrap().extend(sent);
         accepted += result.accepted;
     }
@@ -483,6 +544,7 @@ fn resync_project(project: Project) -> ResyncProject {
         root_path: project.root_path,
         kind: project.kind,
         default_branch: project.default_branch,
+        created_at: project.created_at,
     }
 }
 

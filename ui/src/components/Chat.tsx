@@ -14,12 +14,14 @@ import { insertMention } from "../mention";
 import type { Attachment, Message } from "../types";
 import { replyDuration, type Chat, type Queued } from "../useChat";
 import { isImage } from "../useAttachments";
+import { useDispatches } from "../useDispatches";
 import { useDraft } from "../useDraft";
 import { useLiveVoiceContext } from "../useLiveVoice";
 import { useVoiceContext, type VoiceTarget } from "../useVoice";
 import { formatElapsed, usePermissions, useWorkerChecks } from "../useWorkers";
 import { ImageLightbox, MessageFiles, PendingFiles } from "./Attachments";
 import { allowsNativeMenu, ContextMenu, type ContextMenuItem } from "./ContextMenu";
+import { DispatchCard } from "./DispatchCard";
 import { CopyIcon, MicIcon, PaperclipIcon, PencilIcon, RefreshIcon, StopIcon, VolumeIcon } from "./Icons";
 import { Markdown } from "./Markdown";
 import { copyText } from "./PairCode";
@@ -188,6 +190,8 @@ interface LogProps {
   visible?: boolean;
   /** Whose workers are shown: null for those of every project, the session's own project when omitted. */
   projectId?: string | null;
+  /** Whose dispatches are shown outside any project; the session's own node when omitted. */
+  nodeId?: string;
   className: string;
   /** Starts a new conversation; without it, only the conversation itself is reset. */
   onReset?: () => void;
@@ -196,7 +200,7 @@ interface LogProps {
 }
 
 export function MessageLog(props: LogProps) {
-  const { chat, color, intro, visible = true, projectId, className, onReset, onOpenPersona } = props;
+  const { chat, color, intro, visible = true, projectId, nodeId, className, onReset, onOpenPersona } = props;
   const { messages, partial, busy, startedAt, durations, error, ready } = chat;
   const log = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
@@ -211,6 +215,7 @@ export function MessageLog(props: LogProps) {
   if (chat.session && chat.session.project_id !== sessionProject) setSessionProject(chat.session.project_id);
   const workersOf = projectId === undefined ? sessionProject : projectId;
   useWorkerChecks(busy && workersOf !== undefined);
+  const dispatches = useDispatches(workersOf ?? null, nodeId ?? chat.session?.node_id, visible);
 
   // Follow the reply unless the user has scrolled up to read.
   const following = useRef(true);
@@ -297,6 +302,7 @@ export function MessageLog(props: LogProps) {
               {error}
             </p>
           )}
+          <DispatchCard dispatches={dispatches} />
           {workersOf !== undefined && <WorkerProgressCard projectId={workersOf} />}
           {permissions.pending.map((request) => (
             <PermissionCard

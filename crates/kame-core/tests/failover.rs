@@ -960,3 +960,99 @@ async fn servers_that_follow_each_other_do_not_forward_forever() {
         assert_eq!(list, json!([created]));
     }
 }
+
+async fn projects_of(instance: &Instance, node: &str) -> Vec<Project> {
+    let all = instance.core.store.projects().await.unwrap();
+    all.into_iter().filter(|p| p.node_id == node).collect()
+}
+
+#[tokio::test]
+async fn deleting_a_synced_project_of_a_node_keeps_it_from_coming_back() {
+    let a = Instance::start("a", "A").await;
+    let b = Instance::start("b", "B").await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap().to_owned();
+    let new = CreateProject { name: "p".into(), root_path: root.clone(), ..Default::default() };
+    let local = b.core.store.create_project(new, "b").await.unwrap();
+    let root = local.root_path.clone();
+    a.pair(&b).await;
+    b.wait_for("connected").await;
+    eventually("the project on the hub", async || projects_of(&a, "b").await.len() == 1).await;
+    let on_hub = projects_of(&a, "b").await.remove(0);
+
+    let (status, body) =
+        a.call(Method::DELETE, &format!("/projects/{}", on_hub.id), Value::Null).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    // The node removes its stale copy.
+    eventually("the copy on the node", async || projects_of(&b, "b").await.is_empty()).await;
+
+    // A node that restarted sends its project again, as old as before.
+    let batch = |created_at: &str| ResyncBatch {
+        source_node_id: "b".into(),
+        source_node: None,
+        messages: vec![],
+        projects: vec![ResyncProject {
+            name: "p".into(),
+            root_path: root.clone(),
+            kind: local.kind,
+            default_branch: None,
+            created_at: created_at.into(),
+        }],
+    };
+    for created_at in [local.created_at.as_str(), ""] {
+        let (status, body) =
+            a.call(Method::POST, "/failover/resync", json!(batch(created_at))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let result: ResyncResult = serde_json::from_value(body).unwrap();
+        assert_eq!(result.deleted_projects, [root.clone()]);
+        assert!(projects_of(&a, "b").await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_project_added_again_after_its_deletion_is_kept() {
+    let a = Instance::start("a", "A").await;
+    let b = Instance::start("b", "B").await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap().to_owned();
+    let new = CreateProject { name: "p".into(), root_path: root.clone(), ..Default::default() };
+    let root = b.core.store.create_project(new.clone(), "b").await.unwrap().root_path;
+    a.pair(&b).await;
+    b.wait_for("connected").await;
+    eventually("the project on the hub", async || projects_of(&a, "b").await.len() == 1).await;
+    let on_hub = projects_of(&a, "b").await.remove(0);
+    a.call(Method::DELETE, &format!("/projects/{}", on_hub.id), Value::Null).await;
+    eventually("the copy on the node", async || projects_of(&b, "b").await.is_empty()).await;
+
+    // Added on the node, after the deletion.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let new = CreateProject { node_id: Some("b".into()), ..new };
+    b.core.store.create_project(new, "b").await.unwrap();
+    let again = projects_of(&b, "b").await.remove(0);
+    let batch = ResyncBatch {
+        source_node_id: "b".into(),
+        source_node: None,
+        messages: vec![],
+        projects: vec![ResyncProject {
+            name: "p".into(),
+            root_path: root.clone(),
+            kind: again.kind,
+            default_branch: None,
+            created_at: again.created_at,
+        }],
+    };
+    let (status, body) = a.call(Method::POST, "/failover/resync", json!(batch)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(projects_of(&a, "b").await.len(), 1);
+    assert!(a.core.store.deleted_projects("b").await.unwrap().is_empty());
+
+    // Deleted again, then added on the hub itself.
+    let on_hub = projects_of(&a, "b").await.remove(0);
+    a.call(Method::DELETE, &format!("/projects/{}", on_hub.id), Value::Null).await;
+    assert_eq!(a.core.store.deleted_projects("b").await.unwrap().len(), 1);
+    eventually("the copy on the node", async || projects_of(&b, "b").await.is_empty()).await;
+    let body = json!({"name": "p", "root_path": root, "node_id": "b"});
+    let (status, body) = a.call(Method::POST, "/projects", body).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(a.core.store.deleted_projects("b").await.unwrap().is_empty());
+}

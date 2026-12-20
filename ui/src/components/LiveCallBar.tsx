@@ -1,7 +1,8 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { LIVE_NAMES } from "../liveAudio";
 import type { LiveVoice } from "../useLiveVoice";
 import { MicIcon, MicOffIcon, PhoneIcon } from "./Icons";
+import { CallLines } from "./LiveCallHistory";
 
 /** How far each bar follows the level: the middle ones move the most. */
 const BARS = [0.45, 0.75, 1, 0.75, 0.45];
@@ -42,7 +43,12 @@ function Meter({ levels }: { levels: LiveVoice["levels"] }) {
 
 /** Floats above everything, the settings too, for as long as a live call goes on. */
 export function LiveCallBar({ live }: { live: LiveVoice }) {
-  const { status, backend, muted, transcript, toolStatus, error } = live;
+  const { status, backend, muted, transcript, log, toolStatus, error } = live;
+  const [showLog, setShowLog] = useState(false);
+  const logEnd = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (showLog) logEnd.current?.scrollIntoView({ block: "end" });
+  }, [showLog, log]);
   if (status === "idle") return null;
   const failed = status === "error";
   const MuteIcon = muted ? MicOffIcon : MicIcon;
@@ -95,6 +101,15 @@ export function LiveCallBar({ live }: { live: LiveVoice }) {
         </span>
       )}
       <div className="flex shrink-0 items-center gap-1.5">
+        <button
+          type="button"
+          aria-expanded={showLog}
+          title="이번 통화의 전체 대화와 도구 실행"
+          onClick={() => setShowLog(!showLog)}
+          className={`h-8 rounded-full border px-2.5 ${showLog ? "border-shell/50 text-shell" : "border-line hover:bg-line"}`}
+        >
+          내역
+        </button>
         {failed ? (
           <>
             {backend && (
@@ -135,6 +150,12 @@ export function LiveCallBar({ live }: { live: LiveVoice }) {
           </>
         )}
       </div>
+      {showLog && (
+        <div className="selectable absolute top-full right-0 left-0 mt-2 max-h-80 min-w-80 overflow-y-auto rounded-2xl border border-line bg-panel/95 p-3 shadow-[0_12px_40px_rgb(0_0_0/0.55)]">
+          <CallLines lines={log} />
+          <div ref={logEnd} />
+        </div>
+      )}
     </section>
   );
 }

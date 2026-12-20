@@ -1,13 +1,15 @@
 use crate::{
     activity::Activity,
-    attachments, automations, browse, browser, chat, checkpoints, compact, discord, discord_voice, slack, telegram,
+    attachments, automations, browse, browser, chat, checkpoints, compact, discord, discord_voice,
     discovery,
     error::{AppError, Result},
     failover, mesh, pair, permissions, persona, ping, preview, quota, remote,
     remote_exec::RemoteFile,
-    settings, shared_memory,
+    settings, shared_memory, slack,
     store::non_empty,
-    tasks, terminal, transfer, update, voice, voice_live, workers, worktrees, AppState, Core,
+    tasks, telegram, terminal, transfer, update, voice, voice_live, voice_live_log, workers,
+    worktrees, AppState,
+    Core,
 };
 use axum::{
     extract::{
@@ -99,6 +101,7 @@ pub fn router(core: AppState) -> Router {
         .merge(workers::routes())
         .merge(worktrees::routes())
         .merge(voice::routes())
+        .merge(voice_live_log::routes())
         .route("/sessions", get(list_sessions).post(create_session))
         .route("/sessions/{id}", get(get_session))
         .route("/sessions/{id}/messages", get(list_messages).post(post_message))
@@ -489,7 +492,16 @@ async fn delete_project(
     State(core): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<StatusCode> {
+    let project = core.store.project(&id).await?;
     core.store.delete_project(&id).await?;
+    // Its node would bring it back when it resyncs, so remember it is gone.
+    if project.node_id != core.local_node_id {
+        core.store.record_deleted_project(&project.node_id, &project.root_path).await?;
+        let notify = (core.clone(), project.node_id, project.root_path);
+        tokio::spawn(async move {
+            crate::failover::notify_deleted(&notify.0, &notify.1, &notify.2).await
+        });
+    }
     core.emit(ClientEvent::ProjectsUpdated {});
     Ok(StatusCode::NO_CONTENT)
 }

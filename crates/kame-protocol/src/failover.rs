@@ -60,6 +60,9 @@ pub struct ResyncProject {
     pub kind: crate::ProjectKind,
     #[serde(default)]
     pub default_branch: Option<String>,
+    /// When the node created it; empty from older nodes.
+    #[serde(default)]
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -86,4 +89,14 @@ pub struct ResyncSession {
 pub struct ResyncResult {
     /// Messages that were new to the Main Host.
     pub accepted: usize,
+    /// Paths of projects of the node that were deleted on the Main Host. The
+    /// node removes its copies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_projects: Vec<String>,
+}
+
+/// Tells a node that the Main Host deleted some of its projects.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeletedProjects {
+    pub root_paths: Vec<String>,
 }

@@ -11,7 +11,9 @@ use crate::{
     chat,
     discord::shorten,
     error::{AppError, Result as CoreResult},
-    voice, workers, AppState, Core,
+    voice,
+    voice_live_log::CallLog,
+    workers, AppState, Core,
 };
 use axum::{
     extract::{
@@ -53,6 +55,10 @@ const SESSION_SOURCE: &str = "voice";
 const ASK_NODE: &str = "kame_ask_node";
 const SPAWN_WORKER: &str = "kame_spawn_worker";
 const WORKER_STATUS: &str = "kame_worker_status";
+const END_CALL: &str = "kame_end_call";
+/// Time after `kame_end_call` for a farewell to finish before closing.
+const HANG_UP_DELAY: Duration =
+    if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(2) };
 /// How many workers are listed when no one is asked about.
 const LISTED_WORKERS: u32 = 5;
 /// What `live_idle_minutes` counts; short in tests so that they do not wait.
@@ -101,7 +107,7 @@ struct Tool {
     parameters: &'static [(&'static str, &'static str, bool)],
 }
 
-const TOOLS: [Tool; 3] = [
+const TOOLS: [Tool; 4] = [
     Tool {
         name: ASK_NODE,
         description: "클러스터의 다른 서버(노드)에 있는 AI에게 메시지나 명령을 보내고 답을 받는다.",
@@ -123,6 +129,11 @@ const TOOLS: [Tool; 3] = [
         name: WORKER_STATUS,
         description: "워커의 상태를 본다. ID가 없으면 실행 중이거나 최근의 워커 몇 개를 보여 준다.",
         parameters: &[("id", "볼 워커의 ID. 비워 두면 최근 목록", false)],
+    },
+    Tool {
+        name: END_CALL,
+        description: "사용자가 통화를 끝내자고 하거나 작별 인사를 하면 이 라이브 통화를 종료한다.",
+        parameters: &[],
     },
 ];
 
@@ -248,7 +259,10 @@ async fn run(core: &AppState, client: &mut WebSocket) -> Result<(), String> {
     let settings = voice::load(core).await.map_err(text)?;
     let session = Session::new(&settings, &voice::live_api_keys(core).await.map_err(text)?)?;
     let instructions = instructions(core).await.map_err(text)?;
-    converse(core, client, session, &instructions).await
+    let mut log = CallLog::new(&core.store.db);
+    let result = converse(core, client, session, &instructions, &mut log).await;
+    log.end(result.as_ref().err()).await;
+    result
 }
 
 /// Who the model is and what it can reach.
@@ -272,6 +286,7 @@ async fn instructions(core: &Core) -> CoreResult<String> {
          내어 읽지 말고 요약한다.\n\
          다른 서버에 묻거나 시킬 일은 {ASK_NODE}, 오래 걸리는 코딩 작업은 {SPAWN_WORKER}, 워커의 \
          진행 상황은 {WORKER_STATUS} 도구를 쓴다. 사용자가 분명히 요청했을 때만 실행하고, 실행 전에 무엇을 하는지 한마디로 알린다. \
+         통화를 끝내 달라는 말이 있으면 짧은 작별 인사와 함께 {END_CALL} 도구를 쓴다. \
          결과는 핵심만 전하고, 도구가 실패하면 지어내지 말고 실패했다고 말한다.\n\
          노드: {}\nAI: {}{shared}",
         nodes.join(", "),
@@ -285,6 +300,7 @@ async fn converse(
     client: &mut WebSocket,
     session: Session,
     instructions: &str,
+    log: &mut CallLog,
 ) -> Result<(), String> {
     let Session { backend, service, model, request, mut dialect, idle } = session;
     let deadline = Instant::now() + CONNECT_TIMEOUT;
@@ -297,6 +313,8 @@ async fn converse(
 
     let mut ready = false;
     let mut last_activity = Instant::now();
+    // Set when the AI calls `END_CALL`; gives a short grace period for a farewell.
+    let mut hang_up_at: Option<Instant> = None;
     // Tools still running, during which the call is not idle.
     let mut in_flight = 0usize;
     let (finished, mut results) = mpsc::unbounded_channel::<(ToolCall, ToolResult)>();
@@ -325,7 +343,15 @@ async fn converse(
                 }
             }
             frame = upstream.next() => {
-                let Some(event) = parse(service, frame)? else { continue };
+                let event = match parse(service, frame) {
+                    Ok(Some(event)) => event,
+                    Ok(None) => continue,
+                    Err(_) if hang_up_at.is_some() => {
+                        let _ = tell(client, LiveServerMsg::Ended).await;
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                };
                 for action in dialect.on_server(&event) {
                     if is_activity(&action) {
                         last_activity = Instant::now();
@@ -333,16 +359,37 @@ async fn converse(
                     let message = match action {
                         Action::Ready => {
                             ready = true;
+                            log.start(backend, &model).await;
                             let (backend, model) = (backend.to_owned(), model.clone());
                             LiveServerMsg::Ready { backend, model, sample_rate: OUTPUT_RATE }
                         }
-                        Action::Tell(message) => message,
+                        Action::Tell(message) => {
+                            if let LiveServerMsg::Transcript { role, text } = &message {
+                                log.add("transcript", Some(role.as_str()), None, text).await;
+                            }
+                            message
+                        }
                         Action::Reply(event) => {
                             send(&mut upstream, service, event).await?;
                             continue;
                         }
+                        Action::Call(call) if call.name == END_CALL => {
+                            let summary = "통화를 종료합니다.".to_owned();
+                            log.add("tool", Some("call"), Some(END_CALL), &asked(&call)).await;
+                            log.add("tool", Some("result"), Some(END_CALL), &summary).await;
+                            for event in dialect.tool_result(&call, &Ok(summary.clone())) {
+                                send(&mut upstream, service, event).await?;
+                            }
+                            hang_up_at.get_or_insert_with(|| Instant::now() + HANG_UP_DELAY);
+                            LiveServerMsg::ToolStatus {
+                                name: END_CALL.into(),
+                                status: "done".into(),
+                                summary: Some(summary),
+                            }
+                        }
                         Action::Call(call) => {
                             let name = call.name.clone();
+                            log.add("tool", Some("call"), Some(&name), &asked(&call)).await;
                             in_flight += 1;
                             start_tool(core, call, finished.clone());
                             LiveServerMsg::ToolStatus { name, status: "running".into(), summary: None }
@@ -356,6 +403,7 @@ async fn converse(
                 in_flight -= 1;
                 last_activity = Instant::now();
                 let (Ok(text) | Err(text)) = &result;
+                log.add("tool", Some("result"), Some(&call.name), text).await;
                 let done = LiveServerMsg::ToolStatus {
                     name: call.name.clone(),
                     status: "done".into(),
@@ -367,10 +415,17 @@ async fn converse(
                 }
             }
             () = sleep_until(deadline), if !ready => return Err(too_slow()),
+            () = sleep_until(hang_up_at.unwrap_or_else(Instant::now)),
+                if hang_up_at.is_some() =>
+            {
+                let _ = tell(client, LiveServerMsg::Ended).await;
+                break;
+            }
             () = sleep_until(last_activity + idle.unwrap_or_default()),
                 if ready && idle.is_some() && in_flight == 0 =>
             {
-                let message = "오랫동안 대화가 없어 라이브 통화를 자동으로 종료했습니다.".into();
+                let message: String = "오랫동안 대화가 없어 라이브 통화를 자동으로 종료했습니다.".into();
+                log.end_reason = Some(message.clone());
                 let _ = tell(client, LiveServerMsg::Error { message }).await;
                 break;
             }
@@ -378,6 +433,17 @@ async fn converse(
     }
     let _ = upstream.close(None).await;
     Ok(())
+}
+
+/// What a tool was asked to do, for the log of the call.
+fn asked(call: &ToolCall) -> String {
+    let text = |name: &str| call.arguments[name].as_str().map(str::trim).unwrap_or_default();
+    match call.name.as_str() {
+        ASK_NODE => format!("{}: {}", text("node"), text("message")),
+        SPAWN_WORKER => format!("{}: {}", text("ai"), text("prompt")),
+        END_CALL => "통화 종료".into(),
+        _ => call.arguments.to_string(),
+    }
 }
 
 /// Whether something was said or done, which keeps the call from being idle.

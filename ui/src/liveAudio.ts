@@ -78,6 +78,15 @@ export interface TranscriptLine {
   text: string;
 }
 
+/** Something said or done in a call, shaped like a LiveCallEntry. */
+export interface CallLine {
+  kind: "transcript" | "tool";
+  /** `user` or `assistant` for a transcript; `call` or `result` for a tool. */
+  role: string | null;
+  tool_name?: string | null;
+  text: string;
+}
+
 /** Messages of the server on `/ws/voice/live`; LiveServerMsg in kame-protocol. */
 export type LiveEvent =
   /** The first one, unless it is an error. Nothing is heard before it. */
@@ -86,12 +95,15 @@ export type LiveEvent =
   | ({ type: "transcript" } & TranscriptLine)
   | { type: "interrupted" }
   | { type: "tool_status"; name: string; status: "running" | "done"; summary?: string }
+  /** The call was ended cleanly (e.g. the AI hung up when asked). */
+  | { type: "ended" }
   /** The connection closes afterwards if the call cannot go on. */
   | { type: "error"; message: string };
 
 const TOOL_TEXT: Record<string, string> = {
   kame_ask_node: "⚡ 서버에 요청 중…",
   kame_spawn_worker: "⚡ 워커 시작 중…",
+  kame_end_call: "⚡ 통화 종료 중…",
 };
 
 /** Tools can run at the same time, even the same one twice. */

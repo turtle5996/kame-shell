@@ -181,8 +181,44 @@ pub enum LiveServerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
     },
+    /// The call was ended cleanly (for example, the AI hung up when asked).
+    Ended,
     /// The connection is closed afterwards if it cannot go on.
     Error { message: String },
+}
+
+/// A live voice call that was recorded.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveCallSummary {
+    pub id: String,
+    pub backend: String,
+    pub model: String,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+    /// Why it ended, if not by hanging up.
+    pub end_reason: Option<String>,
+    pub entry_count: i64,
+    /// The start of the first thing said.
+    pub preview: Option<String>,
+}
+
+/// Something said or done in a live call.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveCallEntry {
+    pub id: i64,
+    /// `transcript` or `tool`.
+    pub kind: String,
+    /// `user` or `assistant`, for a transcript.
+    pub role: Option<String>,
+    pub tool_name: Option<String>,
+    pub text: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveCallDetail {
+    pub call: LiveCallSummary,
+    pub entries: Vec<LiveCallEntry>,
 }
 
 #[cfg(test)]

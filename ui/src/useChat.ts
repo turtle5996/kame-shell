@@ -299,7 +299,9 @@ export function useChat(
       const known = current.current;
       // Read again even if it is known: its reply may have ended while nobody listened.
       const sessions = await api.sessions(known?.ai_profile_id ?? profileId, projectId);
-      const found = sessions.find((s) => (known ? s.id === known.id : inWorkspace(s, projectId, worktreeId)));
+      // Not one that `kame ask` or a voice call started: those go on apart from what is typed here.
+      const here = known ? [] : sessions.filter((s) => inWorkspace(s, projectId, worktreeId));
+      const found = known ? sessions.find((s) => s.id === known.id) : (here.find((s) => s.source === "ui") ?? here[0]);
       const latest = known ?? found;
       let history: Message[] = [];
       if (latest) {

@@ -33,7 +33,7 @@ function Line({ d, className = "" }: { d: string; className?: string }) {
   );
 }
 
-const Chevron = ({ open }: { open: boolean }) => (
+export const Chevron = ({ open }: { open: boolean }) => (
   <Line
     d="M5 3l4 4-4 4"
     className={`text-muted transition-transform ${open ? "rotate-90" : ""}`}

@@ -5,14 +5,15 @@ use crate::{
     browse,
     error::{AppError, Result},
     pair::Pairing,
-    persona, ping, worktrees,
+    persona, ping,
+    worktrees::{self, same_path},
 };
 use axum::http::StatusCode;
 use chrono::{DateTime, SecondsFormat, Utc};
 use kame_ai::{ProviderSettings, QuotaReading};
 use kame_node::{paths::expand_home, slugify, NodeError, ProjectRoot};
 use kame_protocol::*;
-use sqlx::{sqlite::SqliteRow, Row, SqlitePool};
+use sqlx::{sqlite::SqliteRow, Row, SqliteConnection, SqlitePool};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -788,8 +789,70 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         }
+        // Registering it again ends its deletion.
+        let node_id = created.node_id.clone();
+        for path in Self::deleted_paths_in(&mut *tx, &node_id).await? {
+            if same_path(&path, &created.root_path) {
+                sqlx::query("DELETE FROM deleted_projects WHERE node_id = ? AND root_path = ?")
+                    .bind(&node_id)
+                    .bind(path)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
         tx.commit().await?;
         Ok(created)
+    }
+
+    async fn deleted_paths_in(tx: &mut SqliteConnection, node_id: &str) -> Result<Vec<String>> {
+        let query = sqlx::query_scalar("SELECT root_path FROM deleted_projects WHERE node_id = ?");
+        Ok(query.bind(node_id).fetch_all(tx).await?)
+    }
+
+    /// Paths of the projects of a node that were deleted here.
+    pub async fn deleted_projects(&self, node_id: &str) -> Result<Vec<String>> {
+        let mut conn = self.db.acquire().await?;
+        Self::deleted_paths_in(&mut conn, node_id).await
+    }
+
+    /// Remembers that a project of another node was deleted here.
+    pub(crate) async fn record_deleted_project(
+        &self,
+        node_id: &str,
+        root_path: &str,
+    ) -> Result<()> {
+        sqlx::query("INSERT OR REPLACE INTO deleted_projects VALUES (?, ?, ?)")
+            .bind(node_id)
+            .bind(root_path)
+            .bind(now())
+            .execute(&self.db)
+            .await?;
+        Ok(())
+    }
+
+    /// When a project of a node was deleted here, if it was and not registered since.
+    pub(crate) async fn deleted_project_at(
+        &self,
+        node_id: &str,
+        root_path: &str,
+    ) -> Result<Option<(String, String)>> {
+        let query =
+            sqlx::query_as("SELECT root_path, deleted_at FROM deleted_projects WHERE node_id = ?");
+        let all: Vec<(String, String)> = query.bind(node_id).fetch_all(&self.db).await?;
+        Ok(all.into_iter().find(|(path, _)| same_path(path, root_path)))
+    }
+
+    pub(crate) async fn forget_deleted_project(
+        &self,
+        node_id: &str,
+        root_path: &str,
+    ) -> Result<()> {
+        sqlx::query("DELETE FROM deleted_projects WHERE node_id = ? AND root_path = ?")
+            .bind(node_id)
+            .bind(root_path)
+            .execute(&self.db)
+            .await?;
+        Ok(())
     }
 
     /// Corrects the path of a project on another machine. Keeps the old one if

@@ -45,6 +45,8 @@ fn gemini_setup() {
     assert_eq!(tools[2]["name"], WORKER_STATUS);
     assert_eq!(tools[2]["parameters"]["properties"]["id"]["type"], "STRING");
     assert_eq!(tools[2]["parameters"]["required"], json!([]));
+    assert_eq!(tools[3]["name"], END_CALL);
+    assert_eq!(tools[3]["parameters"]["required"], json!([]));
 }
 
 #[test]
@@ -500,6 +502,14 @@ async fn gemini_asks_a_node() {
     let sessions = server.core.store.sessions(None, None).await.unwrap();
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].node_id, node.id);
+
+    let calls = crate::voice_live_log::list(&server.core.store.db, 50).await.unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].end_reason.as_deref().unwrap().contains("script over"));
+    let log = crate::voice_live_log::detail(&server.core.store.db, &calls[0].id).await.unwrap();
+    let tools: Vec<_> =
+        log.entries.iter().map(|e| (e.role.as_deref().unwrap(), e.text.as_str())).collect();
+    assert_eq!(tools, [("call", format!("{}: hi", node.name).as_str()), ("result", "echo:hi")]);
 }
 
 #[tokio::test]
@@ -571,6 +581,36 @@ async fn idle_calls_are_ended() {
 }
 
 #[tokio::test]
+async fn ai_can_end_the_call() {
+    let server = Server::start().await;
+    server.change(json!({"live_backend": "gemini_live"})).await;
+    let base = backend(
+        "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+        vec![
+            (
+                "functionDeclarations",
+                vec![
+                    json!({"setupComplete": {}}),
+                    json!({"toolCall": {"functionCalls": [{"id": "c1", "name": END_CALL, "args": {}}]}}),
+                ],
+            ),
+            ("functionResponses", vec![]),
+        ],
+    );
+    server.save_key(Provider::Google, base.await).await;
+
+    let mut client = server.open().await;
+    assert_eq!(client.next().await.unwrap()["type"], "ready");
+    let status = client.next().await.unwrap();
+    assert_eq!((&status["type"], &status["name"], &status["status"]), (&json!("tool_status"), &json!(END_CALL), &json!("done")));
+    assert_eq!(client.next().await.unwrap()["type"], "ended");
+    assert_eq!(client.next().await, None);
+    let calls = crate::voice_live_log::list(&server.core.store.db, 50).await.unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].end_reason, None);
+}
+
+#[tokio::test]
 async fn workers_are_described() {
     let server = Server::start().await;
     let status = |arguments| {
@@ -608,4 +648,43 @@ async fn workers_are_described() {
     );
     assert_eq!(status(json!({"id": "w1"})).await.unwrap(), lines[2]);
     assert!(status(json!({"id": "nope"})).await.is_err());
+}
+
+#[tokio::test]
+async fn calls_are_logged() {
+    use crate::voice_live_log::{add, delete, detail, end, list, start};
+    let server = Server::start().await;
+    let db = &server.core.store.db;
+    let first = start(db, "gemini_live", "m").await.unwrap();
+    add(db, &first, "transcript", Some("user"), None, "안녕").await.unwrap();
+    add(db, &first, "tool", Some("call"), Some(ASK_NODE), "n: hi").await.unwrap();
+    add(db, &first, "transcript", Some("assistant"), None, "네").await.unwrap();
+    end(db, &first, Some("idle")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let second = start(db, "openai_realtime", "o").await.unwrap();
+
+    let calls = list(db, 50).await.unwrap();
+    let ids: Vec<_> = calls.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, [second.as_str(), first.as_str()]);
+    assert_eq!((calls[1].entry_count, calls[1].preview.as_deref()), (3, Some("안녕")));
+    assert_eq!((calls[0].entry_count, calls[0].preview.as_deref()), (0, None));
+
+    let call = detail(db, &first).await.unwrap();
+    assert_eq!(call.call.end_reason.as_deref(), Some("idle"));
+    assert!(call.call.ended_at.is_some());
+    let kinds: Vec<_> = call.entries.iter().map(|e| e.kind.as_str()).collect();
+    assert_eq!(kinds, ["transcript", "tool", "transcript"]);
+    assert_eq!(call.entries[1].tool_name.as_deref(), Some(ASK_NODE));
+
+    let url = format!("http://{}/api/v1/voice/live/calls/{first}", server.address);
+    let http = reqwest::Client::new();
+    let got: LiveCallDetail =
+        http.get(&url).bearer_auth("t").send().await.unwrap().json().await.unwrap();
+    assert_eq!(got, call);
+    assert_eq!(http.delete(&url).bearer_auth("t").send().await.unwrap().status(), 204);
+    assert_eq!(http.get(&url).bearer_auth("t").send().await.unwrap().status(), 404);
+    let left: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM live_call_entries").fetch_one(db).await.unwrap();
+    assert_eq!(left, 0);
+    assert!(delete(db, &first).await.is_err());
 }

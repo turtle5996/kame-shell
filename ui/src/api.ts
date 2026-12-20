@@ -61,6 +61,8 @@ import type {
   UsageSummary,
   VoiceSettings,
   VoiceTestResult,
+  LiveCallDetail,
+  LiveCallSummary,
   WorkerInfo,
   Worktree,
 } from "./types";
@@ -471,6 +473,8 @@ export const api = {
     if (projectId) query.set("project_id", projectId);
     return listSessions(`?${query}`);
   },
+  /** Every conversation, latest first. */
+  allSessions: () => listSessions(""),
   /** Every AI's conversations in a project, latest first. */
   projectSessions: (projectId: string) => listSessions(`?${new URLSearchParams({ project_id: projectId })}`),
   createSession: (ai_profile_id: string, project_id: string | null, worktreeId?: string | null) =>
@@ -636,6 +640,10 @@ export const api = {
   /** The voices installed on the server or offered by its TTS backends. */
   voiceList: async () => toVoiceList(await call<unknown>("GET", "/voice/voices")),
   testVoice: () => call<VoiceTestResult>("POST", "/voice/test"),
+  /** Past live voice calls, the newest first. */
+  liveCalls: () => call<LiveCallSummary[]>("GET", "/voice/live/calls"),
+  liveCall: (id: string) => call<LiveCallDetail>("GET", `/voice/live/calls/${encodeURIComponent(id)}`),
+  deleteLiveCall: (id: string) => call<void>("DELETE", `/voice/live/calls/${encodeURIComponent(id)}`),
   /** The language of the voice settings applies when omitted. */
   transcribeAudio: (audio_base64: string, mime_type: string, language?: string) =>
     call<TranscribeResponse>("POST", "/voice/transcribe", { audio_base64, mime_type, language }),

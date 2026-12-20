@@ -211,6 +211,9 @@ export interface Session {
   busy?: boolean;
   /** When that reply was asked for. */
   busy_since?: string | null;
+  /** Who started it: `ui`, `ask` (the CLI), `voice` (a live call), `discord`, … */
+  source?: string;
+  updated_at?: string;
 }
 
 /** Where the reply of a session stands, whoever asked for it. */
@@ -600,6 +603,33 @@ export interface VoiceTestResult {
   stt_message: string;
   tts_ok: boolean;
   tts_message: string;
+}
+
+/** A recorded live voice call; LiveCallSummary in kame-protocol. */
+export interface LiveCallSummary {
+  id: string;
+  backend: string;
+  model: string;
+  started_at: string;
+  ended_at: string | null;
+  end_reason: string | null;
+  entry_count: number;
+  preview: string | null;
+}
+
+export interface LiveCallEntry {
+  id: number;
+  kind: "transcript" | "tool";
+  /** `user` or `assistant` for a transcript; `call` or `result` for a tool. */
+  role: string | null;
+  tool_name: string | null;
+  text: string;
+  created_at: string;
+}
+
+export interface LiveCallDetail {
+  call: LiveCallSummary;
+  entries: LiveCallEntry[];
 }
 
 export interface TranscribeResponse {

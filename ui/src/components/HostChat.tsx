@@ -258,6 +258,7 @@ export function HostChat(props: Props) {
             <MessageLog
               chat={chat}
               projectId={null}
+              nodeId={chat.session?.node_id ?? profile.default_node_id ?? nodeId}
               color={profile.color}
               intro={`${recipient}에게 메시지를 보내 시작하세요.`}
               className="gap-4 px-4 py-3"
