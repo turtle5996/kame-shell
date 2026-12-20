@@ -44,6 +44,9 @@ const LEAVE_TIMEOUT: Duration = Duration::from_secs(5);
 const TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_ERROR_CHARS: usize = 300;
 
+/// Minimum Node.js version required by `@discordjs/voice`.
+const MIN_NODE_VERSION: (u32, u32) = (22, 12);
+
 /// The bridge's files, for installations without the source code.
 const BRIDGE_FILES: [(&str, &str); 4] = [
     ("package.json", include_str!("../../../scripts/discord-voice-bridge/package.json")),
@@ -52,13 +55,20 @@ const BRIDGE_FILES: [(&str, &str); 4] = [
     ("lib.mjs", include_str!("../../../scripts/discord-voice-bridge/lib.mjs")),
 ];
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct JoinVoice {
-    pub guild_id: String,
-    pub channel_id: String,
+    #[serde(default)]
+    pub guild_id: Option<String>,
+    #[serde(default)]
+    pub channel_id: Option<String>,
     /// Where the conversation is written down, and whose chat it continues. By
     /// default the channel of the node's binding, else that of the voice channel.
+    #[serde(default)]
     pub text_channel_id: Option<String>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -69,9 +79,21 @@ pub(crate) struct VoiceStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channel_id: Option<String>,
     pub bridge_installed: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub bridge_installing: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install_error: Option<String>,
     /// Why the last call ended, if nobody ended it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+enum InstallState {
+    #[default]
+    Idle,
+    Installing,
+    Failed(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -107,6 +129,9 @@ pub(crate) struct DiscordVoiceManager {
     /// A bot can only be in one voice channel of a server, so the old call has to
     /// be over before the next one starts.
     changing: tokio::sync::Mutex<()>,
+    /// Prevents concurrent `npm` installs of the voice bridge.
+    installing: tokio::sync::Mutex<()>,
+    install_state: Mutex<InstallState>,
     bridge_dir: OnceLock<PathBuf>,
 }
 
@@ -179,6 +204,136 @@ fn find_node() -> Option<PathBuf> {
     kame_ai::find_cli(Provider::ClaudeCli, &node).ok()
 }
 
+fn find_npm(node: &Path) -> Option<PathBuf> {
+    let name = if cfg!(windows) { "npm.cmd" } else { "npm" };
+    if let Some(sibling) = node.parent().map(|dir| dir.join(name)).filter(|p| p.is_file()) {
+        return Some(sibling);
+    }
+    let npm = ProviderSettings { cli_path: Some("npm".into()), ..Default::default() };
+    kame_ai::find_cli(Provider::ClaudeCli, &npm).ok()
+}
+
+fn parse_node_version(output: &str) -> Option<(u32, u32)> {
+    let trimmed = output.trim().trim_start_matches('v');
+    let mut parts = trimmed.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+async fn verify_node(node: &Path) -> Result<()> {
+    let output = Command::new(node).arg("-v").output().await.map_err(|e| {
+        AppError::bad_request(format!("Cannot run Node.js ({}): {e}", node.display()))
+    })?;
+    if !output.status.success() {
+        return Err(AppError::bad_request(
+            "Discord voice calls need Node.js 22.12 or newer: https://nodejs.org",
+        ));
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let version = parse_node_version(&raw).ok_or_else(|| {
+        AppError::bad_request(format!("Cannot parse Node.js version: {}", raw.trim()))
+    })?;
+    if version < MIN_NODE_VERSION {
+        return Err(AppError::bad_request(format!(
+            "Discord voice calls need Node.js {}.{} or newer (found {}): https://nodejs.org",
+            MIN_NODE_VERSION.0,
+            MIN_NODE_VERSION.1,
+            raw.trim()
+        )));
+    }
+    Ok(())
+}
+
+/// Ensures the voice bridge files are unpacked and its npm dependencies are installed.
+pub(crate) async fn ensure_bridge_installed(core: &Core) -> Result<(PathBuf, PathBuf)> {
+    let node = find_node().ok_or_else(|| {
+        AppError::bad_request("Discord voice calls need Node.js 22.12 or newer: https://nodejs.org")
+    })?;
+    verify_node(&node).await?;
+
+    let dir = bridge_dir(core);
+    if dir == own_copy(core) {
+        unpack(&dir).await.map_err(AppError::internal)?;
+    }
+    if is_installed(&dir) {
+        *core.discord_voice.install_state.lock().unwrap() = InstallState::Idle;
+        return Ok((dir, node));
+    }
+
+    let _guard = core.discord_voice.installing.lock().await;
+    if dir == own_copy(core) {
+        unpack(&dir).await.map_err(AppError::internal)?;
+    }
+    if is_installed(&dir) {
+        *core.discord_voice.install_state.lock().unwrap() = InstallState::Idle;
+        return Ok((dir, node));
+    }
+
+    let Some(npm) = find_npm(&node) else {
+        let msg = "npm not found; install Node.js 22.12 or newer (includes npm).".to_owned();
+        *core.discord_voice.install_state.lock().unwrap() = InstallState::Failed(msg.clone());
+        return Err(AppError::bad_request(msg));
+    };
+
+    *core.discord_voice.install_state.lock().unwrap() = InstallState::Installing;
+    let subcommand = if dir.join("package-lock.json").is_file() { "ci" } else { "install" };
+    tracing::info!(dir = %dir.display(), subcommand, "installing Discord voice bridge dependencies");
+
+    let output = Command::new(&npm)
+        .args([subcommand, "--omit=dev", "--prefix"])
+        .arg(&dir)
+        .env("PATH", bridge_path(&node))
+        .output()
+        .await;
+
+    match output {
+        Ok(out) if out.status.success() && is_installed(&dir) => {
+            *core.discord_voice.install_state.lock().unwrap() = InstallState::Idle;
+            tracing::info!(dir = %dir.display(), "installed Discord voice bridge dependencies");
+            Ok((dir, node))
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let detail = stderr
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("npm exited with an error");
+            let msg = shorten(
+                &format!("Failed to install Discord voice bridge ({}): {detail}", out.status),
+                MAX_ERROR_CHARS,
+            );
+            tracing::warn!(dir = %dir.display(), error = %msg, "Discord voice bridge install failed");
+            *core.discord_voice.install_state.lock().unwrap() = InstallState::Failed(msg.clone());
+            Err(AppError::new(StatusCode::BAD_GATEWAY, msg))
+        }
+        Err(e) => {
+            let msg = shorten(&format!("Failed to run npm: {e}"), MAX_ERROR_CHARS);
+            tracing::warn!(dir = %dir.display(), error = %msg, "Discord voice bridge install failed");
+            *core.discord_voice.install_state.lock().unwrap() = InstallState::Failed(msg.clone());
+            Err(AppError::new(StatusCode::BAD_GATEWAY, msg))
+        }
+    }
+}
+
+/// Starts a background install if the voice bridge is not yet installed.
+pub(crate) fn maybe_install_in_background(core: &AppState) {
+    let dir = bridge_dir(core);
+    if is_installed(&dir) {
+        return;
+    }
+    if matches!(*core.discord_voice.install_state.lock().unwrap(), InstallState::Installing) {
+        return;
+    }
+    let core = core.clone();
+    tokio::spawn(async move {
+        if let Err(error) = ensure_bridge_installed(&core).await {
+            tracing::warn!(%error, "background Discord voice bridge install failed");
+        }
+    });
+}
+
 /// `PATH` for the bridge, which looks for `ffmpeg` in it.
 fn bridge_path(node: &Path) -> OsString {
     let current = std::env::var_os("PATH").unwrap_or_default();
@@ -200,32 +355,51 @@ pub(crate) async fn join(
 ) -> Result<VoiceStatus> {
     core.store.node(node_id).await?;
     let JoinVoice { guild_id, channel_id, text_channel_id } = request;
-    let guild_id = snowflake("guild_id", &guild_id)?;
-    let channel_id = snowflake("channel_id", &channel_id)?;
-    let text_channel_id = text_channel_id.filter(|id| !id.trim().is_empty());
-    let text_channel_id =
-        text_channel_id.map(|id| snowflake("text_channel_id", &id)).transpose()?;
+    let guild_id = guild_id
+        .filter(|id| !id.trim().is_empty())
+        .map(|id| snowflake("guild_id", &id))
+        .transpose()?;
+    let channel_id = channel_id
+        .filter(|id| !id.trim().is_empty())
+        .map(|id| snowflake("channel_id", &id))
+        .transpose()?;
+    let text_channel_id = text_channel_id
+        .filter(|id| !id.trim().is_empty())
+        .map(|id| snowflake("text_channel_id", &id))
+        .transpose()?;
 
     let bot = discord::voice_bot(&core.store, node_id).await?.ok_or_else(|| {
         AppError::bad_request(
             "This node has no Discord bot: save a bot_token for it and enable it first.",
         )
     })?;
-    let dir = bridge_dir(core);
-    if dir == own_copy(core) {
-        unpack(&dir).await.map_err(AppError::internal)?;
-    }
-    if !is_installed(&dir) {
-        return Err(AppError::bad_request(format!(
-            "The Discord voice bridge is not installed yet. Run: npm install --prefix \"{}\"",
-            dir.display()
-        )));
-    }
-    let node = find_node().ok_or_else(|| {
-        AppError::bad_request("Discord voice calls need Node.js 22.12 or newer: https://nodejs.org")
-    })?;
+
+    let guild_id = match guild_id {
+        Some(id) => id,
+        None => snowflake(
+            "guild_id",
+            bot.voice_guild_id
+                .as_deref()
+                .ok_or_else(|| AppError::bad_request("guild_id is required"))?,
+        )?,
+    };
+    let channel_id = match channel_id {
+        Some(id) => id,
+        None => snowflake(
+            "channel_id",
+            bot.voice_channel_id
+                .as_deref()
+                .ok_or_else(|| AppError::bad_request("channel_id is required"))?,
+        )?,
+    };
+
+    let (dir, node) = ensure_bridge_installed(core).await?;
     let text_channel_id = text_channel_id.or(bot.channel_id).unwrap_or_else(|| channel_id.clone());
     let (_, session) = discord_gateway::session(core, node_id, &text_channel_id).await?;
+    let live_voice = match crate::voice::load(core).await {
+        Ok(settings) if settings.live_backend != "off" => "1",
+        _ => "0",
+    };
 
     let mut command = Command::new(&node);
     command
@@ -241,6 +415,7 @@ pub(crate) async fn join(
         .env("KAME_URL", local_url(core.address()))
         .env("KAME_TOKEN", &core.token)
         .env("BRIDGE_STDIN", "1")
+        .env("LIVE_VOICE", live_voice)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -305,11 +480,35 @@ pub(crate) async fn leave(core: &Core, node_id: &str) -> bool {
     active
 }
 
+/// Returns `(guild_id, channel_id)` if the node is currently connecting to or in a voice channel.
+pub(crate) fn current_channel(core: &Core, node_id: &str) -> Option<(String, String)> {
+    let calls = core.discord_voice.calls.lock().unwrap();
+    let call = calls.get(node_id)?;
+    let state = call.state.borrow().clone();
+    match state {
+        CallState::Connecting | CallState::Connected => {
+            Some((call.guild_id.clone(), call.channel_id.clone()))
+        }
+        CallState::Failed(_) | CallState::Left => None,
+    }
+}
+
 fn status(core: &Core, node_id: &str) -> VoiceStatus {
     let bridge_installed = is_installed(&bridge_dir(core));
+    let (bridge_installing, install_error) =
+        match core.discord_voice.install_state.lock().unwrap().clone() {
+            InstallState::Idle => (false, None),
+            InstallState::Installing => (true, None),
+            InstallState::Failed(err) => (false, Some(err)),
+        };
     let calls = core.discord_voice.calls.lock().unwrap();
     let Some(call) = calls.get(node_id) else {
-        return VoiceStatus { bridge_installed, ..Default::default() };
+        return VoiceStatus {
+            bridge_installed,
+            bridge_installing,
+            install_error,
+            ..Default::default()
+        };
     };
     let state = call.state.borrow().clone();
     VoiceStatus {
@@ -317,6 +516,8 @@ fn status(core: &Core, node_id: &str) -> VoiceStatus {
         guild_id: Some(call.guild_id.clone()),
         channel_id: Some(call.channel_id.clone()),
         bridge_installed,
+        bridge_installing,
+        install_error,
         error: match state {
             CallState::Failed(error) => Some(error),
             _ => None,
@@ -442,6 +643,7 @@ async fn transcribe_at(
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/integrations/discord/{node_id}/voice/status", get(get_status))
+        .route("/integrations/discord/{node_id}/voice/channels", get(get_channels))
         .route("/integrations/discord/{node_id}/voice/join", post(post_join))
         .route("/integrations/discord/{node_id}/voice/leave", post(post_leave))
 }
@@ -452,6 +654,22 @@ async fn get_status(
 ) -> Result<Json<VoiceStatus>> {
     core.store.node(&node_id).await?;
     Ok(Json(status(&core, &node_id)))
+}
+
+async fn get_channels(
+    State(core): State<AppState>,
+    UrlPath(node_id): UrlPath<String>,
+) -> Result<Json<discord::VoiceChannelsResponse>> {
+    core.store.node(&node_id).await?;
+    let bot = discord::voice_bot_any(&core.store, &node_id).await?.ok_or_else(|| {
+        AppError::bad_request("This node has no Discord bot token saved.")
+    })?;
+    let guilds = core
+        .discord
+        .voice_channels(&bot.token)
+        .await
+        .map_err(|e| AppError::new(StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(discord::VoiceChannelsResponse { guilds }))
 }
 
 async fn post_join(
@@ -516,5 +734,14 @@ mod tests {
         for bad in ["", "abc", "-1", "123456789012345678901"] {
             assert!(snowflake("guild_id", bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn node_versions_are_parsed() {
+        assert_eq!(parse_node_version("v22.12.0\n"), Some((22, 12)));
+        assert_eq!(parse_node_version("v24.1.3"), Some((24, 1)));
+        assert!(parse_node_version("v22.11.9").unwrap() < MIN_NODE_VERSION);
+        assert!(parse_node_version("v22.12.0").unwrap() >= MIN_NODE_VERSION);
+        assert_eq!(parse_node_version("invalid"), None);
     }
 }

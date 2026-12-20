@@ -7,7 +7,7 @@
 // its stdin is closed, which works on every platform and if kame-core crashes.
 
 import { once } from 'node:events';
-import { Readable } from 'node:stream';
+import { PassThrough, Readable } from 'node:stream';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
   AudioPlayerStatus,
@@ -23,12 +23,15 @@ import { Client, Events, GatewayIntentBits } from 'discord.js';
 import prism from 'prism-media';
 import {
   SPEECH_RATE,
+  createTranscriptBuffer,
   encodeWav,
   kameApi,
+  liveWsUrl,
   pcmFrames,
   pcmMillis,
   splitText,
   toSpeechPcm,
+  upsample24kMonoTo48kStereo,
   wavToDiscordPcm,
 } from './lib.mjs';
 
@@ -69,7 +72,11 @@ const VOICE_CHANNEL_ID = env('VOICE_CHANNEL_ID');
 // Voice channels have a text chat of their own.
 const TEXT_CHANNEL_ID = process.env.TEXT_CHANNEL_ID?.trim() || VOICE_CHANNEL_ID;
 const NODE_ID = env('NODE_ID');
-const api = kameApi(env('KAME_URL'), env('KAME_TOKEN'));
+const KAME_URL = env('KAME_URL');
+const KAME_TOKEN = env('KAME_TOKEN');
+const api = kameApi(KAME_URL, KAME_TOKEN);
+const TRANSCRIPT_FLUSH_MS = 1200;
+const LIVE_CHUNK_ALIGN = 12;
 
 const client = new Client({
   intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates],
@@ -81,6 +88,11 @@ let connection = null;
 let textChannel = null;
 let sessionId = process.env.SESSION_ID?.trim() || null;
 let leaving = false;
+let liveMode = false;
+let liveWs = null;
+let liveOutStream = null;
+const liveTranscripts = createTranscriptBuffer();
+let transcriptTimer = null;
 
 // ---- leaving ----
 
@@ -88,6 +100,15 @@ async function leave(code = 0) {
   if (leaving) return;
   leaving = true;
   interrupt();
+  await flushTranscript();
+  if (liveWs) {
+    try {
+      liveWs.close();
+    } catch {
+      // Closing already.
+    }
+    liveWs = null;
+  }
   if (connection && connection.state.status !== VoiceConnectionStatus.Destroyed) {
     connection.destroy();
     // Lets the goodbye reach Discord; otherwise the bot stays visible for a while.
@@ -131,6 +152,48 @@ function onSpeech(userId) {
     end: { behavior: EndBehaviorType.AfterSilence, duration: SILENCE_MS },
   });
   const decoder = new prism.opus.Decoder({ rate: 48_000, channels: 2, frameSize: 960 });
+  if (liveMode && liveWs?.readyState === WebSocket.OPEN) {
+    let carry = Buffer.alloc(0);
+    let sentAudio = false;
+    const sendChunk = (pcm) => {
+      if (leaving || liveWs?.readyState !== WebSocket.OPEN) return;
+      const combined = carry.length > 0 ? Buffer.concat([carry, pcm]) : pcm;
+      const usable = combined.length - (combined.length % LIVE_CHUNK_ALIGN);
+      carry = combined.subarray(usable);
+      if (usable === 0) return;
+      const speechPcm = toSpeechPcm(combined.subarray(0, usable));
+      if (speechPcm.length === 0) return;
+      sentAudio = true;
+      liveWs.send(JSON.stringify({ type: 'audio', data: speechPcm.toString('base64') }));
+    };
+    decoder.on('data', sendChunk);
+    decoder.on('error', (error) => {
+      log('cannot decode audio', error);
+      stream.destroy();
+    });
+    stream.on('error', (error) => log('cannot receive audio', error));
+    stream.on('data', (packet) => {
+      if (!decoder.destroyed) decoder.write(packet);
+    });
+    stream.once('close', () => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        recording.delete(userId);
+        decoder.destroy();
+        if (!leaving && sentAudio && liveWs?.readyState === WebSocket.OPEN) {
+          liveWs.send(JSON.stringify({ type: 'end_turn' }));
+        }
+      };
+      decoder.once('end', finish);
+      decoder.once('close', finish);
+      if (decoder.destroyed) finish();
+      else decoder.end();
+    });
+    return;
+  }
+
   const chunks = [];
   let length = 0;
   decoder.on('data', (pcm) => {
@@ -247,7 +310,146 @@ let speech = null;
 /** Silences the bot, and drops the sentences that it was still to say. */
 function interrupt() {
   speech?.abort();
+  stopLivePlayback();
   player.stop(true);
+}
+
+// ---- live voice ----
+
+async function detectLiveVoice() {
+  const override = process.env.LIVE_VOICE?.trim();
+  if (override === '1') return true;
+  if (override === '0') return false;
+  try {
+    const settings = await api('/voice/settings');
+    return Boolean(settings?.live_backend && settings.live_backend !== 'off');
+  } catch (error) {
+    log('cannot read voice settings', error);
+    return false;
+  }
+}
+
+function stopLivePlayback() {
+  if (!liveOutStream) return;
+  const stream = liveOutStream;
+  liveOutStream = null;
+  stream.destroy();
+}
+
+function playLiveAudio(base64) {
+  if (!base64 || leaving) return;
+  const pcm48k = upsample24kMonoTo48kStereo(Buffer.from(base64, 'base64'));
+  if (pcm48k.length === 0) return;
+  if (!liveOutStream || liveOutStream.destroyed) {
+    liveOutStream = new PassThrough();
+    player.play(createAudioResource(liveOutStream, { inputType: StreamType.Raw }));
+  }
+  liveOutStream.write(pcm48k);
+}
+
+async function postTranscript(entry) {
+  if (!entry || !textChannel) return;
+  const prefix = entry.role === 'user' ? '🎙️ ' : '';
+  await post(`${prefix}${entry.text}`);
+}
+
+async function flushTranscript() {
+  if (transcriptTimer) {
+    clearTimeout(transcriptTimer);
+    transcriptTimer = null;
+  }
+  const entry = liveTranscripts.flush();
+  if (entry) await postTranscript(entry);
+}
+
+function scheduleTranscriptFlush() {
+  if (transcriptTimer) clearTimeout(transcriptTimer);
+  transcriptTimer = setTimeout(() => {
+    transcriptTimer = null;
+    flushTranscript().catch((error) => log('cannot post transcript', error));
+  }, TRANSCRIPT_FLUSH_MS);
+}
+
+async function onLiveMessage(raw) {
+  let msg;
+  try {
+    msg = JSON.parse(typeof raw === 'string' ? raw : raw.toString('utf8'));
+  } catch (error) {
+    log('invalid live voice message', error);
+    return;
+  }
+  switch (msg.type) {
+    case 'ready':
+      break;
+    case 'audio':
+      playLiveAudio(msg.data);
+      break;
+    case 'transcript': {
+      const flushed = liveTranscripts.push(msg.role, msg.text);
+      if (flushed) await postTranscript(flushed);
+      scheduleTranscriptFlush();
+      break;
+    }
+    case 'interrupted':
+      interrupt();
+      await flushTranscript();
+      break;
+    case 'ended':
+      await flushTranscript();
+      await leave(0);
+      break;
+    case 'error':
+      log('live voice error', msg.message ?? 'unknown error');
+      break;
+  }
+}
+
+async function startLiveVoice() {
+  const url = liveWsUrl(KAME_URL, KAME_TOKEN);
+  const ws = new WebSocket(url);
+  try {
+    await new Promise((resolve, reject) => {
+      const onOpen = () => {
+        ws.removeEventListener('error', onError);
+        ws.removeEventListener('close', onClose);
+        resolve();
+      };
+      const onError = (event) => {
+        ws.removeEventListener('open', onOpen);
+        ws.removeEventListener('close', onClose);
+        reject(event.error ?? new Error('WebSocket connection failed'));
+      };
+      const onClose = () => {
+        ws.removeEventListener('open', onOpen);
+        ws.removeEventListener('error', onError);
+        reject(new Error('WebSocket closed before opening'));
+      };
+      ws.addEventListener('open', onOpen, { once: true });
+      ws.addEventListener('error', onError, { once: true });
+      ws.addEventListener('close', onClose, { once: true });
+    });
+  } catch (error) {
+    log('cannot connect to live voice, falling back', error);
+    liveMode = false;
+    return;
+  }
+  liveWs = ws;
+  liveMode = true;
+  ws.addEventListener('message', (event) => {
+    onLiveMessage(event.data).catch((error) => log('live voice message failed', error));
+  });
+  ws.addEventListener('error', (event) => {
+    log('live voice websocket', event.error ?? 'error');
+  });
+  ws.addEventListener('close', (event) => {
+    if (liveWs === ws) liveWs = null;
+    stopLivePlayback();
+    flushTranscript().catch((error) => log('cannot post transcript', error));
+    if (!leaving && liveMode) {
+      log('live voice closed, falling back', `code ${event.code}`);
+      liveMode = false;
+    }
+  });
 }
 
 /** What is to be said of a reply in Markdown, sentence by sentence and without code. */
@@ -346,7 +548,13 @@ function resourceOf(bytes) {
   }
 }
 
-player.on('error', (error) => log('cannot play audio', error));
+player.on('error', (error) => {
+  stopLivePlayback();
+  log('cannot play audio', error);
+});
+player.on(AudioPlayerStatus.Idle, () => {
+  stopLivePlayback();
+});
 player.on(AudioPlayerStatus.Playing, () => {
   // Somebody may have started to speak while the audio was being prepared.
   if (recording.size > 0) interrupt();
@@ -408,6 +616,7 @@ client.on(Events.Error, (error) => log('Discord', error));
 client.once(Events.ClientReady, async () => {
   try {
     await join();
+    if (!leaving && (await detectLiveVoice())) await startLiveVoice();
     if (!leaving) emit('ready');
   } catch (error) {
     await giveUp(error.message);

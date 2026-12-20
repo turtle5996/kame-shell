@@ -450,6 +450,9 @@ export interface DiscordBinding {
   webhook_masked?: string | null;
   bot_token_masked?: string | null;
   channel_id?: string | null;
+  voice_guild_id?: string | null;
+  voice_channel_id?: string | null;
+  voice_auto_follow?: boolean;
   enabled: boolean;
   updated_at: string;
 }
@@ -460,6 +463,9 @@ export interface DiscordUpdate {
   webhook_url?: string;
   bot_token?: string;
   channel_id?: string;
+  voice_guild_id?: string;
+  voice_channel_id?: string;
+  voice_auto_follow?: boolean;
   enabled?: boolean;
 }
 
@@ -649,13 +655,30 @@ export interface DiscordVoiceStatus {
   guild_id?: string | null;
   channel_id?: string | null;
   bridge_installed: boolean;
+  bridge_installing?: boolean;
+  install_error?: string | null;
   error?: string | null;
 }
 
 export interface DiscordVoiceJoin {
-  guild_id: string;
-  channel_id: string;
+  guild_id?: string;
+  channel_id?: string;
   text_channel_id?: string;
+}
+
+export interface DiscordVoiceChannel {
+  id: string;
+  name: string;
+}
+
+export interface DiscordVoiceGuild {
+  id: string;
+  name: string;
+  channels: DiscordVoiceChannel[];
+}
+
+export interface DiscordVoiceChannelsResponse {
+  guilds: DiscordVoiceGuild[];
 }
 
 /** A job that an AI does in the background. */

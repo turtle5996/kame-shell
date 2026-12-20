@@ -383,6 +383,9 @@ async fn run(
     if profile.backend_type == BackendType::Cli {
         // Lets the agent run `kame` and keep its memory.
         saved.child_env = core.cli_env();
+        if let Some(id) = &session.project_id {
+            saved.child_env.push(("KAME_PROJECT_ID".into(), id.clone()));
+        }
         saved.memory_file = Some(persona::memory_file(core, &profile.id).await?);
         saved.computer_use = node.computer_use_enabled;
         saved.permission_mode = store.permission_mode(&profile.id).await?;

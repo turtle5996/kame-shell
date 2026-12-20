@@ -99,6 +99,54 @@ export function wavToDiscordPcm(wav) {
   return out;
 }
 
+/** 24 kHz mono s16le (Gemini Live output) upsampled 2x to 48 kHz stereo s16le. */
+export function upsample24kMonoTo48kStereo(pcm) {
+  const frames = Math.floor(pcm.length / 2);
+  if (frames === 0) return Buffer.alloc(0);
+  const out = Buffer.alloc(frames * 2 * BYTES_PER_FRAME);
+  for (let i = 0; i < frames; i++) {
+    const cur = pcm.readInt16LE(i * 2);
+    const next = i + 1 < frames ? pcm.readInt16LE((i + 1) * 2) : cur;
+    const mid = Math.round((cur + next) / 2);
+    const offset = i * 2 * BYTES_PER_FRAME;
+    out.writeInt16LE(cur, offset);
+    out.writeInt16LE(cur, offset + 2);
+    out.writeInt16LE(mid, offset + 4);
+    out.writeInt16LE(mid, offset + 6);
+  }
+  return out;
+}
+
+/** Builds the authenticated WebSocket URL for `/ws/voice/live`. */
+export function liveWsUrl(baseUrl, token) {
+  const url = new URL(`${baseUrl.replace(/\/+$/, '')}/ws/voice/live`);
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  url.searchParams.set('token', token);
+  return url.toString();
+}
+
+/** Buffers live transcript chunks per role so a turn is posted once, not word by word. */
+export function createTranscriptBuffer() {
+  let currentRole = null;
+  let parts = [];
+  const flush = () => {
+    const text = parts.join('').trim();
+    const role = currentRole;
+    currentRole = null;
+    parts = [];
+    return role && text ? { role, text } : null;
+  };
+  const push = (role, text) => {
+    if (!text) return null;
+    let flushed = null;
+    if (currentRole && currentRole !== role) flushed = flush();
+    currentRole = role;
+    parts.push(text);
+    return flushed;
+  };
+  return { push, flush };
+}
+
 /** Pieces of 20 ms, so that encoding a long answer does not block everything else. */
 export function* pcmFrames(pcm) {
   const size = (DISCORD_RATE / 50) * BYTES_PER_FRAME;
@@ -130,39 +178,45 @@ export class ApiError extends Error {
 }
 
 /**
- * Posts JSON to kame-core. Not with `fetch`, which gives up after five minutes
- * without an answer, while an AI may work for longer.
+ * Calls kame-core's JSON API (GET when `body` is undefined, otherwise POST).
+ * Not with `fetch`, which gives up after five minutes without an answer, while
+ * an AI may work for longer.
  */
 export function kameApi(baseUrl, token) {
   const base = baseUrl.replace(/\/+$/, '');
   return (path, body, signal) =>
     new Promise((resolve, reject) => {
       const url = new URL(`${base}/api/v1${path}`);
-      const payload = Buffer.from(JSON.stringify(body));
+      const isGet = body === undefined;
+      const payload = isGet ? null : Buffer.from(JSON.stringify(body));
       const headers = {
         authorization: `Bearer ${token}`,
-        'content-type': 'application/json',
-        'content-length': payload.length,
+        ...(isGet ? {} : { 'content-type': 'application/json', 'content-length': payload.length }),
       };
       const client = url.protocol === 'https:' ? https : http;
-      const request = client.request(url, { method: 'POST', headers, signal }, (response) => {
-        const chunks = [];
-        response.on('error', reject);
-        response.on('data', (chunk) => chunks.push(chunk));
-        response.on('end', () => {
-          let reply = null;
-          try {
-            reply = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-          } catch {
-            // Reported below.
-          }
-          const { statusCode } = response;
-          if (statusCode >= 200 && statusCode < 300 && reply) return resolve(reply);
-          const reason = reply?.error ?? `kame-core answered with status ${statusCode}`;
-          return reject(new ApiError(statusCode, reason));
-        });
-      });
+      const request = client.request(
+        url,
+        { method: isGet ? 'GET' : 'POST', headers, signal },
+        (response) => {
+          const chunks = [];
+          response.on('error', reject);
+          response.on('data', (chunk) => chunks.push(chunk));
+          response.on('end', () => {
+            let reply = null;
+            try {
+              reply = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            } catch {
+              // Reported below.
+            }
+            const { statusCode } = response;
+            if (statusCode >= 200 && statusCode < 300 && reply) return resolve(reply);
+            const reason = reply?.error ?? `kame-core answered with status ${statusCode}`;
+            return reject(new ApiError(statusCode, reason));
+          });
+        },
+      );
       request.on('error', reject);
-      request.end(payload);
+      if (payload) request.end(payload);
+      else request.end();
     });
 }

@@ -113,10 +113,12 @@ pub async fn run(client: &Client, command: Worker, json: bool) -> Result<()> {
             let project: Option<Project> = match project {
                 Some(project) => Some(client.project(&project).await?),
                 // AIs run this inside the project they work on, which is where
-                // the worker belongs, and is shown.
-                None => here(client)
-                    .await
-                    .filter(|p| node_id.as_ref().is_none_or(|id| *id == p.node_id)),
+                // the worker belongs, and is shown — even when delegated to another node.
+                None => match std::env::var("KAME_PROJECT_ID").ok().filter(|id| !id.trim().is_empty())
+                {
+                    Some(id) => client.project(&id).await.ok().or(here(client).await),
+                    None => here(client).await,
+                },
             };
             let (branch, worktree_id) = match &project {
                 Some(project) => checkout_here(client, project).await,

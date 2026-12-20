@@ -476,7 +476,7 @@ async fn discord_bots_are_online_and_answer() {
     assert_eq!(server.bind(binding).await.0, StatusCode::OK);
     let (mut gateway, login) = Gateway::accept(&server).await;
     assert_eq!(login["token"], BOT);
-    assert_eq!(login["intents"], 37377);
+    assert_eq!(login["intents"], 37505);
     assert_eq!(login["presence"]["status"], "online");
     assert_eq!(login["presence"]["activities"][0], json!({"name": "kame-shell", "type": 0}));
 
@@ -576,7 +576,7 @@ if (channel === '66') {
   say({ event: 'error', message: 'no permission' });
   process.exit(1);
 }
-const names = ['DISCORD_BOT_TOKEN', 'GUILD_ID', 'TEXT_CHANNEL_ID', 'NODE_ID', 'KAME_URL', 'KAME_TOKEN', 'SESSION_ID'];
+const names = ['DISCORD_BOT_TOKEN', 'GUILD_ID', 'TEXT_CHANNEL_ID', 'NODE_ID', 'KAME_URL', 'KAME_TOKEN', 'SESSION_ID', 'LIVE_VOICE'];
 writeFileSync('env.json', JSON.stringify(Object.fromEntries(names.map((n) => [n, env[n]]))));
 say({ event: 'ready' });
 if (channel === '55') {
@@ -616,12 +616,11 @@ async fn discord_voice_channels_are_joined_and_left() {
     };
     refused("../2", StatusCode::BAD_REQUEST, "channel_id").await;
     refused("2", StatusCode::BAD_REQUEST, "bot_token").await;
-    server.bind(json!({"mode": "bot_token", "bot_token": BOT, "channel_id": "42"})).await;
-    let (mut gateway, _) = Gateway::accept(&server).await;
-    refused("2", StatusCode::BAD_REQUEST, "npm install --prefix").await;
     let package = bridge.join("node_modules/@discordjs/voice");
     std::fs::create_dir_all(&package).unwrap();
     std::fs::write(package.join("package.json"), "{}").unwrap();
+    server.bind(json!({"mode": "bot_token", "bot_token": BOT, "channel_id": "42"})).await;
+    let (mut gateway, _) = Gateway::accept(&server).await;
 
     // Another channel replaces the first one.
     let connected = |channel: &str| json!({"connected": true, "guild_id": "1", "channel_id": channel, "bridge_installed": true});
@@ -633,7 +632,7 @@ async fn discord_voice_channels_are_joined_and_left() {
         env,
         json!({"DISCORD_BOT_TOKEN": BOT, "GUILD_ID": "1", "TEXT_CHANNEL_ID": "42", "NODE_ID": "hub",
             "KAME_URL": format!("http://{}", server.address), "KAME_TOKEN": TOKEN,
-            "SESSION_ID": session})
+            "SESSION_ID": session, "LIVE_VOICE": "0"})
     );
     assert_eq!(join("3").await.1, connected("3"));
     assert_eq!(left(), "2");

@@ -14,7 +14,7 @@ use kame_protocol::{Attachment, Node, Session, TokenUsageRecord};
 use reqwest::Method;
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     convert::Infallible,
     sync::{Arc, Mutex},
     time::Duration,
@@ -34,9 +34,9 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
 };
 
-/// `GUILDS | GUILD_MESSAGES | DIRECT_MESSAGES | MESSAGE_CONTENT`. The last one has
-/// to be allowed in Discord's developer portal.
-const INTENTS: u64 = 1 | 1 << 9 | 1 << 12 | 1 << 15;
+/// `GUILDS | GUILD_VOICE_STATES | GUILD_MESSAGES | DIRECT_MESSAGES | MESSAGE_CONTENT`.
+/// The last one has to be allowed in Discord's developer portal.
+const INTENTS: u64 = 1 | 1 << 7 | 1 << 9 | 1 << 12 | 1 << 15;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const FIRST_WAIT: Duration = Duration::from_secs(2);
 const MAX_WAIT: Duration = Duration::from_secs(30);
@@ -65,6 +65,10 @@ pub(crate) struct Bot {
     pub token: String,
     /// Where it answers everything, not only what mentions it.
     pub channel_id: Option<String>,
+    /// Default voice server & channel, and whether to auto-follow humans into it.
+    pub voice_guild_id: Option<String>,
+    pub voice_channel_id: Option<String>,
+    pub voice_auto_follow: bool,
 }
 
 struct Running {
@@ -92,6 +96,9 @@ impl DiscordGatewayManager {
             Ok(bots) => bots,
             Err(error) => return tracing::warn!(%error, "cannot load the Discord bots"),
         };
+        if !wanted.is_empty() {
+            discord_voice::maybe_install_in_background(core);
+        }
         let mut running = self.running.lock().unwrap();
         running.retain(|_, r| !r.task.is_finished() && wanted.contains(&r.bot));
         for bot in wanted {
@@ -393,12 +400,140 @@ fn audio_type(file: &Value) -> Option<String> {
     Some(known.into())
 }
 
+/// Tracks non-bot users in voice channels so the bot can auto-follow and auto-leave.
+#[derive(Default)]
+struct VoiceTracker {
+    /// `(guild_id, user_id)` -> `channel_id`
+    user_channel: HashMap<(String, String), String>,
+    /// `(guild_id, channel_id)` -> set of non-bot `user_id`s
+    channel_users: HashMap<(String, String), HashSet<String>>,
+}
+
+#[derive(Debug, PartialEq)]
+enum VoiceAction {
+    Join { guild_id: String, channel_id: String },
+    Leave { guild_id: String, channel_id: String },
+}
+
+impl VoiceTracker {
+    fn seed_guild(&mut self, data: &Value, bot_user_id: Option<&str>) {
+        let Some(guild_id) = data["id"].as_str() else { return };
+        let bot_members: HashSet<&str> = data["members"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|m| m["user"]["bot"] == true)
+            .filter_map(|m| m["user"]["id"].as_str())
+            .collect();
+        let Some(states) = data["voice_states"].as_array() else { return };
+        for state in states {
+            let Some(user_id) = state["user_id"].as_str() else { continue };
+            if bot_user_id == Some(user_id) || bot_members.contains(user_id) {
+                continue;
+            }
+            if let Some(channel_id) = state["channel_id"].as_str() {
+                self.set_user(guild_id, user_id, Some(channel_id));
+            }
+        }
+    }
+
+    fn set_user(
+        &mut self,
+        guild_id: &str,
+        user_id: &str,
+        new_channel: Option<&str>,
+    ) -> Option<String> {
+        let key = (guild_id.to_owned(), user_id.to_owned());
+        let prev = self.user_channel.remove(&key);
+        if let Some(ref old_ch) = prev {
+            let ch_key = (guild_id.to_owned(), old_ch.clone());
+            if let Some(users) = self.channel_users.get_mut(&ch_key) {
+                users.remove(user_id);
+                if users.is_empty() {
+                    self.channel_users.remove(&ch_key);
+                }
+            }
+        }
+        if let Some(ch) = new_channel {
+            self.user_channel.insert(key, ch.to_owned());
+            self.channel_users
+                .entry((guild_id.to_owned(), ch.to_owned()))
+                .or_default()
+                .insert(user_id.to_owned());
+        }
+        prev
+    }
+
+    fn human_count(&self, guild_id: &str, channel_id: &str) -> usize {
+        self.channel_users
+            .get(&(guild_id.to_owned(), channel_id.to_owned()))
+            .map_or(0, HashSet::len)
+    }
+
+    fn on_voice_state_update(
+        &mut self,
+        data: &Value,
+        bot: &Bot,
+        bot_user_id: Option<&str>,
+        current_bot_channel: Option<(String, String)>,
+    ) -> Option<VoiceAction> {
+        let guild_id = data["guild_id"].as_str()?;
+        let user_id = data["user_id"].as_str()?;
+        if bot_user_id == Some(user_id) || data["member"]["user"]["bot"] == true {
+            return None;
+        }
+        let new_channel = data["channel_id"].as_str();
+        let prev_channel = self.set_user(guild_id, user_id, new_channel);
+
+        if !bot.voice_auto_follow {
+            return None;
+        }
+
+        if let Some(ch) = new_channel {
+            let matches_target = match (&bot.voice_guild_id, &bot.voice_channel_id) {
+                (Some(g), Some(c)) => g == guild_id && c == ch,
+                (None, Some(c)) => c == ch,
+                (Some(g), None) => g == guild_id,
+                (None, None) => false,
+            };
+            if matches_target {
+                let already_there = current_bot_channel
+                    .as_ref()
+                    .is_some_and(|(g, c)| g == guild_id && c == ch);
+                if !already_there {
+                    return Some(VoiceAction::Join {
+                        guild_id: guild_id.to_owned(),
+                        channel_id: ch.to_owned(),
+                    });
+                }
+            }
+        }
+
+        if let Some(old_ch) = prev_channel {
+            if new_channel != Some(old_ch.as_str())
+                && self.human_count(guild_id, &old_ch) == 0
+                && current_bot_channel
+                    .as_ref()
+                    .is_some_and(|(g, c)| g == guild_id && c == &old_ch)
+            {
+                return Some(VoiceAction::Leave {
+                    guild_id: guild_id.to_owned(),
+                    channel_id: old_ch,
+                });
+            }
+        }
+
+        None
+    }
+}
+
 /// Takes questions and answers them in the background: one after the other in a
 /// channel, as they share a chat, and independently of other channels.
 struct Desk {
     core: AppState,
     bot: Arc<Bot>,
     user_id: Option<String>,
+    voice: VoiceTracker,
     queues: HashMap<String, mpsc::Sender<Question>>,
     /// Stops when it is dropped.
     workers: JoinSet<()>,
@@ -407,7 +542,14 @@ struct Desk {
 impl Desk {
     fn new(core: AppState, bot: Bot) -> Self {
         let (queues, workers) = (HashMap::new(), JoinSet::new());
-        Self { core, bot: Arc::new(bot), user_id: None, queues, workers }
+        Self {
+            core,
+            bot: Arc::new(bot),
+            user_id: None,
+            voice: VoiceTracker::default(),
+            queues,
+            workers,
+        }
     }
 
     fn dispatch(&mut self, event: &str, data: &Value) {
@@ -419,6 +561,56 @@ impl Desk {
                     bot = data["user"]["username"].as_str(),
                     "Discord bot is online"
                 );
+            }
+            "GUILD_CREATE" => {
+                self.voice.seed_guild(data, self.user_id.as_deref());
+            }
+            "VOICE_STATE_UPDATE" => {
+                let current = discord_voice::current_channel(&self.core, &self.bot.node_id);
+                if let Some(action) = self.voice.on_voice_state_update(
+                    data,
+                    &self.bot,
+                    self.user_id.as_deref(),
+                    current,
+                ) {
+                    while self.workers.try_join_next().is_some() {}
+                    let (core, bot) = (self.core.clone(), self.bot.clone());
+                    self.workers.spawn(async move {
+                        match action {
+                            VoiceAction::Join { guild_id, channel_id } => {
+                                tracing::info!(
+                                    node_id = bot.node_id,
+                                    guild_id,
+                                    channel_id,
+                                    "auto-following user into Discord voice channel"
+                                );
+                                let req = JoinVoice {
+                                    guild_id: Some(guild_id),
+                                    channel_id: Some(channel_id),
+                                    text_channel_id: None,
+                                };
+                                if let Err(error) =
+                                    discord_voice::join(&core, &bot.node_id, req).await
+                                {
+                                    tracing::warn!(
+                                        node_id = bot.node_id,
+                                        %error,
+                                        "auto-follow voice join failed"
+                                    );
+                                }
+                            }
+                            VoiceAction::Leave { guild_id, channel_id } => {
+                                tracing::info!(
+                                    node_id = bot.node_id,
+                                    guild_id,
+                                    channel_id,
+                                    "auto-leaving empty Discord voice channel"
+                                );
+                                discord_voice::leave(&core, &bot.node_id).await;
+                            }
+                        }
+                    });
+                }
             }
             "MESSAGE_CREATE" => {
                 let Some(user_id) = &self.user_id else { return };
@@ -545,7 +737,11 @@ async fn join(
     })?;
     let reply = format!("🎙️ Joined <#{channel_id}>. Just start talking; `!leave` ends the call.");
     let text_channel_id = Some(question.channel_id.clone());
-    let request = JoinVoice { guild_id, channel_id, text_channel_id };
+    let request = JoinVoice {
+        guild_id: Some(guild_id),
+        channel_id: Some(channel_id),
+        text_channel_id,
+    };
     discord_voice::join(core, &bot.node_id, request).await?;
     Ok(reply)
 }
@@ -788,5 +984,77 @@ mod tests {
         assert!(matches!(end(4014), End::Refused(_)));
         assert!(matches!(end(4000), End::Lost(_)));
         assert!(matches!(closed(None), End::Lost(_)));
+    }
+
+    #[test]
+    fn voice_tracker_auto_follows_and_auto_leaves() {
+        let mut tracker = VoiceTracker::default();
+        let bot = Bot {
+            node_id: "n1".into(),
+            token: "tok".into(),
+            channel_id: Some("10".into()),
+            voice_guild_id: Some("100".into()),
+            voice_channel_id: Some("200".into()),
+            voice_auto_follow: true,
+        };
+        let bot_uid = Some("999");
+
+        // Bot itself is ignored.
+        let ev = json!({"guild_id": "100", "channel_id": "200", "user_id": "999"});
+        assert_eq!(tracker.on_voice_state_update(&ev, &bot, bot_uid, None), None);
+
+        // Other bot is ignored.
+        let ev = json!({
+            "guild_id": "100", "channel_id": "200", "user_id": "888",
+            "member": {"user": {"bot": true}}
+        });
+        assert_eq!(tracker.on_voice_state_update(&ev, &bot, bot_uid, None), None);
+
+        // Human joins configured channel -> Join.
+        let ev = json!({"guild_id": "100", "channel_id": "200", "user_id": "1"});
+        assert_eq!(
+            tracker.on_voice_state_update(&ev, &bot, bot_uid, None),
+            Some(VoiceAction::Join { guild_id: "100".into(), channel_id: "200".into() })
+        );
+
+        // Second human joins while bot is already there -> None.
+        let ev = json!({"guild_id": "100", "channel_id": "200", "user_id": "2"});
+        let current = Some(("100".into(), "200".into()));
+        assert_eq!(tracker.on_voice_state_update(&ev, &bot, bot_uid, current.clone()), None);
+        assert_eq!(tracker.human_count("100", "200"), 2);
+
+        // First human leaves -> still 1 human, bot stays.
+        let ev = json!({"guild_id": "100", "channel_id": null, "user_id": "1"});
+        assert_eq!(tracker.on_voice_state_update(&ev, &bot, bot_uid, current.clone()), None);
+        assert_eq!(tracker.human_count("100", "200"), 1);
+
+        // Last human leaves -> Leave.
+        let ev = json!({"guild_id": "100", "channel_id": null, "user_id": "2"});
+        assert_eq!(
+            tracker.on_voice_state_update(&ev, &bot, bot_uid, current),
+            Some(VoiceAction::Leave { guild_id: "100".into(), channel_id: "200".into() })
+        );
+        assert_eq!(tracker.human_count("100", "200"), 0);
+    }
+
+    #[test]
+    fn voice_tracker_guild_only_follows_any_channel_in_guild() {
+        let mut tracker = VoiceTracker::default();
+        let bot = Bot {
+            node_id: "n1".into(),
+            token: "tok".into(),
+            channel_id: Some("10".into()),
+            voice_guild_id: Some("100".into()),
+            voice_channel_id: None,
+            voice_auto_follow: true,
+        };
+        let ev = json!({"guild_id": "100", "channel_id": "333", "user_id": "1"});
+        assert_eq!(
+            tracker.on_voice_state_update(&ev, &bot, Some("999"), None),
+            Some(VoiceAction::Join { guild_id: "100".into(), channel_id: "333".into() })
+        );
+        // Different guild is ignored.
+        let ev = json!({"guild_id": "999", "channel_id": "333", "user_id": "2"});
+        assert_eq!(tracker.on_voice_state_update(&ev, &bot, Some("999"), None), None);
     }
 }

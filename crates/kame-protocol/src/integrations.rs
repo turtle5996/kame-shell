@@ -13,6 +13,12 @@ pub struct DiscordBinding {
     /// Masked, for example `...a1b2`.
     pub bot_token: Option<String>,
     pub channel_id: Option<String>,
+    #[serde(default)]
+    pub voice_guild_id: Option<String>,
+    #[serde(default)]
+    pub voice_channel_id: Option<String>,
+    #[serde(default)]
+    pub voice_auto_follow: bool,
     pub enabled: bool,
     pub updated_at: String,
 }
@@ -26,6 +32,12 @@ pub struct UpdateDiscordBinding {
     pub webhook_url: Option<String>,
     pub bot_token: Option<String>,
     pub channel_id: Option<String>,
+    #[serde(default)]
+    pub voice_guild_id: Option<String>,
+    #[serde(default)]
+    pub voice_channel_id: Option<String>,
+    #[serde(default)]
+    pub voice_auto_follow: Option<bool>,
     /// Only a disabled binding may lack what its mode needs.
     pub enabled: Option<bool>,
 }

@@ -24,6 +24,7 @@ import type {
   CreateTransferRequest,
   DiscordBinding,
   DiscordUpdate,
+  DiscordVoiceChannelsResponse,
   DiscordVoiceJoin,
   DiscordVoiceStatus,
   DiscoveredProject,
@@ -629,6 +630,8 @@ export const api = {
     call<IntegrationTestResult>("POST", `/integrations/slack/${encodeURIComponent(nodeId)}/test`),
   discordVoiceStatus: (nodeId: string) =>
     call<DiscordVoiceStatus>("GET", `${discordVoiceUrl(nodeId)}/status`),
+  discordVoiceChannels: (nodeId: string) =>
+    call<DiscordVoiceChannelsResponse>("GET", `${discordVoiceUrl(nodeId)}/channels`),
   discordVoiceJoin: (nodeId: string, body: DiscordVoiceJoin) =>
     call<unknown>("POST", `${discordVoiceUrl(nodeId)}/join`, body),
   discordVoiceLeave: (nodeId: string) =>

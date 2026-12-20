@@ -16,6 +16,7 @@ use axum::{
 };
 use kame_protocol::*;
 use reqwest::{redirect::Policy, Client, Method, RequestBuilder, Response, StatusCode, Url};
+use serde::Serialize;
 use serde_json::{json, Value};
 use sqlx::{sqlite::SqliteRow, Row};
 use std::{sync::OnceLock, time::Duration};
@@ -28,6 +29,24 @@ const MAX_ATTEMPTS: usize = 5;
 /// Discord's own limits are 256 and 4096.
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_TEXT_CHARS: usize = 4000;
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct VoiceChannelInfo {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct VoiceGuild {
+    pub id: String,
+    pub name: String,
+    pub channels: Vec<VoiceChannelInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct VoiceChannelsResponse {
+    pub guilds: Vec<VoiceGuild>,
+}
 
 /// Where a message goes, with the secret that allows it. Not `Debug`.
 pub(crate) enum MessageTarget {
@@ -128,6 +147,57 @@ impl DiscordAdapter {
         }
         let state: Value = checked(reply).await?.json().await.unwrap_or_default();
         Ok(state["channel_id"].as_str().map(str::to_owned))
+    }
+
+    /// Lists guilds the bot is in along with their voice (type 2) and stage (type 13) channels.
+    pub async fn voice_channels(&self, token: &str) -> Result<Vec<VoiceGuild>, String> {
+        let req = self
+            .client
+            .get(self.url("/users/@me/guilds"))
+            .header("Authorization", format!("Bot {token}"));
+        let guilds_val: Value = execute(req)
+            .await?
+            .json()
+            .await
+            .map_err(|_| "Discord sent an unexpected guilds reply".to_owned())?;
+        let Some(guild_items) = guilds_val.as_array() else {
+            return Err("Discord sent an unexpected guilds reply".into());
+        };
+        let mut result = Vec::with_capacity(guild_items.len());
+        for g in guild_items {
+            let (Some(id), Some(name)) = (g["id"].as_str(), g["name"].as_str()) else {
+                continue;
+            };
+            let req = self
+                .client
+                .get(self.url(&format!("/guilds/{id}/channels")))
+                .header("Authorization", format!("Bot {token}"));
+            let channels_val: Value = match execute(req).await {
+                Ok(resp) => resp.json().await.unwrap_or_default(),
+                Err(error) => {
+                    tracing::warn!(guild_id = id, error, "failed to list guild channels");
+                    continue;
+                }
+            };
+            let mut channels = Vec::new();
+            if let Some(items) = channels_val.as_array() {
+                for ch in items {
+                    if !matches!(ch["type"].as_u64(), Some(2 | 13)) {
+                        continue;
+                    }
+                    if let (Some(ch_id), Some(ch_name)) =
+                        (ch["id"].as_str(), ch["name"].as_str())
+                    {
+                        channels.push(VoiceChannelInfo {
+                            id: ch_id.to_owned(),
+                            name: ch_name.to_owned(),
+                        });
+                    }
+                }
+            }
+            result.push(VoiceGuild { id: id.to_owned(), name: name.to_owned(), channels });
+        }
+        Ok(result)
     }
 
     /// A file that was posted, if it is not larger than `limit`.
@@ -277,6 +347,9 @@ struct Saved {
     webhook_url: Option<String>,
     bot_token: Option<String>,
     channel_id: Option<String>,
+    voice_guild_id: Option<String>,
+    voice_channel_id: Option<String>,
+    voice_auto_follow: bool,
     enabled: bool,
     updated_at: String,
 }
@@ -288,6 +361,9 @@ fn saved(r: SqliteRow) -> sqlx::Result<Saved> {
         webhook_url: r.try_get("webhook_url")?,
         bot_token: r.try_get("bot_token")?,
         channel_id: r.try_get("channel_id")?,
+        voice_guild_id: r.try_get("voice_guild_id")?,
+        voice_channel_id: r.try_get("voice_channel_id")?,
+        voice_auto_follow: r.try_get("voice_auto_follow")?,
         enabled: r.try_get("enabled")?,
         updated_at: r.try_get("updated_at")?,
     })
@@ -316,9 +392,23 @@ impl Saved {
             has_bot_token: self.bot_token.is_some(),
             bot_token: self.bot_token.as_deref().map(mask),
             channel_id: self.channel_id,
+            voice_guild_id: self.voice_guild_id,
+            voice_channel_id: self.voice_channel_id,
+            voice_auto_follow: self.voice_auto_follow,
             enabled: self.enabled,
             updated_at: self.updated_at,
         }
+    }
+
+    fn into_bot(self) -> Option<Bot> {
+        Some(Bot {
+            node_id: self.node_id,
+            token: self.bot_token?,
+            channel_id: self.channel_id,
+            voice_guild_id: self.voice_guild_id,
+            voice_channel_id: self.voice_channel_id,
+            voice_auto_follow: self.voice_auto_follow,
+        })
     }
 }
 
@@ -346,18 +436,20 @@ pub(crate) async fn bots(store: &Store) -> Result<Vec<Bot>> {
     .try_map(saved)
     .fetch_all(&store.db)
     .await?;
-    let bot =
-        |b: Saved| Some(Bot { node_id: b.node_id, token: b.bot_token?, channel_id: b.channel_id });
-    Ok(enabled.into_iter().filter_map(bot).collect())
+    Ok(enabled.into_iter().filter_map(Saved::into_bot).collect())
 }
 
 /// The bot with which the node takes part in voice calls. Whether it also posts
 /// as that bot or with a webhook does not matter.
 pub(crate) async fn voice_bot(store: &Store, node_id: &str) -> Result<Option<Bot>> {
     let binding = find(store, node_id).await?.filter(|b| b.enabled);
-    Ok(binding.and_then(|b| {
-        Some(Bot { node_id: b.node_id, token: b.bot_token?, channel_id: b.channel_id })
-    }))
+    Ok(binding.and_then(Saved::into_bot))
+}
+
+/// The node's bot token even if the binding is currently disabled (e.g. for listing voice channels).
+pub(crate) async fn voice_bot_any(store: &Store, node_id: &str) -> Result<Option<Bot>> {
+    let binding = find(store, node_id).await?;
+    Ok(binding.and_then(Saved::into_bot))
 }
 
 /// Webhooks of Discord itself. Those of a local stand-in may use plain HTTP.
@@ -405,12 +497,18 @@ async fn update(
             webhook_url: None,
             bot_token: None,
             channel_id: None,
+            voice_guild_id: None,
+            voice_channel_id: None,
+            voice_auto_follow: false,
             enabled: true,
             updated_at: String::new(),
         },
         (None, None) => return Err(AppError::bad_request("mode is required")),
     };
     new.enabled = change.enabled.unwrap_or(new.enabled);
+    if let Some(auto_follow) = change.voice_auto_follow {
+        new.voice_auto_follow = auto_follow;
+    }
 
     // A form may send back the masked value it was shown, which changes nothing.
     if let Some(given) = change.webhook_url {
@@ -439,6 +537,20 @@ async fn update(
         }
         new.channel_id = given;
     }
+    if let Some(given) = change.voice_guild_id {
+        let given = trimmed(Some(&given));
+        if given.as_ref().is_some_and(|id| !id.bytes().all(|b| b.is_ascii_digit())) {
+            return Err(AppError::bad_request("voice_guild_id must be a number"));
+        }
+        new.voice_guild_id = given;
+    }
+    if let Some(given) = change.voice_channel_id {
+        let given = trimmed(Some(&given));
+        if given.as_ref().is_some_and(|id| !id.bytes().all(|b| b.is_ascii_digit())) {
+            return Err(AppError::bad_request("voice_channel_id must be a number"));
+        }
+        new.voice_channel_id = given;
+    }
     if new.enabled {
         let missing = match new.mode {
             DiscordMode::Webhook if new.webhook_url.is_none() => Some("webhook_url"),
@@ -453,11 +565,16 @@ async fn update(
 
     Ok(sqlx::query(
         "INSERT INTO discord_bindings
-            (node_id, mode, webhook_url, bot_token, channel_id, enabled, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
+            (node_id, mode, webhook_url, bot_token, channel_id,
+             voice_guild_id, voice_channel_id, voice_auto_follow, enabled, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (node_id) DO UPDATE SET mode = excluded.mode,
             webhook_url = excluded.webhook_url, bot_token = excluded.bot_token,
-            channel_id = excluded.channel_id, enabled = excluded.enabled,
+            channel_id = excluded.channel_id,
+            voice_guild_id = excluded.voice_guild_id,
+            voice_channel_id = excluded.voice_channel_id,
+            voice_auto_follow = excluded.voice_auto_follow,
+            enabled = excluded.enabled,
             updated_at = excluded.updated_at
          RETURNING *",
     )
@@ -466,6 +583,9 @@ async fn update(
     .bind(&new.webhook_url)
     .bind(&new.bot_token)
     .bind(&new.channel_id)
+    .bind(&new.voice_guild_id)
+    .bind(&new.voice_channel_id)
+    .bind(new.voice_auto_follow)
     .bind(new.enabled)
     .bind(now())
     .try_map(saved)

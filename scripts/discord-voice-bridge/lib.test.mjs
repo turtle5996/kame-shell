@@ -66,16 +66,52 @@ test('audio can be encoded and decoded without native modules', async () => {
   assert.ok(peak > 6000 && peak < 10_000, `${peak}`);
 });
 
+test('24 kHz mono upsamples 2x to 48 kHz stereo', () => {
+  assert.deepEqual(lib.upsample24kMonoTo48kStereo(Buffer.alloc(0)), Buffer.alloc(0));
+  assert.deepEqual(
+    lib.upsample24kMonoTo48kStereo(samples(100, 300, -100)),
+    samples(100, 100, 200, 200, 300, 300, 100, 100, -100, -100, -100, -100),
+  );
+  // Ignores a trailing odd byte.
+  assert.deepEqual(
+    lib.upsample24kMonoTo48kStereo(Buffer.concat([samples(42), Buffer.from([0xff])])),
+    samples(42, 42, 42, 42),
+  );
+});
+
+test('live WebSocket URL converts scheme and encodes token', () => {
+  assert.equal(
+    lib.liveWsUrl('http://127.0.0.1:7777/', 'a+b/c='),
+    'ws://127.0.0.1:7777/ws/voice/live?token=a%2Bb%2Fc%3D',
+  );
+  assert.equal(
+    lib.liveWsUrl('https://kame.example.com', 'tok'),
+    'wss://kame.example.com/ws/voice/live?token=tok',
+  );
+});
+
+test('transcript buffer groups chunks by role and flushes on role change', () => {
+  const buf = lib.createTranscriptBuffer();
+  assert.equal(buf.flush(), null);
+  assert.equal(buf.push('user', 'hello '), null);
+  assert.equal(buf.push('user', 'world'), null);
+  assert.deepEqual(buf.push('assistant', 'hi '), { role: 'user', text: 'hello world' });
+  assert.equal(buf.push('assistant', 'there'), null);
+  assert.deepEqual(buf.flush(), { role: 'assistant', text: 'hi there' });
+  assert.equal(buf.flush(), null);
+});
+
 test('the API is asked with the token', async (t) => {
   const server = http.createServer((request, response) => {
     const chunks = [];
     request.on('data', (chunk) => chunks.push(chunk));
     request.on('end', () => {
-      const { url, headers } = request;
+      const { method, url, headers } = request;
       response.statusCode = url.endsWith('/busy') ? 409 : 200;
-      const body = JSON.parse(Buffer.concat(chunks));
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const body = raw ? JSON.parse(raw) : undefined;
       const error = response.statusCode === 409 ? 'busy' : undefined;
-      response.end(JSON.stringify({ url, auth: headers.authorization, body, error }));
+      response.end(JSON.stringify({ method, url, auth: headers.authorization, body, error }));
     });
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -83,9 +119,15 @@ test('the API is asked with the token', async (t) => {
   const api = lib.kameApi(`http://127.0.0.1:${server.address().port}/`, 'secret');
   const body = { text: '거북이' };
   assert.deepEqual(await api('/voice/speak', body), {
+    method: 'POST',
     url: '/api/v1/voice/speak',
     auth: 'Bearer secret',
     body,
+  });
+  assert.deepEqual(await api('/voice/settings'), {
+    method: 'GET',
+    url: '/api/v1/voice/settings',
+    auth: 'Bearer secret',
   });
   await assert.rejects(api('/busy', {}), { status: 409, message: 'busy' });
 });

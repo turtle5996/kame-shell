@@ -433,13 +433,17 @@ pub(crate) async fn spawn(core: &AppState, new: SpawnWorkerRequest) -> Result<Wo
     let synced = wanted.as_ref().filter(|id| is_synced(id)).and_then(|id| {
         profiles.iter().find(|p| p.id.eq_ignore_ascii_case(id))?.default_node_id.clone()
     });
-    let node_id = non_empty(new.node_id).or(project.as_ref().map(|p| p.node_id.clone())).or(synced);
+    let node_id = non_empty(new.node_id).or(synced).or(project.as_ref().map(|p| p.node_id.clone()));
     let node_id = match node_id {
         Some(id) => id,
         None => store.main_host_id().await?,
     };
     let node = store.node(&node_id).await?;
-    if project.as_ref().is_some_and(|p| p.node_id != node.id) {
+    let worktree_name = non_empty(new.worktree_name);
+    let worktree_id = non_empty(new.worktree_id);
+    if (worktree_name.is_some() || worktree_id.is_some())
+        && project.as_ref().is_some_and(|p| p.node_id != node.id)
+    {
         return Err(AppError::bad_request("the project is on a different node"));
     }
     let profile = pick_ai(&node, &profiles, wanted.as_deref())?;
@@ -447,7 +451,7 @@ pub(crate) async fn spawn(core: &AppState, new: SpawnWorkerRequest) -> Result<Wo
         settings::ensure_provider_ready(core, profile).await?;
     }
     let base = non_empty(new.base_branch);
-    let (worktree, own) = match (non_empty(new.worktree_name), non_empty(new.worktree_id)) {
+    let (worktree, own) = match (worktree_name, worktree_id) {
         (Some(name), _) => {
             (Some(worktree(core, project.as_ref(), &name, base.as_deref()).await?), true)
         }
@@ -456,9 +460,12 @@ pub(crate) async fn spawn(core: &AppState, new: SpawnWorkerRequest) -> Result<Wo
     };
     let made = worktree.clone().filter(|_| own);
 
+    let same_node_project = project.as_ref().filter(|p| p.node_id == node.id);
     let session = CreateSession {
         ai_profile_id: profile.id.clone(),
-        project_id: project.as_ref().map(|p| p.id.clone()),
+        // Only attach the project to the worker's own session when it runs on the
+        // project's node, so chat does not try to cd into another machine's path.
+        project_id: same_node_project.map(|p| p.id.clone()),
         worktree_id: worktree.as_ref().map(|w| w.id.clone()),
         node_id: Some(node.id.clone()),
         source: Some("worker".into()),
@@ -477,7 +484,7 @@ pub(crate) async fn spawn(core: &AppState, new: SpawnWorkerRequest) -> Result<Wo
         status: "running".into(),
         node_id: node.id,
         ai_profile_id: profile.id.clone(),
-        project_id: session.project_id,
+        project_id: project.as_ref().map(|p| p.id.clone()),
         worktree_path: worktree.map(|w| w.path),
         output: None,
         error: None,
