@@ -101,7 +101,13 @@ impl Dialect for Gemini {
             .collect();
         json!({"setup": {
             "model": self.model,
-            "generationConfig": {"responseModalities": ["AUDIO"]},
+            // No thinking: it is paid for and makes the answer later.
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "thinkingConfig": {"thinkingBudget": 0},
+            },
+            // Drops the oldest turns instead of paying for an ever longer context.
+            "contextWindowCompression": {"slidingWindow": {}},
             "systemInstruction": {"parts": [{"text": instructions}]},
             "tools": [{"functionDeclarations": tools}],
             "inputAudioTranscription": {},

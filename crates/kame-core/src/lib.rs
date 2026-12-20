@@ -6,6 +6,7 @@ mod activity;
 mod attachments;
 mod automations;
 mod bootstrap;
+mod bot_chat;
 mod browse;
 mod browser;
 mod chat;
@@ -31,8 +32,10 @@ mod remote_exec;
 mod routes;
 mod settings;
 mod shared_memory;
+mod slack;
 mod store;
 mod tasks;
+mod telegram;
 mod terminal;
 mod transfer;
 mod update;
@@ -45,6 +48,8 @@ use anyhow::{Context, Result};
 use discord::DiscordAdapter;
 use discord_gateway::DiscordGatewayManager;
 use discord_voice::DiscordVoiceManager;
+use slack::{SlackAdapter, SlackBotManager};
+use telegram::{TelegramAdapter, TelegramBotManager};
 use kame_ai::{AiConfig, Pricing, ProviderFactory};
 use kame_browser::Browser;
 use kame_node::{computer_use, ComputerUseDriver, Machine};
@@ -76,6 +81,10 @@ pub struct Core {
     pub(crate) discord: DiscordAdapter,
     pub(crate) discord_gateway: DiscordGatewayManager,
     pub(crate) discord_voice: DiscordVoiceManager,
+    pub(crate) telegram: TelegramAdapter,
+    pub(crate) telegram_bots: TelegramBotManager,
+    pub(crate) slack: SlackAdapter,
+    pub(crate) slack_bots: SlackBotManager,
     token: String,
     /// The address it is served on, once it is.
     bound: OnceLock<SocketAddr>,
@@ -137,6 +146,10 @@ impl Core {
             discord: DiscordAdapter::new()?,
             discord_gateway: Default::default(),
             discord_voice: Default::default(),
+            telegram: TelegramAdapter::new()?,
+            telegram_bots: Default::default(),
+            slack: SlackAdapter::new()?,
+            slack_bots: Default::default(),
             token,
             bound: OnceLock::new(),
             busy: Mutex::default(),
@@ -155,6 +168,16 @@ impl Core {
     /// stand-in. Only the first call has an effect.
     pub fn set_discord_api(&self, base_url: &str) {
         self.discord.set_api(base_url);
+    }
+
+    /// Sends Telegram bot requests to another server than Telegram's.
+    pub fn set_telegram_api(&self, base_url: &str) {
+        self.telegram.set_api(base_url);
+    }
+
+    /// Sends Slack requests to another server than Slack's.
+    pub fn set_slack_api(&self, base_url: &str) {
+        self.slack.set_api(base_url);
     }
 
     /// Runs the Discord voice bridge from another directory than the default one,
@@ -266,7 +289,11 @@ pub async fn serve_also(
     // Stops when it is dropped.
     let _scheduler = automations::spawn_automation_scheduler(core.clone());
     let _bots = discord_gateway::StopOnDrop(core.clone());
+    let _telegram = telegram::StopOnDrop(core.clone());
+    let _slack = slack::StopOnDrop(core.clone());
     core.discord_gateway.sync(&core).await;
+    core.telegram_bots.sync(&core).await;
+    core.slack_bots.sync(&core).await;
     let local = async {
         match loopback {
             Some(listener) => axum::serve(listener, app.clone()).await,

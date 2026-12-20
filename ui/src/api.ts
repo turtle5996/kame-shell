@@ -31,6 +31,7 @@ import type {
   FailoverStatus,
   FileEntry,
   FileTransfer,
+  IntegrationTestResult,
   MergeWorktreeResult,
   MeshBroadcast,
   Message,
@@ -50,7 +51,11 @@ import type {
   ProviderUpdate,
   RestoreCheckpointResult,
   Session,
+  SlackBinding,
+  SlackUpdate,
   SpeakResponse,
+  TelegramBinding,
+  TelegramUpdate,
   TranscribeResponse,
   UpdateNodeRequest,
   UsageSummary,
@@ -608,6 +613,16 @@ export const api = {
     call<DiscordBinding>("PUT", `/integrations/discord/${encodeURIComponent(nodeId)}`, update),
   testDiscord: (nodeId: string) =>
     call<ProviderTest>("POST", `/integrations/discord/${encodeURIComponent(nodeId)}/test`),
+  telegramBindings: () => call<TelegramBinding[]>("GET", "/integrations/telegram"),
+  saveTelegram: (nodeId: string, update: TelegramUpdate) =>
+    call<TelegramBinding>("PUT", `/integrations/telegram/${encodeURIComponent(nodeId)}`, update),
+  testTelegram: (nodeId: string) =>
+    call<IntegrationTestResult>("POST", `/integrations/telegram/${encodeURIComponent(nodeId)}/test`),
+  slackBindings: () => call<SlackBinding[]>("GET", "/integrations/slack"),
+  saveSlack: (nodeId: string, update: SlackUpdate) =>
+    call<SlackBinding>("PUT", `/integrations/slack/${encodeURIComponent(nodeId)}`, update),
+  testSlack: (nodeId: string) =>
+    call<IntegrationTestResult>("POST", `/integrations/slack/${encodeURIComponent(nodeId)}/test`),
   discordVoiceStatus: (nodeId: string) =>
     call<DiscordVoiceStatus>("GET", `${discordVoiceUrl(nodeId)}/status`),
   discordVoiceJoin: (nodeId: string, body: DiscordVoiceJoin) =>

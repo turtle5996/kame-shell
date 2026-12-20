@@ -91,6 +91,8 @@ mod tests {
             "token_usage",
             "provider_configs",
             "discord_bindings",
+            "telegram_bindings",
+            "slack_bindings",
             "automations",
             "automation_runs",
             "workers",

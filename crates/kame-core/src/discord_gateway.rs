@@ -612,7 +612,7 @@ async fn ask(core: &AppState, bot: &Bot, question: &Question) -> Result<String> 
 }
 
 /// What to say when the AI said nothing.
-fn empty_reply(node: &str, usage: &TokenUsageRecord) -> String {
+pub(crate) fn empty_reply(node: &str, usage: &TokenUsageRecord) -> String {
     let what = if usage.output_tokens > 0 {
         "It did work on it, so it most likely stopped at a tool it has no permission for. Allow \
          the tool in the CLI's settings, or set `KAME_PERMISSION_MODE=auto_approve` there."
@@ -659,7 +659,7 @@ async fn read(core: &Core, file: &Value, is_voice: bool) -> Result<Content, Stri
 }
 
 /// Parts of at most `max` characters, preferably whole lines or else words.
-fn split(text: &str, max: usize) -> Vec<&str> {
+pub(crate) fn split(text: &str, max: usize) -> Vec<&str> {
     let mut rest = text.trim();
     let mut parts = Vec::new();
     while let Some((limit, _)) = rest.char_indices().nth(max) {

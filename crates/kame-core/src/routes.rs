@@ -1,6 +1,6 @@
 use crate::{
     activity::Activity,
-    attachments, automations, browse, browser, chat, checkpoints, compact, discord, discord_voice,
+    attachments, automations, browse, browser, chat, checkpoints, compact, discord, discord_voice, slack, telegram,
     discovery,
     error::{AppError, Result},
     failover, mesh, pair, permissions, persona, ping, preview, quota, remote,
@@ -90,6 +90,8 @@ pub fn router(core: AppState) -> Router {
         .merge(update::routes())
         .merge(discord::routes())
         .merge(discord_voice::routes())
+        .merge(telegram::routes())
+        .merge(slack::routes())
         .merge(attachments::routes())
         .merge(preview::routes())
         .merge(automations::routes())
@@ -219,6 +221,8 @@ async fn delete_node(State(core): State<AppState>, Path(id): Path<String>) -> Re
     core.store.adopt_profiles(&core.local_node_id).await?;
     // Its Discord binding is gone with it.
     core.discord_gateway.sync(&core).await;
+    core.telegram_bots.sync(&core).await;
+    core.slack_bots.sync(&core).await;
     core.emit(ClientEvent::NodeDeleted { node_id: id.clone() });
     core.emit(ClientEvent::ProfilesUpdated { node_id: id });
     Ok(StatusCode::NO_CONTENT)

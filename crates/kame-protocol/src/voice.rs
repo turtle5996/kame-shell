@@ -32,7 +32,13 @@ pub struct VoiceSettings {
     /// A model of the live backend; `None` is its default.
     #[serde(default)]
     pub live_model: Option<String>,
+    /// A live call with nothing said for this long is ended; 0 never ends it.
+    #[serde(default = "default_live_idle_minutes")]
+    pub live_idle_minutes: u32,
 }
+
+/// The longest wait that can be set before an idle live call is ended.
+pub const MAX_LIVE_IDLE_MINUTES: u32 = 120;
 
 fn default_speech_rate() -> f32 {
     1.25
@@ -40,6 +46,10 @@ fn default_speech_rate() -> f32 {
 
 fn default_live_backend() -> String {
     "off".into()
+}
+
+fn default_live_idle_minutes() -> u32 {
+    10
 }
 
 /// Fields left out are unchanged; an empty `voice_id`, `custom_tts_url`,
@@ -58,6 +68,9 @@ pub struct UpdateVoiceSettings {
     pub custom_tts_cmd: Option<String>,
     pub live_backend: Option<String>,
     pub live_model: Option<String>,
+    /// Values above `MAX_LIVE_IDLE_MINUTES` are lowered to it.
+    #[serde(default)]
+    pub live_idle_minutes: Option<u32>,
 }
 
 /// A voice that can be chosen for a TTS backend.
@@ -203,5 +216,6 @@ mod tests {
         }))
         .unwrap();
         assert_eq!((settings.live_backend.as_str(), settings.live_model), ("off", None));
+        assert_eq!(settings.live_idle_minutes, 10);
     }
 }

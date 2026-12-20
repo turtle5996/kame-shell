@@ -44,13 +44,20 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const TOOL_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_CLIENT_MESSAGE: usize = 1024 * 1024;
 /// What the model gets to read out or sum up.
-const MAX_ANSWER_BYTES: usize = 6 * 1024;
+/// Kept short: all of it stays in the context of the call, which is paid for.
+const MAX_ANSWER_BYTES: usize = 1500;
 const MAX_SUMMARY_CHARS: usize = 200;
 /// Both backends speak with this many samples per second.
 const OUTPUT_RATE: u32 = 24_000;
 const SESSION_SOURCE: &str = "voice";
 const ASK_NODE: &str = "kame_ask_node";
 const SPAWN_WORKER: &str = "kame_spawn_worker";
+const WORKER_STATUS: &str = "kame_worker_status";
+/// How many workers are listed when no one is asked about.
+const LISTED_WORKERS: u32 = 5;
+/// What `live_idle_minutes` counts; short in tests so that they do not wait.
+const IDLE_UNIT: Duration =
+    if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(60) };
 
 type Upstream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -90,27 +97,32 @@ type ToolResult = Result<String, String>;
 struct Tool {
     name: &'static str,
     description: &'static str,
-    /// Names and descriptions; all are required text.
-    parameters: [(&'static str, &'static str); 2],
+    /// Names, descriptions and whether they are required; all are text.
+    parameters: &'static [(&'static str, &'static str, bool)],
 }
 
-const TOOLS: [Tool; 2] = [
+const TOOLS: [Tool; 3] = [
     Tool {
         name: ASK_NODE,
         description: "클러스터의 다른 서버(노드)에 있는 AI에게 메시지나 명령을 보내고 답을 받는다.",
-        parameters: [
-            ("node", "노드의 이름 또는 ID"),
-            ("message", "그 노드의 AI에게 전할 내용. 맥락 없이도 이해되도록 완전하게 쓴다."),
+        parameters: &[
+            ("node", "노드의 이름 또는 ID", true),
+            ("message", "그 노드의 AI에게 전할 내용. 맥락 없이도 이해되도록 완전하게 쓴다.", true),
         ],
     },
     Tool {
         name: SPAWN_WORKER,
         description:
             "백그라운드에서 일하는 코딩 워커를 시작한다. 완료를 기다리지 않고 바로 돌아온다.",
-        parameters: [
-            ("ai", "일을 맡을 AI: claude 또는 antigravity"),
-            ("prompt", "워커가 할 일. 맥락 없이도 이해되도록 완전하게 쓴다."),
+        parameters: &[
+            ("ai", "일을 맡을 AI: claude 또는 antigravity", true),
+            ("prompt", "워커가 할 일. 맥락 없이도 이해되도록 완전하게 쓴다.", true),
         ],
+    },
+    Tool {
+        name: WORKER_STATUS,
+        description: "워커의 상태를 본다. ID가 없으면 실행 중이거나 최근의 워커 몇 개를 보여 준다.",
+        parameters: &[("id", "볼 워커의 ID. 비워 두면 최근 목록", false)],
     },
 ];
 
@@ -120,11 +132,16 @@ impl Tool {
         let properties: serde_json::Map<_, _> = self
             .parameters
             .iter()
-            .map(|(name, about)| {
+            .map(|(name, about, _)| {
                 ((*name).to_owned(), json!({"type": string, "description": about}))
             })
             .collect();
-        let required = self.parameters.map(|(name, _)| name);
+        let required: Vec<_> = self
+            .parameters
+            .iter()
+            .filter(|(.., required)| *required)
+            .map(|(name, ..)| name)
+            .collect();
         json!({"type": object, "properties": properties, "required": required})
     }
 }
@@ -163,12 +180,15 @@ struct Session {
     model: String,
     request: tungstenite::handshake::client::Request,
     dialect: Box<dyn Dialect>,
+    /// How long a call may go on with nothing said; `None` is for ever.
+    idle: Option<Duration>,
 }
 
 impl Session {
     fn new(settings: &VoiceSettings, keys: &kame_voice::ApiKeys) -> Result<Self, String> {
         let model = |default: &str| settings.live_model.clone().unwrap_or_else(|| default.into());
         let key = |access: &ApiAccess, missing: &str| access.key.clone().ok_or(missing.to_owned());
+        let idle = (settings.live_idle_minutes > 0).then(|| IDLE_UNIT * settings.live_idle_minutes);
         match settings.live_backend.as_str() {
             gemini::BACKEND => {
                 let key = key(
@@ -179,7 +199,14 @@ impl Session {
                 let model = gemini::model_name(&model(gemini::DEFAULT_MODEL));
                 let request = gemini::request(keys.google.base_url.as_deref(), &key)?;
                 let dialect = Box::new(gemini::Gemini::new(&model));
-                Ok(Self { backend: gemini::BACKEND, service: "Gemini", model, request, dialect })
+                Ok(Self {
+                    backend: gemini::BACKEND,
+                    service: "Gemini",
+                    model,
+                    request,
+                    dialect,
+                    idle,
+                })
             }
             openai::BACKEND => {
                 let key = key(
@@ -190,7 +217,14 @@ impl Session {
                 let model = model(openai::DEFAULT_MODEL);
                 let request = openai::request(keys.openai.base_url.as_deref(), &key, &model)?;
                 let dialect = Box::new(openai::OpenAi::new(&model));
-                Ok(Self { backend: openai::BACKEND, service: "OpenAI", model, request, dialect })
+                Ok(Self {
+                    backend: openai::BACKEND,
+                    service: "OpenAI",
+                    model,
+                    request,
+                    dialect,
+                    idle,
+                })
             }
             _ => Err("실시간 음성 대화가 꺼져 있습니다. 설정에서 백엔드를 선택하세요.".into()),
         }
@@ -236,8 +270,8 @@ async fn instructions(core: &Core) -> CoreResult<String> {
         "너는 여러 서버를 하나로 묶는 개발 셸 kame-shell의 음성 비서다. 사용자가 다른 언어를 쓰지 \
          않는 한 자연스러운 한국어로, 말하듯 짧고 명확하게 답한다. 코드, 긴 경로, 마크다운은 소리 \
          내어 읽지 말고 요약한다.\n\
-         다른 서버에 묻거나 시킬 일은 {ASK_NODE}, 오래 걸리는 코딩 작업은 {SPAWN_WORKER} 도구를 \
-         쓴다. 사용자가 분명히 요청했을 때만 실행하고, 실행 전에 무엇을 하는지 한마디로 알린다. \
+         다른 서버에 묻거나 시킬 일은 {ASK_NODE}, 오래 걸리는 코딩 작업은 {SPAWN_WORKER}, 워커의 \
+         진행 상황은 {WORKER_STATUS} 도구를 쓴다. 사용자가 분명히 요청했을 때만 실행하고, 실행 전에 무엇을 하는지 한마디로 알린다. \
          결과는 핵심만 전하고, 도구가 실패하면 지어내지 말고 실패했다고 말한다.\n\
          노드: {}\nAI: {}{shared}",
         nodes.join(", "),
@@ -252,7 +286,7 @@ async fn converse(
     session: Session,
     instructions: &str,
 ) -> Result<(), String> {
-    let Session { backend, service, model, request, mut dialect } = session;
+    let Session { backend, service, model, request, mut dialect, idle } = session;
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     let too_slow = || format!("{service}이(가) 제때 응답하지 않았습니다.");
     let (mut upstream, _) = timeout(CONNECT_TIMEOUT, connect_async(request))
@@ -262,6 +296,9 @@ async fn converse(
     send(&mut upstream, service, dialect.setup(instructions)).await?;
 
     let mut ready = false;
+    let mut last_activity = Instant::now();
+    // Tools still running, during which the call is not idle.
+    let mut in_flight = 0usize;
     let (finished, mut results) = mpsc::unbounded_channel::<(ToolCall, ToolResult)>();
     loop {
         tokio::select! {
@@ -272,6 +309,10 @@ async fn converse(
                     Some(Ok(_)) => continue,
                 };
                 let message = serde_json::from_str(&text).map_err(|e| e.to_string());
+                // The microphone streams even in silence, so audio does not count.
+                if matches!(&message, Ok(LiveClientMsg::Text { text }) if !text.trim().is_empty()) {
+                    last_activity = Instant::now();
+                }
                 match message.and_then(|message| dialect.on_client(message)) {
                     Ok(events) => for event in events {
                         send(&mut upstream, service, event).await?;
@@ -286,6 +327,9 @@ async fn converse(
             frame = upstream.next() => {
                 let Some(event) = parse(service, frame)? else { continue };
                 for action in dialect.on_server(&event) {
+                    if is_activity(&action) {
+                        last_activity = Instant::now();
+                    }
                     let message = match action {
                         Action::Ready => {
                             ready = true;
@@ -299,6 +343,7 @@ async fn converse(
                         }
                         Action::Call(call) => {
                             let name = call.name.clone();
+                            in_flight += 1;
                             start_tool(core, call, finished.clone());
                             LiveServerMsg::ToolStatus { name, status: "running".into(), summary: None }
                         }
@@ -308,6 +353,8 @@ async fn converse(
                 }
             }
             Some((call, result)) = results.recv() => {
+                in_flight -= 1;
+                last_activity = Instant::now();
                 let (Ok(text) | Err(text)) = &result;
                 let done = LiveServerMsg::ToolStatus {
                     name: call.name.clone(),
@@ -320,10 +367,30 @@ async fn converse(
                 }
             }
             () = sleep_until(deadline), if !ready => return Err(too_slow()),
+            () = sleep_until(last_activity + idle.unwrap_or_default()),
+                if ready && idle.is_some() && in_flight == 0 =>
+            {
+                let message = "오랫동안 대화가 없어 라이브 통화를 자동으로 종료했습니다.".into();
+                let _ = tell(client, LiveServerMsg::Error { message }).await;
+                break;
+            }
         }
     }
     let _ = upstream.close(None).await;
     Ok(())
+}
+
+/// Whether something was said or done, which keeps the call from being idle.
+fn is_activity(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Call(_)
+            | Action::Tell(
+                LiveServerMsg::Audio { .. }
+                    | LiveServerMsg::Transcript { .. }
+                    | LiveServerMsg::Interrupted
+            )
+    )
 }
 
 async fn tell(client: &mut WebSocket, message: LiveServerMsg) -> Result<(), axum::Error> {
@@ -412,8 +479,37 @@ async fn run_tool(core: &AppState, call: &ToolCall) -> CoreResult<String> {
             let worker = workers::spawn(core, new).await?;
             Ok(format!("워커를 시작했습니다: {} (ID {})", worker.title, worker.id))
         }
+        WORKER_STATUS => match argument("id") {
+            Ok(id) => Ok(describe_worker(&workers::find(&core.store, &id).await?, true)),
+            Err(_) => {
+                let recent = workers::recent(&core.store, LISTED_WORKERS).await?;
+                if recent.is_empty() {
+                    return Ok("워커가 없습니다.".into());
+                }
+                let lines: Vec<_> = recent.iter().map(|w| describe_worker(w, false)).collect();
+                Ok(kame_ai::truncate_middle(lines.join("\n"), MAX_ANSWER_BYTES))
+            }
+        },
         other => Err(AppError::bad_request(format!("there is no tool `{other}`"))),
     }
+}
+
+/// A line about a worker; `full` gives more of its result.
+fn describe_worker(worker: &WorkerInfo, full: bool) -> String {
+    let WorkerInfo { id, title, status, .. } = worker;
+    let mut line = format!("{title} [{status}] (ID {id})");
+    if let Some(result) = worker.error.as_deref().or(worker.output.as_deref()) {
+        let result = result.trim();
+        let result = if full {
+            kame_ai::truncate_middle(result.to_owned(), MAX_ANSWER_BYTES)
+        } else {
+            shorten(result, MAX_SUMMARY_CHARS)
+        };
+        if !result.is_empty() {
+            line = format!("{line}: {result}");
+        }
+    }
+    line
 }
 
 /// Continues the voice chat with the main AI of a node.

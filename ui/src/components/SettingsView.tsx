@@ -7,6 +7,8 @@ import { AutomationsSettings } from "./AutomationsSettings";
 import { BrowserSettings } from "./BrowserSettings";
 import { ComputerUseSettings } from "./ComputerUseSettings";
 import { DiscordSettings } from "./DiscordSettings";
+import { SlackSettings } from "./SlackSettings";
+import { TelegramSettings } from "./TelegramSettings";
 import { GeneralSettings } from "./GeneralSettings";
 import { NotificationSettings } from "./NotificationSettings";
 import { PersonaSettings } from "./PersonaSettings";
@@ -138,6 +140,20 @@ const GROUPS = [
         hint: "서버마다 Discord 채널이나 봇을 연결합니다.",
         icon: "M2.5 3h11v8H8l-3 2.5V11H2.5zM6 7h.01M10 7h.01",
         terms: ["Webhook", "봇 토큰", "채널 ID", "음성채팅방", "/join", "/leave"],
+      },
+      {
+        id: "telegram",
+        label: "Telegram 연동",
+        hint: "서버마다 Telegram 봇을 연결해 대화합니다.",
+        icon: "M14 2.5L2 7.5l4 1.5 1.5 4.5 2-2.5 3.5 2.5zM6 9l5-3.5",
+        terms: ["텔레그램", "봇 토큰", "채팅 ID", "BotFather"],
+      },
+      {
+        id: "slack",
+        label: "Slack 연동",
+        hint: "서버마다 Slack 앱을 Socket Mode로 연결해 대화합니다.",
+        icon: "M6 2.5v7M10 6.5v7M2.5 6h7M6.5 10h7",
+        terms: ["슬랙", "봇 토큰", "앱 토큰", "채널 ID", "Socket Mode"],
       },
       {
         id: "automations",
@@ -274,6 +290,8 @@ export function SettingsView(props: Props) {
     ),
     browser: () => <BrowserSettings browser={context.browser} online={online} />,
     discord: (active) => <DiscordSettings nodes={nodes} online={online} active={active} />,
+    telegram: (active) => <TelegramSettings nodes={nodes} online={online} active={active} />,
+    slack: (active) => <SlackSettings nodes={nodes} online={online} active={active} />,
     automations: (active) => (
       <AutomationsSettings
         systems={systems}

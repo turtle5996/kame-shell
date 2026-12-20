@@ -24,7 +24,11 @@ fn gemini_setup() {
     let setup = Gemini::new(&gemini::model_name("x")).setup("be brief")["setup"].clone();
     assert_eq!(setup["model"], "models/x");
     assert_eq!(gemini::model_name(gemini::DEFAULT_MODEL), gemini::DEFAULT_MODEL);
-    assert_eq!(setup["generationConfig"], json!({"responseModalities": ["AUDIO"]}));
+    assert_eq!(
+        setup["generationConfig"],
+        json!({"responseModalities": ["AUDIO"], "thinkingConfig": {"thinkingBudget": 0}})
+    );
+    assert_eq!(setup["contextWindowCompression"], json!({"slidingWindow": {}}));
     assert_eq!(setup["systemInstruction"]["parts"][0]["text"], "be brief");
     let tools = setup["tools"][0]["functionDeclarations"].as_array().unwrap();
     assert_eq!((&tools[0]["name"], &tools[1]["name"]), (&json!(ASK_NODE), &json!(SPAWN_WORKER)));
@@ -33,6 +37,21 @@ fn gemini_setup() {
     assert_eq!(parameters["properties"]["node"]["type"], "STRING");
     assert_eq!(parameters["required"], json!(["node", "message"]));
     assert_eq!(tools[1]["parameters"]["required"], json!(["ai", "prompt"]));
+    assert_eq!(tools[2]["name"], WORKER_STATUS);
+    assert_eq!(tools[2]["parameters"]["properties"]["id"]["type"], "STRING");
+    assert_eq!(tools[2]["parameters"]["required"], json!([]));
+}
+
+#[test]
+fn only_speech_and_tools_count_as_activity() {
+    let tell = |message| is_activity(&Action::Tell(message));
+    assert!(tell(LiveServerMsg::Interrupted));
+    assert!(tell(LiveServerMsg::Audio { data: "AQI=".into(), sample_rate: OUTPUT_RATE }));
+    assert!(is_activity(&said(Role::User, "안녕")));
+    assert!(is_activity(&Action::Call(call("1", WORKER_STATUS, json!({})))));
+    assert!(!is_activity(&Action::Ready));
+    assert!(!is_activity(&Action::Reply(json!({}))));
+    assert!(!tell(LiveServerMsg::Error { message: "x".into() }));
 }
 
 #[test]
@@ -300,11 +319,16 @@ impl Server {
         Self { address: serve(crate::router(core.clone())).await, core, _dir: dir }
     }
 
+    /// Calls are not ended for being idle, unless a test sets it.
     async fn configure(&self, backend: &str) {
+        self.change(json!({"live_backend": backend, "live_idle_minutes": 0})).await;
+    }
+
+    async fn change(&self, settings: Value) {
         let reply = reqwest::Client::new()
             .put(format!("http://{}/api/v1/voice/settings", self.address))
             .bearer_auth("t")
-            .json(&json!({"live_backend": backend}))
+            .json(&settings)
             .send();
         assert_eq!(reply.await.unwrap().status(), 200);
     }
@@ -511,4 +535,68 @@ async fn openai_spawns_a_worker() {
         .await
         .unwrap();
     assert_eq!(workers, 1);
+}
+
+#[tokio::test]
+async fn idle_calls_are_ended() {
+    let server = Server::start().await;
+    server.change(json!({"live_backend": "gemini_live", "live_idle_minutes": 1})).await;
+    let base = backend(
+        "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+        vec![
+            ("functionDeclarations", vec![json!({"setupComplete": {}})]),
+            // Silence does not keep the call going; nothing more is answered.
+            (r#""data":"AAA=""#, vec![]),
+            ("never", vec![]),
+        ],
+    );
+    server.save_key(Provider::Google, base.await).await;
+
+    let mut client = server.open().await;
+    assert_eq!(client.next().await.unwrap()["type"], "ready");
+    client.send(json!({"type": "audio", "data": "AAA="})).await;
+    let end = client.next().await.unwrap();
+    assert_eq!(end["type"], "error");
+    assert!(end["message"].as_str().unwrap().contains("자동으로 종료"), "{end}");
+    assert_eq!(client.next().await, None);
+}
+
+#[tokio::test]
+async fn workers_are_described() {
+    let server = Server::start().await;
+    let status = |arguments| {
+        let core = server.core.clone();
+        async move { run_tool(&core, &call("1", WORKER_STATUS, arguments)).await }
+    };
+    assert_eq!(status(json!({})).await.unwrap(), "워커가 없습니다.");
+    for (id, title, state, output, started) in [
+        ("w1", "old fix", "done", Some("fixed the bug"), "2026-01-01T00:00:00Z"),
+        ("w2", "new build", "done", None, "2026-01-03T00:00:00Z"),
+        ("w3", "long task", "running", None, "2026-01-02T00:00:00Z"),
+    ] {
+        sqlx::query(
+            "INSERT INTO workers (id, title, status, node_id, ai_profile_id, output, started_at)
+             VALUES (?, ?, ?, 'n', 'claude', ?, ?)",
+        )
+        .bind(id)
+        .bind(title)
+        .bind(state)
+        .bind(output)
+        .bind(started)
+        .execute(&server.core.store.db)
+        .await
+        .unwrap();
+    }
+    let list = status(json!({"id": " "})).await.unwrap();
+    let lines: Vec<_> = list.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "long task [running] (ID w3)",
+            "new build [done] (ID w2)",
+            "old fix [done] (ID w1): fixed the bug"
+        ]
+    );
+    assert_eq!(status(json!({"id": "w1"})).await.unwrap(), lines[2]);
+    assert!(status(json!({"id": "nope"})).await.is_err());
 }

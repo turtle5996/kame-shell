@@ -74,7 +74,8 @@ async fn put_settings(
             custom_tts_cmd =
                 CASE WHEN ?9 IS NULL THEN custom_tts_cmd ELSE NULLIF(?9, '') END,
             live_backend = COALESCE(?10, live_backend),
-            live_model = CASE WHEN ?11 IS NULL THEN live_model ELSE NULLIF(?11, '') END
+            live_model = CASE WHEN ?11 IS NULL THEN live_model ELSE NULLIF(?11, '') END,
+            live_idle_minutes = COALESCE(?12, live_idle_minutes)
          WHERE id = 'default'",
     )
     .bind(change.stt_backend)
@@ -88,6 +89,7 @@ async fn put_settings(
     .bind(change.custom_tts_cmd.as_deref().map(str::trim))
     .bind(change.live_backend)
     .bind(change.live_model.as_deref().map(str::trim))
+    .bind(change.live_idle_minutes.map(|minutes| minutes.min(MAX_LIVE_IDLE_MINUTES)))
     .execute(&core.store.db)
     .await?;
     Ok(Json(load(&core).await?))
@@ -189,6 +191,7 @@ pub(crate) async fn load(core: &Core) -> Result<VoiceSettings> {
                 custom_tts_cmd: r.try_get("custom_tts_cmd")?,
                 live_backend: r.try_get("live_backend")?,
                 live_model: r.try_get("live_model")?,
+                live_idle_minutes: r.try_get("live_idle_minutes")?,
             })
         })
         .fetch_one(&core.store.db)
@@ -264,7 +267,7 @@ mod tests {
             "stt_backend": "browser", "tts_backend": tts, "voice_mode": "off",
             "auto_speak_reply": false, "language": "auto", "voice_id": null,
             "speech_rate": 1.25, "custom_tts_url": null, "custom_tts_cmd": null,
-            "live_backend": "off", "live_model": null,
+            "live_backend": "off", "live_model": null, "live_idle_minutes": 10,
         });
         assert_eq!(api.call("GET", "/voice/settings", json!({})).await, (200, expected.clone()));
 
@@ -272,7 +275,7 @@ mod tests {
             "auto_speak_reply": true, "language": "ko", "voice_id": " Yuna ", "speech_rate": 1.1,
             "custom_tts_url": "http://localhost:8880/v1/audio/speech",
             "custom_tts_cmd": "tts --out {out} {text}",
-            "live_backend": "gemini_live", "live_model": "gemini-x"});
+            "live_backend": "gemini_live", "live_model": "gemini-x", "live_idle_minutes": 30});
         for (field, value) in change.as_object().unwrap() {
             expected[field] = value.clone();
         }
@@ -292,12 +295,13 @@ mod tests {
             assert!(error["error"].as_str().unwrap().contains(field), "{error}");
         }
         let clear = json!({"voice_id": "", "custom_tts_url": " ", "custom_tts_cmd": "",
-            "live_model": "", "speech_rate": 99});
+            "live_model": "", "speech_rate": 99, "live_idle_minutes": 999});
         let (_, saved) = api.call("PUT", "/voice/settings", clear).await;
         for field in ["voice_id", "custom_tts_url", "custom_tts_cmd", "live_model"] {
             expected[field] = Value::Null;
         }
         expected["speech_rate"] = json!(2.5);
+        expected["live_idle_minutes"] = json!(120);
         assert_eq!(saved, expected);
         assert_eq!(api.call("GET", "/voice/settings", json!({})).await.1, expected);
     }

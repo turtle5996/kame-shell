@@ -66,6 +66,7 @@ fn settings(stt: &str, tts: &str) -> VoiceSettings {
         custom_tts_cmd: None,
         live_backend: "off".into(),
         live_model: None,
+        live_idle_minutes: 10,
     }
 }
 

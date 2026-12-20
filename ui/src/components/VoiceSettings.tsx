@@ -349,6 +349,14 @@ const LIVE_MODELS = {
   openai_realtime: "gpt-realtime-2.1",
 };
 
+const LIVE_IDLE = [
+  ["5", "5분"],
+  ["10", "10분"],
+  ["30", "30분"],
+  ["60", "60분"],
+  ["0", "끄기"],
+] as const;
+
 interface LiveCardProps {
   config: VoiceConfig;
   online: boolean;
@@ -386,6 +394,15 @@ function LiveCard({ config, online, busy, onChange }: LiveCardProps) {
             disabled={busy}
             onSave={(live_model) => onChange({ live_model })}
           />
+          <Row title="자동 종료 대기 시간" hint="이 시간 동안 대화가 없으면 통화를 끊어 요금을 아낍니다.">
+            <Segmented
+              label="자동 종료 대기 시간"
+              value={String(config.live_idle_minutes ?? 10)}
+              options={LIVE_IDLE}
+              disabled={busy}
+              onChange={(minutes) => onChange({ live_idle_minutes: Number(minutes) })}
+            />
+          </Row>
           <Row title="라이브 통화" hint="말하는 도중에 끼어들 수 있습니다. 통화 요금은 API 키의 계정에 청구됩니다.">
             <button
               type="button"

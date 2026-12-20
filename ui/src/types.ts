@@ -460,6 +460,46 @@ export interface DiscordUpdate {
   enabled?: boolean;
 }
 
+/** Secrets are only ever received masked. */
+export interface TelegramBinding {
+  node_id: string;
+  has_bot_token: boolean;
+  bot_token?: string | null;
+  chat_id?: string | null;
+  enabled: boolean;
+  updated_at: string;
+}
+
+/** Omitted fields keep their value; an empty string clears one. */
+export interface TelegramUpdate {
+  bot_token?: string;
+  chat_id?: string;
+  enabled?: boolean;
+}
+
+export interface SlackBinding {
+  node_id: string;
+  has_bot_token: boolean;
+  bot_token?: string | null;
+  has_app_token: boolean;
+  app_token?: string | null;
+  channel_id?: string | null;
+  enabled: boolean;
+  updated_at: string;
+}
+
+export interface SlackUpdate {
+  bot_token?: string;
+  app_token?: string;
+  channel_id?: string;
+  enabled?: boolean;
+}
+
+export interface IntegrationTestResult {
+  ok: boolean;
+  message: string;
+}
+
 export type TriggerType = "cron" | "once" | "webhook";
 
 export interface Automation {
@@ -524,6 +564,8 @@ export interface VoiceSettings {
   live_backend?: "off" | "gemini_live" | "openai_realtime";
   /** The backend's default one when empty. */
   live_model?: string | null;
+  /** Minutes without talk before a live call is ended; 0 never. Servers that do not know it leave it out. */
+  live_idle_minutes?: number;
 }
 
 export interface VoiceInfo {

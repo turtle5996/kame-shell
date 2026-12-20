@@ -1,0 +1,171 @@
+//! What the chat bots (Telegram, Slack) share: running one task per bound node,
+//! one queue of questions per chat, and the AI behind them.
+
+use crate::{
+    chat,
+    discord::shorten,
+    discord_gateway::empty_reply,
+    error::{AppError, Result},
+    settings::{mask, trimmed},
+    transfer, AppState,
+};
+use axum::http::StatusCode;
+use std::{collections::HashMap, convert::Infallible, future::Future, sync::Mutex, time::Duration};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::{JoinHandle, JoinSet},
+};
+
+/// Unanswered messages per chat; more than that are ignored.
+const MAX_QUEUE: usize = 16;
+pub(crate) const FIRST_WAIT: Duration = Duration::from_secs(2);
+pub(crate) const MAX_WAIT: Duration = Duration::from_secs(30);
+pub(crate) const MAX_ERROR_CHARS: usize = 300;
+
+struct Running<B> {
+    bot: B,
+    /// Dropping it ends the task.
+    _stop: oneshot::Sender<Infallible>,
+    task: JoinHandle<()>,
+}
+
+/// The bots of one platform that are online, by node.
+pub(crate) struct Manager<B> {
+    running: Mutex<HashMap<String, Running<B>>>,
+    /// Keeps an older state of the database from being applied after a newer one.
+    syncing: tokio::sync::Mutex<()>,
+}
+
+impl<B> Default for Manager<B> {
+    fn default() -> Self {
+        Self { running: Mutex::default(), syncing: Default::default() }
+    }
+}
+
+impl<B: Clone + PartialEq + Send + 'static> Manager<B> {
+    /// Starts and stops bots until they are the wanted ones. Those that did not
+    /// change stay connected.
+    pub async fn sync<F, T>(
+        &self,
+        what: &str,
+        wanted: impl Future<Output = Result<Vec<(String, B)>>>,
+        start: impl Fn(B, oneshot::Receiver<Infallible>) -> F,
+    ) where
+        F: Future<Output = T> + Send + 'static,
+    {
+        let _one_at_a_time = self.syncing.lock().await;
+        let wanted = match wanted.await {
+            Ok(bots) => bots,
+            Err(error) => return tracing::warn!(%error, "cannot load the {what} bots"),
+        };
+        let mut running = self.running.lock().unwrap();
+        running.retain(|id, r| {
+            !r.task.is_finished() && wanted.iter().any(|(w, bot)| w == id && *bot == r.bot)
+        });
+        for (node_id, bot) in wanted {
+            running.entry(node_id).or_insert_with(|| {
+                let (stop, stopped) = oneshot::channel();
+                let task = tokio::spawn({
+                    let run = start(bot.clone(), stopped);
+                    async move {
+                        run.await;
+                    }
+                });
+                Running { bot, _stop: stop, task }
+            });
+        }
+    }
+
+    pub fn clear(&self) {
+        self.running.lock().unwrap().clear();
+    }
+}
+
+/// Takes questions and answers them in the background: one after the other in a
+/// chat, as they share an AI chat, and independently of other chats.
+pub(crate) struct Desk<Q> {
+    queues: HashMap<String, mpsc::Sender<Q>>,
+    /// Stops when it is dropped.
+    workers: JoinSet<()>,
+}
+
+impl<Q: Send + 'static> Desk<Q> {
+    pub fn new() -> Self {
+        Self { queues: HashMap::new(), workers: JoinSet::new() }
+    }
+
+    pub fn take<F: Future<Output = ()> + Send + 'static>(
+        &mut self,
+        chat: &str,
+        question: Q,
+        respond: impl Fn(Q) -> F + Send + 'static,
+    ) {
+        let queue = self.queues.entry(chat.to_owned()).or_insert_with(|| {
+            let (tx, mut rx) = mpsc::channel(MAX_QUEUE);
+            self.workers.spawn(async move {
+                while let Some(question) = rx.recv().await {
+                    respond(question).await;
+                }
+            });
+            tx
+        });
+        if queue.try_send(question).is_err() {
+            tracing::warn!(chat, "too many questions in a chat");
+        }
+    }
+}
+
+/// The reply of the node's primary AI in the chat that continues `thread`.
+pub(crate) async fn ask(
+    core: &AppState,
+    source: &str,
+    node_id: &str,
+    thread: &str,
+    text: String,
+) -> Result<String> {
+    // They copy files without the AI, which is not for everybody in a chat.
+    if transfer::slash_command(&text).is_some() {
+        return Err(AppError::bad_request("/send and /pull cannot be used from a chat bot."));
+    }
+    let node = core.store.node(node_id).await?;
+    let profile = node.primary_ai_profile_id.as_deref().ok_or_else(|| {
+        AppError::new(StatusCode::CONFLICT, format!("{} has no primary AI.", node.name))
+    })?;
+    let session = core.store.thread_session(source, thread, node_id, profile).await?;
+    let reply = chat::send(core.clone(), session.id, text, Vec::new()).await?;
+    let content = reply.assistant_message.content;
+    if !kame_ai::is_blank(&content) {
+        return Ok(content);
+    }
+    tracing::warn!(
+        node_id,
+        session_id = reply.assistant_message.session_id,
+        usage = ?reply.usage,
+        "the AI sent an empty reply"
+    );
+    Ok(empty_reply(&node.name, &reply.usage))
+}
+
+/// What to post when the AI failed.
+pub(crate) fn failure(error: &AppError) -> String {
+    format!("⚠️ {}", shorten(&error.message, MAX_ERROR_CHARS))
+}
+
+/// The secret after an update. A form may send back the masked value it was
+/// shown, which changes nothing; an empty one clears it.
+pub(crate) fn changed_secret(
+    given: Option<String>,
+    old: Option<String>,
+    field: &str,
+) -> Result<Option<String>> {
+    let Some(given) = given else { return Ok(old) };
+    let given = trimmed(Some(&given));
+    if given.is_none() || given != old.as_deref().map(mask) {
+        // Anything else could not be sent in an HTTP header or a URL.
+        if given.as_ref().is_some_and(|t| !t.bytes().all(|b| b.is_ascii_graphic() && b != b'/')) {
+            return Err(AppError::bad_request(format!("{field} contains invalid characters")));
+        }
+        return Ok(given);
+    }
+    Ok(old)
+}

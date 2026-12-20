@@ -75,13 +75,22 @@ fn worker(r: SqliteRow) -> sqlx::Result<WorkerInfo> {
     })
 }
 
-async fn find(store: &Store, id: &str) -> Result<WorkerInfo> {
+pub(crate) async fn find(store: &Store, id: &str) -> Result<WorkerInfo> {
     sqlx::query("SELECT * FROM workers WHERE id = ?")
         .bind(id)
         .try_map(worker)
         .fetch_optional(&store.db)
         .await?
         .ok_or_else(|| AppError::not_found("worker", id))
+}
+
+/// Running ones first, then the newest.
+pub(crate) async fn recent(store: &Store, limit: u32) -> Result<Vec<WorkerInfo>> {
+    let query = sqlx::query(
+        "SELECT * FROM workers
+         ORDER BY status = 'running' DESC, started_at DESC, rowid DESC LIMIT ?",
+    );
+    Ok(query.bind(limit).try_map(worker).fetch_all(&store.db).await?)
 }
 
 async fn insert(store: &Store, new: &WorkerInfo) -> Result<()> {

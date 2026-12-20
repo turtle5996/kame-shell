@@ -36,6 +36,59 @@ pub struct DiscordTestResult {
     pub message: String,
 }
 
+/// A node's Telegram bot. Never contains a whole secret.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TelegramBinding {
+    pub node_id: String,
+    pub has_bot_token: bool,
+    /// Masked, for example `...a1b2`.
+    pub bot_token: Option<String>,
+    /// Without one, the bot answers in every chat.
+    pub chat_id: Option<String>,
+    pub enabled: bool,
+    pub updated_at: String,
+}
+
+/// Fields left out are unchanged; an empty string clears a field. Not `Debug`,
+/// as it carries secrets.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct UpdateTelegramBinding {
+    pub bot_token: Option<String>,
+    pub chat_id: Option<String>,
+    pub enabled: Option<bool>,
+}
+
+/// A node's Slack app, connected through Socket Mode. Never contains a whole secret.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SlackBinding {
+    pub node_id: String,
+    pub has_bot_token: bool,
+    /// Masked, for example `...a1b2`.
+    pub bot_token: Option<String>,
+    pub has_app_token: bool,
+    /// Masked, for example `...a1b2`.
+    pub app_token: Option<String>,
+    pub channel_id: Option<String>,
+    pub enabled: bool,
+    pub updated_at: String,
+}
+
+/// Fields left out are unchanged; an empty string clears a field. Not `Debug`,
+/// as it carries secrets.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct UpdateSlackBinding {
+    pub bot_token: Option<String>,
+    pub app_token: Option<String>,
+    pub channel_id: Option<String>,
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IntegrationTestResult {
+    pub ok: bool,
+    pub message: String,
+}
+
 /// A prompt that is sent to an AI on a schedule or on request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Automation {
