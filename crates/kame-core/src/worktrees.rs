@@ -242,7 +242,7 @@ impl RepoIds {
     }
 
     /// Returns whether it was new.
-    fn set(&self, project_id: &str, repo_id: String) -> bool {
+    pub(crate) fn set(&self, project_id: &str, repo_id: String) -> bool {
         let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
         all.insert(project_id.to_owned(), repo_id.clone()).as_ref() != Some(&repo_id)
     }

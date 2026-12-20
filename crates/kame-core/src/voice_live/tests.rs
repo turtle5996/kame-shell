@@ -419,7 +419,11 @@ async fn missing_keys_are_explained() {
         let mut client = server.open().await;
         let error = client.next().await.unwrap();
         assert_eq!(error["type"], "error");
-        assert!(error["message"].as_str().unwrap().contains(hint), "{error}");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains(hint), "{error}");
+        if backend != "off" {
+            assert!(message.contains("설정 → 음성 → 실시간 네이티브 음성 통화"), "{error}");
+        }
         assert_eq!(client.next().await, None);
     }
 }

@@ -3,6 +3,7 @@ import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
 import type { ContextMenuItem } from "../src/components/ContextMenu.tsx";
+import type { Project } from "../src/types.ts";
 
 // Node alone does not read JSX, so Vite loads the components.
 const vite = await createServer({
@@ -17,7 +18,7 @@ after(() => vite.close());
 const { allowsNativeMenu, clampMenuPosition, nextMenuItem } = (await vite.ssrLoadModule(
   "/src/components/ContextMenu.tsx",
 )) as typeof import("../src/components/ContextMenu.tsx");
-const { pinnedFirst } = (await vite.ssrLoadModule(
+const { groupProjects, pinnedFirst } = (await vite.ssrLoadModule(
   "/src/components/Sidebar.tsx",
 )) as typeof import("../src/components/Sidebar.tsx");
 
@@ -70,4 +71,20 @@ test("pinned projects come first, and the order stays otherwise", () => {
   assert.equal(sorted(["d", "b"]), "bdac");
   assert.equal(sorted(["gone", "c"]), "cabd");
   assert.equal(projects.map((p) => p.id).join(""), "abcd");
+});
+
+test("copies of one git repository group together whatever their names", () => {
+  const project = (id: string, name: string, repo_id?: string): Project =>
+    ({ id, node_id: `node-${id}`, name, root_path: `/${name}`, kind: "git", repo_id }) as Project;
+  const groups = groupProjects([
+    project("a", "kame", "r1"),
+    project("b", "kame-server", "r1"),
+    project("c", "kame", "r2"),
+    project("d", "kame"),
+    project("e", "kame"),
+  ]);
+  assert.deepEqual(
+    groups.map((g) => g.members.map((m) => m.id)),
+    [["a", "b"], ["c"], ["d"], ["e"]],
+  );
 });

@@ -298,7 +298,8 @@ pub(crate) async fn build_system_prompt(
              Parallel workers: `kame worker spawn --ai <name> \"<prompt>\"`, \
              `kame worker list`, `kame worker wait <id>`.\n\
              Cross-node: run `kame ask <node> \"<msg>\"`.\n\
-             New project/branch (shows in UI): \
+             New project/branch (shows in UI; reuse the same --name for the same git repo \
+             on another node): \
              `kame project add <path> --name <name> --git`, \
              `kame worktree create <project_id> <branch>`.\n\
              Schedules/reminders: ALWAYS `kame automation add --name \"<title>\" \

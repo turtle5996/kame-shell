@@ -1790,7 +1790,8 @@ async fn chats_know_the_cluster_and_their_persona() {
         "Runtime: kame-shell (NOT Orca; do not call orca CLI). Parallel workers: `kame worker spawn \
          --ai <name> \"<prompt>\"`, `kame worker list`, `kame worker wait <id>`.\n",
         "run `kame ask <node> \"<msg>\"`",
-        "`kame project add <path> --name <name> --git`, \
+        "New project/branch (shows in UI; reuse the same --name for the same git repo on another \
+         node): `kame project add <path> --name <name> --git`, \
          `kame worktree create <project_id> <branch>`.\n",
         "Schedules/reminders: ALWAYS `kame automation add --name \"<title>\" \
          --cron \"<5-field cron>\"|--once <RFC3339> --prompt \"<task>\" [--discord]`, \

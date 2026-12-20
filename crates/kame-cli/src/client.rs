@@ -63,11 +63,21 @@ impl Client {
         if let Some(project) = projects.iter().find(|p| p.id == wanted) {
             return Ok(project.clone());
         }
-        let mut named = projects.into_iter().filter(|p| p.name == wanted);
-        match (named.next(), named.next()) {
-            (Some(project), None) => Ok(project),
-            (None, _) => bail!("no project named `{wanted}` (see `kame projects list`)"),
-            (Some(_), Some(_)) => bail!("several projects are named `{wanted}`; use the id"),
+        pick_named(projects, wanted)
+    }
+}
+
+fn pick_named(projects: Vec<Project>, wanted: &str) -> Result<Project> {
+    let mut named: Vec<Project> = projects.into_iter().filter(|p| p.name == wanted).collect();
+    match named.len() {
+        0 => bail!("no project named `{wanted}` (see `kame projects list`)"),
+        1 => Ok(named.remove(0)),
+        _ => {
+            let list: Vec<String> = named
+                .iter()
+                .map(|p| format!("  {} (node {}, {})", p.id, p.node_id, p.root_path))
+                .collect();
+            bail!("several projects are named `{wanted}`; use the id:\n{}", list.join("\n"))
         }
     }
 }
@@ -87,4 +97,34 @@ pub async fn send_raw(request: RequestBuilder) -> Result<reqwest::Response> {
 
 pub async fn send<T: DeserializeOwned>(request: RequestBuilder) -> Result<T> {
     send_raw(request).await?.json().await.context("unexpected response from kame-core")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kame_protocol::ProjectKind;
+
+    fn project(id: &str, node_id: &str, name: &str) -> Project {
+        Project {
+            id: id.into(),
+            node_id: node_id.into(),
+            name: name.into(),
+            root_path: format!("/{node_id}/{name}"),
+            kind: ProjectKind::Git,
+            default_branch: None,
+            default_ai_profile_id: None,
+            created_at: String::new(),
+            repo_id: None,
+        }
+    }
+
+    #[test]
+    fn shared_names_list_every_match() {
+        let all = vec![project("p1", "mac", "kame"), project("p2", "server", "kame")];
+        let error = pick_named(all.clone(), "kame").unwrap_err().to_string();
+        assert!(error.contains("p1 (node mac, /mac/kame)"), "{error}");
+        assert!(error.contains("p2 (node server, /server/kame)"), "{error}");
+        assert!(pick_named(all.clone(), "other").unwrap_err().to_string().contains("no project"));
+        assert_eq!(pick_named(all[..1].to_vec(), "kame").unwrap().id, "p1");
+    }
 }

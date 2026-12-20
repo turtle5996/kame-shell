@@ -121,6 +121,7 @@ impl Remote {
 
 /// Registers a project. What has to be created for it is created on its own node.
 pub(crate) async fn create_project(core: &Core, mut new: CreateProject) -> Result<Project> {
+    let mut repo_id = None;
     if new.create_dir || new.init_git {
         let node_id = match non_empty(new.node_id.take()) {
             Some(id) => id,
@@ -138,10 +139,26 @@ pub(crate) async fn create_project(core: &Core, mut new: CreateProject) -> Resul
             let kind = if new.init_git { ProjectKind::Git } else { there.kind };
             new.kind = new.kind.or(Some(kind));
             new.default_branch = there.default_branch;
+            repo_id = there.repo_id;
         }
         new.node_id = Some(node_id);
     }
-    core.store.create_project(new, &core.local_node_id).await
+    let mut project = core.store.create_project(new, &core.local_node_id).await?;
+    if project.kind == ProjectKind::Git {
+        // Known at once, so copies on other nodes group together right away.
+        if repo_id.is_none() && project.node_id == core.local_node_id {
+            repo_id =
+                kame_node::repo_id(project.root_path.as_ref()).await.unwrap_or_else(|error| {
+                    tracing::debug!(%error, project = project.id, "cannot read the repository id");
+                    None
+                });
+        }
+        if let Some(id) = repo_id {
+            core.repo_ids.set(&project.id, id.clone());
+            project.repo_id = Some(id);
+        }
+    }
+    Ok(project)
 }
 
 /// Creates a directory, with its parents, unless it exists. New ones have to be

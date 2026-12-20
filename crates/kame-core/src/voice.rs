@@ -75,7 +75,11 @@ async fn put_settings(
                 CASE WHEN ?9 IS NULL THEN custom_tts_cmd ELSE NULLIF(?9, '') END,
             live_backend = COALESCE(?10, live_backend),
             live_model = CASE WHEN ?11 IS NULL THEN live_model ELSE NULLIF(?11, '') END,
-            live_idle_minutes = COALESCE(?12, live_idle_minutes)
+            live_idle_minutes = COALESCE(?12, live_idle_minutes),
+            live_google_api_key =
+                CASE WHEN ?13 IS NULL THEN live_google_api_key ELSE NULLIF(?13, '') END,
+            live_openai_api_key =
+                CASE WHEN ?14 IS NULL THEN live_openai_api_key ELSE NULLIF(?14, '') END
          WHERE id = 'default'",
     )
     .bind(change.stt_backend)
@@ -90,6 +94,8 @@ async fn put_settings(
     .bind(change.live_backend)
     .bind(change.live_model.as_deref().map(str::trim))
     .bind(change.live_idle_minutes.map(|minutes| minutes.min(MAX_LIVE_IDLE_MINUTES)))
+    .bind(change.live_google_api_key.as_deref().map(str::trim))
+    .bind(change.live_openai_api_key.as_deref().map(str::trim))
     .execute(&core.store.db)
     .await?;
     Ok(Json(load(&core).await?))
@@ -175,6 +181,31 @@ pub(crate) async fn api_keys(core: &Core) -> Result<ApiKeys> {
     Ok(ApiKeys { openai: access(Provider::Openai).await?, google: access(Provider::Google).await? })
 }
 
+/// The keys for live calls: those saved only for them, else those of the AI
+/// providers, else the environment's.
+pub(crate) async fn live_api_keys(core: &Core) -> Result<ApiKeys> {
+    let (google, openai): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT live_google_api_key, live_openai_api_key FROM voice_settings WHERE id = 'default'",
+    )
+    .fetch_optional(&core.store.db)
+    .await?
+    .unwrap_or_default();
+    let providers = api_keys(core).await?;
+    Ok(ApiKeys {
+        google: prefer_live_key(google, providers.google),
+        openai: prefer_live_key(openai, providers.openai),
+    })
+}
+
+/// A key saved only for live calls goes to the provider's own server, never to
+/// the server the provider's key was saved for.
+fn prefer_live_key(live: Option<String>, provider: ApiAccess) -> ApiAccess {
+    match live {
+        Some(key) => ApiAccess { key: Some(key), base_url: None },
+        None => provider,
+    }
+}
+
 pub(crate) async fn load(core: &Core) -> Result<VoiceSettings> {
     seed(core).await?;
     Ok(sqlx::query("SELECT * FROM voice_settings WHERE id = 'default'")
@@ -192,6 +223,12 @@ pub(crate) async fn load(core: &Core) -> Result<VoiceSettings> {
                 live_backend: r.try_get("live_backend")?,
                 live_model: r.try_get("live_model")?,
                 live_idle_minutes: r.try_get("live_idle_minutes")?,
+                live_google_key_set: r
+                    .try_get::<Option<String>, _>("live_google_api_key")?
+                    .is_some(),
+                live_openai_key_set: r
+                    .try_get::<Option<String>, _>("live_openai_api_key")?
+                    .is_some(),
             })
         })
         .fetch_one(&core.store.db)
@@ -268,6 +305,7 @@ mod tests {
             "auto_speak_reply": false, "language": "auto", "voice_id": null,
             "speech_rate": 1.25, "custom_tts_url": null, "custom_tts_cmd": null,
             "live_backend": "off", "live_model": null, "live_idle_minutes": 10,
+            "live_google_key_set": false, "live_openai_key_set": false,
         });
         assert_eq!(api.call("GET", "/voice/settings", json!({})).await, (200, expected.clone()));
 
@@ -304,6 +342,69 @@ mod tests {
         expected["live_idle_minutes"] = json!(120);
         assert_eq!(saved, expected);
         assert_eq!(api.call("GET", "/voice/settings", json!({})).await.1, expected);
+    }
+
+    #[tokio::test]
+    async fn live_api_keys_are_saved_but_never_shown() {
+        let api = Api::start().await;
+        let keys = json!({"live_google_api_key": " g-live ", "live_openai_api_key": "o-live"});
+        let (status, saved) = api.call("PUT", "/voice/settings", keys).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            (saved["live_google_key_set"].clone(), saved["live_openai_key_set"].clone()),
+            (json!(true), json!(true))
+        );
+        let (_, shown) = api.call("GET", "/voice/settings", json!({})).await;
+        for reply in [&saved, &shown] {
+            let text = reply.to_string();
+            assert!(!text.contains("g-live") && !text.contains("o-live"), "{text}");
+            assert!(reply.get("live_google_api_key").is_none(), "{text}");
+        }
+        let live = live_api_keys(&api.1).await.unwrap();
+        assert_eq!(
+            (live.google.key.as_deref(), live.openai.key.as_deref()),
+            (Some("g-live"), Some("o-live"))
+        );
+
+        // Left out is unchanged; empty clears.
+        let (_, kept) = api.call("PUT", "/voice/settings", json!({"language": "ko"})).await;
+        assert_eq!(kept["live_google_key_set"], true);
+        let clear = json!({"live_google_api_key": "", "live_openai_api_key": " "});
+        let (_, cleared) = api.call("PUT", "/voice/settings", clear).await;
+        assert_eq!(
+            (cleared["live_google_key_set"].clone(), cleared["live_openai_key_set"].clone()),
+            (json!(false), json!(false))
+        );
+        let live = live_api_keys(&api.1).await.unwrap();
+        assert_eq!((live.google.key, live.openai.key), (None, None));
+    }
+
+    #[tokio::test]
+    async fn live_keys_come_before_those_of_the_providers() {
+        let api = Api::start().await;
+        let provider = json!({"api_key": "sk-provider", "base_url": "http://localhost:1/v1"});
+        assert_eq!(api.call("PUT", "/settings/providers/openai", provider).await.0, 200);
+        let live = live_api_keys(&api.1).await.unwrap();
+        assert_eq!(live.openai.key.as_deref(), Some("sk-provider"));
+        assert_eq!(live.openai.base_url.as_deref(), Some("http://localhost:1/v1"));
+
+        api.call("PUT", "/voice/settings", json!({"live_openai_api_key": "sk-live"})).await;
+        let live = live_api_keys(&api.1).await.unwrap();
+        assert_eq!(live.openai.key.as_deref(), Some("sk-live"));
+        // Not to the server the provider's key is for.
+        assert_eq!(live.openai.base_url, None);
+        // STT and TTS still use the provider's key.
+        assert_eq!(api_keys(&api.1).await.unwrap().openai.key.as_deref(), Some("sk-provider"));
+    }
+
+    #[test]
+    fn without_a_live_key_the_provider_access_is_kept() {
+        let provider = ApiAccess { key: Some("env".into()), base_url: Some("http://x".into()) };
+        let kept = prefer_live_key(None, provider);
+        assert_eq!(
+            (kept.key.as_deref(), kept.base_url.as_deref()),
+            (Some("env"), Some("http://x"))
+        );
     }
 
     #[tokio::test]

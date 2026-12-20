@@ -193,8 +193,8 @@ impl Session {
             gemini::BACKEND => {
                 let key = key(
                     &keys.google,
-                    "Gemini Live에는 Google API 키가 필요합니다. 설정에서 Google 키를 저장하거나 \
-                     GEMINI_API_KEY를 지정하세요.",
+                    "Gemini Live에는 API 키가 필요합니다. 설정 → 음성 → 실시간 네이티브 음성 통화에서 \
+                     Gemini Live API 키를 저장하거나 GEMINI_API_KEY를 지정하세요.",
                 )?;
                 let model = gemini::model_name(&model(gemini::DEFAULT_MODEL));
                 let request = gemini::request(keys.google.base_url.as_deref(), &key)?;
@@ -211,8 +211,8 @@ impl Session {
             openai::BACKEND => {
                 let key = key(
                     &keys.openai,
-                    "OpenAI Realtime에는 OpenAI API 키가 필요합니다. 설정에서 OpenAI 키를 저장하거나 \
-                     OPENAI_API_KEY를 지정하세요.",
+                    "OpenAI Realtime에는 API 키가 필요합니다. 설정 → 음성 → 실시간 네이티브 음성 통화에서 \
+                     OpenAI Realtime API 키를 저장하거나 OPENAI_API_KEY를 지정하세요.",
                 )?;
                 let model = model(openai::DEFAULT_MODEL);
                 let request = openai::request(keys.openai.base_url.as_deref(), &key, &model)?;
@@ -246,7 +246,7 @@ pub(crate) async fn connect(State(core): State<AppState>, upgrade: WebSocketUpgr
 async fn run(core: &AppState, client: &mut WebSocket) -> Result<(), String> {
     let text = |error: AppError| error.message;
     let settings = voice::load(core).await.map_err(text)?;
-    let session = Session::new(&settings, &voice::api_keys(core).await.map_err(text)?)?;
+    let session = Session::new(&settings, &voice::live_api_keys(core).await.map_err(text)?)?;
     let instructions = instructions(core).await.map_err(text)?;
     converse(core, client, session, &instructions).await
 }

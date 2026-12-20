@@ -27,15 +27,15 @@ export interface ProjectGroup {
 }
 
 /**
- * Projects with the same name and the same first commit are the same project on
- * other servers. A name alone proves nothing, so without a known repository a
- * project stays on its own. The order stays.
+ * Git projects with the same first commit are the same project on other servers,
+ * whatever they are named there. A name alone proves nothing, so without a known
+ * repository a project stays on its own. The order stays.
  */
 export function groupProjects(projects: readonly Project[]): ProjectGroup[] {
   const groups = new Map<string, ProjectGroup>();
   for (const project of projects) {
     const key =
-      project.kind === "git" && project.repo_id ? `repo:${project.name}\n${project.repo_id}` : `id:${project.id}`;
+      project.kind === "git" && project.repo_id ? `repo:${project.repo_id}` : `id:${project.id}`;
     const group = groups.get(key);
     if (group) group.members.push(project);
     else groups.set(key, { key, members: [project] });

@@ -35,6 +35,12 @@ pub struct VoiceSettings {
     /// A live call with nothing said for this long is ended; 0 never ends it.
     #[serde(default = "default_live_idle_minutes")]
     pub live_idle_minutes: u32,
+    /// Whether a key only for Gemini Live calls is saved; the key is never sent.
+    #[serde(default)]
+    pub live_google_key_set: bool,
+    /// Whether a key only for OpenAI Realtime calls is saved; the key is never sent.
+    #[serde(default)]
+    pub live_openai_key_set: bool,
 }
 
 /// The longest wait that can be set before an idle live call is ended.
@@ -53,7 +59,7 @@ fn default_live_idle_minutes() -> u32 {
 }
 
 /// Fields left out are unchanged; an empty `voice_id`, `custom_tts_url`,
-/// `custom_tts_cmd` or `live_model` clears it.
+/// `custom_tts_cmd`, `live_model` or live API key clears it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UpdateVoiceSettings {
     pub stt_backend: Option<String>,
@@ -71,6 +77,12 @@ pub struct UpdateVoiceSettings {
     /// Values above `MAX_LIVE_IDLE_MINUTES` are lowered to it.
     #[serde(default)]
     pub live_idle_minutes: Option<u32>,
+    /// Used by Gemini Live calls before the key of the Google provider.
+    #[serde(default)]
+    pub live_google_api_key: Option<String>,
+    /// Used by OpenAI Realtime calls before the key of the OpenAI provider.
+    #[serde(default)]
+    pub live_openai_api_key: Option<String>,
 }
 
 /// A voice that can be chosen for a TTS backend.
@@ -217,5 +229,6 @@ mod tests {
         .unwrap();
         assert_eq!((settings.live_backend.as_str(), settings.live_model), ("off", None));
         assert_eq!(settings.live_idle_minutes, 10);
+        assert!(!settings.live_google_key_set && !settings.live_openai_key_set);
     }
 }

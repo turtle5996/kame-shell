@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, call } from "../api";
-import type { VoiceInfo, VoiceList, VoiceMode, VoiceSettings as VoiceConfig, VoiceTestResult } from "../types";
+import type {
+  VoiceInfo,
+  VoiceList,
+  VoiceMode,
+  VoiceSettings as VoiceConfig,
+  VoiceSettingsChange,
+  VoiceTestResult,
+} from "../types";
 import { isLiveBackend } from "../liveAudio";
 import { useLiveVoiceContext } from "../useLiveVoice";
 import { playThroughSpeaker } from "../useVoice";
@@ -357,11 +364,69 @@ const LIVE_IDLE = [
   ["0", "끄기"],
 ] as const;
 
+const LIVE_KEYS = {
+  gemini_live: { title: "Gemini Live API 키", field: "live_google_api_key", saved: "live_google_key_set" },
+  openai_realtime: { title: "OpenAI Realtime API 키", field: "live_openai_api_key", saved: "live_openai_key_set" },
+} as const;
+
+interface LiveKeyRowProps {
+  backend: keyof typeof LIVE_KEYS;
+  config: VoiceConfig;
+  disabled: boolean;
+  onChange: (update: VoiceSettingsChange) => void;
+}
+
+/** A key only for live calls; the server never sends it back. */
+function LiveKeyRow({ backend, config, disabled, onChange }: LiveKeyRowProps) {
+  const { title, field, saved } = LIVE_KEYS[backend];
+  const [draft, setDraft] = useState("");
+  useEffect(() => setDraft(""), [backend]);
+  const isSet = config[saved] === true;
+  const save = () => {
+    if (!draft.trim()) return;
+    onChange({ [field]: draft.trim() });
+    setDraft("");
+  };
+  return (
+    <Row
+      title={title}
+      hint={
+        isSet
+          ? "저장됨 · 라이브 통화에만 사용합니다. 바꿀 때만 입력하고 Enter로 저장합니다."
+          : "비워 두면 API 프로바이더 탭의 키나 환경 변수를 사용합니다. Enter로 저장합니다."
+      }
+    >
+      <div className="flex items-center gap-2">
+        <input
+          type="password"
+          aria-label={title}
+          autoComplete="off"
+          value={draft}
+          placeholder={isSet ? "저장됨 · 바꿀 때만 입력" : "API 키 붙여넣기"}
+          disabled={disabled}
+          spellCheck={false}
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={save}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.nativeEvent.isComposing) save();
+          }}
+          className={`${MONO_FIELD} max-w-80`}
+        />
+        {isSet && (
+          <button type="button" disabled={disabled} onClick={() => onChange({ [field]: "" })} className={BUTTON}>
+            지우기
+          </button>
+        )}
+      </div>
+    </Row>
+  );
+}
+
 interface LiveCardProps {
   config: VoiceConfig;
   online: boolean;
   busy: boolean;
-  onChange: (update: Partial<VoiceConfig>) => void;
+  onChange: (update: VoiceSettingsChange) => void;
 }
 
 /** Speech-to-speech calls, which use neither the STT nor the TTS backend below. */
@@ -371,7 +436,7 @@ function LiveCard({ config, online, busy, onChange }: LiveCardProps) {
   return (
     <Card
       title="실시간 네이티브 음성 통화 (초저지연)"
-      hint="API 프로바이더 탭에 Google 또는 OpenAI API 키를 등록하면 0.3초 지연으로 사람처럼 실시간 통화하며 kame-shell 서버 작업을 지시할 수 있습니다."
+      hint="아래에 통화 엔진의 API 키를 저장하면 0.3초 지연으로 사람처럼 실시간 통화하며 kame-shell 서버 작업을 지시할 수 있습니다."
       keywords="라이브 통화 실시간 live call gemini openai realtime 전화"
     >
       <Row title="통화 엔진">
@@ -386,6 +451,7 @@ function LiveCard({ config, online, busy, onChange }: LiveCardProps) {
       </Row>
       {backend !== "off" && (
         <>
+          <LiveKeyRow backend={backend} config={config} disabled={busy} onChange={onChange} />
           <TextRow
             title="모델 (선택)"
             hint="비워 두면 기본 모델을 사용합니다. Enter로 저장합니다."
@@ -488,10 +554,12 @@ export function VoiceSettings({ online, active }: Props) {
   }
 
   const busy = !online || saving.working !== undefined || testing.working !== undefined;
-  const change = (update: Partial<VoiceConfig>) => {
+  const change = (update: VoiceSettingsChange) => {
     testing.clear();
     setTest(undefined);
-    setConfig((now) => now && { ...now, ...update });
+    // Keys are not kept here; the reply says whether they are saved.
+    const { live_google_api_key: _google, live_openai_api_key: _openai, ...shown } = update;
+    setConfig((now) => now && { ...now, ...shown });
     void saving.run("save", async () => {
       try {
         const saved = await voiceCall<Partial<VoiceConfig>>("PUT", "/voice/settings", update);

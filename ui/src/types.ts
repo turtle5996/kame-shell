@@ -566,7 +566,17 @@ export interface VoiceSettings {
   live_model?: string | null;
   /** Minutes without talk before a live call is ended; 0 never. Servers that do not know it leave it out. */
   live_idle_minutes?: number;
+  /** Whether a key only for Gemini Live calls is saved; the key itself is never sent. */
+  live_google_key_set?: boolean;
+  /** Whether a key only for OpenAI Realtime calls is saved; the key itself is never sent. */
+  live_openai_key_set?: boolean;
 }
+
+/** Fields left out are unchanged; an empty key clears it. */
+export type VoiceSettingsChange = Partial<VoiceSettings> & {
+  live_google_api_key?: string;
+  live_openai_api_key?: string;
+};
 
 export interface VoiceInfo {
   id: string;
