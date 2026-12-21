@@ -44,6 +44,10 @@ pub(crate) const LIVE_BACKENDS: [&str; 3] = ["off", "gemini_live", "openai_realt
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// The user waits in silence for a tool. What takes longer goes on in its chat.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(180);
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(45);
+const SEARCH_SYSTEM: &str =
+    "웹 검색으로 사용자의 질문에 대한 최신 정보를 찾아 한국어로 핵심만 간결하게 답해라. \
+     불필요한 서론, 마크다운, 후속 질문은 빼라.";
 const MAX_CLIENT_MESSAGE: usize = 1024 * 1024;
 /// What the model gets to read out or sum up.
 /// Kept short: all of it stays in the context of the call, which is paid for.
@@ -108,7 +112,7 @@ struct Tool {
     parameters: &'static [(&'static str, &'static str, bool)],
 }
 
-const TOOLS: [Tool; 4] = [
+const TOOLS: [Tool; 5] = [
     Tool {
         name: ASK_NODE,
         description: "클러스터의 다른 서버(노드)에 있는 AI에게 메시지나 명령을 보내고 답을 받는다.",
@@ -136,14 +140,12 @@ const TOOLS: [Tool; 4] = [
         description: "사용자가 통화를 끝내자고 하거나 작별 인사를 하면 이 라이브 통화를 종료한다.",
         parameters: &[],
     },
+    Tool {
+        name: WEB_SEARCH,
+        description: "최신 뉴스, 날씨, 가격, 문서 등 실시간 웹 정보가 필요할 때 로컬 AI CLI로 웹을 검색한다.",
+        parameters: &[("query", "검색할 키워드 또는 질문", true)],
+    },
 ];
-
-/// Exposed to backends without built-in search grounding (OpenAI Realtime).
-const WEB_SEARCH_TOOL: Tool = Tool {
-    name: WEB_SEARCH,
-    description: "최신 뉴스, 날씨, 가격, 문서 등 실시간 웹 정보가 필요할 때 웹을 검색한다.",
-    parameters: &[("query", "검색할 키워드 또는 질문", true)],
-};
 
 impl Tool {
     /// The parameters as a schema. The backends spell the types differently.
@@ -564,11 +566,7 @@ async fn run_tool(core: &AppState, call: &ToolCall) -> CoreResult<String> {
                 Ok(kame_ai::truncate_middle(lines.join("\n"), MAX_ANSWER_BYTES))
             }
         },
-        WEB_SEARCH => {
-            let (_, keys) = voice::effective_live(core).await?;
-            let answer = openai::web_search(&keys.openai, &argument("query")?).await?;
-            Ok(kame_ai::truncate_middle(answer, MAX_ANSWER_BYTES))
-        }
+        WEB_SEARCH => web_search(core, &argument("query")?).await,
         other => Err(AppError::bad_request(format!("there is no tool `{other}`"))),
     }
 }
@@ -589,6 +587,70 @@ fn describe_worker(worker: &WorkerInfo, full: bool) -> String {
         }
     }
     line
+}
+
+/// Runs a one-shot web search through this node's AI CLI without touching any chat thread.
+async fn web_search(core: &Core, query: &str) -> CoreResult<String> {
+    let nodes = core.store.nodes().await?;
+    let node = nodes
+        .iter()
+        .find(|n| n.is_main_host)
+        .or_else(|| nodes.first())
+        .ok_or_else(|| AppError::bad_request("no local node is configured for web search"))?;
+    let profiles = core.store.profiles().await?;
+    let own: Vec<_> = profiles
+        .iter()
+        .filter(|p| p.default_node_id.as_ref().map_or(node.is_main_host, |id| *id == node.id))
+        .collect();
+    let profile = own
+        .iter()
+        .copied()
+        .find(|p| Some(&p.id) == node.primary_ai_profile_id.as_ref())
+        .or_else(|| own.iter().copied().find(|p| p.backend_type == BackendType::Cli))
+        .or_else(|| own.first().copied())
+        .ok_or_else(|| AppError::bad_request(format!("{} has no AI configured for web search", node.name)))?;
+    let mut profile = profile.clone();
+    let mut saved = core.store.provider_settings(profile.provider).await?;
+    profile.model = kame_ai::effective_model(&profile, &saved);
+    if profile.backend_type == BackendType::Cli {
+        saved.child_env = core.cli_env();
+        saved.permission_mode = core.store.permission_mode(&profile.id).await?;
+    }
+    let provider = core
+        .providers
+        .create(&profile, &saved)
+        .map_err(|e| AppError::bad_request(format!("web search failed: {e:#}")))?;
+    let request = ChatRequest {
+        model: profile.model.clone(),
+        system: Some(SEARCH_SYSTEM.into()),
+        messages: vec![ChatMessage { role: Role::User, content: query.to_owned() }],
+        working_dir: None,
+        max_output_tokens: None,
+        effort: None,
+        cli_session_id: None,
+    };
+    let (tx, mut rx) = mpsc::channel(64);
+    let mut reply = String::new();
+    let collect = async {
+        while let Some(event) = rx.recv().await {
+            if let StreamEvent::Delta { text } = event {
+                reply.push_str(&text);
+            }
+        }
+    };
+    let run = async {
+        let (result, ()) = tokio::join!(provider.stream_chat(request, tx), collect);
+        result
+    };
+    let result = timeout(SEARCH_TIMEOUT, run)
+        .await
+        .map_err(|_| AppError::bad_request("web search timed out"))?
+        .map_err(|e| AppError::bad_request(format!("web search failed: {e:#}")))?;
+    let _ = result;
+    if kame_ai::is_blank(&reply) {
+        return Err(AppError::bad_request("web search returned an empty reply"));
+    }
+    Ok(kame_ai::truncate_middle(reply.trim().to_owned(), MAX_ANSWER_BYTES))
 }
 
 /// Continues the voice chat with the main AI of a node.
