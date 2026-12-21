@@ -905,7 +905,7 @@ function WorktreeRow(props: WorktreeRowProps) {
               selection.toggle(project, worktree);
             } else onSelect();
           }}
-          className={`flex w-full items-center gap-1.5 rounded-md py-1 pr-6 pl-2 text-left text-xs ${
+          className={`flex w-full items-center gap-1.5 rounded-md py-1 pr-7 pl-2 text-left text-xs ${
             checked
               ? "bg-shell/15 text-text ring-1 ring-shell/40 ring-inset"
               : open
@@ -914,13 +914,13 @@ function WorktreeRow(props: WorktreeRowProps) {
           }`}
         >
           {checked ? (
-            <span className="text-shell">
+            <span className="shrink-0 text-shell">
               <CheckIcon size={13} />
             </span>
           ) : (
             <BranchIcon size={13} />
           )}
-          <span className="truncate">{worktree.branch}</span>
+          <span className="min-w-0 truncate">{worktree.branch}</span>
           {props.node && <NodeTag node={props.node} />}
           <StatusMark status={status} />
         </button>
@@ -929,7 +929,7 @@ function WorktreeRow(props: WorktreeRowProps) {
           aria-label={`${worktree.branch} 삭제`}
           title="브랜치 작업공간 및 저장 파일 삭제"
           onClick={() => ask("delete")}
-          className="absolute top-0.5 right-0.5 size-5 rounded-md text-sm leading-none text-muted opacity-0 group-hover/wt:opacity-100 hover:bg-line hover:text-text focus-visible:opacity-100"
+          className="absolute top-1/2 right-1 size-5 -translate-y-1/2 rounded-md text-sm leading-none text-muted opacity-50 group-hover/wt:opacity-100 hover:bg-line hover:text-text focus-visible:opacity-100"
         >
           ×
         </button>

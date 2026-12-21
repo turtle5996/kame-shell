@@ -35,7 +35,8 @@ fn gemini_setup() {
     );
     assert_eq!(setup["contextWindowCompression"], json!({"slidingWindow": {}}));
     assert_eq!(setup["systemInstruction"]["parts"][0]["text"], "be brief");
-    let tools = setup["tools"][0]["functionDeclarations"].as_array().unwrap();
+    assert_eq!(setup["tools"][0], json!({"googleSearch": {}}));
+    let tools = setup["tools"][1]["functionDeclarations"].as_array().unwrap();
     assert_eq!((&tools[0]["name"], &tools[1]["name"]), (&json!(ASK_NODE), &json!(SPAWN_WORKER)));
     let parameters = &tools[0]["parameters"];
     assert_eq!(parameters["type"], "OBJECT");
@@ -146,6 +147,31 @@ fn openai_setup() {
     assert_eq!(session["tools"][0]["name"], ASK_NODE);
     assert_eq!(session["tools"][1]["parameters"]["type"], "object");
     assert_eq!(session["tools"][1]["parameters"]["properties"]["ai"]["type"], "string");
+    assert_eq!(session["tools"][4]["name"], WEB_SEARCH);
+    assert_eq!(session["tools"][4]["parameters"]["required"], json!(["query"]));
+}
+
+#[test]
+fn openai_extract_search_text_parses_responses_output() {
+    let body = json!({
+        "output": [
+            {"type": "web_search_call", "status": "completed"},
+            {
+                "type": "message",
+                "content": [
+                    {"type": "output_text", "text": "첫째 줄"},
+                    {"type": "other", "text": "무시"},
+                    {"type": "output_text", "text": "둘째 줄"}
+                ]
+            }
+        ]
+    });
+    assert_eq!(openai::extract_search_text(&body).as_deref(), Some("첫째 줄\n둘째 줄"));
+    assert_eq!(
+        openai::extract_search_text(&json!({"output_text": "직접 텍스트"})).as_deref(),
+        Some("직접 텍스트")
+    );
+    assert_eq!(openai::extract_search_text(&json!({"output": []})), None);
 }
 
 #[test]

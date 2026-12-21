@@ -120,7 +120,7 @@ impl Dialect for Gemini {
             // Drops the oldest turns instead of paying for an ever longer context.
             "contextWindowCompression": {"slidingWindow": {}},
             "systemInstruction": {"parts": [{"text": instructions}]},
-            "tools": [{"functionDeclarations": tools}],
+            "tools": [{"googleSearch": {}}, {"functionDeclarations": tools}],
             "inputAudioTranscription": {},
             "outputAudioTranscription": {},
         }})

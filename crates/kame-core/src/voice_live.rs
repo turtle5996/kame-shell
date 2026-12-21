@@ -56,6 +56,7 @@ const ASK_NODE: &str = "kame_ask_node";
 const SPAWN_WORKER: &str = "kame_spawn_worker";
 const WORKER_STATUS: &str = "kame_worker_status";
 const END_CALL: &str = "kame_end_call";
+const WEB_SEARCH: &str = "kame_web_search";
 /// Time after `kame_end_call` for a farewell to finish before closing.
 const HANG_UP_DELAY: Duration =
     if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(2) };
@@ -136,6 +137,13 @@ const TOOLS: [Tool; 4] = [
         parameters: &[],
     },
 ];
+
+/// Exposed to backends without built-in search grounding (OpenAI Realtime).
+const WEB_SEARCH_TOOL: Tool = Tool {
+    name: WEB_SEARCH,
+    description: "최신 뉴스, 날씨, 가격, 문서 등 실시간 웹 정보가 필요할 때 웹을 검색한다.",
+    parameters: &[("query", "검색할 키워드 또는 질문", true)],
+};
 
 impl Tool {
     /// The parameters as a schema. The backends spell the types differently.
@@ -285,7 +293,7 @@ async fn instructions(core: &Core) -> CoreResult<String> {
          않는 한 자연스러운 한국어로, 말하듯 짧고 명확하게 답한다. 코드, 긴 경로, 마크다운은 소리 \
          내어 읽지 말고 요약한다.\n\
          다른 서버에 묻거나 시킬 일은 {ASK_NODE}, 오래 걸리는 코딩 작업은 {SPAWN_WORKER}, 워커의 \
-         진행 상황은 {WORKER_STATUS} 도구를 쓴다. 사용자가 분명히 요청했을 때만 실행하고, 실행 전에 무엇을 하는지 한마디로 알린다. \
+         진행 상황은 {WORKER_STATUS} 도구를 쓴다. 최신 정보나 실시간 사실 확인이 필요하면 웹 검색을 사용한다. 사용자가 분명히 요청했을 때만 실행하고, 실행 전에 무엇을 하는지 한마디로 알린다. \
          통화를 끝내 달라는 말이 있으면 짧은 작별 인사와 함께 {END_CALL} 도구를 쓴다. \
          결과는 핵심만 전하고, 도구가 실패하면 지어내지 말고 실패했다고 말한다.\n\
          노드: {}\nAI: {}{shared}",
@@ -556,6 +564,11 @@ async fn run_tool(core: &AppState, call: &ToolCall) -> CoreResult<String> {
                 Ok(kame_ai::truncate_middle(lines.join("\n"), MAX_ANSWER_BYTES))
             }
         },
+        WEB_SEARCH => {
+            let (_, keys) = voice::effective_live(core).await?;
+            let answer = openai::web_search(&keys.openai, &argument("query")?).await?;
+            Ok(kame_ai::truncate_middle(answer, MAX_ANSWER_BYTES))
+        }
         other => Err(AppError::bad_request(format!("there is no tool `{other}`"))),
     }
 }

@@ -3,10 +3,14 @@
 
 use super::{
     socket_url, speech, transcript, Action, Dialect, ToolCall, ToolResult, OUTPUT_RATE, TOOLS,
+    WEB_SEARCH_TOOL,
 };
+use crate::error::{AppError, Result as CoreResult};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use kame_protocol::{LiveClientMsg, LiveServerMsg, Role};
+use kame_voice::ApiAccess;
 use serde_json::{json, Value};
+use std::time::Duration;
 use tokio_tungstenite::tungstenite::{
     client::IntoClientRequest,
     handshake::client::Request,
@@ -17,6 +21,8 @@ pub const BACKEND: &str = "openai_realtime";
 pub const DEFAULT_MODEL: &str = "gpt-realtime-2.1";
 /// Only writes down what the user says.
 const TRANSCRIBER: &str = "gpt-4o-mini-transcribe";
+const SEARCH_MODEL: &str = "gpt-4o-mini";
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
 const SERVER: &str = "https://api.openai.com/v1";
 /// 700 ms, which is longer than the silence that ends a turn.
 const SILENCE_BYTES: usize = OUTPUT_RATE as usize * 2 * 7 / 10;
@@ -116,10 +122,64 @@ impl OpenAi {
     }
 }
 
+pub(super) fn extract_search_text(body: &Value) -> Option<String> {
+    if let Some(text) = body["output_text"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(text.to_owned());
+    }
+    let parts: Vec<&str> = body["output"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["type"] == "message")
+        .flat_map(|item| item["content"].as_array().into_iter().flatten())
+        .filter(|part| part["type"] == "output_text")
+        .filter_map(|part| part["text"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+pub(super) async fn web_search(access: &ApiAccess, query: &str) -> CoreResult<String> {
+    let key = access
+        .key
+        .as_deref()
+        .ok_or_else(|| AppError::bad_request("OpenAI API key is not configured for web search"))?;
+    let base = access.base_url.as_deref().unwrap_or(SERVER).trim_end_matches('/');
+    let url = format!("{base}/responses");
+    let client = reqwest::Client::builder()
+        .timeout(SEARCH_TIMEOUT)
+        .build()
+        .map_err(|e| AppError::internal(format!("failed to build HTTP client: {e}")))?;
+    let resp = client
+        .post(&url)
+        .bearer_auth(key)
+        .json(&json!({
+            "model": SEARCH_MODEL,
+            "tools": [{"type": "web_search"}],
+            "input": query,
+        }))
+        .send()
+        .await
+        .map_err(|e| AppError::bad_request(format!("web search request failed: {e}")))?;
+    let status = resp.status();
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| AppError::bad_request(format!("invalid web search response: {e}")))?;
+    if !status.is_success() {
+        let message = body["error"]["message"].as_str().unwrap_or("unknown error");
+        return Err(AppError::bad_request(format!("web search failed ({status}): {message}")));
+    }
+    extract_search_text(&body)
+        .ok_or_else(|| AppError::bad_request("web search returned no text"))
+}
+
 impl Dialect for OpenAi {
     fn setup(&self, instructions: &str) -> Value {
         let tools: Vec<_> = TOOLS
             .iter()
+            .chain(std::iter::once(&WEB_SEARCH_TOOL))
             .map(|tool| {
                 json!({
                     "type": "function",
