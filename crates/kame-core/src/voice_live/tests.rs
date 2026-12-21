@@ -40,7 +40,9 @@ fn gemini_setup() {
     let parameters = &tools[0]["parameters"];
     assert_eq!(parameters["type"], "OBJECT");
     assert_eq!(parameters["properties"]["node"]["type"], "STRING");
+    assert_eq!(parameters["properties"]["project"]["type"], "STRING");
     assert_eq!(parameters["required"], json!(["node", "message"]));
+    assert_eq!(tools[1]["parameters"]["properties"]["project"]["type"], "STRING");
     assert_eq!(tools[1]["parameters"]["required"], json!(["ai", "prompt"]));
     assert_eq!(tools[2]["name"], WORKER_STATUS);
     assert_eq!(tools[2]["parameters"]["properties"]["id"]["type"], "STRING");
@@ -150,6 +152,55 @@ fn openai_setup() {
     assert_eq!(session["tools"][1]["parameters"]["properties"]["ai"]["type"], "string");
     assert_eq!(session["tools"][4]["name"], WEB_SEARCH);
     assert_eq!(session["tools"][4]["parameters"]["required"], json!(["query"]));
+}
+
+#[tokio::test]
+async fn ask_node_routes_to_matching_project() {
+    let server = Server::start().await;
+    let node = server.core.store.node(&server.core.local_node_id).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let project = server
+        .core
+        .store
+        .create_project(
+            CreateProject {
+                name: "kame-shell".into(),
+                root_path: dir.path().to_string_lossy().into_owned(),
+                node_id: Some(node.id.clone()),
+                kind: None,
+                ..Default::default()
+            },
+            &server.core.local_node_id,
+        )
+        .await
+        .unwrap();
+
+    let text = instructions(&server.core).await.unwrap();
+    assert!(text.contains("kame-shell"), "{text}");
+
+    let answer = run_tool(
+        &server.core,
+        &call(
+            "1",
+            ASK_NODE,
+            json!({"node": node.name, "project": "Kame Shell", "message": "release"}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(answer, "echo:release");
+
+    let in_project = server.core.store.sessions(Some(&project.id), None).await.unwrap();
+    assert_eq!(in_project.len(), 1);
+    assert_eq!(in_project[0].source, SESSION_SOURCE);
+    assert_eq!(in_project[0].project_id.as_deref(), Some(project.id.as_str()));
+
+    let all = server.core.store.sessions(None, None).await.unwrap();
+    let node_only: Vec<_> = all
+        .iter()
+        .filter(|s| s.source == SESSION_SOURCE && s.project_id.is_none())
+        .collect();
+    assert!(node_only.is_empty(), "{node_only:?}");
 }
 
 #[tokio::test]

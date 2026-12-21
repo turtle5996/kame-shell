@@ -119,10 +119,16 @@ struct Tool {
 const TOOLS: [Tool; 5] = [
     Tool {
         name: ASK_NODE,
-        description: "클러스터의 다른 서버(노드)에 있는 AI에게 메시지나 명령을 보내고 답을 받는다.",
+        description: "클러스터의 다른 서버(노드)에 있는 AI에게 메시지나 명령을 보내고 답을 받는다. \
+                      특정 프로젝트에 관한 요청이면 project를 꼭 지정해서 그 프로젝트 채팅에 기록한다.",
         parameters: &[
             ("node", "노드의 이름 또는 ID", true),
             ("message", "그 노드의 AI에게 전할 내용. 맥락 없이도 이해되도록 완전하게 쓴다.", true),
+            (
+                "project",
+                "관련 프로젝트의 이름 또는 ID. 프로젝트와 관련된 작업·질문·릴리스면 반드시 지정한다.",
+                false,
+            ),
         ],
     },
     Tool {
@@ -132,6 +138,7 @@ const TOOLS: [Tool; 5] = [
         parameters: &[
             ("ai", "일을 맡을 AI: claude 또는 antigravity", true),
             ("prompt", "워커가 할 일. 맥락 없이도 이해되도록 완전하게 쓴다.", true),
+            ("project", "작업할 프로젝트의 이름 또는 ID. 프로젝트 작업이면 반드시 지정한다.", false),
         ],
     },
     Tool {
@@ -281,10 +288,21 @@ async fn run(core: &AppState, client: &mut WebSocket) -> Result<(), String> {
 
 /// Who the model is and what it can reach.
 async fn instructions(core: &Core) -> CoreResult<String> {
-    let (nodes, profiles) = (core.store.nodes().await?, core.store.profiles().await?);
-    let nodes: Vec<_> = nodes
+    let (nodes, profiles, projects) = (
+        core.store.nodes().await?,
+        core.store.profiles().await?,
+        core.store.projects().await?,
+    );
+    let node_names: Vec<_> = nodes
         .iter()
         .map(|n| format!("{}{}", n.name, if n.is_main_host { "(메인 호스트)" } else { "" }))
+        .collect();
+    let project_names: Vec<_> = projects
+        .iter()
+        .map(|p| match nodes.iter().find(|n| n.id == p.node_id) {
+            Some(node) => format!("{}({})", p.name, node.name),
+            None => p.name.clone(),
+        })
         .collect();
     let mut ais: Vec<_> = profiles.iter().map(|p| p.name.as_str()).collect();
     ais.sort_unstable();
@@ -294,16 +312,23 @@ async fn instructions(core: &Core) -> CoreResult<String> {
         "" => String::new(),
         content => format!("\n\n모든 AI에게 사용자가 적어 둔 공통 메모리:\n{content}"),
     };
+    let projects_line = if project_names.is_empty() {
+        String::new()
+    } else {
+        format!("\n프로젝트: {}", project_names.join(", "))
+    };
     Ok(format!(
         "너는 여러 서버를 하나로 묶는 개발 셸 kame-shell의 음성 비서다. 사용자가 다른 언어를 쓰지 \
          않는 한 자연스러운 한국어로, 말하듯 짧고 명확하게 답한다. 코드, 긴 경로, 마크다운은 소리 \
          내어 읽지 말고 요약한다.\n\
          다른 서버에 묻거나 시킬 일은 {ASK_NODE}, 오래 걸리는 코딩 작업은 {SPAWN_WORKER}, 워커의 \
-         진행 상황은 {WORKER_STATUS} 도구를 쓴다. 최신 정보나 실시간 사실 확인이 필요하면 웹 검색을 사용한다. 사용자가 분명히 요청했을 때만 실행하고, 실행 전에 무엇을 하는지 한마디로 알린다. \
+         진행 상황은 {WORKER_STATUS} 도구를 쓴다. 특정 프로젝트와 관련된 요청이면 {ASK_NODE}나 \
+         {SPAWN_WORKER} 호출 시 `project`에 맞는 프로젝트 이름을 반드시 지정한다(그래야 메인 노드가 \
+         아니라 그 프로젝트 채팅에 기록된다). 최신 정보나 실시간 사실 확인이 필요하면 웹 검색을 사용한다. 사용자가 분명히 요청했을 때만 실행하고, 실행 전에 무엇을 하는지 한마디로 알린다. \
          통화를 끝내 달라는 말이 있으면 짧은 작별 인사와 함께 {END_CALL} 도구를 쓴다. \
          결과는 핵심만 전하고, 도구가 실패하면 지어내지 말고 실패했다고 말한다.\n\
-         노드: {}\nAI: {}{shared}",
-        nodes.join(", "),
+         노드: {}\nAI: {}{projects_line}{shared}",
+        node_names.join(", "),
         ais.join(", ")
     ))
 }
@@ -452,8 +477,15 @@ async fn converse(
 /// What a tool was asked to do, for the log of the call.
 fn asked(call: &ToolCall) -> String {
     let text = |name: &str| call.arguments[name].as_str().map(str::trim).unwrap_or_default();
+    let project = text("project");
     match call.name.as_str() {
+        ASK_NODE if !project.is_empty() => {
+            format!("{}/{project}: {}", text("node"), text("message"))
+        }
         ASK_NODE => format!("{}: {}", text("node"), text("message")),
+        SPAWN_WORKER if !project.is_empty() => {
+            format!("{} ({project}): {}", text("ai"), text("prompt"))
+        }
         SPAWN_WORKER => format!("{}: {}", text("ai"), text("prompt")),
         END_CALL => "통화 종료".into(),
         _ => call.arguments.to_string(),
@@ -548,14 +580,29 @@ async fn run_tool(core: &AppState, call: &ToolCall) -> CoreResult<String> {
         let value = call.arguments[name].as_str().map(str::trim).filter(|v| !v.is_empty());
         value.map(str::to_owned).ok_or_else(|| AppError::bad_request(format!("{name} is required")))
     };
+    let optional = |name: &str| {
+        call.arguments[name]
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+    };
     match call.name.as_str() {
-        ASK_NODE => ask_node(core, &argument("node")?, argument("message")?).await,
+        ASK_NODE => {
+            ask_node(core, &argument("node")?, optional("project"), argument("message")?).await
+        }
         SPAWN_WORKER => {
-            let new = SpawnWorkerRequest {
+            let mut new = SpawnWorkerRequest {
                 ai_profile_id: Some(argument("ai")?),
                 prompt: argument("prompt")?,
                 ..Default::default()
             };
+            if let Some(wanted) = optional("project") {
+                let projects = core.store.projects().await?;
+                let project = find_project(&projects, None, &wanted)?;
+                new.project_id = Some(project.id.clone());
+                new.node_id = Some(project.node_id.clone());
+            }
             let worker = workers::spawn(core, new).await?;
             Ok(format!("워커를 시작했습니다: {} (ID {})", worker.title, worker.id))
         }
@@ -677,18 +724,48 @@ async fn web_search(core: &Core, query: &str) -> CoreResult<String> {
     Ok(kame_ai::truncate_middle(reply.trim().to_owned(), MAX_SEARCH_ANSWER_BYTES))
 }
 
-/// Continues the voice chat with the main AI of a node.
-async fn ask_node(core: &AppState, name: &str, message: String) -> CoreResult<String> {
+/// Continues the voice chat with a node's main AI, or with the matching project's chat when
+/// `project_name` is given so the request shows up inside that project in the UI.
+async fn ask_node(
+    core: &AppState,
+    name: &str,
+    project_name: Option<String>,
+    message: String,
+) -> CoreResult<String> {
     let nodes = core.store.nodes().await?;
-    let node = find_node(&nodes, name)?;
-    let ai = node.primary_ai_profile_id.as_deref();
-    let ai = ai.ok_or_else(|| AppError::conflict(format!("{} has no primary AI", node.name)))?;
-    let thread = format!("voice:{}", node.id);
-    let session = core.store.thread_session(SESSION_SOURCE, &thread, &node.id, ai).await?;
+    let requested_node = find_node(&nodes, name)?;
+    let (node, project, ai, thread) = if let Some(wanted) = project_name {
+        let projects = core.store.projects().await?;
+        let project = find_project(&projects, Some(&requested_node.id), &wanted)?.clone();
+        let node = nodes.iter().find(|n| n.id == project.node_id).unwrap_or(requested_node);
+        let ai = project
+            .default_ai_profile_id
+            .clone()
+            .or_else(|| node.primary_ai_profile_id.clone())
+            .ok_or_else(|| AppError::conflict(format!("{} has no primary AI", node.name)))?;
+        let thread = format!("voice:{}:{}", node.id, project.id);
+        (node, Some(project), ai, thread)
+    } else {
+        let ai = requested_node
+            .primary_ai_profile_id
+            .clone()
+            .ok_or_else(|| AppError::conflict(format!("{} has no primary AI", requested_node.name)))?;
+        let thread = format!("voice:{}", requested_node.id);
+        (requested_node, None, ai, thread)
+    };
+    let project_id = project.as_ref().map(|p| p.id.as_str());
+    let session = core
+        .store
+        .thread_session_in_project(SESSION_SOURCE, &thread, &node.id, &ai, project_id)
+        .await?;
     let reply = chat::send(core.clone(), session.id, message, Vec::new());
     let Ok(reply) = timeout(TOOL_TIMEOUT, reply).await else {
+        let where_text = match &project {
+            Some(project) => format!("{} 프로젝트의 채팅", project.name),
+            None => "그 노드의 채팅".into(),
+        };
         return Ok(format!(
-            "{}에서 아직 작업 중입니다. 답은 나중에 그 노드의 채팅에서 볼 수 있습니다.",
+            "{}에서 아직 작업 중입니다. 답은 나중에 {where_text}에서 볼 수 있습니다.",
             node.name
         ));
     };
@@ -699,15 +776,16 @@ async fn ask_node(core: &AppState, name: &str, message: String) -> CoreResult<St
     Ok(kame_ai::truncate_middle(answer, MAX_ANSWER_BYTES))
 }
 
+fn plain_key(text: &str) -> String {
+    text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
 /// Names are heard, not typed, so case, spaces and punctuation do not matter.
 fn find_node<'a>(nodes: &'a [Node], wanted: &str) -> CoreResult<&'a Node> {
-    let plain = |text: &str| -> String {
-        text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
-    };
     let exact = nodes.iter().find(|n| n.id == wanted || n.name == wanted);
-    let key = plain(wanted);
+    let key = plain_key(wanted);
     let similar = |test: &dyn Fn(&str) -> bool| {
-        let mut found = nodes.iter().filter(|n| test(&plain(&n.name)) || test(&plain(&n.id)));
+        let mut found = nodes.iter().filter(|n| test(&plain_key(&n.name)) || test(&plain_key(&n.id)));
         // Never a guess between several machines.
         found.next().filter(|_| found.next().is_none())
     };
@@ -719,4 +797,36 @@ fn find_node<'a>(nodes: &'a [Node], wanted: &str) -> CoreResult<&'a Node> {
             let names = names.join(", ");
             AppError::bad_request(format!("no single node matches `{wanted}`; there are: {names}"))
         })
+}
+
+/// Finds a project by spoken name or ID, preferring projects on `node_id` first.
+fn find_project<'a>(
+    projects: &'a [Project],
+    node_id: Option<&str>,
+    wanted: &str,
+) -> CoreResult<&'a Project> {
+    let key = plain_key(wanted);
+    let match_in = |list: &[&'a Project]| -> Option<&'a Project> {
+        let exact = list.iter().copied().find(|p| p.id == wanted || p.name == wanted);
+        let similar = |test: &dyn Fn(&str) -> bool| {
+            let mut found =
+                list.iter().copied().filter(|p| test(&plain_key(&p.name)) || test(&plain_key(&p.id)));
+            found.next().filter(|_| found.next().is_none())
+        };
+        exact
+            .or_else(|| similar(&|name| name == key))
+            .or_else(|| similar(&|name| !key.is_empty() && name.contains(&key)))
+    };
+    if let Some(node_id) = node_id {
+        let on_node: Vec<_> = projects.iter().filter(|p| p.node_id == node_id).collect();
+        if let Some(found) = match_in(&on_node) {
+            return Ok(found);
+        }
+    }
+    let all: Vec<_> = projects.iter().collect();
+    match_in(&all).ok_or_else(|| {
+        let names: Vec<_> = projects.iter().map(|p| p.name.as_str()).collect();
+        let names = names.join(", ");
+        AppError::bad_request(format!("no single project matches `{wanted}`; there are: {names}"))
+    })
 }

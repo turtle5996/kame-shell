@@ -1302,17 +1302,43 @@ impl Store {
         node_id: &str,
         ai_profile_id: &str,
     ) -> Result<Session> {
-        let known = sqlx::query(
-            "SELECT * FROM sessions WHERE external_thread_id = ? AND source = ? AND node_id = ?
-                AND ai_profile_id = ? ORDER BY updated_at DESC LIMIT 1",
-        )
-        .bind(thread_id)
-        .bind(source)
-        .bind(node_id)
-        .bind(ai_profile_id)
-        .try_map(session)
-        .fetch_optional(&self.db)
-        .await?;
+        self.thread_session_in_project(source, thread_id, node_id, ai_profile_id, None).await
+    }
+
+    /// Like `thread_session`, optionally attached to a project so its UI shows the thread there.
+    pub(crate) async fn thread_session_in_project(
+        &self,
+        source: &str,
+        thread_id: &str,
+        node_id: &str,
+        ai_profile_id: &str,
+        project_id: Option<&str>,
+    ) -> Result<Session> {
+        let known = match project_id {
+            Some(project_id) => sqlx::query(
+                "SELECT * FROM sessions WHERE external_thread_id = ? AND source = ? AND node_id = ?
+                    AND ai_profile_id = ? AND project_id = ? ORDER BY updated_at DESC LIMIT 1",
+            )
+            .bind(thread_id)
+            .bind(source)
+            .bind(node_id)
+            .bind(ai_profile_id)
+            .bind(project_id)
+            .try_map(session)
+            .fetch_optional(&self.db)
+            .await?,
+            None => sqlx::query(
+                "SELECT * FROM sessions WHERE external_thread_id = ? AND source = ? AND node_id = ?
+                    AND ai_profile_id = ? AND project_id IS NULL ORDER BY updated_at DESC LIMIT 1",
+            )
+            .bind(thread_id)
+            .bind(source)
+            .bind(node_id)
+            .bind(ai_profile_id)
+            .try_map(session)
+            .fetch_optional(&self.db)
+            .await?,
+        };
         if let Some(known) = known {
             return Ok(known);
         }
@@ -1320,7 +1346,7 @@ impl Store {
             ai_profile_id: ai_profile_id.to_owned(),
             node_id: Some(node_id.to_owned()),
             source: Some(source.to_owned()),
-            project_id: None,
+            project_id: project_id.map(str::to_owned),
             worktree_id: None,
         };
         let created = self.create_session(new).await?;
