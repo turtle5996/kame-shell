@@ -44,10 +44,14 @@ pub(crate) const LIVE_BACKENDS: [&str; 3] = ["off", "gemini_live", "openai_realt
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// The user waits in silence for a tool. What takes longer goes on in its chat.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(180);
-const SEARCH_TIMEOUT: Duration = Duration::from_secs(45);
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
 const SEARCH_SYSTEM: &str =
-    "웹 검색으로 사용자의 질문에 대한 최신 정보를 찾아 한국어로 핵심만 간결하게 답해라. \
-     불필요한 서론, 마크다운, 후속 질문은 빼라.";
+    "반드시 웹 검색을 사용해 최신·정확한 정보를 찾아라. 스니펫만으로 부족하면 원문 페이지를 \
+     직접 확인해라. 사실·수치·날짜·고유명사·출처명을 정확히 포함해 한국어로 충실하게 답하되, \
+     서론·마크다운·후속 질문은 빼라. 확인되지 않은 내용은 추측하지 말고 없다고 말해라.";
+/// Web search results carry Korean UTF-8 (3 bytes/char), so give them more room than short tool summaries.
+const MAX_SEARCH_ANSWER_BYTES: usize = 4000;
+const SEARCH_ALLOWED_TOOLS: [&str; 2] = ["WebSearch", "WebFetch"];
 const MAX_CLIENT_MESSAGE: usize = 1024 * 1024;
 /// What the model gets to read out or sum up.
 /// Kept short: all of it stays in the context of the call, which is paid for.
@@ -615,6 +619,11 @@ async fn web_search(core: &Core, query: &str) -> CoreResult<String> {
     if profile.backend_type == BackendType::Cli {
         saved.child_env = core.cli_env();
         saved.permission_mode = core.store.permission_mode(&profile.id).await?;
+        for tool in SEARCH_ALLOWED_TOOLS {
+            if !saved.allowed_tools.iter().any(|t| t == tool) {
+                saved.allowed_tools.push(tool.to_owned());
+            }
+        }
     }
     let provider = core
         .providers
@@ -631,10 +640,19 @@ async fn web_search(core: &Core, query: &str) -> CoreResult<String> {
     };
     let (tx, mut rx) = mpsc::channel(64);
     let mut reply = String::new();
+    let mut denied: Vec<String> = Vec::new();
     let collect = async {
         while let Some(event) = rx.recv().await {
-            if let StreamEvent::Delta { text } = event {
-                reply.push_str(&text);
+            match event {
+                StreamEvent::Delta { text } => reply.push_str(&text),
+                StreamEvent::Denied { tools } => {
+                    for tool in tools {
+                        if !denied.contains(&tool) {
+                            denied.push(tool);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     };
@@ -648,9 +666,15 @@ async fn web_search(core: &Core, query: &str) -> CoreResult<String> {
         .map_err(|e| AppError::bad_request(format!("web search failed: {e:#}")))?;
     let _ = result;
     if kame_ai::is_blank(&reply) {
+        if !denied.is_empty() {
+            return Err(AppError::bad_request(format!(
+                "web search could not run (permission denied for: {})",
+                denied.join(", ")
+            )));
+        }
         return Err(AppError::bad_request("web search returned an empty reply"));
     }
-    Ok(kame_ai::truncate_middle(reply.trim().to_owned(), MAX_ANSWER_BYTES))
+    Ok(kame_ai::truncate_middle(reply.trim().to_owned(), MAX_SEARCH_ANSWER_BYTES))
 }
 
 /// Continues the voice chat with the main AI of a node.

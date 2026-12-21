@@ -161,6 +161,72 @@ async fn web_search_uses_local_ai() {
     assert!(!answer.trim().is_empty());
 }
 
+#[tokio::test]
+async fn web_search_allows_web_tools_and_reports_denials() {
+    use std::sync::Mutex;
+
+    struct InspectProvider {
+        profile: AiProfile,
+        deny: bool,
+    }
+    #[async_trait]
+    impl AiProvider for InspectProvider {
+        fn backend_type(&self) -> BackendType {
+            self.profile.backend_type
+        }
+        async fn stream_chat(
+            &self,
+            request: ChatRequest,
+            tx: mpsc::Sender<StreamEvent>,
+        ) -> anyhow::Result<TokenUsageRecord> {
+            if self.deny {
+                tx.send(StreamEvent::Denied { tools: vec!["WebSearch".into()] }).await?;
+            } else {
+                tx.send(StreamEvent::Delta { text: "ok".into() }).await?;
+            }
+            Ok(TokenUsageRecord {
+                backend_type: self.profile.backend_type,
+                provider: self.profile.provider,
+                model: request.model,
+                input_tokens: 1,
+                output_tokens: 1,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                estimated_cost_usd: 0.0,
+            })
+        }
+    }
+    struct InspectFactory {
+        seen_tools: Arc<Mutex<Vec<String>>>,
+        deny: bool,
+    }
+    impl ProviderFactory for InspectFactory {
+        fn create(
+            &self,
+            p: &AiProfile,
+            saved: &ProviderSettings,
+        ) -> anyhow::Result<Arc<dyn AiProvider>> {
+            *self.seen_tools.lock().unwrap() = saved.allowed_tools.clone();
+            Ok(Arc::new(InspectProvider { profile: p.clone(), deny: self.deny }))
+        }
+        fn detect_binary(&self, _: Provider) -> Option<std::path::PathBuf> {
+            Some("/fake/bin".into())
+        }
+    }
+
+    let seen_tools = Arc::new(Mutex::new(Vec::new()));
+    let dir = tempfile::tempdir().unwrap();
+    let factory = InspectFactory { seen_tools: seen_tools.clone(), deny: true };
+    let core = Core::open(dir.path(), "t".into(), Box::new(factory)).await.unwrap();
+    let err = run_tool(&core, &call("1", WEB_SEARCH, json!({"query": "test"})))
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("WebSearch"), "{}", err.message);
+    let tools = seen_tools.lock().unwrap().clone();
+    assert!(tools.iter().any(|t| t == "WebSearch"), "{tools:?}");
+    assert!(tools.iter().any(|t| t == "WebFetch"), "{tools:?}");
+}
+
 #[test]
 fn openai_audio_is_resampled() {
     // A ramp, split in the middle of a sample.
