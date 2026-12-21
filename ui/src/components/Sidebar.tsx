@@ -878,7 +878,7 @@ function WorktreeRow(props: WorktreeRowProps) {
           text={
             asking === "merge"
               ? `${target} 브랜치에 병합할까요?`
-              : "작업공간과 브랜치를 삭제할까요? 커밋하지 않은 변경은 사라집니다."
+              : "작업공간 폴더(저장 파일)와 브랜치를 삭제할까요? 커밋하지 않은 변경은 사라집니다."
           }
           action={asking === "merge" ? "병합" : "삭제"}
           danger={asking === "delete"}
@@ -893,37 +893,47 @@ function WorktreeRow(props: WorktreeRowProps) {
 
   return (
     <li>
-      <button
-        type="button"
-        aria-current={open || undefined}
-        aria-pressed={selection.count > 0 ? checked : undefined}
-        title={`${worktree.branch}\n${worktree.path}\n${MULTI_KEY}+클릭으로 여러 개 선택`}
-        onClick={(e) => {
-          if (e.metaKey || e.ctrlKey || e.shiftKey) {
-            e.preventDefault();
-            selection.toggle(project, worktree);
-          } else onSelect();
-        }}
-        onContextMenu={row.open}
-        className={`flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left text-xs ${
-          checked
-            ? "bg-shell/15 text-text ring-1 ring-shell/40 ring-inset"
-            : open
-              ? "bg-shell-deep/50 text-text"
-              : "text-muted hover:bg-raised hover:text-text"
-        }`}
-      >
-        {checked ? (
-          <span className="text-shell">
-            <CheckIcon size={13} />
-          </span>
-        ) : (
-          <BranchIcon size={13} />
-        )}
-        <span className="truncate">{worktree.branch}</span>
-        {props.node && <NodeTag node={props.node} />}
-        <StatusMark status={status} />
-      </button>
+      <div className="group/wt relative" onContextMenu={row.open}>
+        <button
+          type="button"
+          aria-current={open || undefined}
+          aria-pressed={selection.count > 0 ? checked : undefined}
+          title={`${worktree.branch}\n${worktree.path}\n${MULTI_KEY}+클릭으로 여러 개 선택`}
+          onClick={(e) => {
+            if (e.metaKey || e.ctrlKey || e.shiftKey) {
+              e.preventDefault();
+              selection.toggle(project, worktree);
+            } else onSelect();
+          }}
+          className={`flex w-full items-center gap-1.5 rounded-md py-1 pr-6 pl-2 text-left text-xs ${
+            checked
+              ? "bg-shell/15 text-text ring-1 ring-shell/40 ring-inset"
+              : open
+                ? "bg-shell-deep/50 text-text"
+                : "text-muted hover:bg-raised hover:text-text"
+          }`}
+        >
+          {checked ? (
+            <span className="text-shell">
+              <CheckIcon size={13} />
+            </span>
+          ) : (
+            <BranchIcon size={13} />
+          )}
+          <span className="truncate">{worktree.branch}</span>
+          {props.node && <NodeTag node={props.node} />}
+          <StatusMark status={status} />
+        </button>
+        <button
+          type="button"
+          aria-label={`${worktree.branch} 삭제`}
+          title="브랜치 작업공간 및 저장 파일 삭제"
+          onClick={() => ask("delete")}
+          className="absolute top-0.5 right-0.5 size-5 rounded-md text-sm leading-none text-muted opacity-0 group-hover/wt:opacity-100 hover:bg-line hover:text-text focus-visible:opacity-100"
+        >
+          ×
+        </button>
+      </div>
       {row.menu}
       {row.note}
     </li>

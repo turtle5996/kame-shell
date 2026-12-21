@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { LIVE_NAMES } from "../liveAudio";
+import { MAX_AUDIO_GAIN, setPreferences, usePreferences } from "../preferences";
 import type { LiveVoice } from "../useLiveVoice";
 import { MicIcon, MicOffIcon, PhoneIcon } from "./Icons";
 import { CallLines } from "./LiveCallHistory";
@@ -7,6 +8,98 @@ import { CallLines } from "./LiveCallHistory";
 /** How far each bar follows the level: the middle ones move the most. */
 const BARS = [0.45, 0.75, 1, 0.75, 0.45];
 const REST = 0.16;
+const MARGIN = 8;
+const POS_KEY = "kame.liveBarPos";
+
+interface BarPos {
+  x: number;
+  y: number;
+}
+
+function loadPos(): BarPos | null {
+  try {
+    const raw = localStorage.getItem(POS_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (typeof parsed?.x === "number" && typeof parsed?.y === "number") {
+      return { x: parsed.x, y: parsed.y };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function savePos(pos: BarPos | null) {
+  try {
+    if (pos) localStorage.setItem(POS_KEY, JSON.stringify(pos));
+    else localStorage.removeItem(POS_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function clampPos(pos: BarPos, el: HTMLElement | null): BarPos {
+  const w = el?.offsetWidth ?? 0;
+  const h = el?.offsetHeight ?? 0;
+  const maxX = Math.max(MARGIN, window.innerWidth - w - MARGIN);
+  const maxY = Math.max(MARGIN, window.innerHeight - h - MARGIN);
+  return {
+    x: Math.min(Math.max(MARGIN, pos.x), maxX),
+    y: Math.min(Math.max(MARGIN, pos.y), maxY),
+  };
+}
+
+function GripIcon() {
+  return (
+    <svg width="10" height="14" viewBox="0 0 10 14" fill="currentColor" aria-hidden className="shrink-0">
+      <circle cx="2.5" cy="2.5" r="1.2" />
+      <circle cx="7.5" cy="2.5" r="1.2" />
+      <circle cx="2.5" cy="7" r="1.2" />
+      <circle cx="7.5" cy="7" r="1.2" />
+      <circle cx="2.5" cy="11.5" r="1.2" />
+      <circle cx="7.5" cy="11.5" r="1.2" />
+    </svg>
+  );
+}
+
+function CollapseIcon() {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden
+      className="shrink-0"
+    >
+      <path d="M5 12h14" />
+    </svg>
+  );
+}
+
+function ExpandIcon() {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden
+      className="shrink-0"
+    >
+      <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" />
+    </svg>
+  );
+}
 
 /** White for the user, green for the AI. */
 function Meter({ levels }: { levels: LiveVoice["levels"] }) {
@@ -41,22 +134,221 @@ function Meter({ levels }: { levels: LiveVoice["levels"] }) {
   );
 }
 
+function VolumeIcon({ muted }: { muted?: boolean }) {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden
+      className="shrink-0"
+    >
+      <path d="M11 5 6 9H2v6h4l5 4V5Z" />
+      {muted ? (
+        <path d="m22 9-6 6M16 9l6 6" />
+      ) : (
+        <>
+          <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+          <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+        </>
+      )}
+    </svg>
+  );
+}
+
 /** Floats above everything, the settings too, for as long as a live call goes on. */
 export function LiveCallBar({ live }: { live: LiveVoice }) {
   const { status, backend, muted, transcript, log, toolStatus, error } = live;
+  const { micVolume, liveVoiceVolume } = usePreferences();
+  const micPercent = Math.round(micVolume * 100);
+  const voicePercent = Math.round(liveVoiceVolume * 100);
   const [showLog, setShowLog] = useState(false);
+  const [showVolume, setShowVolume] = useState(false);
+  const [collapsed, setCollapsed] = useState(false);
+  const [pos, setPos] = useState<BarPos | null>(() => loadPos());
+  const [dragging, setDragging] = useState(false);
+  const barRef = useRef<HTMLElement>(null);
+  const dragRef = useRef<{ pointerId: number; offsetX: number; offsetY: number } | null>(null);
   const logEnd = useRef<HTMLDivElement>(null);
+
   useEffect(() => {
-    if (showLog) logEnd.current?.scrollIntoView({ block: "end" });
-  }, [showLog, log]);
+    if (showLog && !collapsed) logEnd.current?.scrollIntoView({ block: "end" });
+  }, [showLog, collapsed, log]);
+
+  useEffect(() => {
+    if (status === "idle") {
+      setCollapsed(false);
+      setShowLog(false);
+      setShowVolume(false);
+    }
+  }, [status]);
+
+  const reclamp = useCallback(() => {
+    setPos((prev) => {
+      if (!prev || !barRef.current) return prev;
+      const next = clampPos(prev, barRef.current);
+      if (next.x === prev.x && next.y === prev.y) return prev;
+      savePos(next);
+      return next;
+    });
+  }, []);
+
+  useLayoutEffect(() => {
+    if (status !== "idle") reclamp();
+  }, [status, collapsed, transcript.length, toolStatus, error, reclamp]);
+
+  useEffect(() => {
+    window.addEventListener("resize", reclamp);
+    return () => window.removeEventListener("resize", reclamp);
+  }, [reclamp]);
+
+  const onPointerDown = (e: React.PointerEvent<HTMLElement>) => {
+    if (e.button !== 0) return;
+    const target = e.target as HTMLElement;
+    if (target.closest("button, a, input, select, textarea, .selectable")) return;
+    const el = barRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    dragRef.current = {
+      pointerId: e.pointerId,
+      offsetX: e.clientX - rect.left,
+      offsetY: e.clientY - rect.top,
+    };
+    setDragging(true);
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+
+  const onPointerMove = (e: React.PointerEvent<HTMLElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    const next = clampPos(
+      { x: e.clientX - drag.offsetX, y: e.clientY - drag.offsetY },
+      barRef.current,
+    );
+    setPos(next);
+  };
+
+  const endDrag = (e: React.PointerEvent<HTMLElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    dragRef.current = null;
+    setDragging(false);
+    const next = clampPos(
+      { x: e.clientX - drag.offsetX, y: e.clientY - drag.offsetY },
+      barRef.current,
+    );
+    setPos(next);
+    savePos(next);
+  };
+
+  const resetPos = () => {
+    setPos(null);
+    savePos(null);
+  };
+
   if (status === "idle") return null;
   const failed = status === "error";
   const MuteIcon = muted ? MicOffIcon : MicIcon;
+
+  const positionStyle = pos
+    ? { left: `${pos.x}px`, top: `${pos.y}px` }
+    : undefined;
+  const positionClass = pos
+    ? ""
+    : "top-3 left-1/2 -translate-x-1/2";
+
+  if (collapsed) {
+    return (
+      <section
+        ref={barRef}
+        aria-label="라이브 통화"
+        style={positionStyle}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={endDrag}
+        onPointerCancel={endDrag}
+        className={`live-bar fixed ${positionClass} z-30 flex items-center gap-2 rounded-full border border-line bg-panel/95 py-1.5 pr-1.5 pl-2.5 text-xs shadow-[0_12px_40px_rgb(0_0_0/0.55)] select-none ${
+          dragging ? "cursor-grabbing" : "cursor-grab"
+        }`}
+      >
+        <span
+          title="드래그하여 이동 · 더블클릭 시 위치 초기화"
+          onDoubleClick={resetPos}
+          className="text-muted/70 hover:text-text"
+        >
+          <GripIcon />
+        </span>
+        {failed ? (
+          <span className="size-2 shrink-0 rounded-full bg-danger" aria-hidden />
+        ) : (
+          <Meter levels={live.levels} />
+        )}
+        {backend && (
+          <span className="shrink-0 text-[11px] font-medium text-shell">
+            {LIVE_NAMES[backend]}
+          </span>
+        )}
+        {!failed && (
+          <button
+            type="button"
+            aria-label="음소거"
+            aria-pressed={muted}
+            title={muted ? "음소거 해제" : "음소거"}
+            onClick={live.toggleMute}
+            className={`grid size-7 place-items-center rounded-full border ${
+              muted ? "border-danger/50 bg-danger/10 text-danger" : "border-line hover:bg-line"
+            }`}
+          >
+            <MuteIcon size={14} />
+          </button>
+        )}
+        <button
+          type="button"
+          aria-label="라이브 통화 펼치기"
+          title="펼치기"
+          onClick={() => setCollapsed(false)}
+          className="grid size-7 place-items-center rounded-full border border-line hover:bg-line"
+        >
+          <ExpandIcon />
+        </button>
+        <button
+          type="button"
+          aria-label={failed ? "닫기" : "통화 종료"}
+          title={failed ? "닫기" : "통화 종료"}
+          onClick={live.stop}
+          className="grid size-7 place-items-center rounded-full bg-red-600 text-white hover:bg-red-500"
+        >
+          <PhoneIcon size={13} className="rotate-[135deg]" />
+        </button>
+      </section>
+    );
+  }
+
   return (
     <section
+      ref={barRef}
       aria-label="라이브 통화"
-      className="live-bar absolute top-3 left-1/2 z-30 flex w-max max-w-[min(680px,calc(100%-32px))] -translate-x-1/2 items-center gap-3 rounded-2xl border border-line bg-panel/95 py-2 pr-2 pl-4 text-xs shadow-[0_12px_40px_rgb(0_0_0/0.55)]"
+      style={positionStyle}
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={endDrag}
+      onPointerCancel={endDrag}
+      className={`live-bar fixed ${positionClass} z-30 flex w-max max-w-[min(680px,calc(100%-32px))] items-center gap-3 rounded-2xl border border-line bg-panel/95 py-2 pr-2 pl-2.5 text-xs shadow-[0_12px_40px_rgb(0_0_0/0.55)] select-none ${
+        dragging ? "cursor-grabbing" : "cursor-grab"
+      }`}
     >
+      <span
+        title="드래그하여 이동 · 더블클릭 시 위치 초기화"
+        onDoubleClick={resetPos}
+        className="flex h-6 shrink-0 items-center px-0.5 text-muted/70 hover:text-text"
+      >
+        <GripIcon />
+      </span>
       {!failed && <Meter levels={live.levels} />}
       {backend && (
         <span className="shrink-0 rounded-full border border-shell/40 px-2 py-0.5 text-[11px] text-shell">
@@ -64,13 +356,13 @@ export function LiveCallBar({ live }: { live: LiveVoice }) {
         </span>
       )}
       {failed ? (
-        <p role="alert" className="selectable min-w-0 break-words text-danger">
+        <p role="alert" className="selectable min-w-0 cursor-text break-words text-danger">
           {error}
         </p>
       ) : (
         <div className="min-w-32 flex-1">
           {error && (
-            <p role="alert" className="selectable break-words text-danger">
+            <p role="alert" className="selectable cursor-text break-words text-danger">
               {error}
             </p>
           )}
@@ -101,11 +393,31 @@ export function LiveCallBar({ live }: { live: LiveVoice }) {
         </span>
       )}
       <div className="flex shrink-0 items-center gap-1.5">
+        {!failed && (
+          <button
+            type="button"
+            aria-label="볼륨 조절"
+            aria-expanded={showVolume}
+            title="마이크 · AI 음성 볼륨"
+            onClick={() => {
+              setShowLog(false);
+              setShowVolume((v) => !v);
+            }}
+            className={`grid size-8 place-items-center rounded-full border ${
+              showVolume ? "border-shell/50 text-shell" : "border-line hover:bg-line"
+            }`}
+          >
+            <VolumeIcon muted={voicePercent === 0} />
+          </button>
+        )}
         <button
           type="button"
           aria-expanded={showLog}
           title="이번 통화의 전체 대화와 도구 실행"
-          onClick={() => setShowLog(!showLog)}
+          onClick={() => {
+            setShowVolume(false);
+            setShowLog(!showLog);
+          }}
           className={`h-8 rounded-full border px-2.5 ${showLog ? "border-shell/50 text-shell" : "border-line hover:bg-line"}`}
         >
           내역
@@ -149,9 +461,66 @@ export function LiveCallBar({ live }: { live: LiveVoice }) {
             </button>
           </>
         )}
+        <button
+          type="button"
+          aria-label="라이브 통화 접기"
+          title="접기"
+          onClick={() => {
+            setShowLog(false);
+            setShowVolume(false);
+            setCollapsed(true);
+          }}
+          className="grid size-8 place-items-center rounded-full border border-line text-muted hover:bg-line hover:text-text"
+        >
+          <CollapseIcon />
+        </button>
       </div>
+      {showVolume && !failed && (
+        <div
+          className={`absolute right-0 w-72 rounded-2xl border border-line bg-panel/95 p-3 shadow-[0_12px_40px_rgb(0_0_0/0.55)] ${
+            pos !== null && pos.y > window.innerHeight * 0.55 ? "bottom-full mb-2" : "top-full mt-2"
+          }`}
+        >
+          <div className="flex flex-col gap-2.5">
+            <label className="flex items-center gap-2.5">
+              <span className="w-12 shrink-0 text-[11px] text-muted">마이크</span>
+              <input
+                type="range"
+                aria-label="마이크 볼륨"
+                aria-valuetext={`${micPercent}%`}
+                min={0}
+                max={MAX_AUDIO_GAIN * 100}
+                step={5}
+                value={micPercent}
+                onChange={(e) => setPreferences({ micVolume: e.target.valueAsNumber / 100 })}
+                className="min-w-0 flex-1 cursor-pointer accent-shell"
+              />
+              <span className="w-10 shrink-0 text-right text-[11px] text-muted tabular-nums">{micPercent}%</span>
+            </label>
+            <label className="flex items-center gap-2.5">
+              <span className="w-12 shrink-0 text-[11px] text-muted">AI 음성</span>
+              <input
+                type="range"
+                aria-label="실시간 음성 볼륨"
+                aria-valuetext={`${voicePercent}%`}
+                min={0}
+                max={MAX_AUDIO_GAIN * 100}
+                step={5}
+                value={voicePercent}
+                onChange={(e) => setPreferences({ liveVoiceVolume: e.target.valueAsNumber / 100 })}
+                className="min-w-0 flex-1 cursor-pointer accent-shell"
+              />
+              <span className="w-10 shrink-0 text-right text-[11px] text-muted tabular-nums">{voicePercent}%</span>
+            </label>
+          </div>
+        </div>
+      )}
       {showLog && (
-        <div className="selectable absolute top-full right-0 left-0 mt-2 max-h-80 min-w-80 overflow-y-auto rounded-2xl border border-line bg-panel/95 p-3 shadow-[0_12px_40px_rgb(0_0_0/0.55)]">
+        <div
+          className={`selectable absolute right-0 left-0 max-h-80 min-w-80 cursor-text overflow-y-auto rounded-2xl border border-line bg-panel/95 p-3 shadow-[0_12px_40px_rgb(0_0_0/0.55)] ${
+            pos !== null && pos.y > window.innerHeight * 0.55 ? "bottom-full mb-2" : "top-full mt-2"
+          }`}
+        >
           <CallLines lines={log} />
           <div ref={logEnd} />
         </div>

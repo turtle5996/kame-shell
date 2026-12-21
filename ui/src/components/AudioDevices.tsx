@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { setPreferences, usePreferences } from "../preferences";
+import { MAX_AUDIO_GAIN, setPreferences, usePreferences } from "../preferences";
 import { BUTTON, Card, FIELD, OutcomeText, Row, useJob } from "./SettingsParts";
 
 const canChooseSpeaker =
@@ -70,9 +70,11 @@ interface Props {
 
 /** Which microphone and speaker this window uses; stored here, as other machines have other ones. */
 export function AudioDevices({ active, browserStt, browserTts }: Props) {
-  const { micDeviceId, speakerDeviceId } = usePreferences();
+  const { micDeviceId, speakerDeviceId, micVolume, liveVoiceVolume } = usePreferences();
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const job = useJob<"refresh">();
+  const micPercent = Math.round(micVolume * 100);
+  const livePercent = Math.round(liveVoiceVolume * 100);
 
   const refresh = useCallback(() => {
     listDevices().then(setDevices, () => {});
@@ -138,6 +140,56 @@ export function AudioDevices({ active, browserStt, browserTts }: Props) {
           disabled={!canChooseSpeaker}
           onChange={(id) => setPreferences({ speakerDeviceId: id })}
         />
+      </Row>
+      <Row title="마이크 볼륨" hint="실시간 통화에서 마이크 입력 크기를 조절합니다 (기본 100%).">
+        <div className="flex shrink-0 items-center gap-2">
+          <input
+            type="range"
+            aria-label="마이크 볼륨"
+            aria-valuetext={`${micPercent}%`}
+            min={0}
+            max={MAX_AUDIO_GAIN * 100}
+            step={5}
+            value={micPercent}
+            onChange={(e) => setPreferences({ micVolume: e.target.valueAsNumber / 100 })}
+            className="w-40 shrink-0 cursor-pointer accent-shell"
+          />
+          <span className="w-11 shrink-0 text-right text-xs text-muted tabular-nums">{micPercent}%</span>
+          {micPercent !== 100 && (
+            <button
+              type="button"
+              onClick={() => setPreferences({ micVolume: 1 })}
+              className="rounded px-1.5 py-0.5 text-[11px] text-muted hover:bg-line hover:text-text"
+            >
+              초기화
+            </button>
+          )}
+        </div>
+      </Row>
+      <Row title="실시간 음성 볼륨" hint="Gemini Live / OpenAI Realtime AI 목소리 크기를 조절합니다 (기본 100%).">
+        <div className="flex shrink-0 items-center gap-2">
+          <input
+            type="range"
+            aria-label="실시간 음성 볼륨"
+            aria-valuetext={`${livePercent}%`}
+            min={0}
+            max={MAX_AUDIO_GAIN * 100}
+            step={5}
+            value={livePercent}
+            onChange={(e) => setPreferences({ liveVoiceVolume: e.target.valueAsNumber / 100 })}
+            className="w-40 shrink-0 cursor-pointer accent-shell"
+          />
+          <span className="w-11 shrink-0 text-right text-xs text-muted tabular-nums">{livePercent}%</span>
+          {livePercent !== 100 && (
+            <button
+              type="button"
+              onClick={() => setPreferences({ liveVoiceVolume: 1 })}
+              className="rounded px-1.5 py-0.5 text-[11px] text-muted hover:bg-line hover:text-text"
+            >
+              초기화
+            </button>
+          )}
+        </div>
       </Row>
     </Card>
   );

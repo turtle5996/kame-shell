@@ -30,6 +30,10 @@ export interface Preferences {
   micDeviceId: string;
   /** Speaker of the voice output; the system's when empty. */
   speakerDeviceId: string;
+  /** Input gain for live voice microphone capture (0 to MAX_AUDIO_GAIN). */
+  micVolume: number;
+  /** Output gain for live voice (Gemini Live / OpenAI Realtime) playback (0 to MAX_AUDIO_GAIN). */
+  liveVoiceVolume: number;
   quotaDisplayMode: QuotaDisplayMode;
   /** The macOS permissions were offered once; they stay in the settings. */
   permissionsOnboardingDismissed: boolean;
@@ -38,6 +42,13 @@ export interface Preferences {
 }
 
 export const MIN_VOLUME = 0.1;
+export const MAX_AUDIO_GAIN = 2;
+
+export function clampAudioGain(value: unknown, fallback = 1): number {
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.min(MAX_AUDIO_GAIN, Math.max(0, value))
+    : fallback;
+}
 
 /** Hub particles relative to the normal amount. */
 export const DENSITY: Record<Preferences["density"], number> = { low: 0.45, normal: 1, high: 1.6 };
@@ -56,6 +67,8 @@ const DEFAULTS: Preferences = {
   soundOnlyBackground: false,
   micDeviceId: "",
   speakerDeviceId: "",
+  micVolume: 1,
+  liveVoiceVolume: 1,
   quotaDisplayMode: "remaining",
   permissionsOnboardingDismissed: false,
   pinnedProjects: [],
@@ -86,6 +99,8 @@ function load(): Preferences {
       soundOnlyBackground: stored.soundOnlyBackground === true,
       micDeviceId: typeof stored.micDeviceId === "string" ? stored.micDeviceId : "",
       speakerDeviceId: typeof stored.speakerDeviceId === "string" ? stored.speakerDeviceId : "",
+      micVolume: clampAudioGain(stored.micVolume),
+      liveVoiceVolume: clampAudioGain(stored.liveVoiceVolume),
       quotaDisplayMode: stored.quotaDisplayMode === "used" ? "used" : "remaining",
       permissionsOnboardingDismissed: stored.permissionsOnboardingDismissed === true,
       pinnedProjects: Array.isArray(stored.pinnedProjects)
@@ -112,6 +127,8 @@ const listeners = new Set<() => void>();
 export function setPreferences(change: Partial<Preferences>) {
   current = { ...current, ...change };
   current.fontScale = clampFontScale(current.fontScale);
+  current.micVolume = clampAudioGain(current.micVolume);
+  current.liveVoiceVolume = clampAudioGain(current.liveVoiceVolume);
   apply(current);
   try {
     localStorage.setItem(KEY, JSON.stringify(current));

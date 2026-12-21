@@ -16,7 +16,7 @@ import {
   type LiveEvent,
   type TranscriptLine,
 } from "./liveAudio";
-import { getPreferences } from "./preferences";
+import { getPreferences, usePreferences } from "./preferences";
 
 export type LiveStatus = "idle" | "connecting" | "live" | "error";
 
@@ -35,6 +35,8 @@ const SILENT: LiveLevels = { mic: 0, ai: 0 };
 
 interface Call {
   mute: (muted: boolean) => void;
+  setMicVolume: (volume: number) => void;
+  setVoiceVolume: (volume: number) => void;
   levels: () => LiveLevels;
   end: () => void;
 }
@@ -71,9 +73,12 @@ const openMicrophone = async () => {
 };
 
 /** Plays the pieces of an answer one right after the other. */
-function createPlayer(context: AudioContext) {
+function createPlayer(context: AudioContext, initialVolume: number) {
+  const gain = context.createGain();
+  gain.gain.value = initialVolume;
   const analyser = context.createAnalyser();
   analyser.fftSize = 1024;
+  gain.connect(analyser);
   analyser.connect(context.destination);
   const window = new Float32Array(analyser.fftSize);
   const sources = new Set<AudioBufferSourceNode>();
@@ -85,12 +90,15 @@ function createPlayer(context: AudioContext) {
       buffer.copyToChannel(samples, 0);
       const source = context.createBufferSource();
       source.buffer = buffer;
-      source.connect(analyser);
+      source.connect(gain);
       source.onended = () => sources.delete(source);
       sources.add(source);
       if (nextPlayTime < context.currentTime) nextPlayTime = context.currentTime + LEAD_S;
       source.start(nextPlayTime);
       nextPlayTime += buffer.duration;
+    },
+    setVolume(volume: number) {
+      gain.gain.value = volume;
     },
     /** Barge-in: silence at once. */
     stop() {
@@ -118,13 +126,15 @@ function openCall({ onEvent, onEnd, onFail }: Handlers): Call {
   const input = new AudioContext();
   void output.resume();
   void input.resume();
-  const player = createPlayer(output);
+  const initialPrefs = getPreferences();
+  const player = createPlayer(output, initialPrefs.liveVoiceVolume);
 
   let stream: MediaStream | undefined;
   let socket: WebSocket | undefined;
   let processor: ScriptProcessorNode | undefined;
   let ended = false;
   let muted = false;
+  let micGain = initialPrefs.micVolume;
   let micLevel = 0;
 
   const end = () => {
@@ -152,11 +162,21 @@ function openCall({ onEvent, onEnd, onFail }: Handlers): Call {
     });
     // Deprecated, but an AudioWorklet needs a script file of its own next to the
     // bundle, and the work is too little to be worth one.
+    let scaled = new Float32Array(2048);
     processor = input.createScriptProcessor(2048, 1, 1);
     processor.onaudioprocess = (e) => {
       const samples = e.inputBuffer.getChannelData(0);
-      micLevel = toLevel(rms(samples));
-      push(samples);
+      let frame: Float32Array = samples;
+      if (micGain !== 1) {
+        if (scaled.length !== samples.length) scaled = new Float32Array(samples.length);
+        for (let i = 0; i < samples.length; i++) {
+          const v = samples[i]! * micGain;
+          scaled[i] = v > 1 ? 1 : v < -1 ? -1 : v;
+        }
+        frame = scaled;
+      }
+      micLevel = toLevel(rms(frame));
+      push(frame);
     };
     input.createMediaStreamSource(microphone).connect(processor);
     // It only runs while connected; its output stays silent.
@@ -219,12 +239,19 @@ function openCall({ onEvent, onEnd, onFail }: Handlers): Call {
       muted = next;
       applyMute();
     },
+    setMicVolume: (volume) => {
+      micGain = volume;
+    },
+    setVoiceVolume: (volume) => {
+      player.setVolume(volume);
+    },
     levels: () => ({ mic: muted ? 0 : micLevel, ai: player.level() }),
   };
 }
 
 /** A phone call with a speech-to-speech AI. Once per window, like `useVoice`. */
 export function useLiveVoice() {
+  const { micVolume, liveVoiceVolume } = usePreferences();
   const [status, setStatus] = useState<LiveStatus>("idle");
   const [muted, setMuted] = useState(false);
   const [backend, setBackend] = useState<LiveBackend | null>(null);
@@ -317,6 +344,14 @@ export function useLiveVoice() {
     const { mic, ai } = levels();
     return Math.max(mic, ai);
   }, [levels]);
+
+  useEffect(() => {
+    call.current?.setMicVolume(micVolume);
+  }, [micVolume]);
+
+  useEffect(() => {
+    call.current?.setVoiceVolume(liveVoiceVolume);
+  }, [liveVoiceVolume]);
 
   useEffect(
     () => () => {
