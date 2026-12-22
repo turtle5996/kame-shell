@@ -1,6 +1,9 @@
 import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { isTauri } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { App } from "./App";
+import { OverlayApp } from "./components/OverlayApp";
 import { allowsNativeMenu } from "./components/ContextMenu";
 // Loading this also applies the saved text size, before anything is drawn.
 import { getPreferences, setPreferences, usePreferences } from "./preferences";
@@ -59,9 +62,24 @@ function FontScaleController() {
   );
 }
 
+const isOverlay =
+  (isTauri() && getCurrentWindow().label === "overlay") ||
+  new URLSearchParams(location.search).get("window") === "overlay";
+
+if (isOverlay) {
+  document.documentElement.style.background = "transparent";
+  document.body.style.background = "transparent";
+}
+
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <App />
-    <FontScaleController />
+    {isOverlay ? (
+      <OverlayApp />
+    ) : (
+      <>
+        <App />
+        <FontScaleController />
+      </>
+    )}
   </StrictMode>,
 );

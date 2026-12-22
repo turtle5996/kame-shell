@@ -38,6 +38,7 @@ interface Call {
   setMicVolume: (volume: number) => void;
   setVoiceVolume: (volume: number) => void;
   levels: () => LiveLevels;
+  sendText: (text: string) => boolean;
   end: () => void;
 }
 
@@ -247,6 +248,11 @@ function openCall({ context, onEvent, onEnd, onFail }: Handlers): Call {
       player.setVolume(volume);
     },
     levels: () => ({ mic: muted ? 0 : micLevel, ai: player.level() }),
+    sendText: (text) => {
+      if (!socket || socket.readyState !== WebSocket.OPEN) return false;
+      socket.send(JSON.stringify({ type: "text", text }));
+      return true;
+    },
   };
 }
 
@@ -349,6 +355,13 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
     return Math.max(mic, ai);
   }, [levels]);
 
+  const sendText = useCallback((text: string): boolean => {
+    const trimmed = text.trim();
+    if (!trimmed || !call.current?.sendText(trimmed)) return false;
+    setLog((lines) => [...lines, { kind: "transcript", role: "user", text: trimmed }]);
+    return true;
+  }, []);
+
   useEffect(() => {
     call.current?.setMicVolume(micVolume);
   }, [micVolume]);
@@ -367,8 +380,8 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
 
   const active = status === "connecting" || status === "live";
   return useMemo(
-    () => ({ status, active, muted, backend, transcript, log, toolStatus, error, level, levels, start, stop, toggleMute }),
-    [status, active, muted, backend, transcript, log, toolStatus, error, level, levels, start, stop, toggleMute],
+    () => ({ status, active, muted, backend, transcript, log, toolStatus, error, level, levels, start, stop, toggleMute, sendText }),
+    [status, active, muted, backend, transcript, log, toolStatus, error, level, levels, start, stop, toggleMute, sendText],
   );
 }
 

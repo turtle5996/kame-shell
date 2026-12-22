@@ -1,0 +1,88 @@
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import { emit, listen } from "@tauri-apps/api/event";
+import { useEffect, useRef, useState } from "react";
+import { isLiveBackend } from "./liveAudio";
+import {
+  OVERLAY_CMD_EVENT,
+  OVERLAY_LEVELS_EVENT,
+  OVERLAY_STATE_EVENT,
+  OVERLAY_VISIBILITY_EVENT,
+  type OverlayCmd,
+  type OverlayState,
+} from "./overlayProtocol";
+import { usePreferences } from "./preferences";
+import type { LiveVoice } from "./useLiveVoice";
+
+const LEVEL_MS = 62;
+
+interface Options {
+  live: LiveVoice;
+  activeNodeName: string;
+  defaultBackend: string | null;
+}
+
+/** Keeps the floating mini window in step with the call, and obeys its buttons. */
+export function useOverlayBridge({ live, activeNodeName, defaultBackend }: Options) {
+  const { overlayShortcut, overlayEnabled, overlayAvatar } = usePreferences();
+  const [visible, setVisible] = useState(false);
+  const liveRef = useRef(live);
+  liveRef.current = live;
+  const defaultRef = useRef(defaultBackend);
+  defaultRef.current = defaultBackend;
+
+  const state: OverlayState = {
+    status: live.status,
+    muted: live.muted,
+    backend: live.backend,
+    transcript: live.transcript,
+    toolStatus: live.toolStatus,
+    error: live.error,
+    activeNodeName,
+    avatar: overlayAvatar,
+    defaultBackend,
+  };
+  const stateRef = useRef(state);
+  stateRef.current = state;
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    invoke("overlay_set_shortcut", { shortcut: overlayShortcut, enabled: overlayEnabled }).catch(() => {});
+  }, [overlayShortcut, overlayEnabled]);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    const publish = () => void emit(OVERLAY_STATE_EVENT, stateRef.current).catch(() => {});
+    const offs = [
+      listen<{ visible: boolean }>(OVERLAY_VISIBILITY_EVENT, (e) => {
+        setVisible(e.payload.visible);
+        if (e.payload.visible) publish();
+      }),
+      listen<OverlayCmd>(OVERLAY_CMD_EVENT, (e) => {
+        const l = liveRef.current;
+        const cmd = e.payload;
+        if (cmd.type === "request_state") publish();
+        else if (cmd.type === "start") {
+          const wanted = isLiveBackend(l.backend) ? l.backend : isLiveBackend(defaultRef.current) ? defaultRef.current : "gemini_live";
+          l.start(wanted);
+        } else if (cmd.type === "stop") l.stop();
+        else if (cmd.type === "toggle_mute") l.toggleMute();
+        else if (cmd.type === "send_text") l.sendText(cmd.text);
+      }),
+    ];
+    invoke<boolean>("overlay_is_visible").then(setVisible).catch(() => {});
+    return () => offs.forEach((p) => void p.then((off) => off()));
+  }, []);
+
+  const { status, muted, backend, transcript, toolStatus, error } = live;
+  useEffect(() => {
+    if (!isTauri()) return;
+    void emit(OVERLAY_STATE_EVENT, stateRef.current).catch(() => {});
+  }, [status, muted, backend, transcript, toolStatus, error, activeNodeName, overlayAvatar, defaultBackend]);
+
+  const sending = visible && live.active;
+  useEffect(() => {
+    if (!isTauri() || !sending) return;
+    const id = setInterval(() => void emit(OVERLAY_LEVELS_EVENT, liveRef.current.levels()).catch(() => {}), LEVEL_MS);
+    return () => clearInterval(id);
+  }, [sending]);
+}

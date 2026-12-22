@@ -1,3 +1,4 @@
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { LIVE_NAMES } from "../liveAudio";
 import { MAX_AUDIO_GAIN, setPreferences, usePreferences } from "../preferences";
@@ -460,6 +461,16 @@ export function LiveCallBar({ live }: { live: LiveVoice }) {
               통화 종료
             </button>
           </>
+        )}
+        {isTauri() && (
+          <button
+            type="button"
+            title="화면 위로 띄우기"
+            onClick={() => void invoke("overlay_toggle").catch(() => {})}
+            className="h-8 rounded-full border border-line px-2.5 text-xs text-muted hover:bg-line hover:text-text"
+          >
+            화면 위로 띄우기
+          </button>
         )}
         <button
           type="button"

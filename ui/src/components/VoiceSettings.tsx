@@ -1,3 +1,4 @@
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, call } from "../api";
 import type {
@@ -10,6 +11,8 @@ import type {
   VoiceTestResult,
 } from "../types";
 import { isLiveBackend } from "../liveAudio";
+import { DEFAULT_OVERLAY_SHORTCUT, eventToShortcut, formatShortcut } from "../overlayProtocol";
+import { setPreferences, usePreferences } from "../preferences";
 import { useLiveVoiceContext } from "../useLiveVoice";
 import { playThroughSpeaker } from "../useVoice";
 import { isKorean, MAX_RATE, MIN_RATE, sortVoices, speechRate } from "../voices";
@@ -512,6 +515,112 @@ function liveSummary(hub: VoiceConfig): string {
   ].join(" · ");
 }
 
+const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
+
+/** The floating mini window above all other windows. */
+function OverlayCard() {
+  const { overlayEnabled, overlayShortcut, overlayAvatar } = usePreferences();
+  const [recording, setRecording] = useState(false);
+  const [error, setError] = useState("");
+  const [avatarError, setAvatarError] = useState("");
+  const tauri = isTauri();
+
+  useEffect(() => {
+    if (!recording) return;
+    const onKey = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape") return setRecording(false);
+      const next = eventToShortcut(e);
+      if (!next) return;
+      setRecording(false);
+      setError("");
+      if (!tauri) return setPreferences({ overlayShortcut: next });
+      invoke("overlay_set_shortcut", { shortcut: next, enabled: overlayEnabled }).then(
+        () => setPreferences({ overlayShortcut: next }),
+        (err: unknown) => setError(String(err)),
+      );
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [recording, overlayEnabled, tauri]);
+
+  const reset = () => {
+    setError("");
+    setPreferences({ overlayShortcut: DEFAULT_OVERLAY_SHORTCUT });
+    if (tauri) {
+      invoke("overlay_set_shortcut", { shortcut: DEFAULT_OVERLAY_SHORTCUT, enabled: overlayEnabled }).catch((err: unknown) =>
+        setError(String(err)),
+      );
+    }
+  };
+
+  const pickAvatar = (file: File | undefined) => {
+    setAvatarError("");
+    if (!file) return;
+    if (!["image/png", "image/gif", "image/webp"].includes(file.type)) return setAvatarError("PNG, GIF, WebP 이미지만 쓸 수 있습니다.");
+    if (file.size > MAX_AVATAR_BYTES) return setAvatarError("2MB 이하의 이미지만 쓸 수 있습니다.");
+    const reader = new FileReader();
+    reader.onload = () => setPreferences({ overlayAvatar: String(reader.result) });
+    reader.onerror = () => setAvatarError("이미지를 읽지 못했습니다.");
+    reader.readAsDataURL(file);
+  };
+
+  return (
+    <Card title="화면 위 미니 창" hint="다른 창 위에 떠 있는 작은 음성 창입니다." keywords="오버레이 overlay 단축키 캐릭터 아바타 오브">
+      <Row title="단축키로 미니 창 호출">
+        <Switch
+          label="단축키로 미니 창 호출"
+          checked={overlayEnabled}
+          onChange={(overlayEnabled) => setPreferences({ overlayEnabled })}
+        />
+      </Row>
+      {tauri && (
+        <Row title="미니 창" hint="지금 바로 열거나 숨깁니다.">
+          <button type="button" className={BUTTON} onClick={() => void invoke("overlay_toggle").catch((e) => setError(String(e)))}>
+            미니 창 열기 / 숨기기
+          </button>
+        </Row>
+      )}
+      <Row title="호출 단축키" hint={error ? <span className="text-danger">{error}</span> : "누른 뒤 원하는 키 조합을 입력하세요. Esc로 취소합니다."}>
+        <div className="flex items-center gap-2">
+          <button type="button" className={BUTTON} onClick={() => setRecording((r) => !r)} aria-pressed={recording}>
+            {recording ? "키를 누르세요…" : formatShortcut(overlayShortcut)}
+          </button>
+          <button type="button" className={BUTTON} disabled={overlayShortcut === DEFAULT_OVERLAY_SHORTCUT} onClick={reset}>
+            기본값
+          </button>
+        </div>
+      </Row>
+      <Row
+        title="캐릭터"
+        hint={avatarError ? <span className="text-danger">{avatarError}</span> : "기본 파란 오브 대신 2D 캐릭터 이미지(PNG·GIF·WebP, 2MB 이하)를 보여줍니다."}
+      >
+        <div className="flex items-center gap-2">
+          {overlayAvatar && <img src={overlayAvatar} alt="캐릭터 미리보기" className="size-10 rounded-full border border-line object-cover" />}
+          <label className={`${BUTTON} cursor-pointer`}>
+            이미지 등록
+            <input
+              type="file"
+              accept="image/png,image/gif,image/webp"
+              className="hidden"
+              onChange={(e) => {
+                pickAvatar(e.target.files?.[0]);
+                e.target.value = "";
+              }}
+            />
+          </label>
+          {overlayAvatar && (
+            <button type="button" className={BUTTON} onClick={() => setPreferences({ overlayAvatar: "" })}>
+              기본 오브로 되돌리기
+            </button>
+          )}
+        </div>
+      </Row>
+    </Card>
+  );
+}
+
 interface LiveCardProps {
   config: VoiceConfig;
   nodes: Node[];
@@ -724,6 +833,7 @@ export function VoiceSettings({ nodes, online, active }: Props) {
   return (
     <>
       <LiveCard config={config} nodes={nodes} online={online} busy={busy} onChange={change} />
+      <OverlayCard />
       <LiveCallHistory />
       <Card title="음성 대화" keywords="음성 모드 push to talk option space 핸즈프리 vad 언어 한국어 영어">
         <Row title="음성 모드" hint={MODE_HINTS[config.voice_mode]}>

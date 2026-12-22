@@ -20,6 +20,7 @@ import { getPreferences, setPreferences, usePreferences } from "./preferences";
 import { hasAi, isOffered, toSystems, withMainHost } from "./systems";
 import type { Project, Worktree } from "./types";
 import { useCore } from "./useCore";
+import { useOverlayBridge } from "./overlayBridge";
 import { LiveVoiceContext, useLiveVoice } from "./useLiveVoice";
 import { columnOf, useTasks } from "./useTasks";
 import { useVoice, VoiceContext } from "./useVoice";
@@ -124,6 +125,19 @@ export function App() {
   liveContextRef.current.nodeId =
     target?.project?.node_id ?? current?.node.id ?? mainHost?.id ?? null;
   liveContextRef.current.projectId = target?.project?.id ?? null;
+  const [defaultLiveBackend, setDefaultLiveBackend] = useState<string | null>(null);
+  useEffect(() => {
+    if (core.link !== "online") return;
+    api.voiceSettings().then(
+      (v) => setDefaultLiveBackend(v.live_backend && v.live_backend !== "off" ? v.live_backend : null),
+      () => {},
+    );
+  }, [core.link]);
+  useOverlayBridge({
+    live,
+    activeNodeName: nodes.find((n) => n.id === liveContextRef.current.nodeId)?.name ?? "",
+    defaultBackend: live.backend ?? defaultLiveBackend ?? "gemini_live",
+  });
 
   const visit = useCallback(
     (id: string | null) => {

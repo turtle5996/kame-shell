@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { DEFAULT_OVERLAY_SHORTCUT } from "./overlayProtocol";
 import { isSoundId, type SoundId } from "./sound";
 import { applyFontScale, clampFontScale, DEFAULT_FONT_SCALE } from "./useFontScale";
 
@@ -39,6 +40,11 @@ export interface Preferences {
   permissionsOnboardingDismissed: boolean;
   /** Ids of the projects that come first in the sidebar. */
   pinnedProjects: string[];
+  /** Floating voice overlay can be called by its shortcut. */
+  overlayEnabled: boolean;
+  overlayShortcut: string;
+  /** Data URL of a PNG/GIF/WebP character for the overlay; the blue orb when empty. */
+  overlayAvatar: string;
 }
 
 export const MIN_VOLUME = 0.1;
@@ -72,6 +78,9 @@ const DEFAULTS: Preferences = {
   quotaDisplayMode: "remaining",
   permissionsOnboardingDismissed: false,
   pinnedProjects: [],
+  overlayEnabled: true,
+  overlayShortcut: DEFAULT_OVERLAY_SHORTCUT,
+  overlayAvatar: "",
 };
 
 /** Older versions stored a switch, whose "on" did not overrule the system. */
@@ -106,6 +115,15 @@ function load(): Preferences {
       pinnedProjects: Array.isArray(stored.pinnedProjects)
         ? stored.pinnedProjects.filter((id) => typeof id === "string")
         : [],
+      overlayEnabled: stored.overlayEnabled !== false,
+      overlayShortcut:
+        typeof stored.overlayShortcut === "string" && stored.overlayShortcut
+          ? stored.overlayShortcut
+          : DEFAULT_OVERLAY_SHORTCUT,
+      overlayAvatar:
+        typeof stored.overlayAvatar === "string" && stored.overlayAvatar.startsWith("data:image/")
+          ? stored.overlayAvatar
+          : "",
     };
   } catch {
     return DEFAULTS;

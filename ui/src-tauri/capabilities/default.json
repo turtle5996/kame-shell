@@ -3,10 +3,18 @@
   "identifier": "default",
   "description": "The main window calls the app's own commands, and updates the app",
   "windows": [
-    "main"
+    "main",
+    "overlay"
   ],
   "permissions": [
     "core:default",
+    "core:event:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-set-size",
+    "core:window:allow-show",
+    "core:window:allow-hide",
+    "core:window:allow-set-focus",
+    "core:window:allow-is-visible",
     "updater:default",
     "process:allow-restart",
     "opener:allow-open-url"

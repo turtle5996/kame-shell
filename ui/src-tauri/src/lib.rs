@@ -3,6 +3,7 @@
 
 mod finder;
 mod macos;
+mod overlay;
 
 use anyhow::{Context, Result};
 use kame_core::RemoteMainHost;
@@ -259,12 +260,24 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .setup(|app| {
+            overlay::setup(app.handle());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             core_connection,
             resolve_connection,
             finder::reveal_in_finder,
             macos::macos_permissions,
-            macos::open_macos_privacy
+            macos::open_macos_privacy,
+            overlay::overlay_toggle,
+            overlay::overlay_show,
+            overlay::overlay_hide,
+            overlay::overlay_set_expanded,
+            overlay::overlay_set_shortcut,
+            overlay::overlay_show_main,
+            overlay::overlay_is_visible
         ])
         .run(tauri::generate_context!())
         .expect("failed to start the desktop app");
