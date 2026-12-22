@@ -491,6 +491,34 @@ function LiveFields({ config, disabled, onChange, children }: LiveFieldsProps) {
               onChange={(minutes) => onChange({ live_idle_minutes: Number(minutes) })}
             />
           </Row>
+          <Row
+            title="컴퓨터 유즈 AI (선택)"
+            hint="라이브 통화의 컴퓨터 작업(CLI·브라우저·GUI)을 맡길 기본 AI입니다."
+          >
+            <select
+              aria-label="컴퓨터 유즈 AI (선택)"
+              value={config.live_computer_use_ai ?? ""}
+              disabled={disabled}
+              onChange={(e) => onChange({ live_computer_use_ai: e.target.value })}
+              className={`${FIELD} max-w-60`}
+            >
+              <option value="">현재 노드의 기본 AI</option>
+              <option value="claude">Claude</option>
+              <option value="antigravity">Antigravity</option>
+              {config.live_computer_use_ai &&
+                !["claude", "antigravity"].includes(config.live_computer_use_ai) && (
+                  <option value={config.live_computer_use_ai}>{config.live_computer_use_ai}</option>
+                )}
+            </select>
+          </Row>
+          <TextRow
+            title="컴퓨터 유즈 모델 (선택)"
+            hint="예: sonnet, opus, helium, neon. 비워 두면 기본 모델을 사용합니다. Enter로 저장합니다."
+            placeholder="기본 모델 (경량 모델 추천)"
+            value={config.live_computer_use_model ?? ""}
+            disabled={disabled}
+            onSave={(live_computer_use_model) => onChange({ live_computer_use_model })}
+          />
           {children}
         </>
       )}

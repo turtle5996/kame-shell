@@ -18,7 +18,7 @@ use crate::{
 use axum::{
     extract::{
         ws::{Message as ClientFrame, WebSocket, WebSocketUpgrade},
-        State,
+        Query, State,
     },
     response::Response,
 };
@@ -26,6 +26,7 @@ use futures::{SinkExt, StreamExt};
 use kame_protocol::*;
 use kame_voice::ApiAccess;
 use reqwest::Url;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::{
@@ -65,6 +66,22 @@ const SPAWN_WORKER: &str = "kame_spawn_worker";
 const WORKER_STATUS: &str = "kame_worker_status";
 const END_CALL: &str = "kame_end_call";
 const WEB_SEARCH: &str = "kame_web_search";
+const COMPUTER_TASK: &str = "kame_computer_task";
+
+/// Context passed when opening `/ws/voice/live` plus saved computer-use defaults.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LiveContext {
+    pub active_node_id: Option<String>,
+    pub active_project_id: Option<String>,
+    pub computer_use_ai: Option<String>,
+    pub computer_use_model: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct LiveQuery {
+    pub node_id: Option<String>,
+    pub project_id: Option<String>,
+}
 /// Time after `kame_end_call` for a farewell to finish before closing.
 const HANG_UP_DELAY: Duration =
     if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(2) };
@@ -116,7 +133,7 @@ struct Tool {
     parameters: &'static [(&'static str, &'static str, bool)],
 }
 
-const TOOLS: [Tool; 5] = [
+const TOOLS: [Tool; 6] = [
     Tool {
         name: ASK_NODE,
         description: "클러스터의 다른 서버(노드)에 있는 AI에게 메시지나 명령을 보내고 답을 받는다. \
@@ -155,6 +172,30 @@ const TOOLS: [Tool; 5] = [
         name: WEB_SEARCH,
         description: "최신 뉴스, 날씨, 가격, 문서 등 실시간 웹 정보가 필요할 때 로컬 AI CLI로 웹을 검색한다.",
         parameters: &[("query", "검색할 키워드 또는 질문", true)],
+    },
+    Tool {
+        name: COMPUTER_TASK,
+        description:
+            "컴퓨터 작업(CLI/셸, 웹 브라우저, 화면 확인, GUI 앱 조작)을 별도 실행 세션에 맡겨 처리하고 짧은 결과 요약만 받는다. \
+             스크린샷은 통화에 포함되지 않아 토큰을 아낄 수 있다. 사용자가 노드를 따로 말하지 않으면 묻지 말고 현재 사용 중인 노드에서 바로 실행한다.",
+        parameters: &[
+            ("goal", "수행할 작업 내용. 맥락 없이도 이해되도록 구체적으로 쓴다.", true),
+            (
+                "node",
+                "작업할 노드의 이름 또는 ID. 생략하면 현재 사용 중인 노드(없으면 메인 호스트)를 쓴다.",
+                false,
+            ),
+            (
+                "project",
+                "관련 프로젝트의 이름 또는 ID. 생략하면 현재 열려 있는 프로젝트(같은 노드일 때)를 쓴다.",
+                false,
+            ),
+            (
+                "model",
+                "사용자가 특정 모델(예: sonnet, opus, helium, neon 등)을 직접 말했을 때만 지정한다.",
+                false,
+            ),
+        ],
     },
 ];
 
@@ -264,9 +305,19 @@ impl Session {
 }
 
 /// `GET /ws/voice/live`
-pub(crate) async fn connect(State(core): State<AppState>, upgrade: WebSocketUpgrade) -> Response {
+pub(crate) async fn connect(
+    State(core): State<AppState>,
+    Query(query): Query<LiveQuery>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let clean = |v: Option<String>| v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    let ctx = LiveContext {
+        active_node_id: clean(query.node_id),
+        active_project_id: clean(query.project_id),
+        ..Default::default()
+    };
     upgrade.max_message_size(MAX_CLIENT_MESSAGE).on_upgrade(move |mut client| async move {
-        if let Err(message) = run(&core, &mut client).await {
+        if let Err(message) = run(&core, &mut client, ctx).await {
             tracing::warn!(message, "live voice ended");
             // Fails if it is the client who is gone.
             let _ = tell(&mut client, LiveServerMsg::Error { message }).await;
@@ -275,24 +326,35 @@ pub(crate) async fn connect(State(core): State<AppState>, upgrade: WebSocketUpgr
     })
 }
 
-async fn run(core: &AppState, client: &mut WebSocket) -> Result<(), String> {
+async fn run(core: &AppState, client: &mut WebSocket, mut ctx: LiveContext) -> Result<(), String> {
     let text = |error: AppError| error.message;
     let (settings, keys) = voice::effective_live(core).await.map_err(text)?;
+    ctx.computer_use_ai = settings.live_computer_use_ai.clone();
+    ctx.computer_use_model = settings.live_computer_use_model.clone();
     let session = Session::new(&settings, &keys)?;
-    let instructions = instructions(core).await.map_err(text)?;
+    let instructions = instructions(core, &ctx).await.map_err(text)?;
     let mut log = CallLog::new(&core.store.db);
-    let result = converse(core, client, session, &instructions, &mut log).await;
+    let result = converse(core, client, session, &instructions, &ctx, &mut log).await;
     log.end(result.as_ref().err()).await;
     result
 }
 
 /// Who the model is and what it can reach.
-async fn instructions(core: &Core) -> CoreResult<String> {
+async fn instructions(core: &Core, ctx: &LiveContext) -> CoreResult<String> {
     let (nodes, profiles, projects) = (
         core.store.nodes().await?,
         core.store.profiles().await?,
         core.store.projects().await?,
     );
+    let active_node = ctx
+        .active_node_id
+        .as_deref()
+        .and_then(|id| nodes.iter().find(|n| n.id == id))
+        .or_else(|| nodes.iter().find(|n| n.is_main_host));
+    let active_project = ctx
+        .active_project_id
+        .as_deref()
+        .and_then(|id| projects.iter().find(|p| p.id == id));
     let node_names: Vec<_> = nodes
         .iter()
         .map(|n| format!("{}{}", n.name, if n.is_main_host { "(메인 호스트)" } else { "" }))
@@ -317,17 +379,29 @@ async fn instructions(core: &Core) -> CoreResult<String> {
     } else {
         format!("\n프로젝트: {}", project_names.join(", "))
     };
+    let active_line = match (active_node, active_project) {
+        (Some(node), Some(project)) => {
+            format!("\n현재 사용 중인 노드: {}\n현재 열려 있는 프로젝트: {}", node.name, project.name)
+        }
+        (Some(node), None) => format!("\n현재 사용 중인 노드: {}", node.name),
+        (None, Some(project)) => format!("\n현재 열려 있는 프로젝트: {}", project.name),
+        (None, None) => String::new(),
+    };
     Ok(format!(
         "너는 여러 서버를 하나로 묶는 개발 셸 kame-shell의 음성 비서다. 사용자가 다른 언어를 쓰지 \
          않는 한 자연스러운 한국어로, 말하듯 짧고 명확하게 답한다. 코드, 긴 경로, 마크다운은 소리 \
          내어 읽지 말고 요약한다.\n\
-         다른 서버에 묻거나 시킬 일은 {ASK_NODE}, 오래 걸리는 코딩 작업은 {SPAWN_WORKER}, 워커의 \
-         진행 상황은 {WORKER_STATUS} 도구를 쓴다. 특정 프로젝트와 관련된 요청이면 {ASK_NODE}나 \
-         {SPAWN_WORKER} 호출 시 `project`에 맞는 프로젝트 이름을 반드시 지정한다(그래야 메인 노드가 \
-         아니라 그 프로젝트 채팅에 기록된다). 최신 정보나 실시간 사실 확인이 필요하면 웹 검색을 사용한다. 사용자가 분명히 요청했을 때만 실행하고, 실행 전에 무엇을 하는지 한마디로 알린다. \
+         다른 서버에 묻거나 시킬 일은 {ASK_NODE}, 화면 확인·브라우저·GUI 앱 조작 등 컴퓨터 작업은 \
+         {COMPUTER_TASK}, 오래 걸리는 코딩 작업은 {SPAWN_WORKER}, 워커의 진행 상황은 {WORKER_STATUS} \
+         도구를 쓴다. 노드 선택 우선순위: 1) 사용자가 말한 노드 → 2) 현재 사용 중인 노드 → 3) 메인 \
+         호스트. 별도 언급이 없으면 어느 노드인지 묻지 말고 현재 사용 중인 노드에서 바로 진행한다. \
+         삭제·결제·전송 같은 위험한 작업만 실행 전에 한 번 확인한다. 특정 프로젝트와 관련된 요청이면 \
+         {ASK_NODE}나 {SPAWN_WORKER} 호출 시 `project`에 맞는 프로젝트 이름을 반드시 지정한다(그래야 \
+         메인 노드가 아니라 그 프로젝트 채팅에 기록된다). 최신 정보나 실시간 사실 확인이 필요하면 웹 \
+         검색을 사용한다. 사용자가 분명히 요청했을 때만 실행하고, 실행 전에 무엇을 하는지 한마디로 알린다. \
          통화를 끝내 달라는 말이 있으면 짧은 작별 인사와 함께 {END_CALL} 도구를 쓴다. \
          결과는 핵심만 전하고, 도구가 실패하면 지어내지 말고 실패했다고 말한다.\n\
-         노드: {}\nAI: {}{projects_line}{shared}",
+         노드: {}\nAI: {}{active_line}{projects_line}{shared}",
         node_names.join(", "),
         ais.join(", ")
     ))
@@ -339,6 +413,7 @@ async fn converse(
     client: &mut WebSocket,
     session: Session,
     instructions: &str,
+    ctx: &LiveContext,
     log: &mut CallLog,
 ) -> Result<(), String> {
     let Session { backend, service, model, request, mut dialect, idle } = session;
@@ -430,7 +505,7 @@ async fn converse(
                             let name = call.name.clone();
                             log.add("tool", Some("call"), Some(&name), &asked(&call)).await;
                             in_flight += 1;
-                            start_tool(core, call, finished.clone());
+                            start_tool(core, call, ctx.clone(), finished.clone());
                             LiveServerMsg::ToolStatus { name, status: "running".into(), summary: None }
                         }
                         Action::Fail(message) => return Err(format!("{service}: {message}")),
@@ -487,6 +562,14 @@ fn asked(call: &ToolCall) -> String {
             format!("{} ({project}): {}", text("ai"), text("prompt"))
         }
         SPAWN_WORKER => format!("{}: {}", text("ai"), text("prompt")),
+        COMPUTER_TASK => {
+            let node = text("node");
+            if node.is_empty() {
+                text("goal").to_owned()
+            } else {
+                format!("{node}: {}", text("goal"))
+            }
+        }
         END_CALL => "통화 종료".into(),
         _ => call.arguments.to_string(),
     }
@@ -566,16 +649,17 @@ fn refused(service: &str, error: &tungstenite::Error) -> String {
 fn start_tool(
     core: &AppState,
     call: ToolCall,
+    ctx: LiveContext,
     finished: mpsc::UnboundedSender<(ToolCall, ToolResult)>,
 ) {
     let core = core.clone();
     tokio::spawn(async move {
-        let result = run_tool(&core, &call).await.map_err(|error| error.message);
+        let result = run_tool(&core, &call, &ctx).await.map_err(|error| error.message);
         let _ = finished.send((call, result));
     });
 }
 
-async fn run_tool(core: &AppState, call: &ToolCall) -> CoreResult<String> {
+async fn run_tool(core: &AppState, call: &ToolCall, ctx: &LiveContext) -> CoreResult<String> {
     let argument = |name: &str| {
         let value = call.arguments[name].as_str().map(str::trim).filter(|v| !v.is_empty());
         value.map(str::to_owned).ok_or_else(|| AppError::bad_request(format!("{name} is required")))
@@ -618,6 +702,17 @@ async fn run_tool(core: &AppState, call: &ToolCall) -> CoreResult<String> {
             }
         },
         WEB_SEARCH => web_search(core, &argument("query")?).await,
+        COMPUTER_TASK => {
+            computer_task(
+                core,
+                ctx,
+                argument("goal")?,
+                optional("node"),
+                optional("project"),
+                optional("model"),
+            )
+            .await
+        }
         other => Err(AppError::bad_request(format!("there is no tool `{other}`"))),
     }
 }
@@ -774,6 +869,124 @@ async fn ask_node(
         return Err(AppError::bad_request(format!("{} sent an empty reply", node.name)));
     }
     Ok(kame_ai::truncate_middle(answer, MAX_ANSWER_BYTES))
+}
+
+/// Runs a computer-use / browser / CLI task in a separate thread session so screenshots never
+/// enter the live voice call context. Node priority: spoken `node_name` -> active UI node ->
+/// main host -> first node.
+async fn computer_task(
+    core: &AppState,
+    ctx: &LiveContext,
+    goal: String,
+    node_name: Option<String>,
+    project_name: Option<String>,
+    model_override: Option<String>,
+) -> CoreResult<String> {
+    let nodes = core.store.nodes().await?;
+    let node = if let Some(name) = node_name.as_deref() {
+        find_node(&nodes, name)?
+    } else if let Some(id) = ctx.active_node_id.as_deref() {
+        nodes
+            .iter()
+            .find(|n| n.id == id)
+            .or_else(|| nodes.iter().find(|n| n.is_main_host))
+            .or_else(|| nodes.first())
+            .ok_or_else(|| AppError::bad_request("no node is available for computer tasks"))?
+    } else {
+        nodes
+            .iter()
+            .find(|n| n.is_main_host)
+            .or_else(|| nodes.first())
+            .ok_or_else(|| AppError::bad_request("no node is available for computer tasks"))?
+    };
+
+    let projects = core.store.projects().await?;
+    let project = if let Some(wanted) = project_name.as_deref() {
+        Some(find_project(&projects, Some(&node.id), wanted)?.clone())
+    } else {
+        ctx.active_project_id
+            .as_deref()
+            .and_then(|id| projects.iter().find(|p| p.id == id && p.node_id == node.id))
+            .cloned()
+    };
+
+    let profiles = core.store.profiles().await?;
+    let ai = resolve_computer_use_ai(&profiles, node, project.as_ref(), ctx.computer_use_ai.as_deref())
+        .ok_or_else(|| AppError::conflict(format!("{} has no AI configured", node.name)))?;
+
+    let project_id = project.as_ref().map(|p| p.id.as_str());
+    let thread = match project_id {
+        Some(pid) => format!("voice:cu:{}:{pid}", node.id),
+        None => format!("voice:cu:{}", node.id),
+    };
+    let session = core
+        .store
+        .thread_session_in_project(SESSION_SOURCE, &thread, &node.id, &ai, project_id)
+        .await?;
+
+    let chosen_model = model_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| ctx.computer_use_model.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+    core.store.set_session_model(&session.id, chosen_model).await?;
+
+    let gui_note = if node.computer_use_enabled {
+        "3) GUI computer_use(네이티브 앱 조작이 꼭 필요할 때만; ListWindows로 창을 먼저 확인하고 불필요한 반복 스크린샷을 피해라)."
+    } else {
+        "참고: 이 노드는 GUI computer_use 권한이 꺼져 있으므로 1) CLI/셸과 2) kame browser(CDP)만 사용하라."
+    };
+    let message = format!(
+        "[라이브 음성 컴퓨터 작업]\n\
+         실행 우선순위: 1) CLI/셸 명령 2) kame browser(CDP) {gui_note}\n\
+         파괴적 작업(삭제·결제·전송)은 실행하지 말고 확인이 필요하다고 알려라.\n\
+         결과는 핵심만 1~2문장으로 짧게 요약하라.\n\n\
+         요청: {goal}"
+    );
+    let reply = chat::send(core.clone(), session.id, message, Vec::new());
+    let Ok(reply) = timeout(TOOL_TIMEOUT, reply).await else {
+        let where_text = match &project {
+            Some(project) => format!("{} 프로젝트의 채팅", project.name),
+            None => "그 노드의 채팅".into(),
+        };
+        return Ok(format!(
+            "{}에서 아직 컴퓨터 작업을 진행 중입니다. 결과는 나중에 {where_text}에서 볼 수 있습니다.",
+            node.name
+        ));
+    };
+    let answer = reply?.assistant_message.content;
+    if kame_ai::is_blank(&answer) {
+        return Err(AppError::bad_request(format!("{} sent an empty reply", node.name)));
+    }
+    Ok(kame_ai::truncate_middle(answer, MAX_ANSWER_BYTES))
+}
+
+fn resolve_computer_use_ai(
+    profiles: &[AiProfile],
+    node: &Node,
+    project: Option<&Project>,
+    preferred: Option<&str>,
+) -> Option<String> {
+    if let Some(wanted) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+        let key = plain_key(wanted);
+        let on_node = |p: &&AiProfile| {
+            p.default_node_id.as_ref().map_or(node.is_main_host, |id| id == &node.id)
+        };
+        let matches = |p: &&AiProfile| {
+            p.id == wanted
+                || p.name == wanted
+                || plain_key(&p.name) == key
+                || plain_key(p.provider.as_str()) == key
+        };
+        if let Some(found) =
+            profiles.iter().filter(on_node).find(matches).or_else(|| profiles.iter().find(matches))
+        {
+            return Some(found.id.clone());
+        }
+    }
+    project
+        .and_then(|p| p.default_ai_profile_id.clone())
+        .or_else(|| node.primary_ai_profile_id.clone())
 }
 
 fn plain_key(text: &str) -> String {

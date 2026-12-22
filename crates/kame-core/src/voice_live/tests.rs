@@ -56,6 +56,8 @@ fn gemini_setup() {
     assert_eq!(tools[3]["parameters"]["required"], json!([]));
     assert_eq!(tools[4]["name"], WEB_SEARCH);
     assert_eq!(tools[4]["parameters"]["required"], json!(["query"]));
+    assert_eq!(tools[5]["name"], COMPUTER_TASK);
+    assert_eq!(tools[5]["parameters"]["required"], json!(["goal"]));
 }
 
 #[test]
@@ -183,7 +185,7 @@ async fn ask_node_routes_to_matching_project() {
         .await
         .unwrap();
 
-    let text = instructions(&server.core).await.unwrap();
+    let text = instructions(&server.core, &LiveContext::default()).await.unwrap();
     assert!(text.contains("kame-shell"), "{text}");
 
     let answer = run_tool(
@@ -193,6 +195,7 @@ async fn ask_node_routes_to_matching_project() {
             ASK_NODE,
             json!({"node": node.name, "project": "Kame Shell", "message": "release"}),
         ),
+        &LiveContext::default(),
     )
     .await
     .unwrap();
@@ -214,7 +217,11 @@ async fn ask_node_routes_to_matching_project() {
 #[tokio::test]
 async fn web_search_uses_local_ai() {
     let server = Server::start().await;
-    let answer = run_tool(&server.core, &call("1", WEB_SEARCH, json!({"query": "오늘 날씨"})))
+    let answer = run_tool(
+        &server.core,
+        &call("1", WEB_SEARCH, json!({"query": "오늘 날씨"})),
+        &LiveContext::default(),
+    )
         .await
         .unwrap();
     assert!(!answer.trim().is_empty());
@@ -277,7 +284,11 @@ async fn web_search_allows_web_tools_and_reports_denials() {
     let dir = tempfile::tempdir().unwrap();
     let factory = InspectFactory { seen_tools: seen_tools.clone(), deny: true };
     let core = Core::open(dir.path(), "t".into(), Box::new(factory)).await.unwrap();
-    let err = run_tool(&core, &call("1", WEB_SEARCH, json!({"query": "test"})))
+    let err = run_tool(
+        &core,
+        &call("1", WEB_SEARCH, json!({"query": "test"})),
+        &LiveContext::default(),
+    )
         .await
         .unwrap_err();
     assert!(err.message.contains("WebSearch"), "{}", err.message);
@@ -753,7 +764,7 @@ async fn workers_are_described() {
     let server = Server::start().await;
     let status = |arguments| {
         let core = server.core.clone();
-        async move { run_tool(&core, &call("1", WORKER_STATUS, arguments)).await }
+        async move { run_tool(&core, &call("1", WORKER_STATUS, arguments), &LiveContext::default()).await }
     };
     assert_eq!(status(json!({})).await.unwrap(), "워커가 없습니다.");
     for (id, title, state, output, started) in [
@@ -825,4 +836,62 @@ async fn calls_are_logged() {
         sqlx::query_scalar("SELECT COUNT(*) FROM live_call_entries").fetch_one(db).await.unwrap();
     assert_eq!(left, 0);
     assert!(delete(db, &first).await.is_err());
+}
+
+#[tokio::test]
+async fn computer_task_uses_active_node_and_model_settings() {
+    let server = Server::start().await;
+    let node = server.core.store.node(&server.core.local_node_id).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let project = server
+        .core
+        .store
+        .create_project(
+            CreateProject {
+                name: "kame-shell".into(),
+                root_path: dir.path().to_string_lossy().into_owned(),
+                node_id: Some(node.id.clone()),
+                kind: None,
+                ..Default::default()
+            },
+            &server.core.local_node_id,
+        )
+        .await
+        .unwrap();
+
+    let ctx = LiveContext {
+        active_node_id: Some(node.id.clone()),
+        active_project_id: Some(project.id.clone()),
+        computer_use_ai: None,
+        computer_use_model: Some("sonnet".into()),
+    };
+
+    let text = instructions(&server.core, &ctx).await.unwrap();
+    assert!(text.contains(&format!("현재 사용 중인 노드: {}", node.name)), "{text}");
+    assert!(text.contains("현재 열려 있는 프로젝트: kame-shell"), "{text}");
+
+    let answer = run_tool(
+        &server.core,
+        &call("1", COMPUTER_TASK, json!({"goal": "현재 폴더 파일 목록 확인"})),
+        &ctx,
+    )
+    .await
+    .unwrap();
+    assert!(answer.contains("현재 폴더 파일 목록 확인"), "{answer}");
+
+    let sessions = server.core.store.sessions(Some(&project.id), None).await.unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].source, SESSION_SOURCE);
+    assert_eq!(sessions[0].model.as_deref(), Some("sonnet"));
+
+    // Per-call override wins over default setting.
+    run_tool(
+        &server.core,
+        &call("2", COMPUTER_TASK, json!({"goal": "복잡한 분석", "model": "opus"})),
+        &ctx,
+    )
+    .await
+    .unwrap();
+    let sessions = server.core.store.sessions(Some(&project.id), None).await.unwrap();
+    assert_eq!(sessions[0].model.as_deref(), Some("opus"));
 }

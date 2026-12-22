@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { liveVoiceUrl } from "./api";
+import { liveVoiceUrl, type LiveVoiceContextParams } from "./api";
 import {
   decodePcm,
   encodePcm,
@@ -42,6 +42,7 @@ interface Call {
 }
 
 interface Handlers {
+  context?: LiveVoiceContextParams;
   onEvent: (event: LiveEvent) => void;
   /** The server ended the call cleanly. */
   onEnd: () => void;
@@ -119,7 +120,7 @@ function createPlayer(context: AudioContext, initialVolume: number) {
 }
 
 /** Call it from a click: browsers keep audio that starts by itself silent. */
-function openCall({ onEvent, onEnd, onFail }: Handlers): Call {
+function openCall({ context, onEvent, onEnd, onFail }: Handlers): Call {
   // At the rate of the answers, so that no piece is resampled on its own, which would click.
   const output = new AudioContext({ sampleRate: VOICE_RATE });
   // At the rate of the device: not every browser resamples a microphone.
@@ -198,7 +199,7 @@ function openCall({ onEvent, onEnd, onFail }: Handlers): Call {
       track.onended = () => fail("마이크 연결이 끊어져 통화를 마쳤습니다.");
     });
 
-    const url = await liveVoiceUrl();
+    const url = await liveVoiceUrl(context);
     if (ended) return;
     const ws = new WebSocket(url);
     socket = ws;
@@ -250,7 +251,9 @@ function openCall({ onEvent, onEnd, onFail }: Handlers): Call {
 }
 
 /** A phone call with a speech-to-speech AI. Once per window, like `useVoice`. */
-export function useLiveVoice() {
+export function useLiveVoice(context?: LiveVoiceContextParams) {
+  const contextRef = useRef(context);
+  contextRef.current = context;
   const { micVolume, liveVoiceVolume } = usePreferences();
   const [status, setStatus] = useState<LiveStatus>("idle");
   const [muted, setMuted] = useState(false);
@@ -295,6 +298,7 @@ export function useLiveVoice() {
     };
     try {
       call.current = openCall({
+        context: contextRef.current,
         onEnd: () => {
           call.current = null;
           setStatus("idle");

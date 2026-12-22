@@ -583,6 +583,10 @@ export interface VoiceSettings {
   live_openai_key_set?: boolean;
   /** On a non-hub node: whether its own live settings replace the hub's. */
   live_override?: boolean;
+  /** Default AI profile id/name or provider used for live voice computer-use tasks. */
+  live_computer_use_ai?: string | null;
+  /** Default model used for live voice computer-use tasks; empty uses the AI's default. */
+  live_computer_use_model?: string | null;
 }
 
 /** Fields left out are unchanged; an empty key clears it. */

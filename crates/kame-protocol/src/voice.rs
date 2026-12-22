@@ -47,6 +47,12 @@ pub struct VoiceSettings {
     /// Whether this node uses its own live settings rather than the Main Host's.
     #[serde(default)]
     pub live_override: bool,
+    /// Default AI profile id/name or provider used for live voice computer-use tasks.
+    #[serde(default)]
+    pub live_computer_use_ai: Option<String>,
+    /// Default model used for live voice computer-use tasks; `None` uses the AI's default.
+    #[serde(default)]
+    pub live_computer_use_model: Option<String>,
 }
 
 /// The longest wait that can be set before an idle live call is ended.
@@ -93,6 +99,10 @@ pub struct UpdateVoiceSettings {
     pub live_openai_api_key: Option<String>,
     #[serde(default)]
     pub live_override: Option<bool>,
+    #[serde(default)]
+    pub live_computer_use_ai: Option<String>,
+    #[serde(default)]
+    pub live_computer_use_model: Option<String>,
 }
 
 /// A voice that can be chosen for a TTS backend.

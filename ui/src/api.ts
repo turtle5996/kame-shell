@@ -708,10 +708,18 @@ export const api = {
   hookUrl: async (id: string) => `${(await connect()).url}/hooks/${encodeURIComponent(id)}`,
 };
 
+export interface LiveVoiceContextParams {
+  nodeId?: string | null;
+  projectId?: string | null;
+}
+
 /** Where a live call sends what it hears and gets the answers from. */
-export async function liveVoiceUrl(): Promise<string> {
+export async function liveVoiceUrl(context?: LiveVoiceContextParams): Promise<string> {
   const { url, token } = await connect();
-  return `${url.replace(/^http/, "ws")}/ws/voice/live?token=${encodeURIComponent(token)}`;
+  const query = new URLSearchParams({ token });
+  if (context?.nodeId) query.set("node_id", context.nodeId);
+  if (context?.projectId) query.set("project_id", context.projectId);
+  return `${url.replace(/^http/, "ws")}/ws/voice/live?${query}`;
 }
 
 export type Link = "connecting" | "online" | "offline";

@@ -76,7 +76,11 @@ export function App() {
     nodeId?: string;
     profileId?: string;
   } | null>(null);
-  const live = useLiveVoice();
+  const liveContextRef = useRef<{ nodeId: string | null; projectId: string | null }>({
+    nodeId: null,
+    projectId: null,
+  });
+  const live = useLiveVoice(liveContextRef.current);
   // A call has the microphone and the speaker for itself, as the settings do.
   const voice = useVoice(core.link === "online", settings !== null || live.active);
   const { phase, cancelListening, endLoop } = voice;
@@ -117,6 +121,9 @@ export function App() {
   const terminalNode = nodes.find((n) => n.id === terminalId);
   const terminalShowing = terminalNode !== undefined && target === null && !tasksOpen;
   const remoteShowing = serverId !== null && serverId === remote?.node.id;
+  liveContextRef.current.nodeId =
+    target?.project?.node_id ?? current?.node.id ?? mainHost?.id ?? null;
+  liveContextRef.current.projectId = target?.project?.id ?? null;
 
   const visit = useCallback(
     (id: string | null) => {

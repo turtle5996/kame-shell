@@ -1358,6 +1358,16 @@ impl Store {
         Ok(created)
     }
 
+    /// Sets or clears a session's model override.
+    pub(crate) async fn set_session_model(&self, id: &str, model: Option<&str>) -> Result<()> {
+        sqlx::query("UPDATE sessions SET model = ? WHERE id = ?")
+            .bind(model)
+            .bind(id)
+            .execute(&self.db)
+            .await?;
+        Ok(())
+    }
+
     /// The session on the node's own server that continues this one there.
     pub(crate) async fn remote_session_id(&self, id: &str) -> Result<Option<String>> {
         Ok(sqlx::query_scalar("SELECT remote_session_id FROM sessions WHERE id = ?")
