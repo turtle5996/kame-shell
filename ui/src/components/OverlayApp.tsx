@@ -7,6 +7,7 @@ import {
   OVERLAY_CMD_EVENT,
   OVERLAY_LEVELS_EVENT,
   OVERLAY_STATE_EVENT,
+  OVERLAY_VISIBILITY_EVENT,
   type OverlayCmd,
   type OverlayFraming,
   type OverlayLevels,
@@ -34,7 +35,7 @@ const cardStyle = (opacity: number | undefined) => {
   const a = typeof opacity === "number" && Number.isFinite(opacity) ? Math.min(1, Math.max(0, opacity)) : 0.9;
   return {
     backgroundColor: `rgba(9, 12, 13, ${a})`,
-    borderColor: `rgba(255, 255, 255, ${0.12 * a})`,
+    borderColor: a < 0.05 ? "transparent" : `rgba(255, 255, 255, ${0.12 * a})`,
   };
 };
 
@@ -143,7 +144,7 @@ function Pill({ state, levels, onExpand, framing, scale }: { state: OverlayState
         onPointerUp={onUp}
         onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && onExpand()}
         style={cardStyle(state.opacity)}
-        className="relative flex h-full w-full cursor-pointer flex-col items-center rounded-2xl border text-text select-none"
+        className="relative flex h-full w-full cursor-pointer flex-col items-center rounded-2xl text-text select-none"
       >
         <div className="absolute top-1 right-1 z-10 flex items-center gap-0.5 text-muted">
           {state.muted && state.status !== "idle" && (
@@ -164,6 +165,7 @@ function Pill({ state, levels, onExpand, framing, scale }: { state: OverlayState
             size={Math.round(138 * scale)}
             height={Math.round(206 * scale)}
             framing="full"
+            expression={state.expression}
             avatar={state.avatar}
             avatarKind={state.avatarKind}
             cubismCoreUrl={state.cubismCoreUrl}
@@ -186,7 +188,7 @@ function Pill({ state, levels, onExpand, framing, scale }: { state: OverlayState
       className="flex h-full w-full cursor-pointer items-center gap-2 rounded-full border px-3 text-text select-none"
     >
       <div className="relative">
-        <OrbCanvas mood={mood} level={level} size={av} avatar={state.avatar} avatarKind={state.avatarKind} cubismCoreUrl={state.cubismCoreUrl} />
+        <OrbCanvas mood={mood} level={level} size={av} expression={state.expression} avatar={state.avatar} avatarKind={state.avatarKind} cubismCoreUrl={state.cubismCoreUrl} />
         <span className={`absolute right-0 bottom-0 size-2 rounded-full ring-2 ring-[#090c0d] ${dotColor(state)}`} />
       </div>
       <div className="flex min-w-0 flex-1 items-center justify-end gap-1 text-muted">
@@ -269,6 +271,7 @@ function Expanded({ state, levels, onCollapse, framing, scale }: { state: Overla
             size={full ? Math.round(136 * scale) : Math.round(72 * scale)}
             height={full ? Math.round(210 * scale) : undefined}
             framing={full ? "full" : "bust"}
+            expression={state.expression}
             reactionTick={reaction}
             avatar={state.avatar}
             avatarKind={state.avatarKind}
@@ -326,12 +329,21 @@ function Expanded({ state, levels, onCollapse, framing, scale }: { state: Overla
 
 export function OverlayApp() {
   const { state, levels } = useOverlayState();
+  const [visible, setVisible] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const scale = state.scale ?? 1.2;
   const framing: OverlayFraming = state.framing ?? "full";
   useEffect(() => {
+    const off = listen<{ visible: boolean }>(OVERLAY_VISIBILITY_EVENT, (e) => {
+      setVisible(e.payload.visible);
+    });
+    invoke<boolean>("overlay_is_visible").then(setVisible).catch(() => {});
+    return () => void off.then((fn) => fn());
+  }, []);
+  useEffect(() => {
     run("overlay_set_layout", { expanded, scale, framing });
   }, [expanded, scale, framing]);
+  if (!visible) return null;
   return expanded ? (
     <Expanded state={state} levels={levels} framing={framing} scale={scale} onCollapse={() => setExpanded(false)} />
   ) : (

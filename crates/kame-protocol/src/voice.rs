@@ -227,6 +227,8 @@ pub enum LiveServerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
     },
+    /// Sets the on-screen Live2D avatar's expression or reaction.
+    Expression { expression: String },
     /// The call was ended cleanly (for example, the AI hung up when asked).
     Ended,
     /// The connection is closed afterwards if it cannot go on.
@@ -294,6 +296,10 @@ mod tests {
         assert_eq!(
             to_json(LiveServerMsg::Transcript { role: Role::Assistant, text: "네".into() }),
             json!({"type": "transcript", "role": "assistant", "text": "네"})
+        );
+        assert_eq!(
+            to_json(LiveServerMsg::Expression { expression: "angry".into() }),
+            json!({"type": "expression", "expression": "angry"})
         );
         assert_eq!(
             to_json(tool("running", None)),

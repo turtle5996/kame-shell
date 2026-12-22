@@ -11,7 +11,27 @@ const BARS = [0.45, 0.75, 1, 0.75, 0.45];
 const REST = 0.16;
 const MARGIN = 8;
 const POS_KEY = "kame.liveBarPos";
+const PIN_KEY = "kame.liveBarPinned";
 const DRAG_PX = 4;
+
+function loadPinned(): boolean {
+  try {
+    const raw = localStorage.getItem(PIN_KEY);
+    if (raw === "0") return false;
+    if (raw === "1") return true;
+  } catch {
+    // ignore storage errors
+  }
+  return true;
+}
+
+function savePinned(pinned: boolean) {
+  try {
+    localStorage.setItem(PIN_KEY, pinned ? "1" : "0");
+  } catch {
+    // ignore storage errors
+  }
+}
 
 interface BarPos {
   x: number;
@@ -103,6 +123,70 @@ function ExpandIcon() {
   );
 }
 
+function OverlayIcon() {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden
+      className="shrink-0"
+    >
+      <rect x="3" y="4" width="18" height="14" rx="2" />
+      <rect x="11" y="10" width="8" height="6" rx="1" fill="currentColor" fillOpacity="0.25" />
+    </svg>
+  );
+}
+
+function PinIcon() {
+  return (
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden
+      className="shrink-0"
+    >
+      <path d="M12 17v5" />
+      <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
+    </svg>
+  );
+}
+
+function MoveIcon() {
+  return (
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden
+      className="shrink-0"
+    >
+      <path d="m5 9-3 3 3 3" />
+      <path d="m9 5 3-3 3 3" />
+      <path d="m15 19-3 3-3-3" />
+      <path d="m19 9 3 3-3 3" />
+      <path d="M2 12h20" />
+      <path d="M12 2v20" />
+    </svg>
+  );
+}
+
 /** White for the user, green for the AI. */
 function Meter({ levels }: { levels: LiveVoice["levels"] }) {
   const root = useRef<HTMLDivElement>(null);
@@ -173,6 +257,7 @@ export function LiveCallBar({ live }: { live: LiveVoice }) {
   const [showVolume, setShowVolume] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const [pos, setPos] = useState<BarPos | null>(() => loadPos());
+  const [pinned, setPinned] = useState<boolean>(() => loadPinned());
   const [dragging, setDragging] = useState(false);
   const barRef = useRef<HTMLElement>(null);
   const dragRef = useRef<{ pointerId: number; offsetX: number; offsetY: number; startX: number; startY: number; moved: boolean } | null>(null);
@@ -210,7 +295,7 @@ export function LiveCallBar({ live }: { live: LiveVoice }) {
   }, [reclamp]);
 
   const onPointerDown = (e: React.PointerEvent<HTMLElement>) => {
-    if (e.button !== 0) return;
+    if (pinned || e.button !== 0) return;
     const target = e.target as HTMLElement;
     if (target.closest("button, a, input, select, textarea, .selectable")) return;
     const el = barRef.current;
@@ -261,6 +346,12 @@ export function LiveCallBar({ live }: { live: LiveVoice }) {
     savePos(null);
   };
 
+  const changePinned = (next: boolean) => {
+    setPinned(next);
+    savePinned(next);
+    if (next) setDragging(false);
+  };
+
   if (status === "idle") return null;
   const failed = status === "error";
   const MuteIcon = muted ? MicOffIcon : MicIcon;
@@ -283,16 +374,18 @@ export function LiveCallBar({ live }: { live: LiveVoice }) {
         onPointerUp={endDrag}
         onPointerCancel={endDrag}
         className={`live-bar fixed ${positionClass} z-30 flex items-center gap-2 rounded-full border border-line bg-panel/95 py-1.5 pr-1.5 pl-2.5 text-xs shadow-[0_12px_40px_rgb(0_0_0/0.55)] select-none ${
-          dragging ? "cursor-grabbing" : "cursor-grab"
+          pinned ? "" : dragging ? "cursor-grabbing" : "cursor-grab"
         }`}
       >
-        <span
-          title="드래그하여 이동 · 더블클릭 시 위치 초기화"
-          onDoubleClick={resetPos}
-          className="text-muted/70 hover:text-text"
-        >
-          <GripIcon />
-        </span>
+        {!pinned && (
+          <span
+            title="드래그하여 이동 · 더블클릭 시 우측 하단"
+            onDoubleClick={resetPos}
+            className="text-muted/70 hover:text-text"
+          >
+            <GripIcon />
+          </span>
+        )}
         {failed ? (
           <span className="size-2 shrink-0 rounded-full bg-danger" aria-hidden />
         ) : (
@@ -348,17 +441,19 @@ export function LiveCallBar({ live }: { live: LiveVoice }) {
       onPointerMove={onPointerMove}
       onPointerUp={endDrag}
       onPointerCancel={endDrag}
-      className={`live-bar fixed ${positionClass} z-30 flex w-max max-w-[min(680px,calc(100%-32px))] items-center gap-3 rounded-2xl border border-line bg-panel/95 py-2 pr-2 pl-2.5 text-xs shadow-[0_12px_40px_rgb(0_0_0/0.55)] select-none ${
-        dragging ? "cursor-grabbing" : "cursor-grab"
+      className={`live-bar fixed ${positionClass} z-30 flex w-fit max-w-[min(720px,calc(100%-32px))] items-center gap-2.5 rounded-2xl border border-line bg-panel/95 py-2 pr-2 pl-2.5 text-xs shadow-[0_12px_40px_rgb(0_0_0/0.55)] select-none ${
+        pinned ? "" : dragging ? "cursor-grabbing" : "cursor-grab"
       }`}
     >
-      <span
-        title="드래그하여 이동 · 더블클릭 시 위치 초기화"
-        onDoubleClick={resetPos}
-        className="flex h-6 shrink-0 items-center px-0.5 text-muted/70 hover:text-text"
-      >
-        <GripIcon />
-      </span>
+      {!pinned && (
+        <span
+          title="드래그하여 이동 · 더블클릭 시 우측 하단"
+          onDoubleClick={resetPos}
+          className="flex h-6 shrink-0 items-center px-0.5 text-muted/70 hover:text-text"
+        >
+          <GripIcon />
+        </span>
+      )}
       {!failed && <Meter levels={live.levels} />}
       {backend && (
         <span className="shrink-0 rounded-full border border-shell/40 px-2 py-0.5 text-[11px] text-shell">
@@ -370,7 +465,7 @@ export function LiveCallBar({ live }: { live: LiveVoice }) {
           {error}
         </p>
       ) : (
-        <div className="min-w-32 flex-1">
+        <div className="min-w-0 flex-1 overflow-hidden">
           {error && (
             <p role="alert" className="selectable cursor-text break-words text-danger">
               {error}
@@ -397,7 +492,7 @@ export function LiveCallBar({ live }: { live: LiveVoice }) {
         <span
           role="status"
           title={toolStatus}
-          className="max-w-52 shrink-0 truncate rounded-full bg-shell/15 px-2.5 py-0.5 text-shell"
+          className="max-w-44 shrink-0 truncate rounded-full bg-shell/15 px-2.5 py-0.5 text-shell"
         >
           {toolStatus}
         </span>
@@ -474,13 +569,45 @@ export function LiveCallBar({ live }: { live: LiveVoice }) {
         {isTauri() && (
           <button
             type="button"
+            aria-label="화면 위로 띄우기"
             title="화면 위로 띄우기"
             onClick={() => void invoke("overlay_toggle").catch(() => {})}
-            className="h-8 rounded-full border border-line px-2.5 text-xs text-muted hover:bg-line hover:text-text"
+            className="grid size-8 shrink-0 place-items-center rounded-full border border-line text-muted hover:bg-line hover:text-text"
           >
-            화면 위로 띄우기
+            <OverlayIcon />
           </button>
         )}
+        <div
+          role="group"
+          aria-label="위치 모드"
+          className="flex shrink-0 items-center rounded-full border border-line p-0.5"
+        >
+          <button
+            type="button"
+            aria-label="위치 고정"
+            aria-pressed={pinned}
+            title="위치 고정 (더블클릭 시 우측 하단)"
+            onClick={() => changePinned(true)}
+            onDoubleClick={resetPos}
+            className={`grid size-7 place-items-center rounded-full ${
+              pinned ? "bg-shell/20 text-shell" : "text-muted hover:bg-line hover:text-text"
+            }`}
+          >
+            <PinIcon />
+          </button>
+          <button
+            type="button"
+            aria-label="자유 이동"
+            aria-pressed={!pinned}
+            title="자유 이동 (드래그하여 이동)"
+            onClick={() => changePinned(false)}
+            className={`grid size-7 place-items-center rounded-full ${
+              !pinned ? "bg-shell/20 text-shell" : "text-muted hover:bg-line hover:text-text"
+            }`}
+          >
+            <MoveIcon />
+          </button>
+        </div>
         <button
           type="button"
           aria-label="라이브 통화 접기"
@@ -490,7 +617,7 @@ export function LiveCallBar({ live }: { live: LiveVoice }) {
             setShowVolume(false);
             setCollapsed(true);
           }}
-          className="grid size-8 place-items-center rounded-full border border-line text-muted hover:bg-line hover:text-text"
+          className="grid size-8 shrink-0 place-items-center rounded-full border border-line text-muted hover:bg-line hover:text-text"
         >
           <CollapseIcon />
         </button>

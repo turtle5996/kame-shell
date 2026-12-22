@@ -95,6 +95,8 @@ export type LiveEvent =
   | ({ type: "transcript" } & TranscriptLine)
   | { type: "interrupted" }
   | { type: "tool_status"; name: string; status: "running" | "done"; summary?: string }
+  /** Sets the on-screen Live2D avatar's expression or reaction. */
+  | { type: "expression"; expression: string }
   /** The call was ended cleanly (e.g. the AI hung up when asked). */
   | { type: "ended" }
   /** The connection closes afterwards if the call cannot go on. */

@@ -27,6 +27,8 @@ export interface OverlayState {
   scale?: number;
   /** Whether the character is shown full body or face and shoulders. */
   framing?: OverlayFraming;
+  /** Expression requested by the live call AI. */
+  expression?: { name: string; seq: number } | null;
   defaultBackend: string | null;
 }
 

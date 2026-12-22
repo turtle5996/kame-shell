@@ -20,6 +20,12 @@ import { getPreferences, usePreferences } from "./preferences";
 
 export type LiveStatus = "idle" | "connecting" | "live" | "error";
 
+/** Expression requested by the AI during a live call. */
+export interface AvatarExpression {
+  name: string;
+  seq: number;
+}
+
 /** Loudness from 0 to 1 right now. */
 export interface LiveLevels {
   mic: number;
@@ -278,6 +284,8 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
   const [tools, setTools] = useState<string[]>([]);
   const toolStatus = toolText(tools);
   const [error, setError] = useState("");
+  const [expression, setExpression] = useState<AvatarExpression | null>(null);
+  const exprSeq = useRef(0);
   const call = useRef<Call | null>(null);
 
   const stop = useCallback(() => {
@@ -286,6 +294,7 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
     setStatus("idle");
     setTools([]);
     setError("");
+    setExpression(null);
   }, []);
 
   const start = useCallback((wanted: LiveBackend) => {
@@ -296,11 +305,13 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
     setLog([]);
     setTools([]);
     setError("");
+    setExpression(null);
     const onFail = (message: string) => {
       call.current = null;
       setStatus("error");
       setTools([]);
       setError(message);
+      setExpression(null);
     };
     try {
       call.current = openCall({
@@ -310,6 +321,7 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
           setStatus("idle");
           setTools([]);
           setError("");
+          setExpression(null);
         },
         onFail,
         onEvent: (event) => {
@@ -330,6 +342,10 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
                   ? { kind: "tool", role: "result", tool_name: event.name, text: event.summary ?? "" }
                   : { kind: "tool", role: "call", tool_name: event.name, text: "실행 중…" },
               ]);
+              break;
+            case "expression":
+              exprSeq.current += 1;
+              setExpression({ name: event.expression, seq: exprSeq.current });
               break;
             case "error":
               setError(event.message);
@@ -380,8 +396,8 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
 
   const active = status === "connecting" || status === "live";
   return useMemo(
-    () => ({ status, active, muted, backend, transcript, log, toolStatus, error, level, levels, start, stop, toggleMute, sendText }),
-    [status, active, muted, backend, transcript, log, toolStatus, error, level, levels, start, stop, toggleMute, sendText],
+    () => ({ status, active, muted, backend, transcript, log, toolStatus, error, expression, level, levels, start, stop, toggleMute, sendText }),
+    [status, active, muted, backend, transcript, log, toolStatus, error, expression, level, levels, start, stop, toggleMute, sendText],
   );
 }
 

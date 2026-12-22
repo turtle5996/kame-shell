@@ -90,7 +90,11 @@ fn work_area(w: &WebviewWindow) -> Option<(i32, i32, i32, i32)> {
 }
 
 fn build(app: &AppHandle) -> Result<WebviewWindow, String> {
-    let (lw, lh) = layout_size(false, DEFAULT_SCALE, true);
+    let (lw, lh) = {
+        let state = app.state::<LayoutState_>();
+        let st = state.0.lock().map_err(|e| e.to_string())?;
+        layout_size(st.expanded, st.scale, st.full)
+    };
     let win = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("index.html?window=overlay".into()))
         .title("kame overlay")
         .inner_size(lw, lh)
@@ -134,11 +138,11 @@ fn emit(app: &AppHandle, visible: bool) {
 }
 
 fn set_visible(app: &AppHandle, visible: bool) -> Result<(), String> {
-    let w = get_or_create(app)?;
     if visible {
+        let w = get_or_create(app)?;
         w.show().map_err(|e| e.to_string())?;
         let _ = w.set_focus();
-    } else {
+    } else if let Some(w) = app.get_webview_window(LABEL) {
         w.hide().map_err(|e| e.to_string())?;
     }
     emit(app, visible);
@@ -171,13 +175,10 @@ fn register(app: &AppHandle, spec: &str) -> Result<(), String> {
     .map_err(|e| format!("단축키 등록 실패 / Failed to register '{spec}': {e}"))
 }
 
-/// Called from `run()` setup: creates the hidden overlay and registers the default shortcut.
+/// Called from `run()` setup: registers the default shortcut; the overlay window is created on first show.
 pub fn setup(app: &AppHandle) {
     app.manage(ShortcutState_::default());
     app.manage(LayoutState_::default());
-    if let Err(e) = build(app) {
-        eprintln!("overlay: {e}");
-    }
     match register(app, DEFAULT_SHORTCUT) {
         Ok(()) => *app.state::<ShortcutState_>().0.lock().unwrap() = Some(DEFAULT_SHORTCUT.into()),
         Err(e) => eprintln!("overlay: {e}"),
@@ -217,7 +218,9 @@ fn apply_layout(app: &AppHandle, expanded: bool, scale: Option<f64>, framing: Op
         }
         layout_size(st.expanded, st.scale, st.full)
     };
-    let w = get_or_create(app)?;
+    let Some(w) = app.get_webview_window(LABEL) else {
+        return Ok(());
+    };
     w.set_size(LogicalSize::new(lw, lh)).map_err(|e| e.to_string())?;
     if let (Some((bx, by, bw, bh)), Ok(pos)) = (work_area(&w), w.outer_position()) {
         let sf = w.scale_factor().unwrap_or(1.0);

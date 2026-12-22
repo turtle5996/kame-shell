@@ -27,6 +27,9 @@ export function useOverlayBridge({ live, activeNodeName, defaultBackend }: Optio
   const { overlayShortcut, overlayEnabled, overlayAvatar, overlayAvatarKind, overlayOpacity, overlayScale, overlayFraming } = usePreferences();
   const coreVersion = useSyncExternalStore(subscribeCubismCore, getCubismCoreVersion);
   const [visible, setVisible] = useState(false);
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const wasActiveRef = useRef(live.active);
   const liveRef = useRef(live);
   liveRef.current = live;
   const defaultRef = useRef(defaultBackend);
@@ -46,6 +49,7 @@ export function useOverlayBridge({ live, activeNodeName, defaultBackend }: Optio
     opacity: overlayOpacity,
     scale: overlayScale,
     framing: overlayFraming,
+    expression: live.expression,
     defaultBackend,
   };
   const stateRef = useRef(state);
@@ -80,11 +84,19 @@ export function useOverlayBridge({ live, activeNodeName, defaultBackend }: Optio
     return () => offs.forEach((p) => void p.then((off) => off()));
   }, []);
 
-  const { status, muted, backend, transcript, toolStatus, error } = live;
+  const { status, muted, backend, transcript, toolStatus, error, expression, active } = live;
+  useEffect(() => {
+    const wasActive = wasActiveRef.current;
+    wasActiveRef.current = active;
+    if (!isTauri()) return;
+    if (wasActive && !active && status === "idle" && visibleRef.current) {
+      invoke("overlay_hide").catch(() => {});
+    }
+  }, [active, status]);
   useEffect(() => {
     if (!isTauri()) return;
     void emit(OVERLAY_STATE_EVENT, stateRef.current).catch(() => {});
-  }, [status, muted, backend, transcript, toolStatus, error, activeNodeName, overlayAvatar, overlayAvatarKind, coreVersion, overlayOpacity, overlayScale, overlayFraming, defaultBackend]);
+  }, [status, muted, backend, transcript, toolStatus, error, expression, activeNodeName, overlayAvatar, overlayAvatarKind, coreVersion, overlayOpacity, overlayScale, overlayFraming, defaultBackend]);
 
   const sending = visible && live.active;
   useEffect(() => {
