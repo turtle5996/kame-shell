@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { type AvatarKind, DEFAULT_OVERLAY_SHORTCUT, isAvatarUrl } from "./overlayProtocol";
+import { type AvatarKind, DEFAULT_OVERLAY_SHORTCUT, isAvatarUrl, type OverlayFraming } from "./overlayProtocol";
 import { isSoundId, type SoundId } from "./sound";
 import { applyFontScale, clampFontScale, DEFAULT_FONT_SCALE } from "./useFontScale";
 
@@ -51,11 +51,23 @@ export interface Preferences {
   overlayAvatarId: string;
   /** Background opacity of the floating overlay (0 to 1). */
   overlayOpacity: number;
+  /** Size multiplier of the floating overlay. */
+  overlayScale: number;
+  overlayFraming: OverlayFraming;
 }
 
 export const MIN_VOLUME = 0.1;
 export const MAX_AUDIO_GAIN = 2;
 export const DEFAULT_OVERLAY_OPACITY = 0.9;
+export const DEFAULT_OVERLAY_SCALE = 1.2;
+export const MIN_OVERLAY_SCALE = 0.8;
+export const MAX_OVERLAY_SCALE = 2.5;
+
+export function clampOverlayScale(value: unknown, fallback = DEFAULT_OVERLAY_SCALE): number {
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.min(MAX_OVERLAY_SCALE, Math.max(MIN_OVERLAY_SCALE, value))
+    : fallback;
+}
 
 export function clampOverlayOpacity(value: unknown, fallback = DEFAULT_OVERLAY_OPACITY): number {
   return typeof value === "number" && Number.isFinite(value)
@@ -97,6 +109,8 @@ const DEFAULTS: Preferences = {
   overlayAvatarKind: "",
   overlayAvatarId: "",
   overlayOpacity: DEFAULT_OVERLAY_OPACITY,
+  overlayScale: DEFAULT_OVERLAY_SCALE,
+  overlayFraming: "full",
 };
 
 /** Older versions stored a switch, whose "on" did not overrule the system. */
@@ -150,6 +164,8 @@ function load(): Preferences {
           : DEFAULT_OVERLAY_SHORTCUT,
       ...loadAvatar(stored),
       overlayOpacity: clampOverlayOpacity(stored.overlayOpacity),
+      overlayScale: clampOverlayScale(stored.overlayScale),
+      overlayFraming: stored.overlayFraming === "bust" ? "bust" : "full",
     };
   } catch {
     return DEFAULTS;
@@ -176,6 +192,7 @@ export function setPreferences(change: Partial<Preferences>) {
   current.micVolume = clampAudioGain(current.micVolume);
   current.liveVoiceVolume = clampAudioGain(current.liveVoiceVolume);
   current.overlayOpacity = clampOverlayOpacity(current.overlayOpacity);
+  current.overlayScale = clampOverlayScale(current.overlayScale);
   apply(current);
   try {
     localStorage.setItem(KEY, JSON.stringify(current));

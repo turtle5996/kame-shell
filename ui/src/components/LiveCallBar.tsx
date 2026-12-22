@@ -11,6 +11,7 @@ const BARS = [0.45, 0.75, 1, 0.75, 0.45];
 const REST = 0.16;
 const MARGIN = 8;
 const POS_KEY = "kame.liveBarPos";
+const DRAG_PX = 4;
 
 interface BarPos {
   x: number;
@@ -174,7 +175,7 @@ export function LiveCallBar({ live }: { live: LiveVoice }) {
   const [pos, setPos] = useState<BarPos | null>(() => loadPos());
   const [dragging, setDragging] = useState(false);
   const barRef = useRef<HTMLElement>(null);
-  const dragRef = useRef<{ pointerId: number; offsetX: number; offsetY: number } | null>(null);
+  const dragRef = useRef<{ pointerId: number; offsetX: number; offsetY: number; startX: number; startY: number; moved: boolean } | null>(null);
   const logEnd = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -219,14 +220,21 @@ export function LiveCallBar({ live }: { live: LiveVoice }) {
       pointerId: e.pointerId,
       offsetX: e.clientX - rect.left,
       offsetY: e.clientY - rect.top,
+      startX: e.clientX,
+      startY: e.clientY,
+      moved: false,
     };
-    setDragging(true);
     e.currentTarget.setPointerCapture(e.pointerId);
   };
 
   const onPointerMove = (e: React.PointerEvent<HTMLElement>) => {
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== e.pointerId) return;
+    if (!drag.moved) {
+      if (Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) <= DRAG_PX) return;
+      drag.moved = true;
+      setDragging(true);
+    }
     const next = clampPos(
       { x: e.clientX - drag.offsetX, y: e.clientY - drag.offsetY },
       barRef.current,
@@ -238,6 +246,7 @@ export function LiveCallBar({ live }: { live: LiveVoice }) {
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== e.pointerId) return;
     dragRef.current = null;
+    if (!drag.moved) return;
     setDragging(false);
     const next = clampPos(
       { x: e.clientX - drag.offsetX, y: e.clientY - drag.offsetY },
@@ -261,7 +270,7 @@ export function LiveCallBar({ live }: { live: LiveVoice }) {
     : undefined;
   const positionClass = pos
     ? ""
-    : "top-3 left-1/2 -translate-x-1/2";
+    : "right-4 bottom-4";
 
   if (collapsed) {
     return (
@@ -489,7 +498,7 @@ export function LiveCallBar({ live }: { live: LiveVoice }) {
       {showVolume && !failed && (
         <div
           className={`absolute right-0 w-72 rounded-2xl border border-line bg-panel/95 p-3 shadow-[0_12px_40px_rgb(0_0_0/0.55)] ${
-            pos !== null && pos.y > window.innerHeight * 0.55 ? "bottom-full mb-2" : "top-full mt-2"
+            pos === null || pos.y > window.innerHeight * 0.55 ? "bottom-full mb-2" : "top-full mt-2"
           }`}
         >
           <div className="flex flex-col gap-2.5">
@@ -529,7 +538,7 @@ export function LiveCallBar({ live }: { live: LiveVoice }) {
       {showLog && (
         <div
           className={`selectable absolute right-0 left-0 max-h-80 min-w-80 cursor-text overflow-y-auto rounded-2xl border border-line bg-panel/95 p-3 shadow-[0_12px_40px_rgb(0_0_0/0.55)] ${
-            pos !== null && pos.y > window.innerHeight * 0.55 ? "bottom-full mb-2" : "top-full mt-2"
+            pos === null || pos.y > window.innerHeight * 0.55 ? "bottom-full mb-2" : "top-full mt-2"
           }`}
         >
           <CallLines lines={log} />

@@ -24,7 +24,7 @@ interface Options {
 
 /** Keeps the floating mini window in step with the call, and obeys its buttons. */
 export function useOverlayBridge({ live, activeNodeName, defaultBackend }: Options) {
-  const { overlayShortcut, overlayEnabled, overlayAvatar, overlayAvatarKind, overlayOpacity } = usePreferences();
+  const { overlayShortcut, overlayEnabled, overlayAvatar, overlayAvatarKind, overlayOpacity, overlayScale, overlayFraming } = usePreferences();
   const coreVersion = useSyncExternalStore(subscribeCubismCore, getCubismCoreVersion);
   const [visible, setVisible] = useState(false);
   const liveRef = useRef(live);
@@ -44,6 +44,8 @@ export function useOverlayBridge({ live, activeNodeName, defaultBackend }: Optio
     avatarKind: overlayAvatarKind || undefined,
     cubismCoreUrl: overlayAvatarKind === "live2d" ? cubismCoreUrl(coreVersion) : undefined,
     opacity: overlayOpacity,
+    scale: overlayScale,
+    framing: overlayFraming,
     defaultBackend,
   };
   const stateRef = useRef(state);
@@ -82,7 +84,7 @@ export function useOverlayBridge({ live, activeNodeName, defaultBackend }: Optio
   useEffect(() => {
     if (!isTauri()) return;
     void emit(OVERLAY_STATE_EVENT, stateRef.current).catch(() => {});
-  }, [status, muted, backend, transcript, toolStatus, error, activeNodeName, overlayAvatar, overlayAvatarKind, coreVersion, overlayOpacity, defaultBackend]);
+  }, [status, muted, backend, transcript, toolStatus, error, activeNodeName, overlayAvatar, overlayAvatarKind, coreVersion, overlayOpacity, overlayScale, overlayFraming, defaultBackend]);
 
   const sending = visible && live.active;
   useEffect(() => {

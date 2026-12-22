@@ -23,7 +23,7 @@ import {
   setCubismCore,
 } from "../characterStore";
 import { DEFAULT_OVERLAY_SHORTCUT, eventToShortcut, formatShortcut } from "../overlayProtocol";
-import { setPreferences, usePreferences } from "../preferences";
+import { MAX_OVERLAY_SCALE, MIN_OVERLAY_SCALE, setPreferences, usePreferences } from "../preferences";
 import { useLiveVoiceContext } from "../useLiveVoice";
 import { playThroughSpeaker } from "../useVoice";
 import { isKorean, MAX_RATE, MIN_RATE, sortVoices, speechRate } from "../voices";
@@ -749,7 +749,7 @@ function CharacterLibraryRows() {
 
 /** The floating mini window above all other windows. */
 function OverlayCard() {
-  const { overlayEnabled, overlayShortcut, overlayAvatar, overlayOpacity } = usePreferences();
+  const { overlayEnabled, overlayShortcut, overlayAvatar, overlayOpacity, overlayScale, overlayFraming } = usePreferences();
   const [recording, setRecording] = useState(false);
   const [error, setError] = useState("");
   const [avatarError, setAvatarError] = useState("");
@@ -835,6 +835,37 @@ function OverlayCard() {
             className="min-w-0 flex-1 accent-shell"
           />
           <output className="w-10 text-right font-semibold tabular-nums">{Math.round(overlayOpacity * 100)}%</output>
+        </div>
+      </Row>
+      <Row title="표시 영역" hint="미니 창에서 캐릭터를 전신으로 보여줄지, 얼굴·상반신만 보여줄지 고릅니다.">
+        <div className="flex shrink-0 gap-1" role="group" aria-label="표시 영역">
+          {([["full", "전신"], ["bust", "얼굴·상반신"]] as const).map(([value, label]) => (
+            <button
+              key={value}
+              type="button"
+              aria-pressed={overlayFraming === value}
+              className={`${BUTTON} ${overlayFraming === value ? "border-shell text-shell" : ""}`}
+              onClick={() => setPreferences({ overlayFraming: value })}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </Row>
+      <Row title="미니 창 크기" hint="미니 창과 캐릭터의 크기를 조절합니다.">
+        <div className="flex w-52 shrink-0 items-center gap-3">
+          <input
+            type="range"
+            aria-label="미니 창 크기"
+            aria-valuetext={`${Math.round(overlayScale * 100)}%`}
+            min={MIN_OVERLAY_SCALE * 100}
+            max={MAX_OVERLAY_SCALE * 100}
+            step={10}
+            value={Math.round(overlayScale * 100)}
+            onChange={(e) => setPreferences({ overlayScale: Number(e.target.value) / 100 })}
+            className="min-w-0 flex-1 accent-shell"
+          />
+          <output className="w-10 text-right font-semibold tabular-nums">{Math.round(overlayScale * 100)}%</output>
         </div>
       </Row>
       {tauri ? (

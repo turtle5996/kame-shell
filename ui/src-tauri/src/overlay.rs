@@ -9,13 +9,48 @@ use tauri::{
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 const LABEL: &str = "overlay";
-const PILL: (f64, f64) = (148.0, 64.0);
-const EXPANDED: (f64, f64) = (340.0, 280.0);
+const PILL_BUST: (f64, f64) = (148.0, 64.0);
+const EXPANDED_BUST: (f64, f64) = (340.0, 280.0);
+const PILL_FULL: (f64, f64) = (150.0, 236.0);
+const EXPANDED_FULL: (f64, f64) = (380.0, 340.0);
+const DEFAULT_SCALE: f64 = 1.2;
+const MIN_SCALE: f64 = 0.8;
+const MAX_SCALE: f64 = 2.5;
 pub const DEFAULT_SHORTCUT: &str = "Alt+.";
 const EVENT: &str = "kame://overlay-visibility";
 
 #[derive(Default)]
 struct ShortcutState_(Mutex<Option<String>>);
+
+struct LayoutState {
+    expanded: bool,
+    scale: f64,
+    full: bool,
+}
+
+impl Default for LayoutState {
+    fn default() -> Self {
+        Self { expanded: false, scale: DEFAULT_SCALE, full: true }
+    }
+}
+
+#[derive(Default)]
+struct LayoutState_(Mutex<LayoutState>);
+
+fn clamp_scale(scale: f64) -> f64 {
+    if scale.is_finite() { scale.clamp(MIN_SCALE, MAX_SCALE) } else { DEFAULT_SCALE }
+}
+
+fn layout_size(expanded: bool, scale: f64, full: bool) -> (f64, f64) {
+    let (bw, bh) = match (expanded, full) {
+        (false, false) => PILL_BUST,
+        (true, false) => EXPANDED_BUST,
+        (false, true) => PILL_FULL,
+        (true, true) => EXPANDED_FULL,
+    };
+    let s = clamp_scale(scale);
+    ((bw * s).round(), (bh * s).round())
+}
 
 #[derive(Serialize, Deserialize, Clone, Copy)]
 struct SavedPos {
@@ -55,9 +90,10 @@ fn work_area(w: &WebviewWindow) -> Option<(i32, i32, i32, i32)> {
 }
 
 fn build(app: &AppHandle) -> Result<WebviewWindow, String> {
+    let (lw, lh) = layout_size(false, DEFAULT_SCALE, true);
     let win = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("index.html?window=overlay".into()))
         .title("kame overlay")
-        .inner_size(PILL.0, PILL.1)
+        .inner_size(lw, lh)
         .decorations(false)
         .transparent(true)
         .always_on_top(true)
@@ -138,6 +174,7 @@ fn register(app: &AppHandle, spec: &str) -> Result<(), String> {
 /// Called from `run()` setup: creates the hidden overlay and registers the default shortcut.
 pub fn setup(app: &AppHandle) {
     app.manage(ShortcutState_::default());
+    app.manage(LayoutState_::default());
     if let Err(e) = build(app) {
         eprintln!("overlay: {e}");
     }
@@ -167,10 +204,20 @@ pub fn overlay_is_visible(app: AppHandle) -> bool {
     is_visible(&app)
 }
 
-#[tauri::command]
-pub fn overlay_set_expanded(app: AppHandle, expanded: bool) -> Result<(), String> {
-    let w = get_or_create(&app)?;
-    let (lw, lh) = if expanded { EXPANDED } else { PILL };
+fn apply_layout(app: &AppHandle, expanded: bool, scale: Option<f64>, framing: Option<&str>) -> Result<(), String> {
+    let (lw, lh) = {
+        let state = app.state::<LayoutState_>();
+        let mut st = state.0.lock().map_err(|e| e.to_string())?;
+        st.expanded = expanded;
+        if let Some(s) = scale {
+            st.scale = clamp_scale(s);
+        }
+        if let Some(f) = framing {
+            st.full = f == "full";
+        }
+        layout_size(st.expanded, st.scale, st.full)
+    };
+    let w = get_or_create(app)?;
     w.set_size(LogicalSize::new(lw, lh)).map_err(|e| e.to_string())?;
     if let (Some((bx, by, bw, bh)), Ok(pos)) = (work_area(&w), w.outer_position()) {
         let sf = w.scale_factor().unwrap_or(1.0);
@@ -181,6 +228,21 @@ pub fn overlay_set_expanded(app: AppHandle, expanded: bool) -> Result<(), String
         }
     }
     Ok(())
+}
+
+#[tauri::command]
+pub fn overlay_set_expanded(app: AppHandle, expanded: bool) -> Result<(), String> {
+    apply_layout(&app, expanded, None, None)
+}
+
+#[tauri::command]
+pub fn overlay_set_layout(
+    app: AppHandle,
+    expanded: bool,
+    scale: Option<f64>,
+    framing: Option<String>,
+) -> Result<(), String> {
+    apply_layout(&app, expanded, scale, framing.as_deref())
 }
 
 #[tauri::command]
@@ -237,5 +299,15 @@ mod tests {
     fn default_shortcut_parses() {
         assert!(DEFAULT_SHORTCUT.parse::<Shortcut>().is_ok());
         assert!("Bogus+".parse::<Shortcut>().is_err());
+    }
+
+    #[test]
+    fn layout_size_scales_and_clamps() {
+        assert_eq!(layout_size(false, 1.0, false), (148.0, 64.0));
+        assert_eq!(layout_size(false, 2.0, false), (296.0, 128.0));
+        assert_eq!(layout_size(false, 1.0, true), (150.0, 236.0));
+        assert_eq!(layout_size(true, 1.0, true), (380.0, 340.0));
+        assert_eq!(layout_size(false, 9.0, false), (370.0, 160.0));
+        assert_eq!(layout_size(false, 0.1, false), (118.0, 51.0));
     }
 }

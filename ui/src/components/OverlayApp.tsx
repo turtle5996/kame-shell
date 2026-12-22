@@ -8,6 +8,7 @@ import {
   OVERLAY_LEVELS_EVENT,
   OVERLAY_STATE_EVENT,
   type OverlayCmd,
+  type OverlayFraming,
   type OverlayLevels,
   type OverlayState,
 } from "../overlayProtocol";
@@ -23,6 +24,8 @@ const EMPTY: OverlayState = {
   activeNodeName: "",
   avatar: "",
   opacity: 0.9,
+  scale: 1.2,
+  framing: "full",
   defaultBackend: null,
 };
 const DRAG_PX = 4;
@@ -85,7 +88,7 @@ function moodOf(s: OverlayState, level: OverlayLevels): OrbMood {
   return "listening";
 }
 
-function Pill({ state, levels, onExpand }: { state: OverlayState; levels: React.RefObject<OverlayLevels>; onExpand: () => void }) {
+function Pill({ state, levels, onExpand, framing, scale }: { state: OverlayState; levels: React.RefObject<OverlayLevels>; onExpand: () => void; framing: OverlayFraming; scale: number }) {
   const down = useRef<{ x: number; y: number; dragged: boolean } | null>(null);
   const [mood, setMood] = useState<OrbMood>("idle");
   useEffect(() => {
@@ -112,6 +115,64 @@ function Pill({ state, levels, onExpand }: { state: OverlayState; levels: React.
     down.current = null;
     if (d && !d.dragged) onExpand();
   };
+  const hide = (
+    <button
+      type="button"
+      title="숨기기"
+      aria-label="숨기기"
+      onPointerDown={(e) => e.stopPropagation()}
+      onPointerUp={(e) => e.stopPropagation()}
+      onKeyDown={(e) => e.stopPropagation()}
+      onClick={(e) => {
+        e.stopPropagation();
+        run("overlay_hide");
+      }}
+      className="grid size-5 shrink-0 place-items-center rounded-full text-muted hover:bg-white/15 hover:text-text"
+    >
+      <Svg size={11}><path d="M6 6l12 12M18 6L6 18" /></Svg>
+    </button>
+  );
+  if (framing === "full" && state.avatarKind === "live2d" && state.avatar) {
+    return (
+      <div
+        role="button"
+        tabIndex={0}
+        aria-label="미니 창 펼치기"
+        onPointerDown={onDown}
+        onPointerMove={onMove}
+        onPointerUp={onUp}
+        onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && onExpand()}
+        style={cardStyle(state.opacity)}
+        className="relative flex h-full w-full cursor-pointer flex-col items-center rounded-2xl border text-text select-none"
+      >
+        <div className="absolute top-1 right-1 z-10 flex items-center gap-0.5 text-muted">
+          {state.muted && state.status !== "idle" && (
+            <span title="음소거" className="grid size-5 place-items-center rounded-full bg-danger/15 text-danger">
+              <MicOff />
+            </span>
+          )}
+          {hide}
+        </div>
+        <div className="pointer-events-none absolute top-1.5 left-2 z-10 flex items-center gap-1 text-muted">
+          <span className={`size-2 rounded-full ${dotColor(state)}`} />
+          <Svg size={12}><path d="M6 15l6-6 6 6" /></Svg>
+        </div>
+        <div className="pointer-events-none flex min-h-0 flex-1 items-center justify-center pt-5 pb-1">
+          <OrbCanvas
+            mood={mood}
+            level={level}
+            size={Math.round(138 * scale)}
+            height={Math.round(206 * scale)}
+            framing="full"
+            avatar={state.avatar}
+            avatarKind={state.avatarKind}
+            cubismCoreUrl={state.cubismCoreUrl}
+          />
+        </div>
+      </div>
+    );
+  }
+  const av = Math.round(40 * scale);
   return (
     <div
       role="button"
@@ -125,7 +186,7 @@ function Pill({ state, levels, onExpand }: { state: OverlayState; levels: React.
       className="flex h-full w-full cursor-pointer items-center gap-2 rounded-full border px-3 text-text select-none"
     >
       <div className="relative">
-        <OrbCanvas mood={mood} level={level} size={40} avatar={state.avatar} avatarKind={state.avatarKind} cubismCoreUrl={state.cubismCoreUrl} />
+        <OrbCanvas mood={mood} level={level} size={av} avatar={state.avatar} avatarKind={state.avatarKind} cubismCoreUrl={state.cubismCoreUrl} />
         <span className={`absolute right-0 bottom-0 size-2 rounded-full ring-2 ring-[#090c0d] ${dotColor(state)}`} />
       </div>
       <div className="flex min-w-0 flex-1 items-center justify-end gap-1 text-muted">
@@ -137,21 +198,7 @@ function Pill({ state, levels, onExpand }: { state: OverlayState; levels: React.
         <Svg size={13}>
           <path d="M6 15l6-6 6 6" />
         </Svg>
-        <button
-          type="button"
-          title="숨기기"
-          aria-label="숨기기"
-          onPointerDown={(e) => e.stopPropagation()}
-          onPointerUp={(e) => e.stopPropagation()}
-          onKeyDown={(e) => e.stopPropagation()}
-          onClick={(e) => {
-            e.stopPropagation();
-            run("overlay_hide");
-          }}
-          className="grid size-5 shrink-0 place-items-center rounded-full text-muted hover:bg-white/15 hover:text-text"
-        >
-          <Svg size={11}><path d="M6 6l12 12M18 6L6 18" /></Svg>
-        </button>
+        {hide}
       </div>
     </div>
   );
@@ -159,7 +206,9 @@ function Pill({ state, levels, onExpand }: { state: OverlayState; levels: React.
 
 const ICON_BTN = "grid size-6 place-items-center rounded-md text-muted hover:bg-white/10 hover:text-text";
 
-function Expanded({ state, levels, onCollapse }: { state: OverlayState; levels: React.RefObject<OverlayLevels>; onCollapse: () => void }) {
+function Expanded({ state, levels, onCollapse, framing, scale }: { state: OverlayState; levels: React.RefObject<OverlayLevels>; onCollapse: () => void; framing: OverlayFraming; scale: number }) {
+  const [reaction, setReaction] = useState(0);
+  const full = framing === "full" && state.avatarKind === "live2d" && !!state.avatar;
   const [text, setText] = useState("");
   const [hint, setHint] = useState("");
   const [mood, setMood] = useState<OrbMood>("idle");
@@ -213,7 +262,19 @@ function Expanded({ state, levels, onCollapse }: { state: OverlayState; levels: 
       </div>
 
       <div className="flex min-h-0 flex-1 items-center gap-3 px-3">
-        <OrbCanvas mood={mood} level={level} size={72} avatar={state.avatar} avatarKind={state.avatarKind} cubismCoreUrl={state.cubismCoreUrl} />
+        <div role="button" tabIndex={-1} title="눌러서 반응 보기" onClick={() => setReaction((n) => n + 1)} className="shrink-0 cursor-pointer">
+          <OrbCanvas
+            mood={mood}
+            level={level}
+            size={full ? Math.round(136 * scale) : Math.round(72 * scale)}
+            height={full ? Math.round(210 * scale) : undefined}
+            framing={full ? "full" : "bust"}
+            reactionTick={reaction}
+            avatar={state.avatar}
+            avatarKind={state.avatarKind}
+            cubismCoreUrl={state.cubismCoreUrl}
+          />
+        </div>
         <div className="min-w-0 flex-1 text-xs">
           <div className="font-medium">{label}</div>
           {state.toolStatus && <div className="truncate text-shell">{state.toolStatus}</div>}
@@ -266,13 +327,14 @@ function Expanded({ state, levels, onCollapse }: { state: OverlayState; levels: 
 export function OverlayApp() {
   const { state, levels } = useOverlayState();
   const [expanded, setExpanded] = useState(false);
-  const change = (next: boolean) => {
-    setExpanded(next);
-    run("overlay_set_expanded", { expanded: next });
-  };
+  const scale = state.scale ?? 1.2;
+  const framing: OverlayFraming = state.framing ?? "full";
+  useEffect(() => {
+    run("overlay_set_layout", { expanded, scale, framing });
+  }, [expanded, scale, framing]);
   return expanded ? (
-    <Expanded state={state} levels={levels} onCollapse={() => change(false)} />
+    <Expanded state={state} levels={levels} framing={framing} scale={scale} onCollapse={() => setExpanded(false)} />
   ) : (
-    <Pill state={state} levels={levels} onExpand={() => change(true)} />
+    <Pill state={state} levels={levels} framing={framing} scale={scale} onExpand={() => setExpanded(true)} />
   );
 }

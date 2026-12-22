@@ -23,10 +23,15 @@ export interface OverlayState {
   cubismCoreUrl?: string;
   /** Background opacity of the overlay card (0 to 1). */
   opacity?: number;
+  /** Size multiplier of the overlay window (0.8 to 2.5). */
+  scale?: number;
+  /** Whether the character is shown full body or face and shoulders. */
+  framing?: OverlayFraming;
   defaultBackend: string | null;
 }
 
 export type AvatarKind = "image" | "live2d";
+export type OverlayFraming = "bust" | "full";
 
 const APP_PREFIXES = ["kamechar://localhost/", "http://kamechar.localhost/"];
 

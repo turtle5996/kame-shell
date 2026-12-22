@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
-import type { AvatarKind } from "../overlayProtocol";
+import type { AvatarKind, OverlayFraming } from "../overlayProtocol";
 import { useMotion } from "../preferences";
 
 export type OrbMood = "idle" | "connecting" | "listening" | "speaking" | "thinking" | "error";
@@ -9,6 +9,11 @@ interface Props {
   /** Loudness from 0 to 1; read at every frame, so it can change without rendering. */
   level?: number | (() => number);
   size: number;
+  /** Height when taller than wide (full-body framing). */
+  height?: number;
+  framing?: OverlayFraming;
+  /** Increment to trigger a reaction of the Live2D character. */
+  reactionTick?: number;
   /** URL of an image or a Live2D .model3.json; the particle orb when empty. */
   avatar?: string;
   avatarKind?: AvatarKind;
@@ -50,7 +55,7 @@ const makeMotes = (): Mote[] =>
   }));
 
 /** A small swirl of blue motes, or a character inside a glowing ring. */
-export function OrbCanvas({ mood, level = 0, size, avatar = "", avatarKind, cubismCoreUrl }: Props) {
+export function OrbCanvas({ mood, level = 0, size, height, framing = "bust", reactionTick, avatar = "", avatarKind, cubismCoreUrl }: Props) {
   const [live2dFailed, setLive2dFailed] = useState(false);
   useEffect(() => setLive2dFailed(false), [avatar, avatarKind, cubismCoreUrl]);
   const useLive2d = !!avatar && avatarKind === "live2d" && !live2dFailed;
@@ -141,6 +146,34 @@ export function OrbCanvas({ mood, level = 0, size, avatar = "", avatarKind, cubi
   }, [moving, size, useImage, useLive2d]);
 
   const [r, g, b] = HUE[mood];
+  if (useLive2d && framing === "full") {
+    const h = height ?? size;
+    return (
+      <div
+        ref={ring}
+        className="relative shrink-0 transition-transform duration-100"
+        style={{ width: size, height: h, filter: `drop-shadow(0 0 8px rgba(${r},${g},${b},0.35))` }}
+      >
+        <Suspense fallback={null}>
+          <Live2DCanvas
+            key={`${avatar}|${cubismCoreUrl ?? ""}|${size}|${h}|full`}
+            src={avatar}
+            coreUrl={cubismCoreUrl ?? ""}
+            mood={mood}
+            level={level}
+            width={size}
+            height={h}
+            framing="full"
+            reactionTick={reactionTick}
+            onError={(err) => {
+              console.error("[Live2D] Falling back to orb:", avatar, err);
+              setLive2dFailed(true);
+            }}
+          />
+        </Suspense>
+      </div>
+    );
+  }
   if (useLive2d) {
     return (
       <div className="relative shrink-0" style={{ width: size, height: size }}>
@@ -157,6 +190,8 @@ export function OrbCanvas({ mood, level = 0, size, avatar = "", avatarKind, cubi
               mood={mood}
               level={level}
               size={size - 4}
+              framing="bust"
+              reactionTick={reactionTick}
               onError={(err) => {
                 console.error("[Live2D] Falling back to orb:", avatar, err);
                 setLive2dFailed(true);
