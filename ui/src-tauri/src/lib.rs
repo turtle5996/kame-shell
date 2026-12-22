@@ -1,6 +1,7 @@
 //! Desktop shell. It finds or starts `kame-core` and tells the UI where it is;
 //! everything else goes through the same HTTP/WebSocket API as other clients.
 
+mod characters;
 mod finder;
 mod macos;
 mod overlay;
@@ -256,6 +257,9 @@ async fn is_kame_core(url: &str) -> bool {
 
 pub fn run() {
     tauri::Builder::default()
+        .register_uri_scheme_protocol("kamechar", |ctx, req| {
+            characters::handle_scheme(ctx.app_handle(), &req)
+        })
         .manage(Core::default())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
@@ -266,6 +270,14 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            characters::characters_list,
+            characters::characters_import_image,
+            characters::characters_create_live2d,
+            characters::characters_write_file,
+            characters::characters_finalize_live2d,
+            characters::characters_delete,
+            characters::characters_set_cubism_core,
+            characters::characters_remove_cubism_core,
             core_connection,
             resolve_connection,
             finder::reveal_in_finder,

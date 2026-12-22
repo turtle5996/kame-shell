@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { DEFAULT_OVERLAY_SHORTCUT } from "./overlayProtocol";
+import { type AvatarKind, DEFAULT_OVERLAY_SHORTCUT, isAvatarUrl } from "./overlayProtocol";
 import { isSoundId, type SoundId } from "./sound";
 import { applyFontScale, clampFontScale, DEFAULT_FONT_SCALE } from "./useFontScale";
 
@@ -45,6 +45,10 @@ export interface Preferences {
   overlayShortcut: string;
   /** Data URL of a PNG/GIF/WebP character for the overlay; the blue orb when empty. */
   overlayAvatar: string;
+  /** What overlayAvatar points at; "" means the blue orb. */
+  overlayAvatarKind: "" | AvatarKind;
+  /** Id of the stored character in the local library (Tauri). */
+  overlayAvatarId: string;
 }
 
 export const MIN_VOLUME = 0.1;
@@ -81,12 +85,26 @@ const DEFAULTS: Preferences = {
   overlayEnabled: true,
   overlayShortcut: DEFAULT_OVERLAY_SHORTCUT,
   overlayAvatar: "",
+  overlayAvatarKind: "",
+  overlayAvatarId: "",
 };
 
 /** Older versions stored a switch, whose "on" did not overrule the system. */
 function motionMode(stored: unknown): MotionMode {
   if (stored === "on" || stored === "off" || stored === "system") return stored;
   return stored === false ? "off" : "system";
+}
+
+function loadAvatar(stored: Partial<Preferences>): Pick<Preferences, "overlayAvatar" | "overlayAvatarKind" | "overlayAvatarId"> {
+  const kind = stored.overlayAvatarKind === "live2d" ? "live2d" : "image";
+  if (!isAvatarUrl(stored.overlayAvatar, kind) || !stored.overlayAvatar) {
+    return { overlayAvatar: "", overlayAvatarKind: "", overlayAvatarId: "" };
+  }
+  return {
+    overlayAvatar: stored.overlayAvatar,
+    overlayAvatarKind: kind,
+    overlayAvatarId: typeof stored.overlayAvatarId === "string" ? stored.overlayAvatarId : "",
+  };
 }
 
 function load(): Preferences {
@@ -120,10 +138,7 @@ function load(): Preferences {
         typeof stored.overlayShortcut === "string" && stored.overlayShortcut
           ? stored.overlayShortcut
           : DEFAULT_OVERLAY_SHORTCUT,
-      overlayAvatar:
-        typeof stored.overlayAvatar === "string" && stored.overlayAvatar.startsWith("data:image/")
-          ? stored.overlayAvatar
-          : "",
+      ...loadAvatar(stored),
     };
   } catch {
     return DEFAULTS;
@@ -133,7 +148,9 @@ function load(): Preferences {
 /** styles.css reads these. */
 function apply({ motion, compact, fontScale }: Preferences) {
   Object.assign(document.documentElement.dataset, { motion, compact });
-  applyFontScale(fontScale);
+  if (document.documentElement.dataset.overlay !== "true") {
+    applyFontScale(fontScale);
+  }
   // The 13px and 12px of styles.css, but in rem: inherited text has to scale too.
   document.body.style.fontSize = compact ? "0.75rem" : "0.8125rem";
 }

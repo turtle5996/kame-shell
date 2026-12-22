@@ -16,9 +16,24 @@ export interface OverlayState {
   toolStatus: string;
   error: string;
   activeNodeName: string;
-  /** Data URL of the character; empty for the blue orb. */
+  /** Data URL of an image, or app URL of a saved image or .model3.json; empty for the blue orb. */
   avatar: string;
+  avatarKind?: AvatarKind;
+  /** URL of the Cubism Core script, needed for live2d avatars. */
+  cubismCoreUrl?: string;
   defaultBackend: string | null;
+}
+
+export type AvatarKind = "image" | "live2d";
+
+const APP_PREFIXES = ["kamechar://localhost/", "http://kamechar.localhost/"];
+
+/** Whether the overlay may show this URL as its character. */
+export function isAvatarUrl(url: unknown, kind?: AvatarKind | ""): url is string {
+  if (typeof url !== "string") return false;
+  const app = APP_PREFIXES.some((p) => url.startsWith(p));
+  if (kind === "live2d") return app && /\.model3\.json$/i.test(url);
+  return app || url.startsWith("data:image/");
 }
 
 export type OverlayCmd =

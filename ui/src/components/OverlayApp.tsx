@@ -112,21 +112,36 @@ function Pill({ state, levels, onExpand }: { state: OverlayState; levels: React.
       onPointerMove={onMove}
       onPointerUp={onUp}
       onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && onExpand()}
-      className="flex h-16 w-37 cursor-pointer items-center gap-2 rounded-full border border-white/10 bg-[#090c0d]/90 px-3 text-text shadow-lg shadow-black/50 backdrop-blur-md select-none"
+      className="flex h-full w-full cursor-pointer items-center gap-2 rounded-full border border-white/10 bg-[#090c0d]/90 px-3 text-text shadow-lg shadow-black/50 backdrop-blur-md select-none"
     >
       <div className="relative">
-        <OrbCanvas mood={mood} level={level} size={40} avatar={state.avatar} />
+        <OrbCanvas mood={mood} level={level} size={40} avatar={state.avatar} avatarKind={state.avatarKind} cubismCoreUrl={state.cubismCoreUrl} />
         <span className={`absolute right-0 bottom-0 size-2 rounded-full ring-2 ring-[#090c0d] ${dotColor(state)}`} />
       </div>
-      <div className="flex min-w-0 flex-1 items-center justify-end gap-1.5 text-muted">
+      <div className="flex min-w-0 flex-1 items-center justify-end gap-1 text-muted">
         {state.muted && state.status !== "idle" && (
           <span title="음소거" className="grid size-5 place-items-center rounded-full bg-danger/15 text-danger">
             <MicOff />
           </span>
         )}
-        <Svg>
+        <Svg size={13}>
           <path d="M6 15l6-6 6 6" />
         </Svg>
+        <button
+          type="button"
+          title="숨기기"
+          aria-label="숨기기"
+          onPointerDown={(e) => e.stopPropagation()}
+          onPointerUp={(e) => e.stopPropagation()}
+          onKeyDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            run("overlay_hide");
+          }}
+          className="grid size-5 shrink-0 place-items-center rounded-full text-muted hover:bg-white/15 hover:text-text"
+        >
+          <Svg size={11}><path d="M6 6l12 12M18 6L6 18" /></Svg>
+        </button>
       </div>
     </div>
   );
@@ -160,7 +175,7 @@ function Expanded({ state, levels, onCollapse }: { state: OverlayState; levels: 
   };
 
   return (
-    <div className="flex h-70 w-85 flex-col rounded-2xl border border-white/10 bg-[#090c0d]/90 text-text shadow-lg shadow-black/50 backdrop-blur-md select-none">
+    <div className="flex h-full w-full flex-col rounded-2xl border border-white/10 bg-[#090c0d]/90 text-text shadow-lg shadow-black/50 backdrop-blur-md select-none">
       <div
         data-tauri-drag-region
         onPointerDown={(e) => {
@@ -185,7 +200,7 @@ function Expanded({ state, levels, onCollapse }: { state: OverlayState; levels: 
       </div>
 
       <div className="flex min-h-0 flex-1 items-center gap-3 px-3">
-        <OrbCanvas mood={mood} level={level} size={72} avatar={state.avatar} />
+        <OrbCanvas mood={mood} level={level} size={72} avatar={state.avatar} avatarKind={state.avatarKind} cubismCoreUrl={state.cubismCoreUrl} />
         <div className="min-w-0 flex-1 text-xs">
           <div className="font-medium">{label}</div>
           {state.toolStatus && <div className="truncate text-shell">{state.toolStatus}</div>}

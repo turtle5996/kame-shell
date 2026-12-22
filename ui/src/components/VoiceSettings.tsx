@@ -11,6 +11,17 @@ import type {
   VoiceTestResult,
 } from "../types";
 import { isLiveBackend } from "../liveAudio";
+import {
+  type CharacterEntry,
+  type CharacterLibrary,
+  characterAssetUrl,
+  deleteCharacter,
+  importImageFile,
+  importLive2DFolder,
+  listCharacters,
+  removeCubismCore,
+  setCubismCore,
+} from "../characterStore";
 import { DEFAULT_OVERLAY_SHORTCUT, eventToShortcut, formatShortcut } from "../overlayProtocol";
 import { setPreferences, usePreferences } from "../preferences";
 import { useLiveVoiceContext } from "../useLiveVoice";
@@ -516,6 +527,208 @@ function liveSummary(hub: VoiceConfig): string {
 }
 
 const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
+const IMAGE_TYPES = ["image/png", "image/gif", "image/webp"];
+const IMAGE_EXT = /\.(png|gif|webp)$/i;
+
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n}B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)}KB`;
+  return `${(n / 1024 / 1024).toFixed(1)}MB`;
+}
+
+/** Characters saved in the app's data folder, with no size limit. */
+function CharacterLibraryRows() {
+  const { overlayAvatarId, overlayAvatarKind, overlayAvatar } = usePreferences();
+  const [library, setLibrary] = useState<CharacterLibrary | null>(null);
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState("");
+
+  const refresh = useCallback(
+    () =>
+      listCharacters().then(setLibrary, (err: unknown) => {
+        setError(`캐릭터 목록을 불러오지 못했습니다: ${String(err)}`);
+      }),
+    [],
+  );
+  useEffect(() => void refresh(), [refresh]);
+
+  const select = (item: CharacterEntry | null) =>
+    setPreferences(
+      item
+        ? { overlayAvatar: characterAssetUrl(item), overlayAvatarKind: item.kind, overlayAvatarId: item.id }
+        : { overlayAvatar: "", overlayAvatarKind: "", overlayAvatarId: "" },
+    );
+
+  const job = async (label: string, work: () => Promise<unknown>) => {
+    setError("");
+    setBusy(label);
+    try {
+      await work();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy("");
+      void refresh();
+    }
+  };
+
+  const addImage = (file: File | undefined) => {
+    if (!file) return;
+    if (!IMAGE_TYPES.includes(file.type) && !IMAGE_EXT.test(file.name)) return setError("PNG, GIF, WebP 이미지만 쓸 수 있습니다.");
+    void job("이미지를 저장하는 중…", async () => select(await importImageFile(file)));
+  };
+
+  const addLive2D = (files: FileList | null) => {
+    if (!files?.length) return;
+    const list = Array.from(files);
+    void job("Live2D 모델을 저장하는 중…", async () =>
+      select(await importLive2DFolder(list, (done, total) => setBusy(`Live2D 모델을 저장하는 중… (${done}/${total})`))),
+    );
+  };
+
+  const remove = (item: CharacterEntry) => {
+    if (!window.confirm(`'${item.name}' 캐릭터를 삭제할까요?`)) return;
+    void job("삭제하는 중…", async () => {
+      await deleteCharacter(item.id);
+      if (overlayAvatarId === item.id) select(null);
+    });
+  };
+
+  const pickCore = (file: File | undefined) => {
+    if (!file) return;
+    if (!/\.js$/i.test(file.name)) return setError("live2dcubismcore.min.js 파일을 선택하세요.");
+    void job("Cubism Core를 등록하는 중…", () => setCubismCore(file));
+  };
+
+  const hasCore = library?.hasCubismCore ?? false;
+  const items = library?.items ?? [];
+  const legacy = !overlayAvatarId && overlayAvatar.startsWith("data:image/");
+  const choose = `${BUTTON} flex items-center gap-2`;
+  const chosen = "border-shell text-text";
+
+  return (
+    <>
+      <Row
+        title="Live2D Cubism Core"
+        hint={
+          <>
+            {hasCore ? "등록됨. " : "등록되지 않음. "}
+            라이선스 정책상 앱에 내장하지 않으므로, Live2D 공식 사이트에서 받은 Cubism SDK for Web의 live2dcubismcore.min.js를 직접 등록하세요.
+          </>
+        }
+      >
+        <div className="flex items-center gap-2">
+          <label className={`${BUTTON} cursor-pointer`}>
+            {hasCore ? "다시 등록" : "live2dcubismcore.min.js 등록"}
+            <input
+              type="file"
+              accept=".js,text/javascript,application/javascript"
+              className="hidden"
+              disabled={!!busy}
+              onChange={(e) => {
+                pickCore(e.target.files?.[0]);
+                e.target.value = "";
+              }}
+            />
+          </label>
+          {hasCore && (
+            <button type="button" className={BUTTON} disabled={!!busy} onClick={() => void job("Cubism Core를 지우는 중…", removeCubismCore)}>
+              제거
+            </button>
+          )}
+        </div>
+      </Row>
+      <Row
+        title="캐릭터"
+        hint={
+          error ? (
+            <span className="text-danger">{error}</span>
+          ) : busy ? (
+            busy
+          ) : (
+            "기본 파란 오브 대신 2D 이미지(PNG·GIF·WebP, 크기 제한 없음)나 Live2D(Cubism 4) 모델 폴더를 보여줍니다."
+          )
+        }
+      >
+        <div className="flex items-center gap-2">
+          <label className={`${BUTTON} cursor-pointer`}>
+            이미지 등록
+            <input
+              type="file"
+              accept="image/png,image/gif,image/webp"
+              className="hidden"
+              disabled={!!busy}
+              onChange={(e) => {
+                addImage(e.target.files?.[0]);
+                e.target.value = "";
+              }}
+            />
+          </label>
+          <label className={`${BUTTON} cursor-pointer`}>
+            Live2D 폴더 등록
+            <input
+              type="file"
+              className="hidden"
+              disabled={!!busy}
+              {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
+              multiple
+              onChange={(e) => {
+                addLive2D(e.target.files);
+                e.target.value = "";
+              }}
+            />
+          </label>
+        </div>
+      </Row>
+      <div className="flex flex-col gap-1.5 py-2">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            className={`${choose} flex-1 ${!overlayAvatar ? chosen : ""}`}
+            aria-pressed={!overlayAvatar}
+            onClick={() => select(null)}
+          >
+            <span className="size-8 shrink-0 rounded-full bg-[radial-gradient(circle,rgba(150,210,255,0.9),rgba(90,170,255,0.25)_60%,transparent)]" />
+            <span className="flex-1 text-left">기본 파란 오브</span>
+          </button>
+        </div>
+        {legacy && (
+          <div className="flex items-center gap-2">
+            <button type="button" className={`${choose} flex-1 ${chosen}`} aria-pressed>
+              <img src={overlayAvatar} alt="" className="size-8 shrink-0 rounded-full object-cover" />
+              <span className="flex-1 text-left">이전에 등록한 이미지</span>
+            </button>
+          </div>
+        )}
+        {items.map((item) => {
+          const on = overlayAvatarId === item.id;
+          return (
+            <div key={item.id} className="flex items-center gap-2">
+              <button type="button" className={`${choose} min-w-0 flex-1 ${on ? chosen : ""}`} aria-pressed={on} onClick={() => select(item)}>
+                {item.kind === "image" ? (
+                  <img src={characterAssetUrl(item)} alt="" className="size-8 shrink-0 rounded-full object-cover" />
+                ) : (
+                  <span className="grid size-8 shrink-0 place-items-center rounded-full bg-white/10 text-[10px] font-semibold">L2D</span>
+                )}
+                <span className="min-w-0 flex-1 truncate text-left">{item.name}</span>
+                <span className="text-xs text-muted">
+                  {item.kind === "live2d" ? "Live2D · " : "이미지 · "}
+                  {formatBytes(item.sizeBytes)}
+                </span>
+              </button>
+              <button type="button" className={BUTTON} disabled={!!busy} onClick={() => remove(item)}>
+                삭제
+              </button>
+            </div>
+          );
+        })}
+        {overlayAvatarKind === "live2d" && library && !hasCore && (
+          <p className="text-xs text-danger">Cubism Core를 등록해야 Live2D 캐릭터가 보입니다. 등록 전에는 파란 오브로 표시됩니다.</p>
+        )}
+      </div>
+    </>
+  );
+}
 
 /** The floating mini window above all other windows. */
 function OverlayCard() {
@@ -524,7 +737,6 @@ function OverlayCard() {
   const [error, setError] = useState("");
   const [avatarError, setAvatarError] = useState("");
   const tauri = isTauri();
-
   useEffect(() => {
     if (!recording) return;
     const onKey = (e: KeyboardEvent) => {
@@ -558,10 +770,10 @@ function OverlayCard() {
   const pickAvatar = (file: File | undefined) => {
     setAvatarError("");
     if (!file) return;
-    if (!["image/png", "image/gif", "image/webp"].includes(file.type)) return setAvatarError("PNG, GIF, WebP 이미지만 쓸 수 있습니다.");
+    if (!IMAGE_TYPES.includes(file.type)) return setAvatarError("PNG, GIF, WebP 이미지만 쓸 수 있습니다.");
     if (file.size > MAX_AVATAR_BYTES) return setAvatarError("2MB 이하의 이미지만 쓸 수 있습니다.");
     const reader = new FileReader();
-    reader.onload = () => setPreferences({ overlayAvatar: String(reader.result) });
+    reader.onload = () => setPreferences({ overlayAvatar: String(reader.result), overlayAvatarKind: "image", overlayAvatarId: "" });
     reader.onerror = () => setAvatarError("이미지를 읽지 못했습니다.");
     reader.readAsDataURL(file);
   };
@@ -592,6 +804,9 @@ function OverlayCard() {
           </button>
         </div>
       </Row>
+      {tauri ? (
+        <CharacterLibraryRows />
+      ) : (
       <Row
         title="캐릭터"
         hint={avatarError ? <span className="text-danger">{avatarError}</span> : "기본 파란 오브 대신 2D 캐릭터 이미지(PNG·GIF·WebP, 2MB 이하)를 보여줍니다."}
@@ -611,12 +826,17 @@ function OverlayCard() {
             />
           </label>
           {overlayAvatar && (
-            <button type="button" className={BUTTON} onClick={() => setPreferences({ overlayAvatar: "" })}>
+            <button
+              type="button"
+              className={BUTTON}
+              onClick={() => setPreferences({ overlayAvatar: "", overlayAvatarKind: "", overlayAvatarId: "" })}
+            >
               기본 오브로 되돌리기
             </button>
           )}
         </div>
       </Row>
+      )}
     </Card>
   );
 }

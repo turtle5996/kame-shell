@@ -25,7 +25,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: http: https:; media-src 'self' data: blob:; frame-src 'self' http: https:; connect-src ipc: http://ipc.localhost http: https: ws: wss:"
+      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval' kamechar: http://kamechar.localhost blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: http: https: kamechar: http://kamechar.localhost blob:; media-src 'self' data: blob:; frame-src 'self' http: https:; connect-src ipc: http://ipc.localhost kamechar: http://kamechar.localhost blob: http: https: ws: wss:"
     }
   },
   "bundle": {

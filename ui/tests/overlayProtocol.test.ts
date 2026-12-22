@@ -47,3 +47,20 @@ test("eventToShortcut ignores modifier-only presses", () => {
     null,
   );
 });
+
+test("isAvatarUrl accepts data and app character URLs", async () => {
+  const { isAvatarUrl } = await import("../src/overlayProtocol.ts");
+  assert.equal(isAvatarUrl("data:image/png;base64,AA"), true);
+  assert.equal(isAvatarUrl("kamechar://localhost/models/a/b.png", "image"), true);
+  assert.equal(isAvatarUrl("http://kamechar.localhost/models/a/m.model3.json", "live2d"), true);
+  assert.equal(isAvatarUrl("kamechar://localhost/models/a/b.png", "live2d"), false);
+  assert.equal(isAvatarUrl("data:image/png;base64,AA", "live2d"), false);
+  assert.equal(isAvatarUrl("https://example.com/a.png"), false);
+  assert.equal(isAvatarUrl(42), false);
+});
+
+test("stripCommonFolder removes the picked folder's name", async () => {
+  const { stripCommonFolder } = await import("../src/characterStore.ts");
+  assert.deepEqual(stripCommonFolder(["Hiyori/Hiyori.model3.json", "Hiyori/tex/a.png"]), ["Hiyori.model3.json", "tex/a.png"]);
+  assert.deepEqual(stripCommonFolder(["a.model3.json", "tex/a.png"]), ["a.model3.json", "tex/a.png"]);
+});

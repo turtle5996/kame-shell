@@ -1,4 +1,5 @@
-import { useEffect, useRef } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import type { AvatarKind } from "../overlayProtocol";
 import { useMotion } from "../preferences";
 
 export type OrbMood = "idle" | "connecting" | "listening" | "speaking" | "thinking" | "error";
@@ -8,9 +9,13 @@ interface Props {
   /** Loudness from 0 to 1; read at every frame, so it can change without rendering. */
   level?: number | (() => number);
   size: number;
-  /** Data URL of a 2D character; the particle orb when empty. */
+  /** URL of an image or a Live2D .model3.json; the particle orb when empty. */
   avatar?: string;
+  avatarKind?: AvatarKind;
+  cubismCoreUrl?: string;
 }
+
+const Live2DCanvas = lazy(() => import("./Live2DCanvas"));
 
 const TAU = Math.PI * 2;
 const MOTES = 70;
@@ -45,7 +50,11 @@ const makeMotes = (): Mote[] =>
   }));
 
 /** A small swirl of blue motes, or a character inside a glowing ring. */
-export function OrbCanvas({ mood, level = 0, size, avatar = "" }: Props) {
+export function OrbCanvas({ mood, level = 0, size, avatar = "", avatarKind, cubismCoreUrl }: Props) {
+  const [live2dFailed, setLive2dFailed] = useState(false);
+  useEffect(() => setLive2dFailed(false), [avatar, avatarKind]);
+  const useLive2d = !!avatar && avatarKind === "live2d" && !live2dFailed;
+  const useImage = !!avatar && avatarKind !== "live2d";
   const canvas = useRef<HTMLCanvasElement>(null);
   const ring = useRef<HTMLDivElement>(null);
   const moving = useMotion();
@@ -129,10 +138,32 @@ export function OrbCanvas({ mood, level = 0, size, avatar = "" }: Props) {
       raf = requestAnimationFrame(loop);
     });
     return () => cancelAnimationFrame(raf);
-  }, [moving, size, avatar]);
+  }, [moving, size, useImage, useLive2d]);
 
   const [r, g, b] = HUE[mood];
-  if (avatar) {
+  if (useLive2d) {
+    return (
+      <div className="relative shrink-0" style={{ width: size, height: size }}>
+        <div
+          ref={ring}
+          className="size-full overflow-hidden rounded-full bg-ink/60 transition-transform duration-100"
+          style={{ border: `2px solid rgba(${r},${g},${b},0.8)` }}
+        >
+          <Suspense fallback={null}>
+            <Live2DCanvas
+              src={avatar}
+              coreUrl={cubismCoreUrl ?? ""}
+              mood={mood}
+              level={level}
+              size={size - 4}
+              onError={() => setLive2dFailed(true)}
+            />
+          </Suspense>
+        </div>
+      </div>
+    );
+  }
+  if (useImage) {
     return (
       <div className="relative shrink-0" style={{ width: size, height: size }}>
         <div

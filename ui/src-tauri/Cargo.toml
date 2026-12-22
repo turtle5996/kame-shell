@@ -16,6 +16,7 @@ kame-core = { path = "../../crates/kame-core" }
 kame-node = { path = "../../crates/kame-node" }
 kame-protocol = { path = "../../crates/kame-protocol" }
 anyhow = "1"
+base64 = "0.22"
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 tauri = { version = "2", features = ["macos-private-api"] }

@@ -67,6 +67,8 @@ const isOverlay =
   new URLSearchParams(location.search).get("window") === "overlay";
 
 if (isOverlay) {
+  document.documentElement.dataset.overlay = "true";
+  document.documentElement.style.fontSize = "16px";
   document.documentElement.style.background = "transparent";
   document.body.style.background = "transparent";
 }
