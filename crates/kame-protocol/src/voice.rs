@@ -32,6 +32,9 @@ pub struct VoiceSettings {
     /// A model of the live backend; `None` is its default.
     #[serde(default)]
     pub live_model: Option<String>,
+    /// A built-in voice of the live backend; `None` is its default.
+    #[serde(default)]
+    pub live_voice: Option<String>,
     /// A live call with nothing said for this long is ended; 0 never ends it.
     #[serde(default = "default_live_idle_minutes")]
     pub live_idle_minutes: u32,
@@ -62,7 +65,7 @@ fn default_live_idle_minutes() -> u32 {
 }
 
 /// Fields left out are unchanged; an empty `voice_id`, `custom_tts_url`,
-/// `custom_tts_cmd`, `live_model` or live API key clears it.
+/// `custom_tts_cmd`, `live_model`, `live_voice` or live API key clears it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UpdateVoiceSettings {
     pub stt_backend: Option<String>,
@@ -77,6 +80,8 @@ pub struct UpdateVoiceSettings {
     pub custom_tts_cmd: Option<String>,
     pub live_backend: Option<String>,
     pub live_model: Option<String>,
+    #[serde(default)]
+    pub live_voice: Option<String>,
     /// Values above `MAX_LIVE_IDLE_MINUTES` are lowered to it.
     #[serde(default)]
     pub live_idle_minutes: Option<u32>,
@@ -290,6 +295,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!((settings.live_backend.as_str(), settings.live_model), ("off", None));
+        assert_eq!(settings.live_voice, None);
         assert_eq!(settings.live_idle_minutes, 10);
         assert!(!settings.live_google_key_set && !settings.live_openai_key_set);
         assert!(!settings.live_override);

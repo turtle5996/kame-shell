@@ -230,7 +230,7 @@ impl Session {
                 )?;
                 let model = gemini::model_name(&model(gemini::DEFAULT_MODEL));
                 let request = gemini::request(keys.google.base_url.as_deref(), &key)?;
-                let dialect = Box::new(gemini::Gemini::new(&model));
+                let dialect = Box::new(gemini::Gemini::new(&model, settings.live_voice.as_deref()));
                 Ok(Self {
                     backend: gemini::BACKEND,
                     service: "Gemini",
@@ -248,7 +248,7 @@ impl Session {
                 )?;
                 let model = model(openai::DEFAULT_MODEL);
                 let request = openai::request(keys.openai.base_url.as_deref(), &key, &model)?;
-                let dialect = Box::new(openai::OpenAi::new(&model));
+                let dialect = Box::new(openai::OpenAi::new(&model, settings.live_voice.as_deref()));
                 Ok(Self {
                     backend: openai::BACKEND,
                     service: "OpenAI",

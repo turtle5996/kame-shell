@@ -21,14 +21,19 @@ fn audio(data: &str) -> LiveClientMsg {
 
 #[test]
 fn gemini_setup() {
-    let setup = Gemini::new(&gemini::model_name("x")).setup("be brief")["setup"].clone();
+    let setup = Gemini::new(&gemini::model_name("x"), None).setup("be brief")["setup"].clone();
     assert_eq!(setup["model"], "models/x");
     assert_eq!(gemini::model_name(gemini::DEFAULT_MODEL), gemini::DEFAULT_MODEL);
     assert_eq!(
         setup["generationConfig"],
         json!({"responseModalities": ["AUDIO"], "thinkingConfig": {"thinkingLevel": "MINIMAL"}})
     );
-    let legacy = Gemini::new(gemini::DEFAULT_MODEL).setup("be brief")["setup"].clone();
+    let voiced = Gemini::new("models/x", Some("Kore")).setup("be brief")["setup"].clone();
+    assert_eq!(
+        voiced["generationConfig"]["speechConfig"],
+        json!({"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": "Kore"}}})
+    );
+    let legacy = Gemini::new(gemini::DEFAULT_MODEL, None).setup("be brief")["setup"].clone();
     assert_eq!(
         legacy["generationConfig"],
         json!({"responseModalities": ["AUDIO"], "thinkingConfig": {"thinkingBudget": 0}})
@@ -67,7 +72,7 @@ fn only_speech_and_tools_count_as_activity() {
 
 #[test]
 fn gemini_input() {
-    let mut gemini = Gemini::new("m");
+    let mut gemini = Gemini::new("m", None);
     assert_eq!(
         gemini.on_client(audio("AAA=")).unwrap(),
         [json!({"realtimeInput": {"audio": {"mimeType": "audio/pcm;rate=16000", "data": "AAA="}}})]
@@ -85,7 +90,7 @@ fn gemini_input() {
 
 #[test]
 fn gemini_output() {
-    let mut gemini = Gemini::new("m");
+    let mut gemini = Gemini::new("m", None);
     let mut on = |event: Value| gemini.on_server(&event);
     let content = |content: Value| json!({"serverContent": content});
     assert_eq!(on(json!({"setupComplete": {}})), [Action::Ready]);
@@ -116,7 +121,7 @@ fn gemini_output() {
 
 #[test]
 fn gemini_tools() {
-    let mut gemini = Gemini::new("m");
+    let mut gemini = Gemini::new("m", None);
     let calls = gemini.on_server(&json!({"toolCall": {"functionCalls": [
         {"id": "1", "name": ASK_NODE, "args": {"node": "nas", "message": "hi"}},
         {"id": "2", "name": SPAWN_WORKER, "args": {"ai": "claude", "prompt": "fix"}},
@@ -136,7 +141,7 @@ fn gemini_tools() {
 
 #[test]
 fn openai_setup() {
-    let update = OpenAi::new("gpt-x").setup("be brief");
+    let update = OpenAi::new("gpt-x", None).setup("be brief");
     assert_eq!(update["type"], "session.update");
     let session = &update["session"];
     assert_eq!((&session["type"], &session["model"]), (&json!("realtime"), &json!("gpt-x")));
@@ -146,6 +151,9 @@ fn openai_setup() {
     assert_eq!(session["audio"]["input"]["format"], pcm);
     assert_eq!(session["audio"]["input"]["turn_detection"], json!({"type": "server_vad"}));
     assert_eq!(session["audio"]["output"]["format"], pcm);
+    assert!(session["audio"]["output"].get("voice").is_none());
+    let voiced = OpenAi::new("gpt-x", Some("marin")).setup("be brief");
+    assert_eq!(voiced["session"]["audio"]["output"]["voice"], "marin");
     assert_eq!(session["tools"][0]["type"], "function");
     assert_eq!(session["tools"][0]["name"], ASK_NODE);
     assert_eq!(session["tools"][1]["parameters"]["type"], "object");
@@ -282,7 +290,7 @@ async fn web_search_allows_web_tools_and_reports_denials() {
 fn openai_audio_is_resampled() {
     // A ramp, split in the middle of a sample.
     let ramp: Vec<u8> = (1..=8i16).flat_map(|n| (n * 300).to_le_bytes()).collect();
-    let mut openai = OpenAi::new("m");
+    let mut openai = OpenAi::new("m", None);
     let mut output = Vec::new();
     for piece in [&ramp[..5], &ramp[5..6], &ramp[6..]] {
         for event in openai.on_client(audio(&STANDARD.encode(piece))).unwrap() {
@@ -301,7 +309,7 @@ fn openai_audio_is_resampled() {
 
 #[test]
 fn openai_output() {
-    let mut openai = OpenAi::new("m");
+    let mut openai = OpenAi::new("m", None);
     let mut on = |event: Value| openai.on_server(&event);
     let refused = json!({"type": "error", "error": {"message": "no such model"}});
     assert_eq!(on(json!({"type": "session.created"})), []);
@@ -327,7 +335,7 @@ fn openai_output() {
 
 #[test]
 fn openai_responds_once_all_tools_are_done() {
-    let mut openai = OpenAi::new("m");
+    let mut openai = OpenAi::new("m", None);
     let respond = json!({"type": "response.create"});
     openai.on_server(&json!({"type": "response.created"}));
     let mut called = |id: &str, status: &str| {

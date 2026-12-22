@@ -59,6 +59,7 @@ impl Upsampler {
 
 pub struct OpenAi {
     model: String,
+    voice: Option<String>,
     ready: bool,
     audio: Upsampler,
     /// There can only be one response at a time.
@@ -70,9 +71,10 @@ pub struct OpenAi {
 }
 
 impl OpenAi {
-    pub fn new(model: &str) -> Self {
+    pub fn new(model: &str, voice: Option<&str>) -> Self {
         Self {
             model: model.to_owned(),
+            voice: voice.map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned),
             ready: false,
             audio: Upsampler::default(),
             responding: false,
@@ -128,6 +130,10 @@ impl Dialect for OpenAi {
             })
             .collect();
         let format = json!({"type": "audio/pcm", "rate": OUTPUT_RATE});
+        let mut output = json!({"format": format});
+        if let Some(voice) = &self.voice {
+            output["voice"] = json!(voice);
+        }
         json!({"type": "session.update", "session": {
             "type": "realtime",
             "model": self.model,
@@ -140,7 +146,7 @@ impl Dialect for OpenAi {
                     "turn_detection": {"type": "server_vad"},
                     "transcription": {"model": TRANSCRIBER},
                 },
-                "output": {"format": format},
+                "output": output,
             },
             "tools": tools,
             "tool_choice": "auto",

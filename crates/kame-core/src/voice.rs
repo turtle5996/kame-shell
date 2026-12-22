@@ -118,6 +118,7 @@ pub(crate) async fn effective_live(core: &Core) -> Result<(VoiceSettings, ApiKey
                     let settings = VoiceSettings {
                         live_backend: hub.settings.live_backend,
                         live_model: hub.settings.live_model,
+                        live_voice: hub.settings.live_voice,
                         live_idle_minutes: hub.settings.live_idle_minutes,
                         live_google_key_set: hub.settings.live_google_key_set,
                         live_openai_key_set: hub.settings.live_openai_key_set,
@@ -184,7 +185,8 @@ async fn put_settings(
                 CASE WHEN ?13 IS NULL THEN live_google_api_key ELSE NULLIF(?13, '') END,
             live_openai_api_key =
                 CASE WHEN ?14 IS NULL THEN live_openai_api_key ELSE NULLIF(?14, '') END,
-            live_override = COALESCE(?15, live_override)
+            live_override = COALESCE(?15, live_override),
+            live_voice = CASE WHEN ?16 IS NULL THEN live_voice ELSE NULLIF(?16, '') END
          WHERE id = 'default'",
     )
     .bind(change.stt_backend)
@@ -202,6 +204,7 @@ async fn put_settings(
     .bind(change.live_google_api_key.as_deref().map(str::trim))
     .bind(change.live_openai_api_key.as_deref().map(str::trim))
     .bind(change.live_override)
+    .bind(change.live_voice.as_deref().map(str::trim))
     .execute(&core.store.db)
     .await?;
     Ok(Json(load(&core).await?))
@@ -391,6 +394,7 @@ pub(crate) async fn load(core: &Core) -> Result<VoiceSettings> {
                 custom_tts_cmd: r.try_get("custom_tts_cmd")?,
                 live_backend: r.try_get("live_backend")?,
                 live_model: r.try_get("live_model")?,
+                live_voice: r.try_get("live_voice")?,
                 live_idle_minutes: r.try_get("live_idle_minutes")?,
                 live_google_key_set: r
                     .try_get::<Option<String>, _>("live_google_api_key")?
@@ -474,7 +478,7 @@ mod tests {
             "stt_backend": "browser", "tts_backend": tts, "voice_mode": "off",
             "auto_speak_reply": false, "language": "auto", "voice_id": null,
             "speech_rate": 1.25, "custom_tts_url": null, "custom_tts_cmd": null,
-            "live_backend": "off", "live_model": null, "live_idle_minutes": 10,
+            "live_backend": "off", "live_model": null, "live_voice": null, "live_idle_minutes": 10,
             "live_google_key_set": false, "live_openai_key_set": false,
             "live_override": false,
         });
@@ -484,7 +488,7 @@ mod tests {
             "auto_speak_reply": true, "language": "ko", "voice_id": " Yuna ", "speech_rate": 1.1,
             "custom_tts_url": "http://localhost:8880/v1/audio/speech",
             "custom_tts_cmd": "tts --out {out} {text}",
-            "live_backend": "gemini_live", "live_model": "gemini-x", "live_idle_minutes": 30});
+            "live_backend": "gemini_live", "live_model": "gemini-x", "live_voice": "Kore", "live_idle_minutes": 30});
         for (field, value) in change.as_object().unwrap() {
             expected[field] = value.clone();
         }
@@ -504,9 +508,9 @@ mod tests {
             assert!(error["error"].as_str().unwrap().contains(field), "{error}");
         }
         let clear = json!({"voice_id": "", "custom_tts_url": " ", "custom_tts_cmd": "",
-            "live_model": "", "speech_rate": 99, "live_idle_minutes": 999});
+            "live_model": "", "live_voice": "", "speech_rate": 99, "live_idle_minutes": 999});
         let (_, saved) = api.call("PUT", "/voice/settings", clear).await;
-        for field in ["voice_id", "custom_tts_url", "custom_tts_cmd", "live_model"] {
+        for field in ["voice_id", "custom_tts_url", "custom_tts_cmd", "live_model", "live_voice"] {
             expected[field] = Value::Null;
         }
         expected["speech_rate"] = json!(2.5);

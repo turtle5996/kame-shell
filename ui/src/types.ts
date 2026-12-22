@@ -573,6 +573,8 @@ export interface VoiceSettings {
   live_backend?: "off" | "gemini_live" | "openai_realtime";
   /** The backend's default one when empty. */
   live_model?: string | null;
+  /** Built-in voice name of the live backend; its default one when empty. */
+  live_voice?: string | null;
   /** Minutes without talk before a live call is ended; 0 never. Servers that do not know it leave it out. */
   live_idle_minutes?: number;
   /** Whether a key only for Gemini Live calls is saved; the key itself is never sent. */

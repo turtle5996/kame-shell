@@ -359,6 +359,11 @@ const LIVE_MODELS = {
   openai_realtime: "gpt-realtime-2.1",
 };
 
+const LIVE_VOICES: Record<keyof typeof LIVE_MODELS, readonly string[]> = {
+  gemini_live: ["Puck", "Charon", "Kore", "Fenrir", "Aoede", "Leda", "Orus", "Zephyr"],
+  openai_realtime: ["marin", "cedar", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse"],
+};
+
 const LIVE_IDLE = [
   ["5", "5분"],
   ["10", "10분"],
@@ -443,13 +448,32 @@ function LiveFields({ config, disabled, onChange, children }: LiveFieldsProps) {
           value={backend}
           options={LIVE}
           disabled={disabled}
-          // The model was one of the other backend; empty is the default one.
-          onChange={(live_backend) => onChange({ live_backend, live_model: "" })}
+          // The model and voice belonged to the other backend; empty uses defaults.
+          onChange={(live_backend) => onChange({ live_backend, live_model: "", live_voice: "" })}
         />
       </Row>
       {backend !== "off" && (
         <>
           <LiveKeyRow backend={backend} config={config} disabled={disabled} onChange={onChange} />
+          <Row title="목소리 (선택)" hint="연결한 통화 엔진의 내장 목소리입니다. 다음 통화부터 적용됩니다.">
+            <select
+              aria-label="목소리 (선택)"
+              value={config.live_voice ?? ""}
+              disabled={disabled}
+              onChange={(e) => onChange({ live_voice: e.target.value })}
+              className={`${FIELD} max-w-60`}
+            >
+              <option value="">기본 목소리</option>
+              {config.live_voice && !LIVE_VOICES[backend].includes(config.live_voice) && (
+                <option value={config.live_voice}>{config.live_voice}</option>
+              )}
+              {LIVE_VOICES[backend].map((voice) => (
+                <option key={voice} value={voice}>
+                  {voice}
+                </option>
+              ))}
+            </select>
+          </Row>
           <TextRow
             title="모델 (선택)"
             hint="비워 두면 기본 모델을 사용합니다. Enter로 저장합니다."
@@ -482,6 +506,7 @@ function liveSummary(hub: VoiceConfig): string {
   return [
     `허브: ${LIVE.find(([id]) => id === backend)?.[1]}`,
     hub.live_model || "기본 모델",
+    hub.live_voice || "기본 목소리",
     idle ? `${idle}분 후 종료` : "자동 종료 끄기",
     hub[LIVE_KEYS[backend].saved] ? "전용 키 저장됨" : "전용 키 없음",
   ].join(" · ");

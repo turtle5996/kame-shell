@@ -28,6 +28,7 @@ pub fn request(base_url: Option<&str>, key: &str) -> Result<Request, String> {
 
 pub struct Gemini {
     model: String,
+    voice: Option<String>,
     /// Transcripts come in pieces, which are put together for each turn.
     heard: String,
     spoken: String,
@@ -38,9 +39,10 @@ pub struct Gemini {
 }
 
 impl Gemini {
-    pub fn new(model: &str) -> Self {
+    pub fn new(model: &str, voice: Option<&str>) -> Self {
         Self {
             model: model.to_owned(),
+            voice: voice.map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned),
             heard: String::new(),
             spoken: String::new(),
             answering: false,
@@ -111,12 +113,18 @@ impl Dialect for Gemini {
                 })
             })
             .collect();
+        let mut generation = json!({
+            "responseModalities": ["AUDIO"],
+            "thinkingConfig": thinking_config(&self.model),
+        });
+        if let Some(voice) = &self.voice {
+            generation["speechConfig"] = json!({
+                "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}
+            });
+        }
         json!({"setup": {
             "model": self.model,
-            "generationConfig": {
-                "responseModalities": ["AUDIO"],
-                "thinkingConfig": thinking_config(&self.model),
-            },
+            "generationConfig": generation,
             // Drops the oldest turns instead of paying for an ever longer context.
             "contextWindowCompression": {"slidingWindow": {}},
             "systemInstruction": {"parts": [{"text": instructions}]},
