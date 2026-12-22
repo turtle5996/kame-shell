@@ -53,6 +53,9 @@ pub struct VoiceSettings {
     /// Default model used for live voice computer-use tasks; `None` uses the AI's default.
     #[serde(default)]
     pub live_computer_use_model: Option<String>,
+    /// Default reasoning effort (`low`, `medium`, `high`, `max`) for computer-use tasks.
+    #[serde(default)]
+    pub live_computer_use_effort: Option<String>,
 }
 
 /// The longest wait that can be set before an idle live call is ended.
@@ -103,6 +106,8 @@ pub struct UpdateVoiceSettings {
     pub live_computer_use_ai: Option<String>,
     #[serde(default)]
     pub live_computer_use_model: Option<String>,
+    #[serde(default)]
+    pub live_computer_use_effort: Option<String>,
 }
 
 /// A voice that can be chosen for a TTS backend.

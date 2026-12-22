@@ -285,8 +285,14 @@ export function SettingsView(props: Props) {
       />
     ),
     voice: (active) => <VoiceSettings nodes={nodes} online={online} active={active} />,
-    computer: () => (
-      <ComputerUseSettings nodes={nodes} online={online} onComputerUse={context.onComputerUse} />
+    computer: (active) => (
+      <ComputerUseSettings
+        nodes={nodes}
+        profiles={context.profiles}
+        online={online}
+        active={active}
+        onComputerUse={context.onComputerUse}
+      />
     ),
     browser: () => <BrowserSettings browser={context.browser} online={online} />,
     discord: (active) => <DiscordSettings nodes={nodes} online={online} active={active} />,

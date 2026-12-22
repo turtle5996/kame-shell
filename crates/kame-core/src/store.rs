@@ -1368,6 +1368,17 @@ impl Store {
         Ok(())
     }
 
+    /// Sets or clears a session's reasoning effort override.
+    pub(crate) async fn set_session_effort(&self, id: &str, effort: Option<&str>) -> Result<()> {
+        let effort = non_empty(effort_level(effort.map(str::to_owned))?);
+        sqlx::query("UPDATE sessions SET effort = ? WHERE id = ?")
+            .bind(effort)
+            .bind(id)
+            .execute(&self.db)
+            .await?;
+        Ok(())
+    }
+
     /// The session on the node's own server that continues this one there.
     pub(crate) async fn remote_session_id(&self, id: &str) -> Result<Option<String>> {
         Ok(sqlx::query_scalar("SELECT remote_session_id FROM sessions WHERE id = ?")

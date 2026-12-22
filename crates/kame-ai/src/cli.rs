@@ -170,7 +170,9 @@ impl CliProvider {
             let dir = std::env::temp_dir();
             let dir = dir.canonicalize().unwrap_or(dir);
             if let Some(dir) = dir.to_str().filter(|dir| dir.starts_with('/')) {
-                rules.push(format!("Read(/{}/kame-shot-*.png)", dir.trim_end_matches('/')));
+                let dir = dir.trim_end_matches('/');
+                rules.push(format!("Read(/{dir}/kame-shot-*.png)"));
+                rules.push(format!("Read(/{dir}/kame-shot-*.jpg)"));
             }
         }
         // In a rule, `//` starts an absolute path. Windows paths have no such form.

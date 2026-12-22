@@ -641,8 +641,8 @@ export const api = {
     call<unknown>("POST", `${discordVoiceUrl(nodeId)}/leave`),
   voiceSettings: () => call<VoiceSettings>("GET", "/voice/settings"),
   /** Omitted fields keep their value. */
-  saveVoiceSettings: (update: Partial<VoiceSettings>) =>
-    call<unknown>("PUT", "/voice/settings", update),
+  saveVoiceSettings: (update: VoiceSettingsChange) =>
+    call<VoiceSettings>("PUT", "/voice/settings", update),
   /** A node's own voice settings, through the hub. */
   nodeVoiceSettings: (nodeId: string) =>
     call<VoiceSettings>("GET", `/nodes/${encodeURIComponent(nodeId)}/voice/settings`),

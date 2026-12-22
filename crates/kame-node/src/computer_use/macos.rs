@@ -14,6 +14,9 @@ use tokio::{
 };
 
 const MAX_SCREENSHOT_BYTES: u64 = 32 * 1024 * 1024;
+/// Cap the longest edge sent to vision models to cut upload and token latency.
+const MAX_SCREENSHOT_EDGE: u32 = 1280;
+const JPEG_QUALITY: &str = "75";
 /// Long enough to answer a permission prompt that appears on first use.
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// Programs read the clipboard shortly after they receive the shortcut.
@@ -55,25 +58,42 @@ impl ComputerUseDriver for MacDriver {
         command.args(["-x", "-m", "-t", "png"]).arg(&path);
         run(command, "").await?;
 
-        let mut png = Vec::new();
-        let file = tokio::fs::File::open(&path).await.map_err(|_| {
+        let meta = tokio::fs::metadata(&path).await.map_err(|_| {
             NodeError::ComputerUse("no screenshot was taken; is Screen Recording allowed?".into())
         })?;
-        file.take(MAX_SCREENSHOT_BYTES + 1).read_to_end(&mut png).await?;
-        dir.close()?;
-        let size = png.len() as u64;
+        let size = meta.len();
         if size > MAX_SCREENSHOT_BYTES {
             return Err(NodeError::TooLarge { size, limit: MAX_SCREENSHOT_BYTES });
         }
-        let (width, height) = png_size(&png)
+        let mut header = [0u8; 24];
+        let mut file = tokio::fs::File::open(&path).await?;
+        let read = file.read(&mut header).await?;
+        let (orig_w, orig_h) = png_size(&header[..read])
             .ok_or_else(|| NodeError::ComputerUse("screencapture did not write a PNG".into()))?;
-        let scale = osascript("JavaScript", MAIN_DISPLAY_SCALE).await?;
+        let disp_scale = display_scale(orig_w, orig_h).await?;
+
+        // Convert to resized JPEG via built-in `sips` for faster vision inference.
+        let jpg_path = dir.path().join("screen.jpg");
+        if let Some((jpeg, width, height)) = compress_screenshot(&path, &jpg_path, orig_w, orig_h).await {
+            let effective_scale = disp_scale * (width as f64 / orig_w as f64);
+            return Ok(Screenshot {
+                mime_type: "image/jpeg".into(),
+                data_base64: BASE64_STANDARD.encode(jpeg),
+                width,
+                height,
+                scale: effective_scale,
+            });
+        }
+
+        let mut png = Vec::new();
+        let file = tokio::fs::File::open(&path).await?;
+        file.take(MAX_SCREENSHOT_BYTES + 1).read_to_end(&mut png).await?;
         Ok(Screenshot {
             mime_type: "image/png".into(),
             data_base64: BASE64_STANDARD.encode(png),
-            width,
-            height,
-            scale: scale.trim().parse().map_err(unexpected)?,
+            width: orig_w,
+            height: orig_h,
+            scale: disp_scale,
         })
     }
 
@@ -107,11 +127,112 @@ fn unexpected(error: impl std::fmt::Display) -> NodeError {
     NodeError::ComputerUse(format!("unexpected osascript output: {error}"))
 }
 
+/// Main-display backing scale factor cached by pixel resolution `(orig_w, orig_h)`.
+/// Re-queries when resolution changes (e.g. monitor plug/unplug or scaled display mode).
+async fn display_scale(orig_w: u32, orig_h: u32) -> Result<f64> {
+    static CACHE: Mutex<Option<(u32, u32, f64)>> = Mutex::const_new(None);
+    let mut cache = CACHE.lock().await;
+    if let Some((w, h, scale)) = *cache {
+        if w == orig_w && h == orig_h {
+            return Ok(scale);
+        }
+    }
+    let raw = osascript("JavaScript", MAIN_DISPLAY_SCALE).await?;
+    let scale: f64 = raw.trim().parse().map_err(unexpected)?;
+    *cache = Some((orig_w, orig_h, scale));
+    Ok(scale)
+}
+
+/// Converts a captured PNG into a resized JPEG using macOS `sips`.
+async fn compress_screenshot(
+    png_path: &std::path::Path,
+    jpg_path: &std::path::Path,
+    orig_w: u32,
+    orig_h: u32,
+) -> Option<(Vec<u8>, u32, u32)> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SIPS_FAILED: AtomicBool = AtomicBool::new(false);
+    if SIPS_FAILED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut cmd = Command::new("/usr/bin/sips");
+    if orig_w.max(orig_h) > MAX_SCREENSHOT_EDGE {
+        cmd.args(["-Z", &MAX_SCREENSHOT_EDGE.to_string()]);
+    }
+    cmd.args(["-s", "format", "jpeg", "-s", "formatOptions", JPEG_QUALITY])
+        .arg(png_path)
+        .arg("--out")
+        .arg(jpg_path);
+    if let Err(err) = run(cmd, "").await {
+        SIPS_FAILED.store(true, Ordering::Relaxed);
+        eprintln!("kame-node: sips JPEG compression failed, falling back to PNG: {err}");
+        return None;
+    }
+    let jpeg = tokio::fs::read(jpg_path).await.ok()?;
+    let (w, h) = jpeg_size(&jpeg)?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some((jpeg, w, h))
+}
+
+/// Extracts image width and height from a JPEG SOF marker.
+fn jpeg_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2;
+    while i + 1 < bytes.len() {
+        if bytes[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        let marker = bytes[i + 1];
+        // Padding fill bytes
+        if marker == 0xFF {
+            i += 1;
+            continue;
+        }
+        // Start of Scan / End of Image
+        if marker == 0xDA || marker == 0xD9 {
+            return None;
+        }
+        // Standalone markers with no length field (stuffed 0x00, TEM, RST0..7, SOI)
+        if matches!(marker, 0x00 | 0x01 | 0xD0..=0xD8) {
+            i += 2;
+            continue;
+        }
+        if i + 3 >= bytes.len() {
+            return None;
+        }
+        let len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
+        if len < 2 || i + 2 + len > bytes.len() {
+            return None;
+        }
+        // Baseline / progressive SOF markers with dimensions
+        if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF)
+            && len >= 7
+            && i + 9 <= bytes.len()
+        {
+            let h = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+            let w = u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]) as u32;
+            return Some((w, h));
+        }
+        i += 2 + len;
+    }
+    None
+}
+
 /// The size in the IHDR chunk, which always comes first.
 fn png_size(png: &[u8]) -> Option<(u32, u32)> {
     let header = png.strip_prefix(b"\x89PNG\r\n\x1a\n")?.get(8..16)?;
     let (width, height) = header.split_at(4);
-    Some((u32::from_be_bytes(width.try_into().ok()?), u32::from_be_bytes(height.try_into().ok()?)))
+    let w = u32::from_be_bytes(width.try_into().ok()?);
+    let h = u32::from_be_bytes(height.try_into().ok()?);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some((w, h))
 }
 
 /// Any Unicode text, but no line break, which could submit a form or run a
@@ -379,12 +500,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn jpeg_size_parses_sof_and_rejects_bad_inputs() {
+        // SOI + standalone RST0 + SOF0 (length 11: 8-bit, 720x1280, 1 component)
+        let mut sof0 = vec![
+            0xFF, 0xD8, 0xFF, 0xD0, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x02, 0xD0, 0x05, 0x00,
+            0x01, 0x01, 0x11, 0x00,
+        ];
+        assert_eq!(jpeg_size(&sof0), Some((1280, 720)));
+        sof0.truncate(10);
+        assert_eq!(jpeg_size(&sof0), None);
+        // No SOF before SOS
+        assert_eq!(jpeg_size(&[0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02]), None);
+        // Not a JPEG
+        assert_eq!(jpeg_size(b"PNG"), None);
+    }
+
+    #[test]
+    fn png_size_rejects_zero_dimensions() {
+        let mut hdr = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x00\x00\x00\x00\x10".to_vec();
+        assert_eq!(png_size(&hdr), None);
+        hdr[16..20].copy_from_slice(&32u32.to_be_bytes());
+        assert_eq!(png_size(&hdr), Some((32, 16)));
+    }
+
     /// Needs a desktop and privacy permissions: `cargo test -p kame-node -- --ignored`.
     #[tokio::test]
     #[ignore = "reads the real desktop"]
     async fn reads_the_real_desktop() {
         let shot = MacDriver.screenshot().await.unwrap();
-        assert!(shot.width > 0 && shot.height > 0 && shot.scale >= 1.0);
+        assert!(shot.width > 0 && shot.height > 0 && shot.scale > 0.0);
         println!("{}x{} @{}", shot.width, shot.height, shot.scale);
         println!("{} windows", MacDriver.list_windows().await.unwrap().len());
     }

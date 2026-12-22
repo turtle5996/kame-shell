@@ -84,13 +84,15 @@ pub async fn run(
 
 /// Writes the image and returns its absolute path.
 fn save(shot: &Screenshot, out: Option<&Path>) -> Result<PathBuf> {
-    if shot.mime_type != "image/png" {
-        bail!("expected a PNG, got {}", shot.mime_type);
-    }
-    let png = BASE64_STANDARD.decode(&shot.data_base64).context("the screenshot is damaged")?;
+    let ext = match shot.mime_type.as_str() {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        other => bail!("expected a PNG or JPEG, got {other}"),
+    };
+    let bytes = BASE64_STANDARD.decode(&shot.data_base64).context("the screenshot is damaged")?;
     let path = match out {
         Some(path) => {
-            std::fs::write(path, png)
+            std::fs::write(path, bytes)
                 .with_context(|| format!("cannot write {}", path.display()))?;
             path.to_owned()
         }
@@ -98,8 +100,9 @@ fn save(shot: &Screenshot, out: Option<&Path>) -> Result<PathBuf> {
             // Only readable by the user, as the directory may be shared. Claude
             // is allowed to read files with this prefix; see `kame-ai`.
             let prefix = format!("kame-shot-{}-", chrono::Utc::now().format("%Y%m%d-%H%M%S"));
-            let mut file = tempfile::Builder::new().prefix(&prefix).suffix(".png").tempfile()?;
-            file.write_all(&png)?;
+            let suffix = format!(".{ext}");
+            let mut file = tempfile::Builder::new().prefix(&prefix).suffix(&suffix).tempfile()?;
+            file.write_all(&bytes)?;
             file.keep()?.1
         }
     };
@@ -175,7 +178,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("한글.png");
         assert_eq!(std::fs::read(save(&shot("aGk="), Some(&out)).unwrap()).unwrap(), b"hi");
+        let jpeg = Screenshot { mime_type: "image/jpeg".into(), ..shot("aGk=") };
+        let jpeg_path = save(&jpeg, None).unwrap();
+        assert!(jpeg_path.file_name().unwrap().to_str().unwrap().ends_with(".jpg"));
+        std::fs::remove_file(jpeg_path).unwrap();
         assert!(save(&shot("not base64"), None).is_err());
+        let bad_mime = Screenshot { mime_type: "image/gif".into(), ..shot("aGk=") };
+        assert!(save(&bad_mime, None).is_err());
     }
 
     #[test]

@@ -73,6 +73,7 @@ fn settings(stt: &str, tts: &str) -> VoiceSettings {
         live_override: false,
         live_computer_use_ai: None,
         live_computer_use_model: None,
+        live_computer_use_effort: None,
     }
 }
 

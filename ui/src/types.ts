@@ -587,6 +587,8 @@ export interface VoiceSettings {
   live_computer_use_ai?: string | null;
   /** Default model used for live voice computer-use tasks; empty uses the AI's default. */
   live_computer_use_model?: string | null;
+  /** Default reasoning effort (`low`, `medium`, `high`, `max`) for computer-use tasks. */
+  live_computer_use_effort?: string | null;
 }
 
 /** Fields left out are unchanged; an empty key clears it. */
