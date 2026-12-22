@@ -240,6 +240,7 @@ export default function Live2DCanvas({ src, coreUrl, mood, level = 0, size, onEr
         core.addParameterValueById("ParamBodyAngleX", Math.sin(t * 0.6 + 0.5) * 3 * amp);
       });
     })().catch((err: unknown) => {
+      console.error("[Live2D] Failed to load:", src, err);
       if (!disposed) live.current.onError(err);
     });
 

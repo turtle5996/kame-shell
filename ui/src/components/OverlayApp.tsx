@@ -22,9 +22,18 @@ const EMPTY: OverlayState = {
   error: "",
   activeNodeName: "",
   avatar: "",
+  opacity: 0.9,
   defaultBackend: null,
 };
 const DRAG_PX = 4;
+
+const cardStyle = (opacity: number | undefined) => {
+  const a = typeof opacity === "number" && Number.isFinite(opacity) ? Math.min(1, Math.max(0, opacity)) : 0.9;
+  return {
+    backgroundColor: `rgba(9, 12, 13, ${a})`,
+    borderColor: `rgba(255, 255, 255, ${0.12 * a})`,
+  };
+};
 
 const send = (cmd: OverlayCmd) => void emit(OVERLAY_CMD_EVENT, cmd);
 const run = (command: string, args?: Record<string, unknown>) => void invoke(command, args).catch(() => {});
@@ -112,7 +121,8 @@ function Pill({ state, levels, onExpand }: { state: OverlayState; levels: React.
       onPointerMove={onMove}
       onPointerUp={onUp}
       onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && onExpand()}
-      className="flex h-full w-full cursor-pointer items-center gap-2 rounded-full border border-white/10 bg-[#090c0d]/90 px-3 text-text shadow-lg shadow-black/50 backdrop-blur-md select-none"
+      style={cardStyle(state.opacity)}
+      className="flex h-full w-full cursor-pointer items-center gap-2 rounded-full border px-3 text-text select-none"
     >
       <div className="relative">
         <OrbCanvas mood={mood} level={level} size={40} avatar={state.avatar} avatarKind={state.avatarKind} cubismCoreUrl={state.cubismCoreUrl} />
@@ -175,7 +185,10 @@ function Expanded({ state, levels, onCollapse }: { state: OverlayState; levels: 
   };
 
   return (
-    <div className="flex h-full w-full flex-col rounded-2xl border border-white/10 bg-[#090c0d]/90 text-text shadow-lg shadow-black/50 backdrop-blur-md select-none">
+    <div
+      style={cardStyle(state.opacity)}
+      className="flex h-full w-full flex-col rounded-2xl border text-text select-none"
+    >
       <div
         data-tauri-drag-region
         onPointerDown={(e) => {

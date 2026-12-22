@@ -49,10 +49,19 @@ export interface Preferences {
   overlayAvatarKind: "" | AvatarKind;
   /** Id of the stored character in the local library (Tauri). */
   overlayAvatarId: string;
+  /** Background opacity of the floating overlay (0 to 1). */
+  overlayOpacity: number;
 }
 
 export const MIN_VOLUME = 0.1;
 export const MAX_AUDIO_GAIN = 2;
+export const DEFAULT_OVERLAY_OPACITY = 0.9;
+
+export function clampOverlayOpacity(value: unknown, fallback = DEFAULT_OVERLAY_OPACITY): number {
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.min(1, Math.max(0, value))
+    : fallback;
+}
 
 export function clampAudioGain(value: unknown, fallback = 1): number {
   return typeof value === "number" && Number.isFinite(value)
@@ -87,6 +96,7 @@ const DEFAULTS: Preferences = {
   overlayAvatar: "",
   overlayAvatarKind: "",
   overlayAvatarId: "",
+  overlayOpacity: DEFAULT_OVERLAY_OPACITY,
 };
 
 /** Older versions stored a switch, whose "on" did not overrule the system. */
@@ -139,6 +149,7 @@ function load(): Preferences {
           ? stored.overlayShortcut
           : DEFAULT_OVERLAY_SHORTCUT,
       ...loadAvatar(stored),
+      overlayOpacity: clampOverlayOpacity(stored.overlayOpacity),
     };
   } catch {
     return DEFAULTS;
@@ -164,6 +175,7 @@ export function setPreferences(change: Partial<Preferences>) {
   current.fontScale = clampFontScale(current.fontScale);
   current.micVolume = clampAudioGain(current.micVolume);
   current.liveVoiceVolume = clampAudioGain(current.liveVoiceVolume);
+  current.overlayOpacity = clampOverlayOpacity(current.overlayOpacity);
   apply(current);
   try {
     localStorage.setItem(KEY, JSON.stringify(current));

@@ -52,7 +52,7 @@ const makeMotes = (): Mote[] =>
 /** A small swirl of blue motes, or a character inside a glowing ring. */
 export function OrbCanvas({ mood, level = 0, size, avatar = "", avatarKind, cubismCoreUrl }: Props) {
   const [live2dFailed, setLive2dFailed] = useState(false);
-  useEffect(() => setLive2dFailed(false), [avatar, avatarKind]);
+  useEffect(() => setLive2dFailed(false), [avatar, avatarKind, cubismCoreUrl]);
   const useLive2d = !!avatar && avatarKind === "live2d" && !live2dFailed;
   const useImage = !!avatar && avatarKind !== "live2d";
   const canvas = useRef<HTMLCanvasElement>(null);
@@ -151,12 +151,16 @@ export function OrbCanvas({ mood, level = 0, size, avatar = "", avatarKind, cubi
         >
           <Suspense fallback={null}>
             <Live2DCanvas
+              key={`${avatar}|${cubismCoreUrl ?? ""}|${size}`}
               src={avatar}
               coreUrl={cubismCoreUrl ?? ""}
               mood={mood}
               level={level}
               size={size - 4}
-              onError={() => setLive2dFailed(true)}
+              onError={(err) => {
+                console.error("[Live2D] Falling back to orb:", avatar, err);
+                setLive2dFailed(true);
+              }}
             />
           </Suspense>
         </div>

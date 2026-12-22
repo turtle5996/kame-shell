@@ -1,6 +1,6 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { isLiveBackend } from "./liveAudio";
 import {
   OVERLAY_CMD_EVENT,
@@ -10,7 +10,7 @@ import {
   type OverlayCmd,
   type OverlayState,
 } from "./overlayProtocol";
-import { cubismCoreUrl } from "./characterStore";
+import { cubismCoreUrl, getCubismCoreVersion, subscribeCubismCore } from "./characterStore";
 import { usePreferences } from "./preferences";
 import type { LiveVoice } from "./useLiveVoice";
 
@@ -24,7 +24,8 @@ interface Options {
 
 /** Keeps the floating mini window in step with the call, and obeys its buttons. */
 export function useOverlayBridge({ live, activeNodeName, defaultBackend }: Options) {
-  const { overlayShortcut, overlayEnabled, overlayAvatar, overlayAvatarKind } = usePreferences();
+  const { overlayShortcut, overlayEnabled, overlayAvatar, overlayAvatarKind, overlayOpacity } = usePreferences();
+  const coreVersion = useSyncExternalStore(subscribeCubismCore, getCubismCoreVersion);
   const [visible, setVisible] = useState(false);
   const liveRef = useRef(live);
   liveRef.current = live;
@@ -41,7 +42,8 @@ export function useOverlayBridge({ live, activeNodeName, defaultBackend }: Optio
     activeNodeName,
     avatar: overlayAvatar,
     avatarKind: overlayAvatarKind || undefined,
-    cubismCoreUrl: overlayAvatarKind === "live2d" ? cubismCoreUrl() : undefined,
+    cubismCoreUrl: overlayAvatarKind === "live2d" ? cubismCoreUrl(coreVersion) : undefined,
+    opacity: overlayOpacity,
     defaultBackend,
   };
   const stateRef = useRef(state);
@@ -80,7 +82,7 @@ export function useOverlayBridge({ live, activeNodeName, defaultBackend }: Optio
   useEffect(() => {
     if (!isTauri()) return;
     void emit(OVERLAY_STATE_EVENT, stateRef.current).catch(() => {});
-  }, [status, muted, backend, transcript, toolStatus, error, activeNodeName, overlayAvatar, overlayAvatarKind, defaultBackend]);
+  }, [status, muted, backend, transcript, toolStatus, error, activeNodeName, overlayAvatar, overlayAvatarKind, coreVersion, overlayOpacity, defaultBackend]);
 
   const sending = visible && live.active;
   useEffect(() => {

@@ -20,7 +20,25 @@ const isWindows = () => typeof navigator !== "undefined" && /windows/i.test(navi
 /** Where the app serves the characters from. */
 export const protocolBase = (): string => (isWindows() ? "http://kamechar.localhost" : "kamechar://localhost");
 
-export const cubismCoreUrl = (): string => `${protocolBase()}/core/live2dcubismcore.min.js`;
+let coreVersion = 0;
+const coreListeners = new Set<() => void>();
+
+export const getCubismCoreVersion = (): number => coreVersion;
+
+export const subscribeCubismCore = (listener: () => void): (() => void) => {
+  coreListeners.add(listener);
+  return () => {
+    coreListeners.delete(listener);
+  };
+};
+
+export function notifyCubismCoreChanged(): void {
+  coreVersion += 1;
+  for (const listener of coreListeners) listener();
+}
+
+export const cubismCoreUrl = (version = coreVersion): string =>
+  `${protocolBase()}/core/live2dcubismcore.min.js${version > 0 ? `?v=${version}` : ""}`;
 
 export const characterAssetUrl = (entry: Pick<CharacterEntry, "id" | "entry">): string =>
   `${protocolBase()}/models/${encodeURIComponent(entry.id)}/${entry.entry.split("/").map(encodeURIComponent).join("/")}`;
@@ -94,6 +112,10 @@ export const deleteCharacter = (id: string) => invoke<void>("characters_delete",
 export async function setCubismCore(source: File | string): Promise<void> {
   const dataBase64 = typeof source === "string" ? source : await fileToBase64(source);
   await invoke("characters_set_cubism_core", { dataBase64 });
+  notifyCubismCoreChanged();
 }
 
-export const removeCubismCore = () => invoke<void>("characters_remove_cubism_core");
+export async function removeCubismCore(): Promise<void> {
+  await invoke<void>("characters_remove_cubism_core");
+  notifyCubismCoreChanged();
+}

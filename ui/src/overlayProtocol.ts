@@ -21,6 +21,8 @@ export interface OverlayState {
   avatarKind?: AvatarKind;
   /** URL of the Cubism Core script, needed for live2d avatars. */
   cubismCoreUrl?: string;
+  /** Background opacity of the overlay card (0 to 1). */
+  opacity?: number;
   defaultBackend: string | null;
 }
 

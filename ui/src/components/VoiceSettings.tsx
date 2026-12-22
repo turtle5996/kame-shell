@@ -542,6 +542,7 @@ function CharacterLibraryRows() {
   const [library, setLibrary] = useState<CharacterLibrary | null>(null);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const refresh = useCallback(
     () =>
@@ -587,7 +588,7 @@ function CharacterLibraryRows() {
   };
 
   const remove = (item: CharacterEntry) => {
-    if (!window.confirm(`'${item.name}' 캐릭터를 삭제할까요?`)) return;
+    setConfirmDeleteId(null);
     void job("삭제하는 중…", async () => {
       await deleteCharacter(item.id);
       if (overlayAvatarId === item.id) select(null);
@@ -716,9 +717,25 @@ function CharacterLibraryRows() {
                   {formatBytes(item.sizeBytes)}
                 </span>
               </button>
-              <button type="button" className={BUTTON} disabled={!!busy} onClick={() => remove(item)}>
-                삭제
-              </button>
+              {confirmDeleteId === item.id ? (
+                <>
+                  <button
+                    type="button"
+                    className={`${BUTTON} border-danger/60 text-danger`}
+                    disabled={!!busy}
+                    onClick={() => remove(item)}
+                  >
+                    확인
+                  </button>
+                  <button type="button" className={BUTTON} disabled={!!busy} onClick={() => setConfirmDeleteId(null)}>
+                    취소
+                  </button>
+                </>
+              ) : (
+                <button type="button" className={BUTTON} disabled={!!busy} onClick={() => setConfirmDeleteId(item.id)}>
+                  삭제
+                </button>
+              )}
             </div>
           );
         })}
@@ -732,7 +749,7 @@ function CharacterLibraryRows() {
 
 /** The floating mini window above all other windows. */
 function OverlayCard() {
-  const { overlayEnabled, overlayShortcut, overlayAvatar } = usePreferences();
+  const { overlayEnabled, overlayShortcut, overlayAvatar, overlayOpacity } = usePreferences();
   const [recording, setRecording] = useState(false);
   const [error, setError] = useState("");
   const [avatarError, setAvatarError] = useState("");
@@ -802,6 +819,22 @@ function OverlayCard() {
           <button type="button" className={BUTTON} disabled={overlayShortcut === DEFAULT_OVERLAY_SHORTCUT} onClick={reset}>
             기본값
           </button>
+        </div>
+      </Row>
+      <Row title="배경 투명도" hint="미니 창 배경의 불투명도를 조절합니다. 낮추면 캐릭터만 남길 수 있습니다.">
+        <div className="flex w-52 shrink-0 items-center gap-3">
+          <input
+            type="range"
+            aria-label="배경 투명도"
+            aria-valuetext={`${Math.round(overlayOpacity * 100)}%`}
+            min={0}
+            max={100}
+            step={5}
+            value={Math.round(overlayOpacity * 100)}
+            onChange={(e) => setPreferences({ overlayOpacity: Number(e.target.value) / 100 })}
+            className="min-w-0 flex-1 accent-shell"
+          />
+          <output className="w-10 text-right font-semibold tabular-nums">{Math.round(overlayOpacity * 100)}%</output>
         </div>
       </Row>
       {tauri ? (
