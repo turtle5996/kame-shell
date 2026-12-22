@@ -14,6 +14,10 @@ interface Props {
 
 /** The few parts of pixi-live2d-display used here. */
 interface CoreModel {
+  _model?: {
+    drawables?: { renderOrders?: Int32Array };
+    renderOrders?: Int32Array;
+  };
   getParameterValueById(id: string): number;
   setParameterValueById(id: string, value: number, weight?: number): void;
   addParameterValueById(id: string, value: number, weight?: number): void;
@@ -140,7 +144,8 @@ function findVisibleBounds(app: import("pixi.js").Application, PIXI: typeof impo
       headX0: toFracX(headMinX),
       headX1: toFracX(headMaxX + 1),
     };
-  } catch {
+  } catch (err) {
+    console.warn("[Live2D] Failed to probe visible bounds:", err);
     return null;
   }
 }
@@ -177,6 +182,16 @@ export default function Live2DCanvas({ src, coreUrl, mood, level = 0, size, onEr
       if (disposed) {
         m.destroy();
         return;
+      }
+
+      // Cubism Core 6 moved `renderOrders` from `model.drawables.renderOrders`
+      // to `model.renderOrders`, while pixi-live2d-display 0.4 still reads the old path.
+      const rawModel = m.internalModel.coreModel._model;
+      if (rawModel?.drawables && !rawModel.drawables.renderOrders && rawModel.renderOrders) {
+        Object.defineProperty(rawModel.drawables, "renderOrders", {
+          configurable: true,
+          get: () => rawModel.renderOrders,
+        });
       }
 
       // Frame the face and shoulders using visible opaque pixels, ignoring
