@@ -15,6 +15,7 @@ import { playThroughSpeaker } from "../useVoice";
 import { isKorean, MAX_RATE, MIN_RATE, sortVoices, speechRate } from "../voices";
 import { AudioDevices } from "./AudioDevices";
 import { LiveCallHistory } from "./LiveCallHistory";
+import { VoiceManager } from "./VoiceManager";
 import { FolderIcon, MicIcon, PhoneIcon, SparklesIcon, VolumeIcon } from "./Icons";
 import {
   Block,
@@ -763,7 +764,16 @@ export function VoiceSettings({ nodes, online, active }: Props) {
             onSave={(custom_tts_cmd) => change({ custom_tts_cmd })}
           />
         )}
-        {isCustom && voices.length === 0 ? (
+        {config.tts_backend === "custom_http" && config.custom_tts_url ? (
+          <TextRow
+            title="보이스 ID"
+            hint="아래 '목소리 선택' 카드에서 클릭해 바꾸거나 직접 ID를 입력할 수 있습니다. Enter로 저장합니다."
+            placeholder="기본 음성"
+            value={config.voice_id ?? ""}
+            disabled={busy}
+            onSave={(voice_id) => change({ voice_id })}
+          />
+        ) : isCustom && voices.length === 0 ? (
           <TextRow
             title="보이스 ID"
             hint="엔진이 보이스를 구분한다면 그 이름을 입력하세요."
@@ -808,6 +818,17 @@ export function VoiceSettings({ nodes, online, active }: Props) {
         </Row>
       </Card>
       {saving.outcome && <OutcomeText outcome={saving.outcome} className="px-1" />}
+      {config.tts_backend === "custom_http" && config.custom_tts_url && (
+        <VoiceManager
+          voices={voices}
+          selectedId={config.voice_id ?? ""}
+          disabled={busy}
+          online={online}
+          canClone={true}
+          onSelect={(voice_id) => change({ voice_id })}
+          onRefresh={loadVoices}
+        />
+      )}
       <AudioDevices
         active={active}
         browserStt={config.stt_backend === "browser"}

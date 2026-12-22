@@ -33,6 +33,9 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/voice/speak", post(speak))
         .route("/voice/test", post(test))
         .route("/voice/voices", get(voices))
+        .route("/voice/clone", post(clone_voice).layer(DefaultBodyLimit::max(MAX_AUDIO_BODY)))
+        .route("/voice/voices/{id}", axum::routing::delete(delete_voice))
+        .route("/voice/voices/{id}/preview", get(preview_voice))
         .route("/voice/live-defaults", get(live_defaults))
         .route("/nodes/{id}/voice/settings", get(get_node_settings).put(put_node_settings))
 }
@@ -230,8 +233,71 @@ async fn voices(State(core): State<AppState>) -> Result<Json<VoiceList>> {
     let dir = std::path::absolute(voices_dir(&core)).map_err(VoiceError::Io)?;
     // So that there is a place to put models into.
     tokio::fs::create_dir_all(&dir).await.map_err(VoiceError::Io)?;
-    let voices = kame_voice::voices(&api_keys(&core).await?, &dir).await;
+    let mut voices = kame_voice::voices(&api_keys(&core).await?, &dir).await;
+    if let Ok(settings) = load(&core).await {
+        if let Some(url) = settings.custom_tts_url.as_deref().map(str::trim).filter(|u| !u.is_empty())
+        {
+            voices.extend(kame_voice::custom_voices(url).await);
+        }
+    }
     Ok(Json(VoiceList { voices, voices_dir: dir.to_string_lossy().into_owned() }))
+}
+
+async fn custom_url(core: &Core) -> Result<String> {
+    let settings = load(core).await?;
+    settings
+        .custom_tts_url
+        .map(|u| u.trim().to_owned())
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| AppError::bad_request("custom_tts_url is not set"))
+}
+
+async fn clone_voice(
+    State(core): State<AppState>,
+    Json(body): Json<CloneVoiceRequest>,
+) -> Result<Json<CloneVoiceResponse>> {
+    let url = custom_url(&core).await?;
+    let name = body.name.trim();
+    if name.is_empty() {
+        return Err(AppError::bad_request("name is required"));
+    }
+    let voice = kame_voice::custom_clone(
+        &url,
+        name,
+        body.audio_base64.trim(),
+        body.filename.as_deref(),
+        body.language.as_deref(),
+    )
+    .await?;
+    Ok(Json(CloneVoiceResponse { voice }))
+}
+
+async fn delete_voice(
+    State(core): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<StatusCode> {
+    let url = custom_url(&core).await?;
+    if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return Err(AppError::bad_request("invalid voice id"));
+    }
+    kame_voice::custom_delete_voice(&url, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn preview_voice(
+    State(core): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+) -> Result<axum::response::Response> {
+    let url = custom_url(&core).await?;
+    if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return Err(AppError::bad_request("invalid voice id"));
+    }
+    let (content_type, audio) = kame_voice::custom_voice_preview(&url, &id).await?;
+    Ok(axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, content_type)
+        .body(axum::body::Body::from(audio))
+        .map_err(|e| AppError::internal(e.to_string()))?)
 }
 
 /// Where the user puts Piper models.

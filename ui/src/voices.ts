@@ -40,6 +40,8 @@ export function toVoiceList(answer: unknown): VoiceList {
           language: text(v.language, v.lang, v.locale) ?? "",
           backend,
           ...(v.installed === false && { installed: false }),
+          ...(v.is_cloned === true && { is_cloned: true }),
+          ...(v.has_preview === true && { has_preview: true }),
         },
       ];
     }),

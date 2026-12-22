@@ -103,6 +103,27 @@ pub struct VoiceOption {
     /// Whether the voice is on this machine or, for an online one, what it needs:
     /// the `edge-tts` program or the API key.
     pub installed: bool,
+    /// True for a user-cloned voice that can be deleted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_cloned: bool,
+    /// True when the TTS server offers a direct sample preview clip.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_preview: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CloneVoiceRequest {
+    pub name: String,
+    pub audio_base64: String,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CloneVoiceResponse {
+    pub voice: VoiceOption,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

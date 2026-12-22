@@ -30,7 +30,7 @@ pub async fn voices(keys: &ApiKeys, voices_dir: &Path) -> Vec<VoiceOption> {
 
 fn option(id: &str, name: &str, language: &str, backend: &str, installed: bool) -> VoiceOption {
     let [id, name, language, backend] = [id, name, language, backend].map(str::to_owned);
-    VoiceOption { id, name, language, backend, installed }
+    VoiceOption { id, name, language, backend, installed, is_cloned: false, has_preview: false }
 }
 
 fn korean_first(voices: &mut [VoiceOption]) {

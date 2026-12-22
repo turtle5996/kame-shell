@@ -598,6 +598,14 @@ export interface VoiceInfo {
   backend: string;
   /** False while the server lacks the program or API key for it. */
   installed?: boolean;
+  /** True for a user-cloned voice that can be deleted. */
+  is_cloned?: boolean;
+  /** True when the TTS server offers a direct sample preview clip. */
+  has_preview?: boolean;
+}
+
+export interface CloneVoiceResponse {
+  voice: VoiceInfo;
 }
 
 export interface VoiceList {

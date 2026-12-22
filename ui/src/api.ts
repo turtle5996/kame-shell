@@ -650,6 +650,20 @@ export const api = {
     call<Partial<VoiceSettings> | undefined>("PUT", `/nodes/${encodeURIComponent(nodeId)}/voice/settings`, update),
   /** The voices installed on the server or offered by its TTS backends. */
   voiceList: async () => toVoiceList(await call<unknown>("GET", "/voice/voices")),
+  /** Clone a new voice on the custom HTTP TTS server. */
+  cloneVoice: (payload: { name: string; audio_base64: string; filename?: string; language?: string }) =>
+    call<{ voice: import("./types").VoiceInfo }>("POST", "/voice/clone", payload),
+  /** Delete a cloned voice from the custom HTTP TTS server. */
+  deleteVoice: (id: string) => call<void>("DELETE", `/voice/voices/${encodeURIComponent(id)}`),
+  /** Fetch a voice preview clip blob from the server. */
+  voicePreviewUrl: async (id: string): Promise<string> => {
+    const { url, token } = await connect();
+    const res = await fetch(`${url}/api/v1/voice/voices/${encodeURIComponent(id)}/preview`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) throw new Error(`미리 듣기 실패 (HTTP ${res.status})`);
+    return URL.createObjectURL(await res.blob());
+  },
   testVoice: () => call<VoiceTestResult>("POST", "/voice/test"),
   /** Past live voice calls, the newest first. */
   liveCalls: () => call<LiveCallSummary[]>("GET", "/voice/live/calls"),

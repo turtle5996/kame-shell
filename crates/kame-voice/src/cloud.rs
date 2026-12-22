@@ -82,6 +82,119 @@ fn speech_url(url: &str) -> Result<Url> {
         .ok_or_else(|| VoiceError::Invalid("custom_tts_url must be an http(s) address".into()))
 }
 
+/// Base URL of a custom TTS server, derived from its `/v1/audio/speech` address.
+fn custom_base_url(url: &str) -> Result<Url> {
+    let trimmed = url.trim().trim_end_matches('/');
+    let base = trimmed
+        .strip_suffix("/v1/audio/speech")
+        .or_else(|| trimmed.strip_suffix("/audio/speech"))
+        .or_else(|| trimmed.strip_suffix("/v1"))
+        .unwrap_or(trimmed);
+    Url::parse(base)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .ok_or_else(|| VoiceError::Invalid("custom_tts_url must be an http(s) address".into()))
+}
+
+/// Lists voices offered by a custom HTTP TTS server's `/v1/voices` endpoint.
+/// Returns an empty list if the server does not support `/v1/voices`.
+pub async fn custom_voices(url: &str) -> Vec<kame_protocol::VoiceOption> {
+    let Ok(base) = custom_base_url(url) else { return Vec::new() };
+    let Ok(http) = Client::builder().redirect(Policy::none()).timeout(Duration::from_secs(5)).build()
+    else {
+        return Vec::new();
+    };
+    let endpoint = format!("{}/v1/voices", base.as_str().trim_end_matches('/'));
+    let Ok(resp) = http.get(endpoint).send().await else { return Vec::new() };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(body) = resp.json::<Value>().await else { return Vec::new() };
+    let Some(items) = body.get("voices").and_then(Value::as_array) else { return Vec::new() };
+    items
+        .iter()
+        .filter_map(|v| {
+            let id = v.get("id")?.as_str()?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let name = v.get("name").and_then(Value::as_str).unwrap_or(id).trim();
+            let language = v.get("language").and_then(Value::as_str).unwrap_or("").trim();
+            Some(kame_protocol::VoiceOption {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                language: language.to_owned(),
+                backend: "custom_http".to_owned(),
+                installed: v.get("installed").and_then(Value::as_bool).unwrap_or(true),
+                is_cloned: v.get("is_cloned").and_then(Value::as_bool).unwrap_or(false),
+                has_preview: v.get("has_preview").and_then(Value::as_bool).unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
+/// Sends a sample audio clip to a custom HTTP TTS server's `/v1/voices/clone`.
+pub async fn custom_clone(
+    url: &str,
+    name: &str,
+    audio_base64: &str,
+    filename: Option<&str>,
+    language: Option<&str>,
+) -> Result<kame_protocol::VoiceOption> {
+    const NAME: &str = "the custom TTS server";
+    let base = custom_base_url(url)?;
+    let endpoint = format!("{}/v1/voices/clone", base.as_str().trim_end_matches('/'));
+    let body = json!({
+        "name": name,
+        "audio_base64": audio_base64,
+        "filename": filename.unwrap_or("sample.wav"),
+        "language": language.unwrap_or("ko"),
+    });
+    let request = client()?.post(endpoint).json(&body);
+    let reply = json_body(send(request, NAME).await?, NAME).await?;
+    let v = reply.get("voice").unwrap_or(&reply);
+    let id = v
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| VoiceError::Failed(format!("{NAME} returned no voice id")))?;
+    Ok(kame_protocol::VoiceOption {
+        id: id.to_owned(),
+        name: v.get("name").and_then(Value::as_str).unwrap_or(name).to_owned(),
+        language: v.get("language").and_then(Value::as_str).unwrap_or("ko").to_owned(),
+        backend: "custom_http".to_owned(),
+        installed: true,
+        is_cloned: true,
+        has_preview: v.get("has_preview").and_then(Value::as_bool).unwrap_or(true),
+    })
+}
+
+/// Deletes a cloned voice on a custom HTTP TTS server.
+pub async fn custom_delete_voice(url: &str, id: &str) -> Result<()> {
+    const NAME: &str = "the custom TTS server";
+    let base = custom_base_url(url)?;
+    let endpoint = format!("{}/v1/voices/{}", base.as_str().trim_end_matches('/'), id);
+    let request = client()?.delete(endpoint);
+    send(request, NAME).await.map(drop)
+}
+
+/// Fetches a preview clip for a voice on a custom HTTP TTS server.
+pub async fn custom_voice_preview(url: &str, id: &str) -> Result<(String, Vec<u8>)> {
+    const NAME: &str = "the custom TTS server";
+    let base = custom_base_url(url)?;
+    let endpoint = format!("{}/v1/voices/{}/preview", base.as_str().trim_end_matches('/'), id);
+    let request = client()?.get(endpoint);
+    let reply = send(request, NAME).await?;
+    let given = reply
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("audio/wav")
+        .to_owned();
+    let audio = reply.bytes().await.map_err(|e| unreachable(NAME, e))?;
+    Ok((given, audio.into()))
+}
+
 /// Speaks with a compatible server of the user, which gets none of the API keys.
 pub async fn custom_speak(
     url: &str,

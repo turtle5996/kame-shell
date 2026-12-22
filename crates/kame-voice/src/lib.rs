@@ -16,7 +16,9 @@ use kame_protocol::{VoiceSettings, VoiceTestResult};
 use std::{fmt, path::Path};
 
 pub use clean::clean_for_speech;
-pub use cloud::check_speech_url;
+pub use cloud::{
+    check_speech_url, custom_clone, custom_delete_voice, custom_voice_preview, custom_voices,
+};
 pub use custom::check_command;
 pub use stt::transcribe;
 pub use tts::{synthesize, Speech};
