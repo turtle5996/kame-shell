@@ -261,6 +261,7 @@ pub(crate) async fn build_system_prompt(
     profile: &AiProfile,
     here: &Node,
     worktree: Option<&Worktree>,
+    current_branch: Option<&str>,
     shared: &SharedMemory,
 ) -> Result<String> {
     let persona = load_persona(state, &profile.id).await?;
@@ -274,12 +275,15 @@ pub(crate) async fn build_system_prompt(
         nodes.iter().map(|n| format!("{}({})", one_line(&n.name), n.mode)).collect();
     let _ = writeln!(prompt, " on {}.\nNodes: {}", one_line(&here.name), nodes.join(", "));
     if let Some(Worktree { path, branch, .. }) = worktree {
+        let actual = current_branch.unwrap_or(branch);
         let _ = writeln!(
             prompt,
             "Workspace: {} (git worktree, branch: {}). Keep all changes in it.",
             one_line(path),
-            one_line(branch)
+            one_line(actual)
         );
+    } else if let Some(branch) = current_branch {
+        let _ = writeln!(prompt, "Current git branch: {}", one_line(branch));
     }
     // Only agent CLIs can run commands and edit files.
     if profile.backend_type == BackendType::Cli {

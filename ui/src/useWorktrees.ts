@@ -14,6 +14,12 @@ export const childWorktrees = (project: Project, all: readonly Worktree[] = []):
     ? all.filter((w) => w.project_id === project.id && !samePath(w.path, project.root_path))
     : [];
 
+/** The main checkout of a git project, which carries its currently checked-out branch. */
+export const mainWorktree = (project: Project, all: readonly Worktree[] = []): Worktree | undefined =>
+  project.kind === "git"
+    ? all.find((w) => w.project_id === project.id && samePath(w.path, project.root_path))
+    : undefined;
+
 /** What is wrong with the name of a new branch, by the rules of git; empty when it can be used. */
 export function branchError(name: string, taken: readonly string[] = []): string {
   if (!name) return "브랜치 이름을 입력하세요.";

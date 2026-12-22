@@ -83,6 +83,24 @@ pub(crate) fn announce(core: &Core, project_id: &str) {
     core.emit(ClientEvent::WorktreesUpdated { project_id: project_id.to_owned() });
 }
 
+/// Checks a project's git worktrees (including remote nodes) in the background and
+/// announces any branch change right away instead of waiting for the watch tick.
+pub(crate) fn refresh_soon(core: &AppState, project_id: &str) {
+    let core = core.clone();
+    let project_id = project_id.to_owned();
+    tokio::spawn(async move {
+        let Ok(project) = core.store.project(&project_id).await else { return };
+        if project.kind != ProjectKind::Git {
+            return;
+        }
+        match adopt(&core, &project).await {
+            Ok(true) => announce(&core, &project.id),
+            Ok(false) => {}
+            Err(error) => tracing::debug!(%error, project = project.id, "cannot refresh worktrees"),
+        }
+    });
+}
+
 /// Changes the repository of a project, one at a time, and announces it. A client
 /// that goes away must not leave it half changed.
 async fn exclusively<T: Send + 'static>(

@@ -8,7 +8,7 @@ registerHooks({
   resolve: (specifier, context, next) =>
     next(/^\.\.?\/\w+$/.test(specifier) ? `${specifier}.ts` : specifier, context),
 });
-const { branchError, childWorktrees, inWorkspace, workspaceKey } = await import("../src/useWorktrees.ts");
+const { branchError, childWorktrees, inWorkspace, mainWorktree, workspaceKey } = await import("../src/useWorktrees.ts");
 const { api } = await import("../src/api.ts");
 
 const project: Project = {
@@ -40,6 +40,18 @@ test("the main checkout is not listed below its project", () => {
   assert.deepEqual(childWorktrees(project, undefined), []);
   const windows = { ...project, root_path: "C:\\code\\kame" };
   assert.deepEqual(childWorktrees(windows, [worktree("main", "C:/code/kame")]), []);
+});
+
+test("mainWorktree finds the checked-out branch of the main checkout", () => {
+  const all = [
+    worktree("main", "/code/kame"),
+    worktree("feat-login", "/code/kame/.kame-worktrees/feat-login"),
+  ];
+  assert.equal(mainWorktree(project, all)?.branch, "main");
+  assert.equal(mainWorktree({ ...project, root_path: "/code/kame/" }, all)?.branch, "main");
+  assert.equal(mainWorktree({ ...project, kind: "folder" }, all), undefined);
+  assert.equal(mainWorktree(project, undefined), undefined);
+  assert.equal(mainWorktree(project, [all[1]!]), undefined);
 });
 
 test("branch names follow the rules of git", () => {

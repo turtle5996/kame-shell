@@ -11,7 +11,7 @@ import { api } from "../api";
 import { FILE_MANAGER, revealInFinder } from "../finder";
 import type { AiProfile, Node, Project, Worktree } from "../types";
 import { clearWorkspaceStatus, useWorkspaceStatus, type WorkspaceStatus } from "../useChat";
-import { childWorktrees, workspaceKey } from "../useWorktrees";
+import { childWorktrees, mainWorktree, workspaceKey } from "../useWorktrees";
 import { BranchModal } from "./BranchModal";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { ExternalFolderIcon, SettingsIcon, TerminalIcon } from "./Icons";
@@ -205,6 +205,7 @@ export function Sidebar(props: Props) {
             const placeOf = (project: Project): Place => ({
               project,
               node: nodes.find((n) => n.id === project.node_id),
+              mainBranch: mainWorktree(project, worktrees[project.id])?.branch,
               worktrees: childWorktrees(project, worktrees[project.id]),
               activeWorktreeId: project.id === selectedId ? activeWorktreeId : null,
               mainSelected: project.id === selectedId && activeWorktreeId === null,
@@ -234,6 +235,7 @@ export function Sidebar(props: Props) {
                 namesake={namesakeNote(group, groups)}
                 profile={profiles.find((p) => p.id === primary.default_ai_profile_id)}
                 selected={members.some((p) => p.id === selectedId)}
+                mainBranch={main.mainBranch}
                 worktrees={merged ? [] : main.worktrees}
                 activeWorktreeId={main.activeWorktreeId}
                 // Several servers: their checkouts are listed below, each with its server.
@@ -511,6 +513,8 @@ function InlineConfirm({ title, text, action, danger, working, error, onCancel, 
 interface Place {
   project: Project;
   node?: Node;
+  /** The branch currently checked out in the main copy. */
+  mainBranch?: string;
   /** Without the main checkout. */
   worktrees: Worktree[];
   activeWorktreeId: string | null;
@@ -554,7 +558,7 @@ function PlaceRows({ place }: { place: Place }) {
           }`}
         >
           <BranchIcon size={13} />
-          <span className="truncate">{project.default_branch || "폴더"}</span>
+          <span className="truncate">{place.mainBranch || project.default_branch || "폴더"}</span>
           {node && <NodeTag node={node} />}
           <StatusMark status={statusOf()} />
         </button>
@@ -594,6 +598,8 @@ interface RowProps {
   profile?: AiProfile;
   /** Open, in its main checkout or in one of its worktrees. */
   selected: boolean;
+  /** The branch currently checked out in the main copy. */
+  mainBranch?: string;
   /** Without the main checkout. */
   worktrees: Worktree[];
   activeWorktreeId: string | null;
@@ -611,7 +617,7 @@ interface RowProps {
 }
 
 function ProjectRow(props: RowProps) {
-  const { project, node, profile, worktrees, activeWorktreeId } = props;
+  const { project, node, profile, mainBranch, worktrees, activeWorktreeId } = props;
   const { statusOf, onSelect, onBranchFrom, onDeleteWorktree, onDelete } = props;
   const { onTerminal, inFinder, pinned, onPin, otherNodes = [], namesake, mainSelected } = props;
   const isGit = project.kind === "git";
@@ -715,7 +721,9 @@ function ProjectRow(props: RowProps) {
             {otherNodes.map((other) => (
               <NodeTag key={other.id} node={other} />
             ))}
-            {otherNodes.length === 0 && <span className="truncate">{project.default_branch || "폴더"}</span>}
+            {otherNodes.length === 0 && (
+              <span className="truncate">{mainBranch || project.default_branch || "폴더"}</span>
+            )}
             {namesake && (
               <span title={namesake} className="shrink-0 truncate text-amber-400/80">
                 {project.repo_id ? "다른 저장소" : "확인 불가"}
@@ -898,7 +906,7 @@ function WorktreeRow(props: WorktreeRowProps) {
           type="button"
           aria-current={open || undefined}
           aria-pressed={selection.count > 0 ? checked : undefined}
-          title={`${worktree.branch}\n${worktree.path}\n${MULTI_KEY}+클릭으로 여러 개 선택`}
+          title={`브랜치: ${worktree.branch}\n폴더: ${worktree.path.split(/[\\/]/).filter(Boolean).pop() ?? worktree.path}\n${worktree.path}\n${MULTI_KEY}+클릭으로 여러 개 선택`}
           onClick={(e) => {
             if (e.metaKey || e.ctrlKey || e.shiftKey) {
               e.preventDefault();

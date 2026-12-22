@@ -4,7 +4,7 @@ use crate::{
     error::{AppError, Result},
     permissions, persona, quota, remote, remote_exec, settings, shared_memory,
     store::{new_id, now},
-    transfer, AppState, Core,
+    transfer, worktrees, AppState, Core,
 };
 use axum::http::StatusCode;
 use kame_ai::AiProvider;
@@ -245,6 +245,11 @@ pub async fn send(
         // The node is done before the session is free for the next turn.
         drop(activity);
         turn.finish(&result);
+        if result.is_ok() {
+            if let Some(project_id) = &session.project_id {
+                worktrees::refresh_soon(&core, project_id);
+            }
+        }
         result
     });
     task.await.map_err(|e| {
@@ -377,9 +382,28 @@ async fn run(
         Some(id) => Some(store.worktree(id).await?),
         None => None,
     };
+    let working_dir = match (worktree.as_ref(), &session.project_id) {
+        (Some(worktree), _) => Some(worktree.path.clone()),
+        (None, Some(id)) => Some(store.project(id).await?.root_path),
+        (None, None) => None,
+    };
+    let current_branch = match (working_dir.as_deref(), node.id == core.local_node_id) {
+        (Some(dir), true) => match kame_node::ProjectRoot::open(dir) {
+            Ok(root) => root.current_branch().await,
+            Err(_) => None,
+        },
+        _ => None,
+    };
     let shared = store.shared_memory().await?;
-    let system =
-        persona::build_system_prompt(core, &profile, &node, worktree.as_ref(), &shared).await?;
+    let system = persona::build_system_prompt(
+        core,
+        &profile,
+        &node,
+        worktree.as_ref(),
+        current_branch.as_deref(),
+        &shared,
+    )
+    .await?;
     if profile.backend_type == BackendType::Cli {
         // Lets the agent run `kame` and keep its memory.
         saved.child_env = core.cli_env();
@@ -391,11 +415,6 @@ async fn run(
         saved.permission_mode = store.permission_mode(&profile.id).await?;
         saved.allowed_tools = permissions::allowed_tools(core, session, content).await?;
     }
-    let working_dir = match (worktree, &session.project_id) {
-        (Some(worktree), _) => Some(worktree.path),
-        (None, Some(id)) => Some(store.project(id).await?.root_path),
-        (None, None) => None,
-    };
     let user_message =
         store.add_message_with(&new_id(), &session.id, Role::User, content, attachments).await?;
     let history = store.history(&session.id, HISTORY_LIMIT).await?;
