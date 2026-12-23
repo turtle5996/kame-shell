@@ -1,6 +1,6 @@
 use crate::{
     activity::Activity,
-    attachments, automations, browse, browser, chat, checkpoints, compact, discord, discord_voice,
+    ai_update, attachments, automations, browse, browser, chat, checkpoints, compact, discord, discord_voice,
     discovery,
     error::{AppError, Result},
     failover, mesh, pair, permissions, persona, ping, preview, quota, remote,
@@ -91,6 +91,7 @@ pub fn router(core: AppState) -> Router {
         .merge(mesh::routes())
         .merge(transfer::routes())
         .merge(update::routes())
+        .merge(ai_update::routes())
         .merge(discord::routes())
         .merge(discord_voice::routes())
         .merge(telegram::routes())

@@ -3,6 +3,7 @@
 //! Usable as the `kame-core` binary or embedded (the desktop app does this).
 
 mod activity;
+mod ai_update;
 mod attachments;
 mod automations;
 mod bootstrap;
@@ -98,6 +99,7 @@ pub struct Core {
     pub(crate) quotas: quota::Quotas,
     pub(crate) grants: permissions::Grants,
     pub(crate) updates: update::Updates,
+    pub(crate) ai_updates: ai_update::AiUpdates,
     pub(crate) releases: release::Releases,
     pub(crate) repo_ids: worktrees::RepoIds,
 }
@@ -160,6 +162,7 @@ impl Core {
             quotas: Default::default(),
             grants: Default::default(),
             updates: Default::default(),
+            ai_updates: Default::default(),
             releases: Default::default(),
             repo_ids: Default::default(),
         }))
@@ -286,6 +289,7 @@ pub async fn serve_also(
     let _monitor = failover::spawn_failover_monitor(core.clone());
     let _shared_memory = shared_memory::spawn_sync(core.clone());
     let _releases = release::spawn_check(core.clone());
+    let _ai_updates = ai_update::spawn_check(core.clone());
     let _worktrees = worktrees::spawn_watch(core.clone());
     // Stops when it is dropped.
     let _scheduler = automations::spawn_automation_scheduler(core.clone());

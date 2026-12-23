@@ -13,7 +13,7 @@ interface Family {
 
 const CLAUDE: Family = {
   name: "Claude",
-  models: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
+  models: ["claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5-2", "claude-haiku-5-5"],
   icon: <path d="M8 1.5v13M1.5 8h13M3.4 3.4l9.2 9.2M12.6 3.4l-9.2 9.2" />,
 };
 const CODEX: Family = {

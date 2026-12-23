@@ -11,11 +11,12 @@ export interface ModelEntry {
 const EFFORT_SUFFIX = /-(none|low|medium|high|xhigh|max)$/;
 /** Shortcuts of Claude CLI for the latest models, listed under their full names too. */
 const ALIASES = new Set(["opus", "sonnet", "haiku", "default"]);
-const CLAUDE = /^claude-(opus|sonnet|haiku)-(\d+)-(\d+)$/;
+const CLAUDE = /^claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d+))?(?:-\d{8})?$/;
 const HINTS: Record<string, string> = {
   opus: "가장 똑똑함, 복잡한 작업용",
   sonnet: "균형, 일반 작업용",
   haiku: "가장 빠르고 저렴함",
+  fable: "가장 어려운 작업용",
 };
 
 export const baseModel = (provider: string, model: string) =>
@@ -25,17 +26,18 @@ export function modelLabel(model: string): { label: string; hint?: string } {
   const v = parse(model);
   if (!v) return { label: model };
   const { tier, major, minor } = v;
-  return { label: `${tier.charAt(0).toUpperCase()}${tier.slice(1)} ${major}.${minor}`, hint: HINTS[tier] };
+  const ver = minor ? `${major}.${minor}` : major;
+  return { label: `${tier.charAt(0).toUpperCase()}${tier.slice(1)} ${ver}`, hint: HINTS[tier] };
 }
 
 function parse(model: string) {
   const [, tier, major, minor] = CLAUDE.exec(model) ?? [];
-  return tier && major && minor ? { tier, major, minor } : null;
+  return tier && major ? { tier, major, minor } : null;
 }
 
 const version = (model: string) => {
   const v = parse(model);
-  return v ? { tier: v.tier, at: Number(v.major) * 1000 + Number(v.minor) } : null;
+  return v ? { tier: v.tier, at: Number(v.major) * 1000 + Number(v.minor ?? "0") } : null;
 };
 
 export function modelEntries(provider: string, models: string[]): ModelEntry[] {

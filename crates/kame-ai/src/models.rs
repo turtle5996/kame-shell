@@ -64,7 +64,14 @@ fn unique(mut models: Vec<String>) -> Vec<String> {
 
 fn catalog(provider: Provider) -> &'static [&'static str] {
     match provider {
-        Provider::Anthropic => &["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
+        Provider::Anthropic => &[
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+            "claude-fable-5-2",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+        ],
         Provider::Google => &["gemini-flash-latest", "gemini-2.5-pro", "gemini-2.5-flash"],
         Provider::Openai => &["gpt-5.4", "gpt-5.4-mini", "gpt-5", "o3", "o4-mini"],
         Provider::Ollama => &["qwen3"],
@@ -79,10 +86,12 @@ fn catalog(provider: Provider) -> &'static [&'static str] {
             "gemini-pro-orchestrator-argon",
         ],
         Provider::ClaudeCli => &[
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+            "claude-fable-5-2",
+            "claude-haiku-5-5",
             "claude-opus-5-5",
             "claude-sonnet-5-5",
-            "claude-haiku-5-5",
-            "claude-sonnet-4-6",
             "claude-haiku-4-5",
             "opus",
             "sonnet",
@@ -97,6 +106,9 @@ fn catalog(provider: Provider) -> &'static [&'static str] {
 }
 
 async fn cli_models(provider: Provider, saved: &ProviderSettings) -> Result<Vec<String>> {
+    if provider == Provider::ClaudeCli {
+        return claude_cached_models();
+    }
     // The others would take `models` for a prompt.
     if !matches!(provider, Provider::AgyCli | Provider::OpencodeCli) {
         bail!("the CLI has no command that lists models");
@@ -109,6 +121,11 @@ async fn cli_models(provider: Provider, saved: &ProviderSettings) -> Result<Vec<
     };
     // A task of its own, so that it outlives an impatient caller.
     let listing = tokio::spawn(async move {
+        let _guard = if provider == Provider::AgyCli {
+            Some(cli::AGY_AUTH_LOCK.lock().await)
+        } else {
+            None
+        };
         let models = tokio::time::timeout(CLI_LIMIT, run_models(&program)).await??;
         let entry = (Instant::now(), models.clone());
         CACHE.lock().unwrap_or_else(PoisonError::into_inner).insert(program, entry);
@@ -150,6 +167,73 @@ fn parse_list(text: &str) -> Vec<String> {
     names.filter(is_model).map(str::to_owned).collect()
 }
 
+/// Reads the model catalog that Claude Code caches under `~/.claude/cache/model-catalog/`.
+fn claude_cached_models() -> Result<Vec<String>> {
+    let config = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".claude")));
+    let Some(dir) = config.map(|c| c.join("cache/model-catalog")) else {
+        bail!("cannot locate Claude config directory");
+    };
+    let read_dir = std::fs::read_dir(&dir)?;
+    let mut main_files = Vec::new();
+    let mut badge_files = Vec::new();
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        let modified = entry.metadata().and_then(|m| m.modified()).ok();
+        if name.ends_with("-cc.json") {
+            main_files.push((modified, path));
+        } else if name.ends_with("-cc.badges.json") {
+            badge_files.push((modified, path));
+        }
+    }
+    main_files.sort_by(|a, b| b.0.cmp(&a.0));
+    badge_files.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, path) in main_files.into_iter().chain(badge_files) {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            let models = parse_claude_catalog(&text);
+            if !models.is_empty() {
+                return Ok(models);
+            }
+        }
+    }
+    bail!("no cached Claude model catalog found in {}", dir.display());
+}
+
+/// Extracts enabled model IDs from a Claude Code `*-cc.json` or `*-cc.badges.json`
+/// cache file, placing `main` models before `overflow`.
+fn parse_claude_catalog(text: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Vec::new();
+    };
+    let Some(entries) = value["catalog"]["config"]["models"].as_array() else {
+        return Vec::new();
+    };
+    let mut main = Vec::new();
+    let mut other = Vec::new();
+    for entry in entries {
+        if entry["disabled"].as_bool() == Some(true) {
+            continue;
+        }
+        let section = entry["section"].as_str().unwrap_or("");
+        if section == "deprecated" {
+            continue;
+        }
+        let Some(id) = entry["id"].as_str().map(str::trim).filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        if section == "main" {
+            main.push(id.to_owned());
+        } else {
+            other.push(id.to_owned());
+        }
+    }
+    main.extend(other);
+    unique(main)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,5 +244,27 @@ mod tests {
         assert_eq!(parse_list(agy), ["gemini-4-neon-high"]);
         let opencode = "opencode/big-pickle\r\nollama/qwen3:8b\n\u{1b}[0mnot-this\n--- | ---\n";
         assert_eq!(parse_list(opencode), ["opencode/big-pickle", "ollama/qwen3:8b"]);
+    }
+
+    #[test]
+    fn claude_catalog_orders_main_and_skips_deprecated() {
+        let json = r#"{
+            "version": 2,
+            "catalog": {
+                "config": {
+                    "models": [
+                        {"id": "claude-opus-5-6", "section": "main"},
+                        {"id": "claude-fable-5-2", "section": "main"},
+                        {"id": "claude-opus-5-5", "section": "overflow"},
+                        {"id": "claude-sonnet-4-6", "section": "deprecated", "disabled": true},
+                        {"id": "claude-opus-5-6", "section": "overflow"}
+                    ]
+                }
+            }
+        }"#;
+        assert_eq!(
+            parse_claude_catalog(json),
+            ["claude-opus-5-6", "claude-fable-5-2", "claude-opus-5-5"]
+        );
     }
 }

@@ -244,6 +244,30 @@ export interface ClusterUpdateStatus {
   nodes: NodeUpdateStatus[];
 }
 
+export interface AiCliStatus {
+  provider: string;
+  name: string;
+  installed_version?: string | null;
+  latest_version?: string | null;
+  update_available: boolean;
+  update_command?: string | null;
+  updating: boolean;
+  last_message?: string | null;
+}
+
+export interface NodeAiUpdateStatus {
+  node_id: string;
+  node_name: string;
+  online: boolean;
+  checked_at?: string | null;
+  clis: AiCliStatus[];
+  error?: string | null;
+}
+
+export interface ClusterAiUpdateStatus {
+  nodes: NodeAiUpdateStatus[];
+}
+
 /** For whatever has the focus in the page: a key such as "Enter", or text to insert. */
 export type BrowserKeyInput = { key: string } | { text: string };
 
@@ -410,6 +434,14 @@ export const api = {
       "POST",
       `/nodes/${encodeURIComponent(nodeId)}/update`,
       { force },
+    ),
+  clusterAiUpdateStatus: (refresh = false) =>
+    call<ClusterAiUpdateStatus>("GET", refresh ? "/ai-updates/cluster?refresh=true" : "/ai-updates/cluster"),
+  triggerAiUpdate: (nodeId: string, provider: string) =>
+    call<{ accepted: boolean; node_id: string; provider: string; message: string }>(
+      "POST",
+      `/nodes/${encodeURIComponent(nodeId)}/ai-updates`,
+      { provider },
     ),
   /** Fails while the server is offline. */
   setMainHost: (nodeId: string): Promise<Node> =>

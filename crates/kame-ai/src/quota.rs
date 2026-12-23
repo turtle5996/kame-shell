@@ -27,6 +27,7 @@ const MAX_ERROR_CHARS: usize = 300;
 
 /// Asks `agy` for its limits, which spends no tokens.
 pub async fn agy_quota(program: &Path) -> Result<Vec<QuotaBucket>> {
+    let _guard = cli::AGY_AUTH_LOCK.lock().await;
     parse_agy_usage(&ask(cli::command(program).args(["usage", "--json"])).await?)
 }
 

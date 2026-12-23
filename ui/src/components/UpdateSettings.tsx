@@ -6,6 +6,7 @@ import {
   type Link,
   type NodeUpdateStatus,
 } from "../api";
+import { AiUpdatesCard } from "./AiUpdatesCard";
 import { AppUpdate } from "./AppUpdate";
 import { RefreshIcon } from "./Icons";
 import { BUTTON, Block, Card, Empty, LoadError, PRIMARY, Row, formatTime } from "./SettingsParts";
@@ -281,6 +282,8 @@ export function UpdateSettings({ updates, mainHostId, online, active }: Props) {
           {!status && !error && <Empty>{online ? "불러오는 중…" : "서버에 연결되어 있지 않습니다."}</Empty>}
         </Card>
       )}
+
+      <AiUpdatesCard online={online} active={active} />
     </>
   );
 }

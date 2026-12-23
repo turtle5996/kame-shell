@@ -15,6 +15,27 @@ use tokio::{
     sync::mpsc,
 };
 
+/// Serializes short `agy` subprocesses (`models`, `usage`) so they don't race on
+/// macOS keychain token refreshes and trigger `exit status 45` duplicate-item errors.
+pub(crate) static AGY_AUTH_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Detects `agy` keychain / auth failures and returns an actionable hint.
+pub(crate) fn agy_auth_hint(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    let is_auth = lower.contains("not logged in")
+        || lower.contains("silent auth failed")
+        || lower.contains("keyring")
+        || lower.contains("keychain")
+        || lower.contains("exit status 45")
+        || lower.contains("errsec");
+    is_auth.then_some(
+        "macOS 키체인 인증 충돌/잠금일 수 있습니다. 터미널에서 `security unlock-keychain` 후 \
+         `security delete-generic-password -s gemini -a antigravity-unified && agy login`을 \
+         실행해 보세요.",
+    )
+}
+
 /// Enough to show why a CLI failed; the rest is drained and discarded.
 const MAX_STDERR: u64 = 16 * 1024;
 /// Limit for replies that are not streamed as events.
@@ -497,6 +518,11 @@ impl AiProvider for CliProvider {
             let mut tail: Vec<&str> = errors.lines().rev().take(5).collect();
             tail.extend(turn.last_error.as_deref());
             let tail = tail.join(" | ");
+            if self.provider == Provider::AgyCli {
+                if let Some(hint) = agy_auth_hint(&tail) {
+                    bail!("{} {status} without a complete reply: {tail}\n{hint}", self.provider);
+                }
+            }
             bail!("{} {status} without a complete reply: {tail}", self.provider);
         }
         if !turn.has_text() {
