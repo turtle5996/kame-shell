@@ -165,7 +165,12 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
         run: |
           mkdir ../dist
-          tar -czf ../dist/kame-shell-macos-aarch64.app.tar.gz -C src-tauri/target/release/bundle/macos kame-shell.app
+          # The updater cannot unpack the AppleDouble (._*) files macOS tar adds.
+          xattr -cr src-tauri/target/release/bundle/macos/kame-shell.app
+          COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -czf ../dist/kame-shell-macos-aarch64.app.tar.gz -C src-tauri/target/release/bundle/macos kame-shell.app
+          if python3 -c 'import sys, tarfile; print(*tarfile.open(sys.argv[1]).getnames(), sep="\n")' ../dist/kame-shell-macos-aarch64.app.tar.gz | grep -E '(^|/)\._'; then
+            echo "AppleDouble files in the update" >&2; exit 1
+          fi
           npx tauri signer sign ../dist/kame-shell-macos-aarch64.app.tar.gz
           ls -l ../dist
       - name: Upload
