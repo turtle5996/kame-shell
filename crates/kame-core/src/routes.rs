@@ -65,6 +65,7 @@ pub fn router(core: AppState) -> Router {
         .route("/nodes/{id}/files", delete(delete_file))
         .route("/nodes/{id}/files/tree", get(file_tree))
         .route("/nodes/{id}/files/content", get(read_file).put(write_file))
+        .route("/nodes/{id}/files/download", get(download_file))
         .route("/nodes/{id}/files/mkdir", post(make_directory))
         .route("/nodes/{id}/files/rename", post(rename_file))
         .route("/nodes/{id}/files/duplicate", post(duplicate_file))
@@ -154,7 +155,8 @@ async fn authenticate(
     let query = (header.is_none()
         && (path.starts_with("/ws/")
             || path == preview::PATH
-            || path.starts_with("/api/v1/attachments/")))
+            || path.starts_with("/api/v1/attachments/")
+            || (path.starts_with("/api/v1/nodes/") && path.ends_with("/files/download"))))
     .then(|| Query::<TokenQuery>::try_from_uri(request.uri()).ok()?.0.token)
     .flatten();
     let given = header.or(query.as_deref()).unwrap_or_default();
@@ -405,6 +407,29 @@ async fn read_file(file: ProjectFile) -> Result<Response> {
             Json(file.call(Method::GET, "files/content", None::<&()>).await?).into_response()
         }
     })
+}
+
+async fn download_file(file: ProjectFile) -> Result<Response> {
+    let (path, bytes) = match file {
+        ProjectFile::Local(root, path) => {
+            let bytes = root.read_bytes(&path, kame_protocol::MAX_TRANSFER_BYTES).await?;
+            (path, bytes)
+        }
+        ProjectFile::Remote(file) => file.download().await?,
+    };
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/octet-stream"),
+    );
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, header::HeaderValue::from_static("nosniff"));
+    headers.insert(header::REFERRER_POLICY, header::HeaderValue::from_static("no-referrer"));
+    if let Ok(value) =
+        header::HeaderValue::from_str(&preview::content_disposition(std::path::Path::new(&path)))
+    {
+        headers.insert(header::CONTENT_DISPOSITION, value);
+    }
+    Ok((headers, bytes).into_response())
 }
 
 async fn write_file(file: ProjectFile, Json(body): Json<WriteFile>) -> Result<Response> {

@@ -2,8 +2,11 @@ import { isTauri } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { memo, useEffect, useMemo, useState, type ReactNode } from "react";
 import { api } from "../api";
+import { downloadFile } from "../finder";
 import { parseMarkdown, type Block, type Inline } from "../markdown";
+import { baseName } from "../paths";
 import { Lightbox } from "./Attachments";
+import { DownloadIcon } from "./Icons";
 
 /** What an AI wrote. Only React elements are made from it, never HTML. */
 export const Markdown = memo(function Markdown({ content }: { content: string }) {
@@ -226,7 +229,10 @@ const BAR_BUTTON = "shrink-0 rounded-md px-2 py-0.5 text-xs text-muted hover:bg-
 function LocalImage({ path, alt }: { path: string; alt: string }) {
   const [open, setOpen] = useState(false);
   const [broken, setBroken] = useState(false);
+  const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const src = api.previewUrl(path);
+  const dlUrl = api.previewUrl(path, true);
+  const filename = baseName(path) || alt || "image";
   if (broken || !src) {
     return (
       <span title={path} className="text-muted">
@@ -234,24 +240,54 @@ function LocalImage({ path, alt }: { path: string; alt: string }) {
       </span>
     );
   }
+  const download = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (saveState === "saving") return;
+    setSaveState("saving");
+    try {
+      await downloadFile(dlUrl, filename);
+      setSaveState("saved");
+      setTimeout(() => setSaveState("idle"), 1800);
+    } catch {
+      setSaveState("error");
+      setTimeout(() => setSaveState("idle"), 2500);
+    }
+  };
   return (
     <>
-      <button
-        type="button"
-        onClick={() => setOpen(true)}
-        title={`${alt} · 크게 보기`}
-        className="my-1 inline-block max-w-full rounded-lg align-top"
-      >
-        <img
-          src={src}
-          alt={alt}
-          draggable={false}
-          onError={() => setBroken(true)}
-          className="max-h-96 max-w-full rounded-lg border border-line"
-        />
-      </button>
+      <span className="group relative my-1 inline-block max-w-full align-top">
+        <button
+          type="button"
+          onClick={() => setOpen(true)}
+          title={`${alt} · 크게 보기`}
+          className="block max-w-full rounded-lg"
+        >
+          <img
+            src={src}
+            alt={alt}
+            draggable
+            onDragStart={(e) => {
+              e.dataTransfer.setData("DownloadURL", `application/octet-stream:${filename}:${dlUrl}`);
+              e.dataTransfer.setData("text/uri-list", dlUrl);
+            }}
+            onError={() => setBroken(true)}
+            className="max-h-96 max-w-full rounded-lg border border-line"
+          />
+        </button>
+        <button
+          type="button"
+          aria-label={`${filename} 다운로드`}
+          title="다운로드 폴더에 저장"
+          onClick={(e) => void download(e)}
+          className="absolute top-2 right-2 flex items-center gap-1 rounded-md border border-line bg-ink/85 px-1.5 py-1 text-[11px] text-text opacity-0 transition-opacity hover:bg-raised group-hover:opacity-100 focus-visible:opacity-100"
+        >
+          <DownloadIcon size={13} />
+          {saveState === "saved" && <span>저장됨</span>}
+          {saveState === "error" && <span>실패</span>}
+        </button>
+      </span>
       {open && (
-        <Lightbox label={alt} onClose={() => setOpen(false)}>
+        <Lightbox label={alt} downloadUrl={dlUrl} downloadName={filename} onClose={() => setOpen(false)}>
           <img src={src} alt={alt} />
         </Lightbox>
       )}

@@ -21,6 +21,29 @@ export async function revealInFinder(absPath: string): Promise<void> {
   }
 }
 
+/**
+ * Downloads a URL to this computer's Downloads folder on desktop (returning the
+ * saved absolute path), or triggers a browser download on the web (returning null).
+ */
+export async function downloadFile(url: string, filename: string): Promise<string | null> {
+  if (!url) throw new Error("다운로드 주소가 없습니다.");
+  if (isTauri()) {
+    try {
+      return await invoke<string>("save_download", { url, filename });
+    } catch (error) {
+      throw new Error(String(error));
+    }
+  }
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.rel = "noopener";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  return null;
+}
+
 /** The whole path of an entry of a project, with the separators of its root. */
 export function joinProjectPath(rootPath: string, relPath: string): string {
   const windows = rootPath.includes("\\") && !rootPath.includes("/");

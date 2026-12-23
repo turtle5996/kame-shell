@@ -281,6 +281,7 @@ pub fn run() {
             core_connection,
             resolve_connection,
             finder::reveal_in_finder,
+            finder::save_download,
             macos::macos_permissions,
             macos::open_macos_privacy,
             overlay::overlay_toggle,

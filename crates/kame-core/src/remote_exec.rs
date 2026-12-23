@@ -535,6 +535,29 @@ impl RemoteFile {
         self.remote.send(request).await
     }
 
+    /// Raw bytes of this file, up to `kame_protocol::MAX_TRANSFER_BYTES`.
+    /// Uses `/transfers/content` for the main checkout so older servers work too.
+    pub async fn download(&self) -> Result<(String, Vec<u8>)> {
+        let max = kame_protocol::MAX_TRANSFER_BYTES as usize;
+        let request = match &self.worktree_id {
+            None => self
+                .remote
+                .request(Method::GET, "/transfers/content")
+                .query(&[("project_id", &self.project_id), ("path", &self.path)]),
+            Some(id) => {
+                let url = format!("/nodes/{}/files/download", self.own_id);
+                self.remote.request(Method::GET, &url).query(&[
+                    ("project_id", &self.project_id),
+                    ("path", &self.path),
+                    ("worktree_id", id),
+                ])
+            }
+        };
+        let (_headers, bytes) =
+            self.remote.fetch(request.timeout(Duration::from_secs(15 * 60)), max).await?;
+        Ok((self.path.clone(), bytes))
+    }
+
     /// Posts a body that names the project and the worktree itself. They are
     /// replaced by what the remote calls them.
     pub async fn change<T: DeserializeOwned>(

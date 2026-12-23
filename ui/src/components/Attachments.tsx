@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
 import { api } from "../api";
+import { downloadFile } from "../finder";
 import type { Attachment } from "../types";
 import { isImage, type PendingFile } from "../useAttachments";
+import { DownloadIcon } from "./Icons";
 import { formatSize } from "./SettingsParts";
 
 /** Type of a thumbnail that is dragged to another place among its own. */
@@ -176,21 +178,41 @@ export function MessageFiles({ files, numbered, onOpen }: MessageFilesProps) {
 
 /** An attached image at full size. */
 export function ImageLightbox({ image, onClose }: { image: Attachment; onClose: () => void }) {
+  const url = api.attachmentUrl(image.id);
   return (
-    <Lightbox label={image.name} onClose={onClose}>
-      <img src={api.attachmentUrl(image.id)} alt={image.name} />
+    <Lightbox label={image.name} downloadUrl={url} downloadName={image.name} onClose={onClose}>
+      <img src={url} alt={image.name} />
     </Lightbox>
   );
 }
 
 /** Shown in the window itself: the desktop WebView opens no new ones. */
-export function Lightbox(props: { label: string; onClose: () => void; children: ReactNode }) {
-  const { label, onClose, children } = props;
+export function Lightbox(props: {
+  label: string;
+  downloadUrl?: string;
+  downloadName?: string;
+  onClose: () => void;
+  children: ReactNode;
+}) {
+  const { label, downloadUrl, downloadName, onClose, children } = props;
   const dialog = useRef<HTMLDialogElement>(null);
+  const [status, setStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
   useEffect(() => {
     const el = dialog.current!;
     if (!el.open) el.showModal();
   }, []);
+  const save = async () => {
+    if (!downloadUrl || status === "saving") return;
+    setStatus("saving");
+    try {
+      await downloadFile(downloadUrl, downloadName || label || "image");
+      setStatus("saved");
+      setTimeout(() => setStatus("idle"), 2000);
+    } catch {
+      setStatus("error");
+      setTimeout(() => setStatus("idle"), 2500);
+    }
+  };
   return (
     <dialog
       ref={dialog}
@@ -207,6 +229,23 @@ export function Lightbox(props: { label: string; onClose: () => void; children: 
       }}
     >
       {children}
+      {downloadUrl && (
+        <button
+          type="button"
+          aria-label="다운로드"
+          title="다운로드 폴더에 저장"
+          className="lightbox-download"
+          onClick={(e) => {
+            e.stopPropagation();
+            void save();
+          }}
+        >
+          <DownloadIcon size={14} />
+          <span>
+            {status === "saving" ? "저장 중…" : status === "saved" ? "저장됨" : status === "error" ? "실패" : "다운로드"}
+          </span>
+        </button>
+      )}
       <button type="button" aria-label="닫기" className="lightbox-close">
         ×
       </button>

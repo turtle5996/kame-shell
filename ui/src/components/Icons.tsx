@@ -118,3 +118,7 @@ export const PencilIcon = icon(<path d="M4 20l1-4.5L16 4.5a2.1 2.1 0 0 1 3 0l.5.
 export const TrashIcon = icon(
   <path d="M4 6.5h16M9 6.5V4.5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M6 6.5l.8 12.2a2 2 0 0 0 2 1.8h6.4a2 2 0 0 0 2-1.8L18 6.5M10 10.5v6M14 10.5v6" />,
 );
+
+export const DownloadIcon = icon(
+  <path d="M12 4.5v10M8 10.5l4 4 4-4M5 19.5h14" />,
+);

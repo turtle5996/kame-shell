@@ -464,6 +464,21 @@ html[data-motion="off"] .permission-pulse {
   font-size: 18px;
 }
 
+.lightbox-download {
+  position: fixed;
+  top: 12px;
+  right: 52px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  background: var(--color-raised);
+  color: var(--color-text);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+}
+
 .live-bar {
   animation: live-bar 220ms cubic-bezier(0.2, 0, 0, 1);
 }

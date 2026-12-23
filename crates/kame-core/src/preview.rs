@@ -6,7 +6,7 @@ use crate::{
 };
 use axum::{
     extract::Query,
-    http::{header, HeaderName, StatusCode},
+    http::{header, StatusCode},
     response::IntoResponse,
     routing::get,
     Router,
@@ -31,19 +31,37 @@ pub(crate) fn routes() -> Router<AppState> {
 #[derive(Deserialize)]
 struct PreviewQuery {
     path: String,
+    #[serde(default)]
+    download: bool,
+}
+
+pub(crate) fn content_disposition(path: &Path) -> String {
+    let raw = path.file_name().and_then(|n| n.to_str()).unwrap_or("download");
+    let safe: String = raw
+        .chars()
+        .map(|c| if c.is_control() || c == '"' || c == '\\' || c == '/' { '_' } else { c })
+        .collect();
+    format!("attachment; filename=\"{safe}\"")
 }
 
 async fn preview(Query(query): Query<PreviewQuery>) -> Result<impl IntoResponse> {
     let (path, content_type) = resolve(&query.path).await?;
     let bytes = read(&path).await?;
-    let headers: [(HeaderName, &str); 4] = [
-        (header::CONTENT_TYPE, content_type),
-        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        // Scripts may run, but not as this server's origin, which has the API.
-        (header::CONTENT_SECURITY_POLICY, "sandbox allow-scripts"),
-        // The URL may contain the token.
-        (header::REFERRER_POLICY, "no-referrer"),
-    ];
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, header::HeaderValue::from_static(content_type));
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, header::HeaderValue::from_static("nosniff"));
+    // Scripts may run, but not as this server's origin, which has the API.
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        header::HeaderValue::from_static("sandbox allow-scripts"),
+    );
+    // The URL may contain the token.
+    headers.insert(header::REFERRER_POLICY, header::HeaderValue::from_static("no-referrer"));
+    if query.download {
+        if let Ok(value) = header::HeaderValue::from_str(&content_disposition(&path)) {
+            headers.insert(header::CONTENT_DISPOSITION, value);
+        }
+    }
     Ok((headers, bytes))
 }
 

@@ -16,7 +16,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { api } from "../api";
-import { FILE_MANAGER, joinProjectPath, revealInFinder } from "../finder";
+import { downloadFile, FILE_MANAGER, joinProjectPath, revealInFinder } from "../finder";
 import type { TabTarget } from "../openTabs";
 import { baseName, nameProblem } from "../paths";
 import type { FileEntry, Node, Project } from "../types";
@@ -27,6 +27,7 @@ import { CheckpointPanel } from "./CheckpointPanel";
 import { FileIcon } from "./FileIcon";
 import {
   CopyIcon,
+  DownloadIcon,
   DuplicateIcon,
   ExternalFolderIcon,
   FilePlusIcon,
@@ -117,6 +118,7 @@ interface Tree {
   onCreate: (kind: "new-file" | "new-folder", folder: string, name: string) => Promise<void>;
   onRename: (entry: FileEntry, name: string) => Promise<void>;
   onDelete: (entry: FileEntry) => Promise<void>;
+  onDownload: (entry: FileEntry) => void;
 }
 
 const TreeContext = createContext<Tree | null>(null);
@@ -268,16 +270,31 @@ export const FilePanel = memo(function FilePanel(props: Props) {
     }
   };
 
+  const onDownload = useCallback(
+    (entry: FileEntry) => {
+      setNotice(null);
+      void downloadFile(api.downloadUrl(project, entry.path, worktreeId), entry.name).then(
+        (saved) =>
+          setNotice({
+            text: saved ? `${entry.name} 저장됨: ${saved}` : `${entry.name} 다운로드를 시작했습니다.`,
+            failed: false,
+          }),
+        (e: Error) => fail(e),
+      );
+    },
+    [project, worktreeId, fail],
+  );
+
   const menuPath = menu?.entry?.path;
   const tree = useMemo<Tree>(
     () => ({
       project, worktreeId, version, selected, targets, expanded, edit, menuPath,
       reveal: finderRoot ? reveal : undefined,
-      onToggle, onOpen, onEdit: setEdit, onMenu, onCopy, onCreate, onRename, onDelete,
+      onToggle, onOpen, onEdit: setEdit, onMenu, onCopy, onCreate, onRename, onDelete, onDownload,
     }),
     [
       project, worktreeId, version, selected, targets, expanded, edit, menuPath,
-      finderRoot, reveal, onToggle, onOpen, onMenu, onCopy, onCreate, onRename, onDelete,
+      finderRoot, reveal, onToggle, onOpen, onMenu, onCopy, onCreate, onRename, onDelete, onDownload,
     ],
   );
 
@@ -307,6 +324,7 @@ export const FilePanel = memo(function FilePanel(props: Props) {
       if (onOpenBrowserUrl && isPage(name)) {
         middle.push({ label: "내장 브라우저에서 열기", icon: <GlobeIcon />, run: () => void openInBrowser(path) });
       }
+      middle.push({ label: "다운로드", icon: <DownloadIcon />, run: () => onDownload(entry) });
     }
     middle.push(...finder);
     if (!is_dir && targets.some((n) => n.mode !== "offline")) {
@@ -527,10 +545,21 @@ function ContextMenu({ x, y, groups, onClose }: ContextMenuProps) {
   );
 }
 
-/** Dropped on a chat, the entry is mentioned in the message. */
-function startDrag(e: DragEvent, path: string) {
+/** Dropped on a chat, the entry is mentioned; dragged out in Chromium, files download. */
+function startDrag(
+  e: DragEvent,
+  project: Project,
+  path: string,
+  name: string,
+  isDir: boolean,
+  worktreeId?: string | null,
+) {
   e.dataTransfer.setData(KAME_FILE, path);
   e.dataTransfer.setData("text/plain", `@${path}`);
+  if (!isDir) {
+    const url = api.downloadUrl(project, path, worktreeId);
+    if (url) e.dataTransfer.setData("DownloadURL", `application/octet-stream:${name}:${url}`);
+  }
   e.dataTransfer.effectAllowed = "copy";
 }
 
@@ -590,7 +619,7 @@ const Folder = memo(function FolderList({ path, depth }: { path: string; depth: 
 /** A row of the tree, with what is being done to it and, for an open folder, what is in it. */
 function Entry({ entry, depth }: { entry: FileEntry; depth: number }) {
   const tree = useContext(TreeContext)!;
-  const { project, selected, targets, edit, menuPath, reveal, onToggle, onOpen, onEdit, onMenu, onCopy } = tree;
+  const { project, worktreeId, selected, targets, edit, menuPath, reveal, onToggle, onOpen, onEdit, onMenu, onCopy, onDownload } = tree;
   const pickerId = useId();
   const { name, path, is_dir: isDir } = entry;
   const expanded = isDir && tree.expanded.has(path);
@@ -612,7 +641,7 @@ function Entry({ entry, depth }: { entry: FileEntry; depth: number }) {
       ) : (
         <div
           draggable
-          onDragStart={(e) => startDrag(e, path)}
+          onDragStart={(e) => startDrag(e, project, path, name, isDir, worktreeId)}
           onContextMenu={(e) => onMenu(e, entry)}
           onKeyDown={(e) => {
             // By its place on the keyboard: with Option held, the key types another letter.
@@ -644,6 +673,17 @@ function Entry({ entry, depth }: { entry: FileEntry; depth: number }) {
               className="mr-1 shrink-0 rounded p-0.5 text-muted opacity-0 group-hover:opacity-100 hover:bg-line hover:text-text focus-visible:opacity-100"
             >
               <ExternalFolderIcon size={14} />
+            </button>
+          )}
+          {!isDir && (
+            <button
+              type="button"
+              aria-label={`${name} 다운로드`}
+              title="다운로드 폴더에 저장"
+              onClick={() => onDownload(entry)}
+              className="mr-1 shrink-0 rounded p-0.5 text-muted opacity-0 group-hover:opacity-100 hover:bg-line hover:text-text focus-visible:opacity-100"
+            >
+              <DownloadIcon size={14} />
             </button>
           )}
           {!isDir && targets.length > 0 && (

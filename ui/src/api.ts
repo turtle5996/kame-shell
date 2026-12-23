@@ -512,10 +512,21 @@ export const api = {
       ? `${connected.url}/api/v1/attachments/${encodeURIComponent(id)}?token=${encodeURIComponent(connected.token)}`
       : "",
   /** For `<img src>` and `<iframe src>`: an image or HTML file on the server's disk. */
-  previewUrl: (filePath: string): string =>
+  previewUrl: (filePath: string, download = false): string =>
     connected
-      ? `${connected.url}/api/v1/preview?path=${encodeURIComponent(filePath)}&token=${encodeURIComponent(connected.token)}`
+      ? `${connected.url}/api/v1/preview?path=${encodeURIComponent(filePath)}&token=${encodeURIComponent(connected.token)}${download ? "&download=1" : ""}`
       : "",
+  /** Raw download URL for a file in a project (local or remote node). */
+  downloadUrl: (project: Project, path: string, worktreeId?: string | null): string => {
+    if (!connected) return "";
+    const query = new URLSearchParams({
+      project_id: project.id,
+      path,
+      token: connected.token,
+    });
+    if (worktreeId) query.set("worktree_id", worktreeId);
+    return `${connected.url}/api/v1/nodes/${encodeURIComponent(project.node_id)}/files/download?${query}`;
+  },
   /** For `new WebSocket`: JPEG frames of the Chromium page of that node (or the server's), as it repaints. */
   browserWsUrl: (nodeId?: string): string =>
     connected

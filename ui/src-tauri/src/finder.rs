@@ -1,6 +1,67 @@
-//! Shows files and folders of this machine in its file manager.
+//! Shows files and folders of this machine in its file manager, and saves downloads.
 
-use std::{path::Path, process::Command};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
+use tauri::Manager;
+
+/// Downloads a URL from the server into this computer's Downloads folder and returns the saved path.
+#[tauri::command]
+pub async fn save_download(
+    app: tauri::AppHandle,
+    url: String,
+    filename: String,
+) -> Result<String, String> {
+    let dir = app.path().download_dir().map_err(|e| format!("다운로드 폴더를 찾을 수 없습니다: {e}"))?;
+    let response = reqwest::get(&url)
+        .await
+        .map_err(|e| format!("파일을 받지 못했습니다: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("다운로드 실패 ({})", response.status()));
+    }
+    let bytes = response.bytes().await.map_err(|e| format!("파일을 읽지 못했습니다: {e}"))?;
+    let safe_name = sanitize_filename(&filename);
+    let dest = unique_path(&dir, &safe_name);
+    let saved = dest.clone();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("다운로드 폴더를 만들 수 없습니다: {e}"))?;
+    std::fs::write(&dest, &bytes).map_err(|e| format!("파일을 저장하지 못했습니다: {e}"))?;
+    Ok(saved.to_string_lossy().into_owned())
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name).trim();
+    let cleaned: String = base
+        .chars()
+        .map(|c| if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "download".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+fn unique_path(dir: &Path, name: &str) -> PathBuf {
+    let candidate = dir.join(name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let p = Path::new(name);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+    let ext = p.extension().and_then(|e| e.to_str());
+    for i in 1..1000 {
+        let next = match ext {
+            Some(ext) if !ext.is_empty() => format!("{stem} ({i}).{ext}"),
+            _ => format!("{stem} ({i})"),
+        };
+        let path = dir.join(next);
+        if !path.exists() {
+            return path;
+        }
+    }
+    candidate
+}
 
 /// Selects a file in the Finder (or the like) and opens a folder there.
 #[tauri::command(async)]
