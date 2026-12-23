@@ -28,8 +28,8 @@ fn has_gui(os: Os, env: impl Fn(&str) -> Option<String>) -> bool {
     let env = |name| env(name).filter(|value| !value.is_empty());
     match os {
         Os::Macos => console_user_is_logged_in(),
-        // Set for console and remote desktop logons, but not for services or SSH.
-        Os::Windows => env("SESSIONNAME").is_some_and(|name| name != "Services"),
+        // Not `SESSIONNAME`, which programs started by a scheduled task do not have.
+        Os::Windows => in_a_logon_session(),
         Os::Linux => env("DISPLAY").or_else(|| env("WAYLAND_DISPLAY")).is_some(),
     }
 }
@@ -44,6 +44,19 @@ fn console_user_is_logged_in() -> bool {
 
 #[cfg(not(target_os = "macos"))]
 fn console_user_is_logged_in() -> bool {
+    false
+}
+
+/// Services and SSH run in session 0, which has no desktop.
+#[cfg(windows)]
+fn in_a_logon_session() -> bool {
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    let mut session = 0;
+    unsafe { ProcessIdToSessionId(std::process::id(), &mut session) != 0 && session != 0 }
+}
+
+#[cfg(not(windows))]
+fn in_a_logon_session() -> bool {
     false
 }
 
@@ -74,9 +87,6 @@ mod tests {
         assert!(!gui(Os::Linux, &[("DISPLAY", "")]));
         assert!(gui(Os::Linux, &[("DISPLAY", ":0")]));
         assert!(gui(Os::Linux, &[("DISPLAY", ""), ("WAYLAND_DISPLAY", "wayland-0")]));
-        assert!(!gui(Os::Windows, &[]));
-        assert!(!gui(Os::Windows, &[("SESSIONNAME", "Services")]));
-        assert!(gui(Os::Windows, &[("SESSIONNAME", "Console")]));
     }
 
     #[test]

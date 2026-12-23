@@ -2,6 +2,8 @@
 
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(windows)]
+mod windows;
 
 use crate::{NodeError, Result};
 use async_trait::async_trait;
@@ -37,18 +39,20 @@ fn unsupported<T>(action: &str) -> Result<T> {
     Err(NodeError::Unsupported(format!("Computer Use `{action}` is not supported on {os} yet")))
 }
 
-/// Windows and Linux, until they get drivers of their own.
-#[cfg(any(test, not(target_os = "macos")))]
+/// Linux, until it gets a driver of its own.
+#[cfg(any(test, not(any(target_os = "macos", windows))))]
 struct UnsupportedDriver;
 
-#[cfg(any(test, not(target_os = "macos")))]
+#[cfg(any(test, not(any(target_os = "macos", windows))))]
 impl ComputerUseDriver for UnsupportedDriver {}
 
 /// The driver for the operating system this was built for.
 pub fn platform_driver() -> Box<dyn ComputerUseDriver> {
     #[cfg(target_os = "macos")]
     return Box::new(macos::MacDriver);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    return Box::new(windows::WindowsDriver);
+    #[cfg(not(any(target_os = "macos", windows)))]
     return Box::new(UnsupportedDriver);
 }
 

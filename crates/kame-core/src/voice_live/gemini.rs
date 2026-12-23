@@ -1,6 +1,6 @@
 //! Gemini's Live API: <https://ai.google.dev/api/live>.
 
-use super::{socket_url, speech, transcript, Action, Dialect, ToolCall, ToolResult, TOOLS};
+use super::{socket_url, speech, transcript, Action, Dialect, ToolCall, ToolResult, SLOW_TOOLS, TOOLS};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use kame_protocol::{LiveClientMsg, LiveServerMsg, Role};
 use serde::Serialize;
@@ -94,6 +94,13 @@ fn takes_language(model: &str) -> bool {
     ["gemini-live-1", "gemini-4-live", "gemini-3.8-live"].iter().any(|m| name.starts_with(m))
 }
 
+/// Whether tools can run while the model goes on talking. It has to be asked for
+/// with the older models, and this one refuses it.
+fn talks_during_tools(model: &str) -> bool {
+    let name = model.strip_prefix("models/").unwrap_or(model);
+    !name.starts_with("gemini-3.1-flash-live")
+}
+
 pub struct Gemini {
     model: String,
     voice: Option<String>,
@@ -126,6 +133,10 @@ impl Gemini {
         let code = if language == "en" { "en-US" } else { "ko-KR" };
         self.language = takes_language(&self.model).then_some(code);
         self
+    }
+
+    fn in_background(&self, tool: &str) -> bool {
+        SLOW_TOOLS.contains(&tool) && talks_during_tools(&self.model)
     }
 
     fn take_heard(&mut self) -> Option<Action> {
@@ -184,11 +195,15 @@ impl Dialect for Gemini {
         let tools: Vec<_> = TOOLS
             .iter()
             .map(|tool| {
-                json!({
+                let mut declaration = json!({
                     "name": tool.name,
                     "description": tool.description,
                     "parameters": tool.schema("OBJECT", "STRING"),
-                })
+                });
+                if self.in_background(tool.name) {
+                    declaration["behavior"] = json!("NON_BLOCKING");
+                }
+                declaration
             })
             .collect();
         let mut generation = json!({
@@ -263,8 +278,11 @@ impl Dialect for Gemini {
             Ok(output) => json!({"output": output}),
             Err(error) => json!({"error": error}),
         };
-        vec![json!({"toolResponse": {"functionResponses": [
-            {"id": call.id, "name": call.name, "response": response},
-        ]}})]
+        let mut answer = json!({"id": call.id, "name": call.name, "response": response});
+        if self.in_background(&call.name) {
+            // Told once the model has finished its sentence.
+            answer["scheduling"] = json!("WHEN_IDLE");
+        }
+        vec![json!({"toolResponse": {"functionResponses": [answer]}})]
     }
 }

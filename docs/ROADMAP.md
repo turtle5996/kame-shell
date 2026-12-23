@@ -45,7 +45,7 @@
   - [x] 설치 스크립트 작성 ([`scripts/install.ps1`](../scripts/install.ps1))
   - [ ] 스크립트로 빌드 · 설치 후 Tailscale 주소로 실행, MacBook 허브에 페어링
   - [ ] 원격 채팅(CLI AI) · 파일 전송 · 헤드리스 브라우저
-  - [ ] Computer Use 드라이버 (현재 macOS만 지원, Windows/Linux는 `501`)
+  - [ ] Computer Use 드라이버 (현재 macOS와 Windows 지원, Linux는 `501`)
 - [ ] 세 OS 간 장애 조치: Main Host 중단 → 단독 모드 → 복구 후 재동기화
 
 ## 리스크 및 절단선

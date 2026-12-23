@@ -33,7 +33,7 @@ export function ComputerUseSettings({ nodes, profiles, online, active, onCompute
   const modelReq = useRef(0);
 
   const machines = useMemo(() => nodes.filter(hasGui), [nodes]);
-  const headless = nodes.length - machines.length;
+  const headless = nodes.filter((n) => !hasGui(n)).map((n) => n.name);
   const others = useMemo(() => nodes.filter((n) => n.mode !== "hub" && n.mode !== "offline"), [nodes]);
   const [nodeId, setNodeId] = useState("");
   const [nodeConfigs, setNodeConfigs] = useState<Record<string, VoiceSettings>>({});
@@ -205,7 +205,7 @@ export function ComputerUseSettings({ nodes, profiles, online, active, onCompute
       <Card
         title="허용할 컴퓨터"
         keywords="gui 화면 마우스 키보드 computer use"
-        hint={`켜면 AI가 그 컴퓨터의 화면을 보고 마우스와 키보드를 조작합니다.${headless > 0 ? ` 화면이 없는 서버 ${headless}대는 표시하지 않습니다.` : ""}`}
+        hint={`켜면 AI가 그 컴퓨터의 화면을 보고 마우스와 키보드를 조작합니다.${headless.length > 0 ? ` 화면이 없어 표시하지 않는 서버: ${headless.join(", ")}` : ""}`}
       >
         {machines.length === 0 ? (
           <Empty>{online ? "화면이 있는 서버가 없습니다." : "서버에 연결되면 표시됩니다."}</Empty>

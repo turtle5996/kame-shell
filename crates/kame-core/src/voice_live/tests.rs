@@ -173,11 +173,32 @@ fn gemini_tools() {
     assert_eq!(
         gemini.tool_result(&first, &Ok("done".into())),
         [json!({"toolResponse": {"functionResponses": [
-            {"id": "1", "name": ASK_NODE, "response": {"output": "done"}},
+            {"id": "1", "name": ASK_NODE, "response": {"output": "done"}, "scheduling": "WHEN_IDLE"},
         ]}})]
     );
     gemini.on_server(&json!({"toolCallCancellation": {"ids": ["2"]}}));
     assert!(gemini.tool_result(&second, &Err("no".into())).is_empty());
+}
+
+#[test]
+fn gemini_talks_during_slow_tools() {
+    let background = |model: &str| -> Vec<String> {
+        let setup = Gemini::new(model, None).setup("")["setup"].clone();
+        let tools = setup["tools"][0]["functionDeclarations"].as_array().unwrap().clone();
+        let slow = tools.iter().filter(|t| t["behavior"] == "NON_BLOCKING");
+        slow.map(|t| t["name"].as_str().unwrap().to_owned()).collect()
+    };
+    assert_eq!(background(gemini::DEFAULT_MODEL), [ASK_NODE, WEB_SEARCH]);
+    assert_eq!(background("models/gemini-live-1"), [ASK_NODE, WEB_SEARCH]);
+
+    // It refuses both fields.
+    let old = "models/gemini-3.1-flash-live-preview";
+    assert!(background(old).is_empty());
+    let answer = Gemini::new(old, None).tool_result(&call("1", WEB_SEARCH, json!({})), &Ok("x".into()));
+    assert!(answer[0]["toolResponse"]["functionResponses"][0]["scheduling"].is_null());
+    // Quick ones are answered as before.
+    let answer = Gemini::new("m", None).tool_result(&call("1", WORKER_STATUS, json!({})), &Ok("x".into()));
+    assert!(answer[0]["toolResponse"]["functionResponses"][0]["scheduling"].is_null());
 }
 
 #[test]

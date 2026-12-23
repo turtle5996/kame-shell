@@ -234,6 +234,10 @@ export function useChat(
   const [compacting, setCompacting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const sending = useRef(false);
+  /** The same as state: a reply is announced before its request ends, and what waits must go out after both. */
+  const [requesting, setRequesting] = useState(false);
+  /** The server was still busy, so the last message was not taken. */
+  const refused = useRef(false);
   /** The user stopped the reply, so its failure is not an error. */
   const cancelled = useRef(false);
   /** The reply so far; rendered at most once per frame. */
@@ -433,6 +437,8 @@ export function useChat(
     };
     const start = Date.now();
     sending.current = true;
+    setRequesting(true);
+    refused.current = false;
     began.current = start;
     cancelled.current = false;
     stream.current = "";
@@ -458,12 +464,14 @@ export function useChat(
       else if ((e as { status?: number }).status === 409) {
         // The server rejected this message because a reply is already running in this session.
         keepBusy = true;
+        refused.current = true;
         setMessages((all) => all.filter((m) => m.id !== pending.id));
         setError("이전 응답이 아직 진행 중입니다. 완료된 뒤 다시 보내세요.");
       } else setError((e as Error).message);
       return null;
     } finally {
       sending.current = false;
+      setRequesting(false);
       cancelled.current = false;
       if (!keepBusy) {
         began.current = null;
@@ -535,12 +543,14 @@ export function useChat(
 
   const next = queue[0];
   useEffect(() => {
-    if (!next || held || busy || compacting || !ready || !active || sending.current) return;
+    if (!next || held || busy || requesting || compacting || !ready || !active || sending.current) return;
     changeQueue((all) => all.filter((q) => q.id !== next.id));
     void send(next.content, next.files).then((reply) => {
-      if (!reply) setHeld(true);
+      if (reply) return;
+      setHeld(true);
+      if (refused.current) changeQueue((all) => [next, ...all]);
     });
-  }, [next, held, busy, compacting, ready, active]);
+  }, [next, held, busy, requesting, compacting, ready, active]);
 
   /** Whether it was switched. */
   const switchModel = async (change: ModelChange) => {

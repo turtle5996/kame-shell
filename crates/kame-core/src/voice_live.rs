@@ -71,6 +71,8 @@ const END_CALL: &str = "kame_end_call";
 const WEB_SEARCH: &str = "kame_web_search";
 const COMPUTER_TASK: &str = "kame_computer_task";
 const SET_EXPRESSION: &str = "kame_set_expression";
+/// Tools the talk goes on without, as their results take a while.
+const SLOW_TOOLS: [&str; 2] = [ASK_NODE, WEB_SEARCH];
 const EXPRESSIONS: [&str; 9] =
     ["neutral", "happy", "angry", "sad", "surprised", "shy", "thinking", "laugh", "wave"];
 
@@ -421,6 +423,10 @@ async fn instructions(core: &Core, ctx: &LiveContext) -> CoreResult<String> {
          {ASK_NODE}나 {SPAWN_WORKER} 호출 시 `project`에 맞는 프로젝트 이름을 반드시 지정한다(그래야 \
          메인 노드가 아니라 그 프로젝트 채팅에 기록된다). 최신 정보나 실시간 사실 확인이 필요하면 웹 \
          검색을 사용한다. 사용자가 분명히 요청했을 때만 실행하고, 실행 전에 무엇을 하는지 한마디로 알린다. \
+         {WEB_SEARCH}, {ASK_NODE}, {COMPUTER_TASK}처럼 시간이 걸리는 도구는 말없이 호출하지 말고, \
+         먼저 \"잠시만요, 찾아볼게요\"처럼 상황에 맞는 짧은 말을 한 뒤 바로 호출한다. 결과를 기다리는 \
+         동안 사용자가 말을 걸면 자연스럽게 대화를 이어 가되, 결과를 추측하거나 끝난 척하지 말고 같은 \
+         요청으로 도구를 다시 호출하지 않는다. 결과가 오면 \"찾았어요\"처럼 알리고 핵심을 전한다. \
          통화를 끝내 달라는 말이 있으면 짧은 작별 인사와 함께 {END_CALL} 도구를 쓴다. \
          화면에는 너의 캐릭터 아바타가 표시될 수 있다. 아바타나 화면이 없다고 말하지 말고, \
          사용자가 표정·반응을 요청하거나 대화의 감정이 분명할 때만 {SET_EXPRESSION} 도구로 자연스럽게 \

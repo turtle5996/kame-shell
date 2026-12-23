@@ -1,4 +1,4 @@
-import type { VoiceInfo, VoiceList } from "./types";
+import type { LiveVoice, VoiceInfo, VoiceList } from "./types";
 
 export const DEFAULT_RATE = 1.25;
 export const MIN_RATE = 0.8;
@@ -63,3 +63,27 @@ export function sortVoices(voices: VoiceInfo[]): VoiceInfo[] {
       a.name.localeCompare(b.name),
   );
 }
+
+/** Short enough for a list: the name, the age and the region when it is not Seoul. */
+export function liveVoiceLabel({ name, description }: LiveVoice): string {
+  const age = /\b(\d+)-year-old\b/.exec(description ?? "")?.[1];
+  const region = /\bSpeaks (\w+) Korean\b/.exec(description ?? "")?.[1];
+  const dialect = region && region !== "Seoul" && (region === "Busan" ? "부산 말씨" : region);
+  return [name, age && `${age}세`, dialect].filter(Boolean).join(" · ");
+}
+
+/** By gender, and by name with 2 before 10. Empty groups are left out. */
+export function groupLiveVoices(voices: LiveVoice[]): [string, LiveVoice[]][] {
+  const sorted = [...voices].sort((a, b) => a.name.localeCompare(b.name, "en", { numeric: true }));
+  const of = (v: LiveVoice) => {
+    const gender = v.gender?.toLowerCase();
+    return gender === "female" ? "한국어 · 여성" : gender === "male" ? "한국어 · 남성" : "한국어 · 기타";
+  };
+  return ["한국어 · 여성", "한국어 · 남성", "한국어 · 기타"]
+    .map((label): [string, LiveVoice[]] => [label, sorted.filter((v) => of(v) === label)])
+    .filter(([, some]) => some.length > 0);
+}
+
+/** Whether a Gemini Live model speaks with the voices of the extended library. */
+export const hasVoiceLibrary = (model?: string | null) =>
+  /^(models\/)?gemini-(live-1|4-live)(-|$)/.test(model?.trim() ?? "");

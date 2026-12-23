@@ -35,3 +35,22 @@ test("Korean voices come first, each once", () => {
   assert.ok(isKorean(voice("ko_KR-kss-medium", "")));
   assert.ok(!isKorean(voice("Alex", "")));
 });
+
+test("live voices are listed briefly, by gender and number", async () => {
+  const { groupLiveVoices, liveVoiceLabel } = await import("../src/voices.ts");
+  const voice = (name: string, gender: string | null, description: string | null) => ({ id: name, name, gender, description });
+  const ten = voice("Digital Assistant 10", "male", "33-year-old Parent from Seoul, South Korea. Speaks Seoul Korean. Voice is witty.");
+  const two = voice("Digital Assistant 2", "MALE", "34-year-old Sibling from Busan, South Korea. Speaks Busan Korean. Voice is soothing.");
+  const bare = voice("Bare", null, null);
+  assert.equal(liveVoiceLabel(ten), "Digital Assistant 10 · 33세");
+  assert.equal(liveVoiceLabel(two), "Digital Assistant 2 · 34세 · 부산 말씨");
+  assert.equal(liveVoiceLabel(bare), "Bare");
+  assert.deepEqual(groupLiveVoices([ten, bare, two]), [["한국어 · 남성", [two, ten]], ["한국어 · 기타", [bare]]]);
+});
+
+test("only the newer Gemini Live models have the voice library", async () => {
+  const { hasVoiceLibrary } = await import("../src/voices.ts");
+  for (const model of ["gemini-live-1", "models/gemini-live-1", "gemini-4-live"]) assert.ok(hasVoiceLibrary(model), model);
+  for (const model of ["", null, "models/gemini-2.5-flash-native-audio-preview-12-2025", "gemini-3.8-live"])
+    assert.ok(!hasVoiceLibrary(model), String(model));
+});

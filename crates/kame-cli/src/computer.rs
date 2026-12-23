@@ -33,7 +33,7 @@ pub enum Computer {
         #[arg(required = true)]
         text: Vec<String>,
     },
-    /// Press modifiers plus one key, e.g. `cmd shift t`.
+    /// Press modifiers plus one key, e.g. `cmd shift t`, or `ctrl shift t` on Windows.
     Hotkey {
         #[arg(required = true)]
         keys: Vec<String>,

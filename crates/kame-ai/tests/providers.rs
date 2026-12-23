@@ -438,5 +438,5 @@ async fn http_models_fall_back_to_the_catalog() {
         list_models(&AiConfig::default(), Provider::Anthropic, &saved).await
     };
     assert_eq!(list("200 OK", r#"{"data":[{"id":"c"}]}"#).await, ["c"]);
-    assert_eq!(list("500 Oops", "").await[0], "claude-opus-5-5");
+    assert_eq!(list("500 Oops", "").await[0], "claude-opus-5-6");
 }

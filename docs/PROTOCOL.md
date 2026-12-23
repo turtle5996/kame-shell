@@ -71,6 +71,7 @@
 | `{"type": "hotkey", "keys": ["cmd", "shift", "t"]}` | `{"type": "done"}` (수식 키 + 일반 키 1개) |
 
 - macOS의 `type_text`는 클립보드에 텍스트를 넣고 `Cmd+V`로 붙여넣은 뒤 이전 클립보드를 복원합니다. 복원되는 것은 텍스트뿐이며 이미지 · 파일 등은 사라집니다.
+- Windows의 `type_text`는 클립보드를 쓰지 않고 유니코드 입력을 보냅니다. `cmd`는 Windows 키이며, 좌표는 배율과 관계없이 실제 픽셀입니다. 잠금 화면 · UAC 창 · 관리자 권한 프로그램은 조작할 수 없어 `502`입니다.
 - CLI: `kame computer screenshot [--out <path>] | windows | click <x> <y> | type <text...> | hotkey <keys...>` (`--node <이름|ID>` 생략 시 접속한 서버의 노드). 스크린샷은 임시 폴더의 `kame-shot-*.png`에 저장하고 절대 경로와 크기를 출력합니다.
 - 채팅이 실행되는 노드에서 켜져 있을 때만 CLI AI의 시스템 프롬프트에 사용법 한 줄을 추가하고, `claude-cli`에 `Bash(kame computer:*)`와 저장된 스크린샷 읽기를 허용합니다.
 - 좌표는 주 디스플레이 왼쪽 위를 원점으로 하는 화면 포인트입니다. 스크린샷의 픽셀 위치는 `scale`로 나눠 사용합니다 (Retina는 `2.0`).

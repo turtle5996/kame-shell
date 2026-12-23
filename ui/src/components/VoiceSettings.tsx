@@ -27,7 +27,7 @@ import { DEFAULT_OVERLAY_SHORTCUT, eventToShortcut, formatShortcut } from "../ov
 import { MAX_OVERLAY_SCALE, MIN_OVERLAY_SCALE, setPreferences, usePreferences } from "../preferences";
 import { useLiveVoiceContext } from "../useLiveVoice";
 import { playThroughSpeaker } from "../useVoice";
-import { isKorean, MAX_RATE, MIN_RATE, sortVoices, speechRate } from "../voices";
+import { groupLiveVoices, hasVoiceLibrary, isKorean, liveVoiceLabel, MAX_RATE, MIN_RATE, sortVoices, speechRate } from "../voices";
 import { AudioDevices } from "./AudioDevices";
 import { LiveCallHistory } from "./LiveCallHistory";
 import { VoiceManager } from "./VoiceManager";
@@ -379,14 +379,6 @@ const LIVE_VOICES: Record<keyof typeof LIVE_MODELS, readonly string[]> = {
   openai_realtime: ["marin", "cedar", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse"],
 };
 
-/** The first model that speaks with the voices of the extended library. */
-const LIBRARY_MODEL = "gemini-live-1";
-const hasLibrary = (model?: string | null) => /^(models\/)?gemini-(live-1|4-live)/.test(model ?? "");
-
-const GENDERS: Record<string, string> = { female: "여성", male: "남성", neutral: "중성" };
-const liveVoiceLabel = ({ name, gender, description }: LiveVoice) =>
-  [name, gender && (GENDERS[gender.toLowerCase()] ?? gender), description].filter(Boolean).join(" · ");
-
 const LIVE_IDLE = [
   ["5", "5분"],
   ["10", "10분"],
@@ -463,12 +455,13 @@ interface LiveFieldsProps {
 /** The engine, its key, model and idle time; children show only while an engine is on. */
 function LiveFields({ config, disabled, onChange, children }: LiveFieldsProps) {
   const backend = isLiveBackend(config.live_backend) ? config.live_backend : "off";
+  const library = backend === "gemini_live" && hasVoiceLibrary(config.live_model);
   const [korean, setKorean] = useState<LiveVoice[]>([]);
   const [koreanError, setKoreanError] = useState("");
   useEffect(() => {
     setKorean([]);
     setKoreanError("");
-    if (backend !== "gemini_live") return;
+    if (!library) return;
     let stale = false;
     api.liveVoices().then(
       (list) => {
@@ -482,11 +475,7 @@ function LiveFields({ config, disabled, onChange, children }: LiveFieldsProps) {
       stale = true;
     };
     // A new key may be able to list them.
-  }, [backend, config.live_google_key_set]);
-  const chooseVoice = (live_voice: string) => {
-    const library = korean.some((v) => v.id === live_voice);
-    onChange(library && !hasLibrary(config.live_model) ? { live_voice, live_model: LIBRARY_MODEL } : { live_voice });
-  };
+  }, [library, config.live_google_key_set]);
   const known = (voice: string) =>
     backend !== "off" && (LIVE_VOICES[backend].includes(voice) || korean.some((v) => v.id === voice));
   return (
@@ -505,32 +494,33 @@ function LiveFields({ config, disabled, onChange, children }: LiveFieldsProps) {
         <>
           <LiveKeyRow backend={backend} config={config} disabled={disabled} onChange={onChange} />
           <Row title="목소리 (선택)" hint={
-              koreanError ||
-              (korean.length > 0
-                ? `다음 통화부터 적용됩니다. 한국어 전용 목소리를 고르면 모델도 ${LIBRARY_MODEL}로 바뀝니다.`
-                : "연결한 통화 엔진의 내장 목소리입니다. 다음 통화부터 적용됩니다.")
+              koreanError || "아래 모델에서 쓸 수 있는 목소리만 나옵니다. 다음 통화부터 적용됩니다."
             }
           >
             <select
               aria-label="목소리 (선택)"
+              title={korean.find((v) => v.id === config.live_voice)?.description ?? undefined}
               value={config.live_voice ?? ""}
               disabled={disabled}
-              onChange={(e) => chooseVoice(e.target.value)}
+              onChange={(e) => onChange({ live_voice: e.target.value })}
               className={`${FIELD} max-w-60`}
             >
               <option value="">기본 목소리</option>
               {config.live_voice && !known(config.live_voice) && (
-                <option value={config.live_voice}>{config.live_voice}</option>
+                <option value={config.live_voice}>
+                  {config.live_voice}
+                  {!library && " (이 모델에서 지원 안 될 수 있음)"}
+                </option>
               )}
-              {korean.length > 0 && (
-                <optgroup label="한국어 전용">
-                  {korean.map((voice) => (
+              {groupLiveVoices(korean).map(([label, voices]) => (
+                <optgroup key={label} label={label}>
+                  {voices.map((voice) => (
                     <option key={voice.id} value={voice.id}>
                       {liveVoiceLabel(voice)}
                     </option>
                   ))}
                 </optgroup>
-              )}
+              ))}
               <optgroup label="다국어">
                 {LIVE_VOICES[backend].map((voice) => (
                   <option key={voice} value={voice}>
@@ -546,7 +536,14 @@ function LiveFields({ config, disabled, onChange, children }: LiveFieldsProps) {
             placeholder={LIVE_MODELS[backend]}
             value={config.live_model ?? ""}
             disabled={disabled}
-            onSave={(live_model) => onChange({ live_model })}
+            onSave={(live_model) =>
+              // A voice of the library is unknown to the other models.
+              onChange(
+                config.live_voice && !LIVE_VOICES[backend].includes(config.live_voice) && library && !hasVoiceLibrary(live_model)
+                  ? { live_model, live_voice: "" }
+                  : { live_model },
+              )
+            }
           />
           <Row title="자동 종료 대기 시간" hint="이 시간 동안 대화가 없으면 통화를 끊어 요금을 아낍니다.">
             <Segmented
