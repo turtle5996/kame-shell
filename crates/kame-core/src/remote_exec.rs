@@ -404,7 +404,20 @@ pub(crate) async fn chat(
     if let Some(id) = &asked {
         permissions::mirror(core, remote, session, id).await;
     }
-    let reply = reply?;
+    let reply = match reply {
+        Ok(reply) => reply,
+        Err(error) if error.status == StatusCode::CONFLICT => {
+            if let Err(del_err) = store.delete_message(&user_message.id).await {
+                tracing::warn!(
+                    error = %del_err,
+                    message_id = user_message.id,
+                    "cannot remove rejected remote message"
+                );
+            }
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
     let usage = reply.usage;
     let text = &reply.assistant_message.content;
     let assistant_message =

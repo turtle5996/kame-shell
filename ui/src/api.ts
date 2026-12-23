@@ -204,7 +204,9 @@ async function request<T>(
   });
   if (!response.ok) {
     const detail = await response.json().catch(() => null);
-    throw new Error(detail?.error ?? `HTTP ${response.status}`);
+    const error = new Error(detail?.error ?? `HTTP ${response.status}`) as Error & { status?: number };
+    error.status = response.status;
+    throw error;
   }
   // Some writes may answer with an empty body.
   const text = await response.text();
@@ -546,7 +548,7 @@ export const api = {
   /** For `<img src>` and `<iframe src>`: an image or HTML file on the server's disk. */
   previewUrl: (filePath: string, download = false): string =>
     connected
-      ? `${connected.url}/api/v1/preview?path=${encodeURIComponent(filePath)}&token=${encodeURIComponent(connected.token)}${download ? "&download=1" : ""}`
+      ? `${connected.url}/api/v1/preview?path=${encodeURIComponent(filePath)}&token=${encodeURIComponent(connected.token)}${download ? "&download=true" : ""}`
       : "",
   /** Raw download URL for a file in a project (local or remote node). */
   downloadUrl: (project: Project, path: string, worktreeId?: string | null): string => {

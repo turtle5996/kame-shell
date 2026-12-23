@@ -440,6 +440,7 @@ export function useChat(
     setBusy(true);
     setStartedAt(start);
     setMessages((all) => [...all, pending]);
+    let keepBusy = false;
     try {
       const { id } = await ensureSession();
       const reply = await api.sendMessage(id, content, files);
@@ -454,13 +455,20 @@ export function useChat(
     } catch (e) {
       // What was written before the stop may have been saved.
       if (cancelled.current) await reload();
-      else setError((e as Error).message);
+      else if ((e as { status?: number }).status === 409) {
+        // The server rejected this message because a reply is already running in this session.
+        keepBusy = true;
+        setMessages((all) => all.filter((m) => m.id !== pending.id));
+        setError("이전 응답이 아직 진행 중입니다. 완료된 뒤 다시 보내세요.");
+      } else setError((e as Error).message);
       return null;
     } finally {
       sending.current = false;
       cancelled.current = false;
-      began.current = null;
-      settle();
+      if (!keepBusy) {
+        began.current = null;
+        settle();
+      }
     }
   };
 

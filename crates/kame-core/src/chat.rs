@@ -40,6 +40,8 @@ pub(crate) struct Turn {
     started_at: String,
     /// Why it failed, until it is known to have succeeded.
     error: Option<String>,
+    /// Suppresses announcing the end of a turn that conflicted with one already running.
+    silent: bool,
     /// Closed when the turn is over.
     _done: watch::Sender<()>,
 }
@@ -86,6 +88,7 @@ impl Turn {
             session: session.clone(),
             started_at,
             error: Some(INTERRUPTED.into()),
+            silent: false,
             _done,
         };
         turn.emit("running", None);
@@ -95,6 +98,11 @@ impl Turn {
     /// Ends the turn with its result. Without this, it counts as interrupted.
     pub fn finish<T>(mut self, result: &Result<T>) {
         self.error = result.as_ref().err().map(|error| error.message.clone());
+    }
+
+    /// Ends the turn without emitting a terminal state (e.g. a remote node already had one running).
+    pub fn finish_quietly(mut self) {
+        self.silent = true;
     }
 
     fn emit(&self, status: &str, error: Option<String>) {
@@ -116,7 +124,9 @@ impl Drop for Turn {
         let mut busy = self.core.busy.lock().unwrap();
         busy.remove(&self.session.id);
         let error = self.error.take();
-        self.emit(if error.is_some() { "error" } else { "done" }, error);
+        if !self.silent {
+            self.emit(if error.is_some() { "error" } else { "done" }, error);
+        }
     }
 }
 
@@ -235,16 +245,24 @@ pub async fn send(
             }
             None => run(&core, &session, &message_id, &content, &attachments, cancel).await,
         };
+        let conflict =
+            result.as_ref().err().is_some_and(|error| error.status == StatusCode::CONFLICT);
         if let Err(error) = &result {
-            core.emit(ClientEvent::MessageFailed {
-                session_id,
-                message_id,
-                error: error.message.clone(),
-            });
+            if !conflict {
+                core.emit(ClientEvent::MessageFailed {
+                    session_id,
+                    message_id,
+                    error: error.message.clone(),
+                });
+            }
         }
         // The node is done before the session is free for the next turn.
         drop(activity);
-        turn.finish(&result);
+        if conflict {
+            turn.finish_quietly();
+        } else {
+            turn.finish(&result);
+        }
         if result.is_ok() {
             if let Some(project_id) = &session.project_id {
                 worktrees::refresh_soon(&core, project_id);

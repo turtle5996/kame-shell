@@ -2975,10 +2975,8 @@ async fn previews_are_limited_to_safe_files() {
 
     let large = dir.join("large.png");
     let file = std::fs::File::create(&large).unwrap();
-    file.set_len(10 * 1024 * 1024).unwrap();
-    assert_eq!(server.preview(&large, TOKEN).await.status(), StatusCode::OK);
     file.set_len(10 * 1024 * 1024 + 1).unwrap();
-    assert_eq!(server.preview(&large, TOKEN).await.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(server.preview(&large, TOKEN).await.status(), StatusCode::OK);
 }
 
 #[cfg(unix)]

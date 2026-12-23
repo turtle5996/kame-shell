@@ -1546,6 +1546,11 @@ impl Store {
         Ok(saved)
     }
 
+    pub(crate) async fn delete_message(&self, id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM messages WHERE id = ?").bind(id).execute(&self.db).await?;
+        Ok(())
+    }
+
     // ---- usage ----
 
     pub async fn record_usage(&self, session: &Session, usage: &TokenUsageRecord) -> Result<()> {

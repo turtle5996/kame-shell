@@ -17,11 +17,10 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
 };
-use tokio::{fs, io::AsyncReadExt};
+use tokio::fs;
 
 /// The full path, as `<img>` and `<iframe>` may pass the token in its query.
 pub(crate) const PATH: &str = "/api/v1/preview";
-const MAX_BYTES: u64 = 10 * 1024 * 1024;
 
 /// Relative to `/api/v1`.
 pub(crate) fn routes() -> Router<AppState> {
@@ -32,7 +31,11 @@ pub(crate) fn routes() -> Router<AppState> {
 struct PreviewQuery {
     path: String,
     #[serde(default)]
-    download: bool,
+    download: Option<String>,
+}
+
+fn is_download(value: Option<&str>) -> bool {
+    matches!(value, Some("1") | Some("true") | Some("yes"))
 }
 
 pub(crate) fn content_disposition(path: &Path) -> String {
@@ -57,7 +60,7 @@ async fn preview(Query(query): Query<PreviewQuery>) -> Result<impl IntoResponse>
     );
     // The URL may contain the token.
     headers.insert(header::REFERRER_POLICY, header::HeaderValue::from_static("no-referrer"));
-    if query.download {
+    if is_download(query.download.as_deref()) {
         if let Ok(value) = header::HeaderValue::from_str(&content_disposition(&path)) {
             headers.insert(header::CONTENT_DISPOSITION, value);
         }
@@ -113,17 +116,5 @@ async fn read(path: &Path) -> Result<Vec<u8>> {
     if !metadata.is_file() {
         return Err(AppError::bad_request("not a file"));
     }
-    let mut bytes = Vec::new();
-    if metadata.len() <= MAX_BYTES {
-        let file = fs::File::open(path).await.map_err(NodeError::Io)?;
-        // It may still be growing.
-        file.take(MAX_BYTES + 1).read_to_end(&mut bytes).await.map_err(NodeError::Io)?;
-    }
-    if metadata.len().max(bytes.len() as u64) > MAX_BYTES {
-        return Err(AppError::new(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            format!("previews must not be larger than {} MB", MAX_BYTES / 1024 / 1024),
-        ));
-    }
-    Ok(bytes)
+    Ok(fs::read(path).await.map_err(NodeError::Io)?)
 }
