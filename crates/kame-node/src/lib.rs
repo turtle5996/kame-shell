@@ -14,8 +14,9 @@ mod sandbox;
 pub use computer_use::ComputerUseDriver;
 pub use fs::MAX_FILE_BYTES;
 pub use git::{
-    create_worktree, list_branches, list_worktrees, merge_worktree_branch, remove_worktree,
-    repo_id, validate_branch_name, worktree_paths, GitCheckpoint, GitWorktree, MAX_DIFF_BYTES,
+    bundle, create_worktree, list_branches, list_worktrees, merge_worktree_branch, origin_url,
+    remove_worktree, repo_id, unbundle, validate_branch_name, worktree_paths, GitCheckpoint,
+    GitWorktree, MAX_DIFF_BYTES,
 };
 pub use machine::{slugify, Machine};
 pub use sandbox::ProjectRoot;

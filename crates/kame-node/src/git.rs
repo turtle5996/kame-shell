@@ -165,6 +165,112 @@ pub async fn repo_id(repo_root: &Path) -> Result<Option<String>> {
     Ok(roots.lines().map(str::trim).filter(|l| !l.is_empty()).min().map(str::to_owned))
 }
 
+/// The local branches and tags with their history, as a git bundle.
+pub async fn bundle(repo_root: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    let root = open_repository(repo_root)?;
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("bundle");
+    let args = ["bundle", "create", utf8(&file)?.as_str(), "--branches", "--tags"];
+    root.run_git(&args).await?;
+    let size = tokio::fs::metadata(&file).await?.len();
+    if size > max_bytes {
+        let mib = |bytes: u64| bytes.div_ceil(1024 * 1024);
+        return Err(NodeError::Invalid(format!(
+            "저장소가 너무 커서 복사할 수 없습니다: {}MB (최대 {}MB)",
+            mib(size),
+            mib(max_bytes)
+        )));
+    }
+    Ok(tokio::fs::read(&file).await?)
+}
+
+/// The URL of the remote `origin`, without a password or token in it.
+pub async fn origin_url(repo_root: &Path) -> Result<Option<String>> {
+    let root = open_repository(repo_root)?;
+    let url = root.read_git(&["config", "--get", "remote.origin.url"]).await.unwrap_or_default();
+    Ok(Some(without_credentials(url.trim())).filter(|url| !url.is_empty()))
+}
+
+fn without_credentials(url: &str) -> String {
+    match url.split_once("://") {
+        Some((scheme, rest)) if scheme.starts_with("http") => {
+            let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+            let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+            format!("{scheme}://{host}{path}")
+        }
+        _ => url.to_owned(),
+    }
+}
+
+/// Makes a repository of a [`bundle`] in a new directory of `parent`, and returns
+/// its path. A directory with that name that is the same repository, going by its
+/// [`repo_id`], is returned as it is; any other is left alone.
+pub async fn unbundle(
+    parent: &Path,
+    name: &str,
+    id: &str,
+    branch: Option<&str>,
+    origin: Option<&str>,
+    bytes: &[u8],
+) -> Result<PathBuf> {
+    let branch = branch.map(validate_branch_name).transpose()?;
+    let forbidden = |c: char| c.is_control() || r#"/\:*?"<>|"#.contains(c);
+    let name = name.replace(forbidden, "-");
+    let name = match name.trim_matches(|c: char| c == '.' || c.is_whitespace()) {
+        "" => "project",
+        name => name,
+    };
+    let mut path = parent.join(name);
+    for number in 2.. {
+        // Fails if it exists, so nothing of the user's is ever written to.
+        match tokio::fs::create_dir(&path).await {
+            Ok(()) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+        if matches!(repo_id(&path).await, Ok(Some(found)) if found == id) {
+            return Ok(path);
+        }
+        path = parent.join(format!("{name}-{number}"));
+    }
+    let made = fill(&path, branch, origin, bytes).await;
+    if made.is_err() {
+        // It was made above, so there is nothing else in it.
+        let _ = tokio::fs::remove_dir_all(&path).await;
+    }
+    made.map(|()| path)
+}
+
+async fn fill(
+    path: &Path,
+    branch: Option<String>,
+    origin: Option<&str>,
+    bytes: &[u8],
+) -> Result<()> {
+    let root = ProjectRoot::open(utf8(path)?)?;
+    root.git_init().await?;
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("bundle");
+    tokio::fs::write(&file, bytes).await?;
+    let (heads, tags) = ("refs/heads/*:refs/heads/*", "refs/tags/*:refs/tags/*");
+    let file = utf8(&file)?.as_str();
+    root.run_git(&["fetch", "--quiet", "--update-head-ok", file, heads, tags]).await?;
+    let branch = match branch {
+        Some(branch) if root.has_branch(&branch).await? => branch,
+        _ => {
+            let all = list_branches(path).await?;
+            let first = ["main", "master"].into_iter().find(|b| all.iter().any(|a| a == b));
+            let first = first.map(str::to_owned).or_else(|| all.first().cloned());
+            first.ok_or_else(|| NodeError::Invalid("저장소에 브랜치가 없습니다.".into()))?
+        }
+    };
+    root.run_git(&["checkout", "--quiet", "--force", &branch, "--"]).await?;
+    if let Some(origin) = origin {
+        root.run_git(&["remote", "add", "--", "origin", origin]).await?;
+    }
+    Ok(())
+}
+
 /// The names of the local branches.
 pub async fn list_branches(repo_root: &Path) -> Result<Vec<String>> {
     let root = open_repository(repo_root)?;
@@ -726,6 +832,44 @@ mod tests {
         root.run_git(&["add", "."]).await.unwrap();
         let commit = ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", file];
         root.run_git(&commit).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn repositories_are_copied_as_bundles() {
+        let (_dir, root) = repository().await;
+        let repo = root.path().as_std_path();
+        root.run_git(&["branch", "feat/a"]).await.unwrap();
+        root.run_git(&["remote", "add", "origin", "https://me:secret@host/x.git"]).await.unwrap();
+        let id = repo_id(repo).await.unwrap().unwrap();
+        let origin = origin_url(repo).await.unwrap();
+        assert_eq!(origin.as_deref(), Some("https://host/x.git"));
+        assert!(matches!(bundle(repo, 1).await, Err(NodeError::Invalid(_))));
+        let bytes = bundle(repo, u64::MAX).await.unwrap();
+
+        // A folder of that name that is something else is left alone.
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(parent.join("app")).unwrap();
+        std::fs::write(parent.join("app/mine"), "x").unwrap();
+        let copy = async |name, bytes| {
+            unbundle(&parent, name, &id, Some("main"), origin.as_deref(), bytes).await
+        };
+        let made = copy("app", &bytes).await.unwrap();
+        assert_eq!(made, parent.join("app-2"));
+        assert_eq!(std::fs::read_dir(parent.join("app")).unwrap().count(), 1);
+        assert_eq!(std::fs::read_to_string(made.join("a.txt")).unwrap(), "one\n");
+        assert_eq!(list_branches(&made).await.unwrap(), ["feat/a", "main"]);
+        assert_eq!(repo_id(&made).await.unwrap(), Some(id.clone()));
+        assert_eq!(origin_url(&made).await.unwrap(), origin);
+        let there = open_repository(&made).unwrap();
+        assert_eq!(there.current_branch().await.as_deref(), Some("main"));
+        assert_eq!(there.count_changes().await.unwrap(), 0);
+        // The same repository is used as it is.
+        assert_eq!(copy("app", &bytes).await.unwrap(), made);
+        // Names stay inside, and nothing is left of a failure.
+        assert_eq!(copy("../up", &bytes).await.unwrap(), parent.join("-up"));
+        assert!(copy("bad", b"no bundle").await.is_err());
+        assert!(!parent.join("bad").exists());
     }
 
     #[tokio::test]

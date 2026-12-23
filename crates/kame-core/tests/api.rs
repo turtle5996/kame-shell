@@ -3471,6 +3471,56 @@ async fn worktrees_of_remote_projects_are_proxied() {
     assert_eq!(a.call(Method::DELETE, &url, Value::Null).await.0, StatusCode::NO_CONTENT);
 }
 
+#[tokio::test]
+async fn repositories_are_copied_to_servers_without_them() {
+    let (a, b) = paired().await;
+    let here = a.dir.path().canonicalize().unwrap().join("repo");
+    let url = a.repository(&here, "hub").await;
+    let source = url.strip_suffix("/checkpoints").unwrap();
+    git(&here, &["branch", "start"]);
+    let parent = b.dir.path().canonicalize().unwrap().join("copies");
+    std::fs::create_dir(&parent).unwrap();
+    let body = json!({"node_id": "myserver", "parent": parent});
+    let (status, copy) = a.post(&format!("{source}/copy"), body.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{copy}");
+    assert_eq!((&copy["node_id"], &copy["kind"]), (&json!("myserver"), &json!("git")));
+    let there = std::path::PathBuf::from(copy["root_path"].as_str().unwrap());
+    assert_eq!(there.parent().unwrap(), parent);
+    let head = git(&here, &["rev-parse", "HEAD"]);
+    assert_eq!(git(&there, &["rev-parse", "HEAD"]), head);
+    // Asking again, such as after a failure, gives the same one.
+    assert_eq!(a.post(&format!("{source}/copy"), body).await.1["id"], copy["id"]);
+    assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
+
+    let project = format!("/projects/{}", copy["id"].as_str().unwrap());
+    let body = json!({"branch": "feat/x", "base_branch": "start"});
+    let (status, made) = a.post(&format!("{project}/worktrees"), body).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    assert!(std::path::Path::new(made["path"].as_str().unwrap()).starts_with(&there));
+
+    // And from the other server to this one.
+    let far = b.dir.path().canonicalize().unwrap().join("far");
+    let url = a.repository(&far, "myserver").await;
+    git(
+        &far,
+        &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--amend", "-m", "far"],
+    );
+    let source = url.strip_suffix("/checkpoints").unwrap();
+    let parent = a.dir.path().canonicalize().unwrap().join("copies");
+    std::fs::create_dir(&parent).unwrap();
+    let body = json!({"node_id": "hub", "parent": parent});
+    let (status, copy) = a.post(&format!("{source}/copy"), body).await;
+    assert_eq!(status, StatusCode::CREATED, "{copy}");
+    let there = std::path::PathBuf::from(copy["root_path"].as_str().unwrap());
+    assert_eq!(there.parent().unwrap(), parent);
+    assert_eq!(git(&there, &["rev-parse", "HEAD"]), git(&far, &["rev-parse", "HEAD"]));
+
+    let folder = a.project().await;
+    let url = format!("/projects/{}/copy", folder["id"].as_str().unwrap());
+    let refused = a.post(&url, json!({"node_id": "myserver"})).await;
+    assert_eq!(refused.0, StatusCode::BAD_REQUEST);
+}
+
 /// Worktrees and branches that were made without kame, as `server` sees them.
 async fn worktrees_made_elsewhere(server: &Server, root: &std::path::Path, node: &str) {
     let project = server.repository(root, node).await;

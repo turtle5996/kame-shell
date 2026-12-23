@@ -110,6 +110,29 @@ pub struct CreateProject {
     pub init_git: bool,
 }
 
+/// Body of `POST /projects/{id}/copy`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CopyProject {
+    /// The server that gets the repository.
+    pub node_id: String,
+    /// The folder there to put it in. Defaults to where projects usually are.
+    #[serde(default)]
+    pub parent: Option<String>,
+}
+
+/// Query of `POST /projects/receive`, whose body is a git bundle.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReceiveProject {
+    pub name: String,
+    /// See [`Project::repo_id`].
+    pub repo_id: String,
+    /// Checked out at first.
+    pub branch: Option<String>,
+    /// The URL of the remote `origin`.
+    pub origin: Option<String>,
+    pub parent: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Worktree {
     pub id: String,

@@ -20,6 +20,8 @@ interface Props {
   onToggle: (open: boolean) => void;
   /** Opens the role and memory of an AI in the settings. */
   onPersona: (profileId: string) => void;
+  /** Shows a page in the Chromium of a node, next to the chat with this AI. */
+  onOpenLink: (url: string, profileId: string, nodeId?: string) => void;
   inputRef: RefObject<HTMLDivElement | null>;
 }
 
@@ -90,9 +92,10 @@ export const useHostChatHeight = () =>
 
 /** Talks to a server's main AI straight from the hub. */
 export function HostChat(props: Props) {
-  const { profile: entry, profiles, nodeId, hostName, recipient, active, open, onToggle, onPersona, inputRef } = props;
+  const { profile: entry, profiles, nodeId, hostName, recipient, active, open, onToggle, onPersona, onOpenLink, inputRef } = props;
   const chat = useChat(entry.id, null, active);
   const profile = profiles.find((p) => p.id === chat.session?.ai_profile_id) ?? entry;
+  const aiNodeId = chat.session?.node_id ?? profile.default_node_id ?? nodeId;
 
   // Closed, the log stays until it has folded away.
   const [wasOpen, setWasOpen] = useState(open);
@@ -248,7 +251,7 @@ export function HostChat(props: Props) {
                 <ModelSwitcher
                   up
                   profile={profile}
-                  nodeId={chat.session?.node_id ?? profile.default_node_id ?? nodeId}
+                  nodeId={aiNodeId}
                   model={chat.session?.model ?? null}
                   effort={chat.effort}
                   onSwitch={chat.switchModel}
@@ -258,10 +261,11 @@ export function HostChat(props: Props) {
             <MessageLog
               chat={chat}
               projectId={null}
-              nodeId={chat.session?.node_id ?? profile.default_node_id ?? nodeId}
+              nodeId={aiNodeId}
               color={profile.color}
               intro={`${recipient}에게 메시지를 보내 시작하세요.`}
               className="gap-4 px-4 py-3"
+              onOpenLink={(url) => onOpenLink(url, entry.id, aiNodeId)}
             />
           </div>
         )}

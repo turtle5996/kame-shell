@@ -22,8 +22,8 @@ import { formatElapsed, usePermissions, useWorkerChecks } from "../useWorkers";
 import { ImageLightbox, MessageFiles, PendingFiles } from "./Attachments";
 import { allowsNativeMenu, ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { DispatchCard } from "./DispatchCard";
-import { CopyIcon, MicIcon, PaperclipIcon, PencilIcon, RefreshIcon, StopIcon, VolumeIcon } from "./Icons";
-import { Markdown } from "./Markdown";
+import { CopyIcon, GlobeIcon, MicIcon, PaperclipIcon, PencilIcon, RefreshIcon, StopIcon, VolumeIcon } from "./Icons";
+import { Markdown, openExternal } from "./Markdown";
 import { copyText } from "./PairCode";
 import { PermissionCard } from "./PermissionCard";
 import { WorkerProgressCard } from "./WorkerProgressCard";
@@ -66,6 +66,24 @@ interface ChatMenuActions {
   reset?: (() => void) | null;
   compact?: (() => void) | null;
   persona?: () => void;
+}
+
+/** The menu of a link in a message. Without `openInApp`, there is no browser of the app to show it in. */
+export function linkMenuItems(
+  href: string,
+  { openInApp, openExternal }: { openInApp?: (url: string) => void; openExternal: (url: string) => void },
+): ContextMenuItem[] {
+  const web = /^https?:/i.test(href);
+  const items: ContextMenuItem[] = [];
+  if (web && openInApp) {
+    items.push({
+      label: "kame-shell 브라우저에서 열기",
+      icon: <GlobeIcon size={14} />,
+      onClick: () => openInApp(href),
+    });
+  }
+  items.push({ label: web ? "기본 브라우저에서 열기" : "메일 앱에서 열기", onClick: () => openExternal(href) });
+  return items;
 }
 
 /** The menu of a message, or of the space around them without a `message`. */
@@ -143,6 +161,8 @@ interface MenuState {
   x: number;
   y: number;
   message?: MenuMessage;
+  /** The address of the link it was asked for on. */
+  href?: string;
   selection: string;
 }
 
@@ -150,11 +170,13 @@ interface MessageMenuProps extends MenuState {
   chat: Chat;
   onReset?: () => void;
   onOpenPersona?: () => void;
+  onOpenLink?: (url: string) => void;
   onCopy: (text: string) => void;
   onClose: () => void;
 }
 
-function MessageMenu({ x, y, message, selection, chat, onReset, onOpenPersona, onCopy, onClose }: MessageMenuProps) {
+function MessageMenu(props: MessageMenuProps) {
+  const { x, y, message, href, selection, chat, onReset, onOpenPersona, onOpenLink, onCopy, onClose } = props;
   const voice = useVoiceContext();
   const live = useLiveVoiceContext();
   const idle = !chat.busy && !chat.compacting && chat.messages.length > 0;
@@ -168,6 +190,7 @@ function MessageMenu({ x, y, message, selection, chat, onReset, onOpenPersona, o
     compact: idle && chat.session ? () => void chat.compact() : null,
     persona: onOpenPersona,
   });
+  if (href) items.unshift(...linkMenuItems(href, { openInApp: onOpenLink, openExternal }), { type: "separator" });
   return <ContextMenu x={x} y={y} label={message ? "메시지 메뉴" : "대화 메뉴"} items={items} onClose={onClose} />;
 }
 
@@ -197,10 +220,12 @@ interface LogProps {
   onReset?: () => void;
   /** Opens the role and memory of the AI. */
   onOpenPersona?: () => void;
+  /** Shows a page in the browser of the app. */
+  onOpenLink?: (url: string) => void;
 }
 
 export function MessageLog(props: LogProps) {
-  const { chat, color, intro, visible = true, projectId, nodeId, className, onReset, onOpenPersona } = props;
+  const { chat, color, intro, visible = true, projectId, nodeId, className, onReset, onOpenPersona, onOpenLink } = props;
   const { messages, partial, busy, startedAt, durations, error, ready } = chat;
   const log = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
@@ -248,6 +273,7 @@ export function MessageLog(props: LogProps) {
       x: e.clientX,
       y: e.clientY,
       message: id === PARTIAL ? { role: "assistant", content: partial } : messages.find((m) => m.id === id),
+      href: target.closest('a[target="_blank"]')?.getAttribute("href") ?? undefined,
       selection: selectionWithin(e.currentTarget),
     });
   };
@@ -331,6 +357,7 @@ export function MessageLog(props: LogProps) {
           chat={chat}
           onReset={onReset}
           onOpenPersona={onOpenPersona}
+          onOpenLink={onOpenLink}
           onCopy={copy}
           onClose={() => setMenu(undefined)}
         />

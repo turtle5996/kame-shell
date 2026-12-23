@@ -4,7 +4,7 @@
 use crate::{
     error::{AppError, Result},
     failover, remote,
-    voice_live::LIVE_BACKENDS,
+    voice_live::{gemini, LIVE_BACKENDS},
     AppState, Core,
 };
 use axum::{
@@ -36,6 +36,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/voice/clone", post(clone_voice).layer(DefaultBodyLimit::max(MAX_AUDIO_BODY)))
         .route("/voice/voices/{id}", axum::routing::delete(delete_voice))
         .route("/voice/voices/{id}/preview", get(preview_voice))
+        .route("/voice/live-voices", get(live_voices))
         .route("/voice/live-defaults", get(live_defaults))
         .route("/nodes/{id}/voice/settings", get(get_node_settings).put(put_node_settings))
 }
@@ -264,6 +265,16 @@ async fn voices(State(core): State<AppState>) -> Result<Json<VoiceList>> {
         }
     }
     Ok(Json(VoiceList { voices, voices_dir: dir.to_string_lossy().into_owned() }))
+}
+
+/// The Korean voices Gemini Live offers beyond its basic ones.
+async fn live_voices(State(core): State<AppState>) -> Result<Json<Vec<gemini::LibraryVoice>>> {
+    let (_, keys) = effective_live(&core).await?;
+    let key = keys.google.key.ok_or_else(|| {
+        AppError::new(StatusCode::NOT_IMPLEMENTED, "Gemini API 키를 저장하면 한국어 목소리를 불러옵니다.")
+    })?;
+    let voices = gemini::list_korean_voices(keys.google.base_url.as_deref(), &key).await;
+    Ok(Json(voices.map_err(|e| AppError::new(StatusCode::BAD_GATEWAY, e))?))
 }
 
 async fn custom_url(core: &Core) -> Result<String> {

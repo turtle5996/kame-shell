@@ -14,7 +14,8 @@ interface Props {
   initialProjectId: string;
   /** Where a new branch starts at first, such as the branch it was asked from. */
   initialBase?: string;
-  onCreate: (project: Project, branch: string, base?: string) => Promise<void>;
+  /** With a `nodeId`, the repository is copied to that server first. */
+  onCreate: (project: Project, branch: string, base?: string, nodeId?: string) => Promise<void>;
   onClose: () => void;
 }
 
@@ -32,6 +33,8 @@ export function BranchModal(props: Props) {
   const titleId = useId();
   const [mode, setMode] = useState<Mode>("new");
   const [projectId, setProjectId] = useState(initialProjectId);
+  /** A server without a copy, which gets one of `project`. */
+  const [copyTo, setCopyTo] = useState<string>();
   const [base, setBase] = useState(initialBase);
   const [name, setName] = useState("");
   const [picked, setPicked] = useState<string>();
@@ -42,7 +45,10 @@ export function BranchModal(props: Props) {
 
   const project = copies.find((p) => p.id === projectId) ?? copies[0]!;
   const nodeOf = (p: Project) => nodes.find((n) => n.id === p.node_id);
-  const offline = nodeOf(project)?.mode === "offline";
+  const missing = nodes.filter((n) => !copies.some((p) => p.node_id === n.id));
+  // An existing branch can only be opened where it is.
+  const target = mode === "new" ? missing.find((n) => n.id === copyTo) : undefined;
+  const offline = [target, nodeOf(project)].find((n) => n?.mode === "offline");
 
   useEffect(() => {
     let current = true;
@@ -63,7 +69,10 @@ export function BranchModal(props: Props) {
   }, []);
 
   /** Branches that are checked out already, which cannot be opened twice. */
-  const taken = [project.default_branch ?? "", ...childWorktrees(project, worktrees[project.id]).map((w) => w.branch)];
+  const taken = [
+    project.default_branch ?? "",
+    ...(target ? [] : childWorktrees(project, worktrees[project.id]).map((w) => w.branch)),
+  ];
   const all = branches ?? [];
   const bases = [...new Set([project.default_branch ?? "", ...all].filter(Boolean))];
   // A branch of another server may be missing here.
@@ -83,7 +92,7 @@ export function BranchModal(props: Props) {
     setError("");
     try {
       // A branch that exists is opened as it is.
-      await onCreate(project, branch, mode === "new" && !exists ? startAt : undefined);
+      await onCreate(project, branch, mode === "new" && !exists ? startAt : undefined, target?.id);
       onClose();
     } catch (e) {
       setError((e as Error).message);
@@ -171,21 +180,30 @@ export function BranchModal(props: Props) {
               {(id) => (
                 <Select
                   id={id}
-                  value={project.id}
+                  value={target?.id ?? project.id}
                   onChange={(next) => {
-                    setProjectId(next);
+                    const isNew = missing.some((n) => n.id === next);
+                    setCopyTo(isNew ? next : undefined);
+                    if (!isNew) setProjectId(next);
                     setPicked(undefined);
                     setError("");
                   }}
                   empty="서버가 없습니다"
-                  options={copies.map((p) => {
-                    const node = nodeOf(p);
-                    return {
-                      value: p.id,
-                      text: node?.name ?? p.node_id,
-                      label: node ? <NodeLabel node={node} /> : <span className="truncate">{p.node_id}</span>,
-                    };
-                  })}
+                  options={[
+                    ...copies.map((p) => {
+                      const node = nodeOf(p);
+                      return {
+                        value: p.id,
+                        text: node?.name ?? p.node_id,
+                        label: node ? <NodeLabel node={node} /> : <span className="truncate">{p.node_id}</span>,
+                      };
+                    }),
+                    ...(mode === "new" ? missing : []).map((n) => ({
+                      value: n.id,
+                      text: n.name,
+                      label: <NodeLabel node={n} />,
+                    })),
+                  ]}
                 />
               )}
             </Field>
@@ -244,6 +262,11 @@ export function BranchModal(props: Props) {
                         ? `${startAt}에서 갈라집니다.`
                         : ""}
                   </p>
+                  {target && (
+                    <p className="mt-1 text-xs text-muted">
+                      {`${target.name}에는 이 저장소가 없어 먼저 복사합니다. 커밋하지 않은 변경은 복사되지 않습니다.`}
+                    </p>
+                  )}
                 </>
               )}
             </Field>
@@ -292,7 +315,7 @@ export function BranchModal(props: Props) {
           )}
           {(error || problem || offline) && (
             <p role="alert" className="selectable break-words text-danger">
-              {error || problem || "이 서버는 오프라인입니다."}
+              {error || problem || `${offline?.name} 서버는 오프라인입니다.`}
             </p>
           )}
         </div>
@@ -304,7 +327,7 @@ export function BranchModal(props: Props) {
             disabled={!ready}
             className="rounded-lg bg-shell-deep px-4 py-1.5 font-semibold disabled:opacity-40"
           >
-            {saving ? "만드는 중…" : mode === "new" && !exists ? "만들기" : "열기"}
+            {saving ? (target ? "저장소 복사 중…" : "만드는 중…") : mode === "new" && !exists ? "만들기" : "열기"}
           </button>
         </footer>
       </form>

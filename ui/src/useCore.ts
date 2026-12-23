@@ -253,18 +253,24 @@ export function useCore() {
     return back;
   }, []);
 
-  const addProject = useCallback(async (request: CreateProjectRequest) => {
-    const created = await api.createProject(request);
-    // Older servers do not return the chosen agent.
-    const project: Project = {
-      ...created,
-      default_ai_profile_id: created.default_ai_profile_id ?? request.default_ai_profile_id,
-    };
+  const keepProject = useCallback((project: Project) => {
     projectsTurn.current++;
     // The event that announces it may have been faster.
     setProjects((all) => [...all.filter((p) => p.id !== project.id), project].sort((a, b) => a.name.localeCompare(b.name)));
     return project;
   }, []);
+  const addProject = useCallback(async (request: CreateProjectRequest) => {
+    const created = await api.createProject(request);
+    // Older servers do not return the chosen agent.
+    return keepProject({
+      ...created,
+      default_ai_profile_id: created.default_ai_profile_id ?? request.default_ai_profile_id,
+    });
+  }, [keepProject]);
+  const copyProject = useCallback(
+    async (project: Project, nodeId: string) => keepProject(await api.copyProject(project.id, nodeId)),
+    [keepProject],
+  );
   const deleteProject = useCallback(async (projectId: string) => {
     await api.deleteProject(projectId);
     projectsTurn.current++;
@@ -350,6 +356,7 @@ export function useCore() {
     workspaceStatus,
     clearWorkspaceStatus,
     addProject,
+    copyProject,
     deleteProject,
     setPrimaryAi,
     setMainHost,

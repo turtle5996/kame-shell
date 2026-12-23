@@ -18,7 +18,7 @@ after(() => vite.close());
 // The preferences are applied to the page as soon as they are loaded.
 const element = () => ({ dataset: {}, style: { setProperty: () => {} } });
 Object.assign(globalThis, { document: { documentElement: element(), body: element() } });
-const { chatMenuItems, refillDraft, refillText } = (await vite.ssrLoadModule(
+const { chatMenuItems, linkMenuItems, refillDraft, refillText } = (await vite.ssrLoadModule(
   "/src/components/Chat.tsx",
 )) as typeof import("../src/components/Chat.tsx");
 const { tabMenuItems } = (await vite.ssrLoadModule(
@@ -57,6 +57,20 @@ test("the menu of a user's message copies it or writes it again", () => {
   find(items, "메시지 복사").onClick();
   find(items, "입력창에 다시 넣기").onClick();
   assert.deepEqual(done, ["copy:안녕", "refill:안녕"]);
+});
+
+test("the menu of a link opens it in the app or outside", () => {
+  const done: string[] = [];
+  const open = {
+    openInApp: (url: string) => void done.push(`app:${url}`),
+    openExternal: (url: string) => void done.push(`external:${url}`),
+  };
+  const items = linkMenuItems("https://a.dev/", open);
+  assert.deepEqual(labels(items), ["kame-shell 브라우저에서 열기", "기본 브라우저에서 열기"]);
+  find(items, "kame-shell 브라우저에서 열기").onClick();
+  find(items, "기본 브라우저에서 열기").onClick();
+  assert.deepEqual(done, ["app:https://a.dev/", "external:https://a.dev/"]);
+  assert.deepEqual(labels(linkMenuItems("mailto:a@a.dev", open)), ["메일 앱에서 열기"]);
 });
 
 test("the menu of a reply copies it or reads it out", () => {

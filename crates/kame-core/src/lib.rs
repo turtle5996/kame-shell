@@ -26,6 +26,7 @@ mod permissions;
 mod persona;
 mod ping;
 mod preview;
+mod project_copy;
 mod quota;
 mod release;
 mod remote;

@@ -102,6 +102,7 @@ pub fn router(core: AppState) -> Router {
         .merge(tasks::routes())
         .merge(workers::routes())
         .merge(worktrees::routes())
+        .merge(crate::project_copy::routes())
         .merge(voice::routes())
         .merge(voice_live_log::routes())
         .route("/sessions", get(list_sessions).post(create_session))

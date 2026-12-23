@@ -3,8 +3,9 @@
 use super::{socket_url, speech, transcript, Action, Dialect, ToolCall, ToolResult, TOOLS};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use kame_protocol::{LiveClientMsg, LiveServerMsg, Role};
+use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Duration};
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, handshake::client::Request};
 
 pub const BACKEND: &str = "gemini_live";
@@ -26,9 +27,78 @@ pub fn request(base_url: Option<&str>, key: &str) -> Result<Request, String> {
     url.as_str().into_client_request().map_err(|_| "not a valid address".into())
 }
 
+/// A voice of Google's extended library, which only the models since
+/// `gemini-live-1` can speak with.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct LibraryVoice {
+    pub id: String,
+    pub name: String,
+    pub gender: Option<String>,
+    pub description: Option<String>,
+}
+
+/// The Korean voices in a reply of `GET /v1beta/voices`.
+pub fn korean_voices(reply: &Value) -> Vec<LibraryVoice> {
+    let voices = reply["voices"].as_array().map_or(&[][..], Vec::as_slice);
+    let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    voices
+        .iter()
+        .filter(|v| {
+            let language = v["language_code"].as_str().unwrap_or_default().to_lowercase();
+            language == "ko" || language.starts_with("ko-")
+        })
+        .filter_map(|v| {
+            let id = text(&v["id"])?;
+            Some(LibraryVoice {
+                name: text(&v["display_name"]).unwrap_or_else(|| id.clone()),
+                gender: text(&v["gender"]),
+                description: text(&v["description"]),
+                id,
+            })
+        })
+        .collect()
+}
+
+/// <https://ai.google.dev/api/voices>
+pub async fn list_korean_voices(
+    base_url: Option<&str>,
+    key: &str,
+) -> Result<Vec<LibraryVoice>, String> {
+    let failed = |e: reqwest::Error| format!("cannot list the voices of Gemini: {e}");
+    let url = format!("{}/v1beta/voices", base_url.unwrap_or(SERVER).trim_end_matches('/'));
+    let reply = reqwest::Client::builder()
+        // The key must not follow to another server.
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(failed)?
+        .get(url)
+        .query(&[("type", "prebuilt"), ("language_code", "ko-KR"), ("page_size", "1000")])
+        .header("x-goog-api-key", key)
+        .send()
+        .await
+        .map_err(failed)?;
+    let status = reply.status();
+    let body: Value = reply.json().await.unwrap_or_default();
+    if !status.is_success() {
+        let reason = body["error"]["message"].as_str().unwrap_or_default();
+        return Err(format!("Gemini refused to list its voices ({status}) {reason}"));
+    }
+    Ok(korean_voices(&body))
+}
+
+/// Whether the model takes `languageCode`. Without one, these speak every
+/// language with an American accent; the older ones refuse it and choose themselves.
+fn takes_language(model: &str) -> bool {
+    let name = model.strip_prefix("models/").unwrap_or(model);
+    ["gemini-live-1", "gemini-4-live", "gemini-3.8-live"].iter().any(|m| name.starts_with(m))
+}
+
 pub struct Gemini {
     model: String,
     voice: Option<String>,
+    /// BCP-47, for the accent.
+    language: Option<&'static str>,
     /// Transcripts come in pieces, which are put together for each turn.
     heard: String,
     spoken: String,
@@ -43,11 +113,19 @@ impl Gemini {
         Self {
             model: model.to_owned(),
             voice: voice.map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned),
+            language: None,
             heard: String::new(),
             spoken: String::new(),
             answering: false,
             canceled: HashSet::new(),
         }
+    }
+
+    /// Takes the language of the voice settings; `auto` is Korean, like the app.
+    pub fn speaking(mut self, language: &str) -> Self {
+        let code = if language == "en" { "en-US" } else { "ko-KR" };
+        self.language = takes_language(&self.model).then_some(code);
+        self
     }
 
     fn take_heard(&mut self) -> Option<Action> {
@@ -121,6 +199,9 @@ impl Dialect for Gemini {
             generation["speechConfig"] = json!({
                 "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}
             });
+        }
+        if let Some(language) = self.language {
+            generation["speechConfig"]["languageCode"] = json!(language);
         }
         json!({"setup": {
             "model": self.model,

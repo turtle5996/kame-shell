@@ -2,7 +2,7 @@
 //! server to the model and back, which keeps the API key here and lets the model
 //! use the other machines.
 
-mod gemini;
+pub(crate) mod gemini;
 mod openai;
 #[cfg(test)]
 mod tests;
@@ -289,7 +289,10 @@ impl Session {
                 )?;
                 let model = gemini::model_name(&model(gemini::DEFAULT_MODEL));
                 let request = gemini::request(keys.google.base_url.as_deref(), &key)?;
-                let dialect = Box::new(gemini::Gemini::new(&model, settings.live_voice.as_deref()));
+                let dialect = Box::new(
+                    gemini::Gemini::new(&model, settings.live_voice.as_deref())
+                        .speaking(&settings.language),
+                );
                 Ok(Self {
                     backend: gemini::BACKEND,
                     service: "Gemini",

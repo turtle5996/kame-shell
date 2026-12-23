@@ -2,6 +2,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, call } from "../api";
 import type {
+  LiveVoice,
   Node,
   VoiceInfo,
   VoiceList,
@@ -378,6 +379,14 @@ const LIVE_VOICES: Record<keyof typeof LIVE_MODELS, readonly string[]> = {
   openai_realtime: ["marin", "cedar", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse"],
 };
 
+/** The first model that speaks with the voices of the extended library. */
+const LIBRARY_MODEL = "gemini-live-1";
+const hasLibrary = (model?: string | null) => /^(models\/)?gemini-(live-1|4-live)/.test(model ?? "");
+
+const GENDERS: Record<string, string> = { female: "여성", male: "남성", neutral: "중성" };
+const liveVoiceLabel = ({ name, gender, description }: LiveVoice) =>
+  [name, gender && (GENDERS[gender.toLowerCase()] ?? gender), description].filter(Boolean).join(" · ");
+
 const LIVE_IDLE = [
   ["5", "5분"],
   ["10", "10분"],
@@ -454,6 +463,32 @@ interface LiveFieldsProps {
 /** The engine, its key, model and idle time; children show only while an engine is on. */
 function LiveFields({ config, disabled, onChange, children }: LiveFieldsProps) {
   const backend = isLiveBackend(config.live_backend) ? config.live_backend : "off";
+  const [korean, setKorean] = useState<LiveVoice[]>([]);
+  const [koreanError, setKoreanError] = useState("");
+  useEffect(() => {
+    setKorean([]);
+    setKoreanError("");
+    if (backend !== "gemini_live") return;
+    let stale = false;
+    api.liveVoices().then(
+      (list) => {
+        if (stale) return;
+        setKorean(list);
+        if (list.length === 0) setKoreanError("Google이 제공하는 한국어 목소리가 없습니다.");
+      },
+      (e: Error) => !stale && setKoreanError(`한국어 목소리를 불러오지 못했습니다: ${e.message}`),
+    );
+    return () => {
+      stale = true;
+    };
+    // A new key may be able to list them.
+  }, [backend, config.live_google_key_set]);
+  const chooseVoice = (live_voice: string) => {
+    const library = korean.some((v) => v.id === live_voice);
+    onChange(library && !hasLibrary(config.live_model) ? { live_voice, live_model: LIBRARY_MODEL } : { live_voice });
+  };
+  const known = (voice: string) =>
+    backend !== "off" && (LIVE_VOICES[backend].includes(voice) || korean.some((v) => v.id === voice));
   return (
     <>
       <Row title="통화 엔진">
@@ -469,23 +504,40 @@ function LiveFields({ config, disabled, onChange, children }: LiveFieldsProps) {
       {backend !== "off" && (
         <>
           <LiveKeyRow backend={backend} config={config} disabled={disabled} onChange={onChange} />
-          <Row title="목소리 (선택)" hint="연결한 통화 엔진의 내장 목소리입니다. 다음 통화부터 적용됩니다.">
+          <Row title="목소리 (선택)" hint={
+              koreanError ||
+              (korean.length > 0
+                ? `다음 통화부터 적용됩니다. 한국어 전용 목소리를 고르면 모델도 ${LIBRARY_MODEL}로 바뀝니다.`
+                : "연결한 통화 엔진의 내장 목소리입니다. 다음 통화부터 적용됩니다.")
+            }
+          >
             <select
               aria-label="목소리 (선택)"
               value={config.live_voice ?? ""}
               disabled={disabled}
-              onChange={(e) => onChange({ live_voice: e.target.value })}
+              onChange={(e) => chooseVoice(e.target.value)}
               className={`${FIELD} max-w-60`}
             >
               <option value="">기본 목소리</option>
-              {config.live_voice && !LIVE_VOICES[backend].includes(config.live_voice) && (
+              {config.live_voice && !known(config.live_voice) && (
                 <option value={config.live_voice}>{config.live_voice}</option>
               )}
-              {LIVE_VOICES[backend].map((voice) => (
-                <option key={voice} value={voice}>
-                  {voice}
-                </option>
-              ))}
+              {korean.length > 0 && (
+                <optgroup label="한국어 전용">
+                  {korean.map((voice) => (
+                    <option key={voice.id} value={voice.id}>
+                      {liveVoiceLabel(voice)}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              <optgroup label="다국어">
+                {LIVE_VOICES[backend].map((voice) => (
+                  <option key={voice} value={voice}>
+                    {voice}
+                  </option>
+                ))}
+              </optgroup>
             </select>
           </Row>
           <TextRow

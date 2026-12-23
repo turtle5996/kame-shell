@@ -240,7 +240,7 @@ export function App() {
     },
     [tabsKey, openTab],
   );
-  const { open: openPage } = core.browser;
+  const { open: openPage, setNode: setBrowserNode } = core.browser;
   /** A page of the project's server, in the AI's Chromium. */
   const openBrowserUrl = useCallback(
     (url: string) => {
@@ -249,6 +249,16 @@ export function App() {
       openTab(tabsKey, BROWSER_TAB);
     },
     [tabsKey, openTab, openPage],
+  );
+  /** A link of a hub chat: the hub has no tabs, so the chat goes on in the workspace of its AI. */
+  const openHubLink = useCallback(
+    (url: string, profileId: string, nodeId?: string) => {
+      setBrowserNode(nodeId);
+      void openPage(url);
+      openProfile(profileId);
+      openTab(`ai:${profileId}`, BROWSER_TAB);
+    },
+    [setBrowserNode, openPage, openProfile, openTab],
   );
   const refreshFiles = useCallback(() => {
     if (tabsKey) refreshTabs(tabsKey);
@@ -263,8 +273,10 @@ export function App() {
     const others = getPreferences().pinnedProjects.filter((id) => id !== projectId);
     setPreferences({ pinnedProjects: pinned ? [...others, projectId] : others });
   };
-  const createWorktree = async (project: Project, branch: string, base?: string) =>
+  const createWorktree = async (source: Project, branch: string, base?: string, nodeId?: string) => {
+    const project = nodeId ? await core.copyProject(source, nodeId) : source;
     openProject(project, await worktrees.create(project.id, branch, base));
+  };
   const deleteWorktree = async (worktree: Worktree) => {
     await worktrees.remove(worktree.project_id, worktree.id);
     // Another workspace may have been opened meanwhile.
@@ -378,6 +390,7 @@ export function App() {
                   open={chatOpen}
                   onToggle={setChatOpen}
                   onPersona={openPersona}
+                  onOpenLink={openHubLink}
                   inputRef={hostInput}
                 />
               )}
@@ -393,6 +406,7 @@ export function App() {
                   open={chatOpen}
                   onToggle={setChatOpen}
                   onPersona={openPersona}
+                  onOpenLink={openHubLink}
                   inputRef={remoteInput}
                 />
               )}

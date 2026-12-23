@@ -480,6 +480,9 @@ export const api = {
   deleteProject: (projectId: string) =>
     call<void>("DELETE", `/projects/${encodeURIComponent(projectId)}`),
   /** Includes the main checkout. */
+  /** Puts the repository on another server, unless it is there, and adds it as a project. */
+  copyProject: (projectId: string, node_id: string) =>
+    call<Project>("POST", `/projects/${encodeURIComponent(projectId)}/copy`, { node_id }),
   worktrees: (projectId: string) => call<Worktree[]>("GET", worktreesUrl(projectId)),
   /** Local branches; one without a worktree is checked out as it is by `createWorktree`. */
   branches: (projectId: string) =>
@@ -695,6 +698,8 @@ export const api = {
     call<Partial<VoiceSettings> | undefined>("PUT", `/nodes/${encodeURIComponent(nodeId)}/voice/settings`, update),
   /** The voices installed on the server or offered by its TTS backends. */
   voiceList: async () => toVoiceList(await call<unknown>("GET", "/voice/voices")),
+  /** Korean voices for Gemini Live, listed with the key saved on the server. */
+  liveVoices: () => call<import("./types").LiveVoice[]>("GET", "/voice/live-voices"),
   /** Clone a new voice on the custom HTTP TTS server. */
   cloneVoice: (payload: { name: string; audio_base64: string; filename?: string; language?: string }) =>
     call<{ voice: import("./types").VoiceInfo }>("POST", "/voice/clone", payload),

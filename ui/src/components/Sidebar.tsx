@@ -69,8 +69,11 @@ interface Props {
   activeWorktreeId: string | null;
   /** Without a worktree, the main checkout is opened. */
   onSelect: (project: Project, worktree?: Worktree) => void;
-  /** Makes a branch workspace and opens it; a new branch starts at `base`. */
-  onCreateWorktree: (project: Project, branch: string, base?: string) => Promise<void>;
+  /**
+   * Makes a branch workspace and opens it; a new branch starts at `base`. With a
+   * `nodeId`, the repository is copied to that server first.
+   */
+  onCreateWorktree: (project: Project, branch: string, base?: string, nodeId?: string) => Promise<void>;
   /** Deletes a branch workspace together with its branch. */
   onDeleteWorktree: (worktree: Worktree) => Promise<void>;
   /** Opens a workspace with its terminal; without a worktree, that of the main checkout. */

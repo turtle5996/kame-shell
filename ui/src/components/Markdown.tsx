@@ -8,6 +8,12 @@ import { baseName } from "../paths";
 import { Lightbox } from "./Attachments";
 import { DownloadIcon } from "./Icons";
 
+/** Opens a link outside the app: in the default browser, or the mail app for an address. */
+export function openExternal(href: string) {
+  if (isTauri()) void openUrl(href).catch((e) => console.error("Could not open the link", e));
+  else window.open(href, "_blank", "noreferrer");
+}
+
 /** What an AI wrote. Only React elements are made from it, never HTML. */
 export const Markdown = memo(function Markdown({ content }: { content: string }) {
   const blocks = useMemo(() => parseMarkdown(content), [content]);
@@ -168,9 +174,8 @@ function InlineView({ node }: { node: Inline }): ReactNode {
           rel="noreferrer"
           className={LINK}
           onClick={(e) => {
-            if (!isTauri()) return;
             e.preventDefault();
-            void openUrl(node.href);
+            openExternal(node.href);
           }}
         >
           <Inlines nodes={node.children} />

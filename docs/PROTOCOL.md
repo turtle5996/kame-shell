@@ -22,6 +22,7 @@
 | **Primary AI (Sun)** | `PATCH /api/v1/nodes/:id/primary-ai` | `{"ai_profile_id": "gemini"}`로 노드의 메인 AI 지정. 변경된 노드를 반환하고 `node.status` 발행. 없는 노드/프로필이면 `404` |
 | **Projects** | `GET/POST /api/v1/projects`, `DELETE /api/v1/projects/:id` | 프로젝트 등록/조회/삭제 (`node_id` 미지정 시 Main Host 기본 할당, `default_ai_profile_id`로 기본 AI 연결. 없는 프로필이면 `404`). `create_dir` · `init_git`으로 폴더 생성과 `git init`까지 수행 (아래 1.15 참조) |
 | **Projects** | `GET /api/v1/browse`, `GET /api/v1/discover-projects`, `GET /api/v1/nodes/:id/browse` · `discover-projects` | 폴더 탐색과 프로젝트 자동 검색 (아래 1.15 참조) |
+| **Projects** | `POST /api/v1/projects/:id/copy` | `{"node_id", "parent"?}`. Git 저장소(커밋된 브랜치·태그, 최대 512MB)를 다른 서버로 복사해 프로젝트로 등록. 이미 있으면 그대로 반환 |
 | **Worktrees** | `GET /api/v1/projects/:id/worktrees` | Git 워크트리 목록. 생성은 워커의 `worktree_name`으로 수행 (아래 1.14 참조) |
 | **Checkpoints** | `GET/POST /api/v1/projects/:id/checkpoints`, `GET .../:cp_id/diff`, `POST .../:cp_id/restore` | 프로젝트 상태 저장 · 비교 · 복원. **0016 예정** (아래 1.19 참조) |
 | **Files** | `GET /api/v1/nodes/:id/files/tree?path=...` | 디렉터리 트리 조회 (프로젝트 선택 시 우측 패널) |
@@ -348,6 +349,7 @@ AI에게 작업을 맡겨 백그라운드에서 여러 개를 동시에 실행�
 | `POST /voice/speak` | `{"text", "voice_id"?}` → `{"mime_type", "audio_base64", "spoken_text", "backend"}`. Markdown은 정리하고 코드는 읽지 않음 |
 | `POST /voice/test` | `{"stt_ok", "stt_message", "tts_ok", "tts_message"}` |
 | `GET /voice/voices` | `{"voices": [{"id", "name", "language", "backend", "installed"}], "voices_dir"}`. Piper 모델(`.onnx`, `.onnx.json`)은 `voices_dir`에 저장 |
+| `GET /voice/live-voices` | `[{"id", "name", "gender", "description"}]`. Gemini 확장 라이브러리의 한국어 목소리. `gemini-live-1` · `gemini-4-live`에서만 사용 가능. 키가 없으면 `501` |
 
 | `VoiceSettings` 필드 | 값 |
 |---|---|

@@ -61,6 +61,45 @@ fn gemini_setup() {
 }
 
 #[test]
+fn gemini_speaks_the_language_of_the_settings() {
+    let speech = |model: &str, voice, language| {
+        Gemini::new(model, voice).speaking(language).setup("")["setup"]["generationConfig"]
+            ["speechConfig"]
+            .clone()
+    };
+    assert_eq!(
+        speech("models/gemini-live-1", Some("Kore"), "auto"),
+        json!({"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": "Kore"}}, "languageCode": "ko-KR"})
+    );
+    assert_eq!(speech("models/gemini-4-live", None, "en"), json!({"languageCode": "en-US"}));
+    // It would refuse the call.
+    assert_eq!(speech(gemini::DEFAULT_MODEL, None, "ko"), Value::Null);
+}
+
+#[tokio::test]
+async fn gemini_lists_korean_voices() {
+    let app = Router::new().route(
+        "/v1beta/voices",
+        any(|request: Request| async move {
+            assert_eq!(request.headers()["x-goog-api-key"], "k");
+            assert!(request.uri().query().unwrap().contains("language_code=ko-KR"));
+            axum::Json(json!({"voices": [
+                {"id": "a", "display_name": "Ara", "language_code": "ko-KR", "gender": "female"},
+                {"id": "b", "language_code": "ko-kr", "description": "calm"},
+                {"id": "c", "language_code": "en-US"},
+                {"language_code": "ko-KR"},
+            ]}))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let voices = gemini::list_korean_voices(Some(&base), "k").await.unwrap();
+    let voices: Vec<_> = voices.iter().map(|v| (v.id.as_str(), v.name.as_str())).collect();
+    assert_eq!(voices, [("a", "Ara"), ("b", "b")]);
+}
+
+#[test]
 fn only_speech_and_tools_count_as_activity() {
     let tell = |message| is_activity(&Action::Tell(message));
     assert!(tell(LiveServerMsg::Interrupted));

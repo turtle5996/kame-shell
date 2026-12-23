@@ -286,6 +286,10 @@ export function Workspace(props: Props) {
           className="mx-auto max-w-3xl gap-5 px-6 py-6"
           onReset={restart}
           onOpenPersona={() => onPersona(profile.id)}
+          onOpenLink={(url) => {
+            void browser.open(url);
+            onOpenTab(BROWSER_TAB);
+          }}
         />
         <Composer
           chat={chat}
