@@ -20,7 +20,11 @@ interface Props {
   /** Expression requested by the live call AI. */
   expression?: { name: string; seq: number } | null;
   onError: (err: unknown) => void;
+  /** Gets a test of whether a point of the window is on the character. */
+  hitRef?: HitRef;
 }
+
+export type HitRef = { current: ((clientX: number, clientY: number) => boolean) | null };
 
 interface MotionDef {
   File?: string;
@@ -174,6 +178,31 @@ function findVisibleBounds(app: import("pixi.js").Application, PIXI: typeof impo
   }
 }
 
+/** How far outside the drawn pixels a click still counts, in CSS pixels. */
+const HIT_SLOP = 4;
+
+/** Keeps the opaque pixels of the framed model; its idle motion is small enough for one look. */
+function makeHitTest(app: import("pixi.js").Application, PIXI: typeof import("pixi.js"), m: Model, view: HTMLCanvasElement, w: number, h: number): HitRef["current"] {
+  try {
+    const extract = (app.renderer as unknown as { extract?: { pixels(target: unknown): Uint8Array } }).extract;
+    if (!extract) return null;
+    const rt = PIXI.RenderTexture.create({ width: w, height: h, resolution: 1 });
+    app.renderer.render(m as unknown as import("pixi.js").DisplayObject, { renderTexture: rt, clear: true });
+    const pixels = extract.pixels(rt);
+    rt.destroy(true);
+    const opaque = (x: number, y: number) => x >= 0 && y >= 0 && x < w && y < h && (pixels[(y * w + x) * 4 + 3] ?? 0) > 20;
+    return (clientX, clientY) => {
+      const rect = view.getBoundingClientRect();
+      const x = Math.round(clientX - rect.left);
+      const y = Math.round(clientY - rect.top);
+      return [-HIT_SLOP, 0, HIT_SLOP].some((dx) => [-HIT_SLOP, 0, HIT_SLOP].some((dy) => opaque(x + dx, y + dy)));
+    };
+  } catch (err) {
+    console.warn("[Live2D] Failed to make the hit test:", err);
+    return null;
+  }
+}
+
 interface Entry {
   group: string;
   index: number;
@@ -217,7 +246,7 @@ const RE = {
 };
 
 /** A Live2D Cubism 4 character, framed on its face and upper body or its whole body. */
-export default function Live2DCanvas({ src, coreUrl, mood, level = 0, size = 0, width, height, framing = "bust", reactionTick = 0, expression = null, onError }: Props) {
+export default function Live2DCanvas({ src, coreUrl, mood, level = 0, size = 0, width, height, framing = "bust", reactionTick = 0, expression = null, onError, hitRef }: Props) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const moving = useMotion();
   const w = width ?? size;
@@ -285,6 +314,7 @@ export default function Live2DCanvas({ src, coreUrl, mood, level = 0, size = 0, 
         m.x = w / 2 - rawW * headCx * scale;
         m.y = -rawH * (b.y0 + (b.y1 - b.y0) * 0.02) * scale;
       }
+      if (hitRef) hitRef.current = makeHitTest(app, PIXI, m, view, w, h);
       app.stage.addChild(m as unknown as import("pixi.js").DisplayObject);
 
       const im = m.internalModel;
@@ -477,9 +507,10 @@ export default function Live2DCanvas({ src, coreUrl, mood, level = 0, size = 0, 
 
     return () => {
       disposed = true;
+      if (hitRef) hitRef.current = null;
       app?.destroy(false, { children: true, texture: true, baseTexture: true });
     };
-  }, [src, coreUrl, w, h, framing, moving]);
+  }, [src, coreUrl, w, h, framing, moving, hitRef]);
 
   return <canvas ref={canvas} aria-hidden style={{ width: w, height: h }} />;
 }

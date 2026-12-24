@@ -326,33 +326,37 @@ function CronPicker({ cron, onChange }: { cron: string; onChange: (cron: string)
         {picked.hourly ? (
           <label className="flex items-center gap-1.5">
             매시
-            <select
-              aria-label="분"
-              value={picked.minute}
-              onChange={(e) => set({ minute: Number(e.target.value) })}
-              className={`${FIELD} w-auto`}
-            >
-              {Array.from({ length: 12 }, (_, i) => i * 5)
-                .concat(picked.minute % 5 ? [picked.minute] : [])
-                .sort((a, b) => a - b)
-                .map((m) => (
-                  <option key={m} value={m}>
-                    {pad(m)}분
-                  </option>
-                ))}
-            </select>
+            <div className="w-24">
+              <select
+                aria-label="분"
+                value={picked.minute}
+                onChange={(e) => set({ minute: Number(e.target.value) })}
+                className={FIELD}
+              >
+                {Array.from({ length: 12 }, (_, i) => i * 5)
+                  .concat(picked.minute % 5 ? [picked.minute] : [])
+                  .sort((a, b) => a - b)
+                  .map((m) => (
+                    <option key={m} value={m}>
+                      {pad(m)}분
+                    </option>
+                  ))}
+              </select>
+            </div>
           </label>
         ) : (
-          <input
-            type="time"
-            aria-label="실행 시각"
-            value={`${pad(picked.hour)}:${pad(picked.minute)}`}
-            onChange={(e) => {
-              const [h, m] = e.target.value.split(":").map(Number);
-              if (!Number.isNaN(h) && !Number.isNaN(m)) set({ hour: h, minute: m });
-            }}
-            className={`${FIELD} w-auto`}
-          />
+          <div className="w-32">
+            <input
+              type="time"
+              aria-label="실행 시각"
+              value={`${pad(picked.hour)}:${pad(picked.minute)}`}
+              onChange={(e) => {
+                const [h, m] = e.target.value.split(":").map(Number);
+                if (!Number.isNaN(h) && !Number.isNaN(m)) set({ hour: h, minute: m });
+              }}
+              className={FIELD}
+            />
+          </div>
         )}
         <span>{ZONE} 시간 기준</span>
         <button type="button" className="ml-auto underline hover:text-text" onClick={() => setManual(true)}>

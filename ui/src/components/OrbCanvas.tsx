@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import type { AvatarKind, OverlayFraming } from "../overlayProtocol";
 import { useMotion } from "../preferences";
+import type { HitRef } from "./Live2DCanvas";
 
 export type OrbMood = "idle" | "connecting" | "listening" | "speaking" | "thinking" | "error";
 
@@ -20,6 +21,8 @@ interface Props {
   avatar?: string;
   avatarKind?: AvatarKind;
   cubismCoreUrl?: string;
+  /** Set for a full-body Live2D character, to tell it from the empty space around. */
+  hitRef?: HitRef;
 }
 
 const Live2DCanvas = lazy(() => import("./Live2DCanvas"));
@@ -57,7 +60,7 @@ const makeMotes = (): Mote[] =>
   }));
 
 /** A small swirl of blue motes, or a character inside a glowing ring. */
-export function OrbCanvas({ mood, level = 0, size, height, framing = "bust", reactionTick, expression, avatar = "", avatarKind, cubismCoreUrl }: Props) {
+export function OrbCanvas({ mood, level = 0, size, height, framing = "bust", reactionTick, expression, avatar = "", avatarKind, cubismCoreUrl, hitRef }: Props) {
   const [live2dFailed, setLive2dFailed] = useState(false);
   useEffect(() => setLive2dFailed(false), [avatar, avatarKind, cubismCoreUrl]);
   const useLive2d = !!avatar && avatarKind === "live2d" && !live2dFailed;
@@ -162,6 +165,7 @@ export function OrbCanvas({ mood, level = 0, size, height, framing = "bust", rea
             width={size}
             height={h}
             framing="full"
+            hitRef={hitRef}
             reactionTick={reactionTick}
             expression={expression}
             onError={(err) => {

@@ -15,6 +15,7 @@ import {
   type OverlayState,
 } from "../overlayProtocol";
 import { MAX_OVERLAY_SCALE, MIN_OVERLAY_SCALE } from "../preferences";
+import type { HitRef } from "./Live2DCanvas";
 import { OrbCanvas, type OrbMood } from "./OrbCanvas";
 
 const EMPTY: OverlayState = {
@@ -215,6 +216,8 @@ function Pill({
     return () => clearInterval(id);
   }, [state, levels]);
   const level = () => Math.max(levels.current.mic, levels.current.ai);
+  const hit: HitRef = useRef(null);
+  const onCharacter = (e: PointerEvent) => hit.current?.(e.clientX, e.clientY) ?? true;
 
   const startWindowDrag = (e: PointerEvent) => {
     if (e.button !== 0 || e.target !== e.currentTarget) return;
@@ -223,9 +226,12 @@ function Pill({
   const onCharDown = (e: PointerEvent) => {
     if (e.button !== 0) return;
     e.stopPropagation();
+    // Beside the character, a press only moves the window.
+    if (!onCharacter(e)) return void getCurrentWindow().startDragging().catch(() => {});
     down.current = { x: e.clientX, y: e.clientY, dragged: false };
   };
-  const onCharMove = (e: PointerEvent) => {
+  const onCharMove = (e: PointerEvent<HTMLElement>) => {
+    e.currentTarget.style.cursor = onCharacter(e) ? "pointer" : "default";
     const d = down.current;
     if (!d || d.dragged || e.buttons === 0) return;
     if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > DRAG_PX) {
@@ -255,9 +261,10 @@ function Pill({
           onPointerMove={onCharMove}
           onPointerUp={onCharUp}
           onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && onExpand()}
-          className="flex cursor-pointer items-center justify-center"
+          className="flex items-center justify-center"
         >
           <OrbCanvas
+            hitRef={hit}
             mood={mood}
             level={level}
             size={Math.round(138 * scale)}
@@ -325,7 +332,7 @@ function Expanded({
   framing: OverlayFraming;
   scale: number;
 }) {
-  const [reaction, setReaction] = useState(0);
+  const hit: HitRef = useRef(null);
   const full = framing === "full" && state.avatarKind === "live2d" && !!state.avatar;
   const [text, setText] = useState("");
   const [hint, setHint] = useState("");
@@ -462,15 +469,22 @@ function Expanded({
       </div>
 
       <div className="flex min-h-0 flex-1 items-center gap-3 px-3">
-        <div role="button" tabIndex={-1} title="눌러서 반응 보기" onClick={() => setReaction((n) => n + 1)} className="shrink-0 cursor-pointer">
+        <div
+          role="button"
+          tabIndex={-1}
+          aria-label="캐릭터 눌러서 미니 창 접기"
+          onPointerMove={(e) => (e.currentTarget.style.cursor = (hit.current?.(e.clientX, e.clientY) ?? true) ? "pointer" : "default")}
+          onClick={(e) => (hit.current?.(e.clientX, e.clientY) ?? true) && onCollapse()}
+          className="shrink-0"
+        >
           <OrbCanvas
+            hitRef={hit}
             mood={mood}
             level={level}
             size={full ? Math.round(136 * scale) : Math.round(72 * scale)}
             height={full ? Math.round(210 * scale) : undefined}
             framing={full ? "full" : "bust"}
             expression={state.expression}
-            reactionTick={reaction}
             avatar={state.avatar}
             avatarKind={state.avatarKind}
             cubismCoreUrl={state.cubismCoreUrl}

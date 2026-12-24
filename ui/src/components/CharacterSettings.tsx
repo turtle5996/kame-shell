@@ -106,14 +106,16 @@ function PersonaCard({ online, active }: { online: boolean; active: boolean }) {
         title="캐릭터 이름"
         hint="비워 두면 기본 kame-shell 음성 비서로 동작합니다."
       >
-        <input
-          type="text"
-          className={`${FIELD} w-52`}
-          placeholder="예: 카메"
-          value={name}
-          disabled={!online || !loaded || busy}
-          onChange={(e) => setName(e.target.value)}
-        />
+        <div className="w-52 shrink-0">
+          <input
+            type="text"
+            className={FIELD}
+            placeholder="예: 카메"
+            value={name}
+            disabled={!online || !loaded || busy}
+            onChange={(e) => setName(e.target.value)}
+          />
+        </div>
       </Row>
       <Block>
         <div className="mb-2">
