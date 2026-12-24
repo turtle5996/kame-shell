@@ -1,5 +1,7 @@
-# Builds the servers for every platform and the Windows desktop installer, and
+# Builds the Linux and Windows servers and the Windows desktop installer, and
 # publishes them as a GitHub release, which servers update themselves from.
+# The macOS files come from a Mac: run scripts/release-macos.sh <tag> there, as
+# GitHub is often short of macOS runners. The release is published once they are in.
 # Runs for every `v*` tag, or by hand from the Actions tab.
 name: Release
 
@@ -48,8 +50,6 @@ jobs:
         include:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, name: linux-x86_64 }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, name: linux-aarch64 }
-          - { os: macos-latest, target: aarch64-apple-darwin, name: macos-aarch64 }
-          - { os: macos-latest, target: x86_64-apple-darwin, name: macos-x86_64 }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, name: windows-x86_64 }
     runs-on: ${{ matrix.os }}
     steps:
@@ -115,71 +115,26 @@ jobs:
           Copy-Item "$($installer.FullName).sig" "dist/kame-shell-windows-x64-setup.exe.sig"
           gh release upload $env:TAG (Get-ChildItem dist/*).FullName --clobber -R $env:GITHUB_REPOSITORY
 
-  macos-app:
-    needs: draft
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: ui/package-lock.json
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: ui/src-tauri -> target
-      - name: Install UI dependencies
-        working-directory: ui
-        run: npm ci
-      - name: Build the app
-        working-directory: ui
-        run: npx tauri build --bundles app
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
-      # Always the same certificate, so that macOS keeps the permissions it gave
-      # the app across updates. Tauri only signs with trusted certificates, and
-      # this one is self-signed, so codesign is run here.
-      - name: Sign the app
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-        run: |
-          keychain="$RUNNER_TEMP/signing.keychain-db"
-          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/signing.p12"
-          security create-keychain -p ci "$keychain"
-          security set-keychain-settings -lut 3600 "$keychain"
-          security unlock-keychain -p ci "$keychain"
-          security import "$RUNNER_TEMP/signing.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple: -s -k ci "$keychain" > /dev/null
-          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
-          app=ui/src-tauri/target/release/bundle/macos/kame-shell.app
-          codesign --force --deep --sign "$APPLE_SIGNING_IDENTITY" "$app"
-          codesign -dr - "$app" 2>&1 | tee /dev/stderr | grep -q "certificate leaf"
-      - name: Pack the update
-        working-directory: ui
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
-        run: |
-          mkdir ../dist
-          # The updater cannot unpack the AppleDouble (._*) files macOS tar adds.
-          xattr -cr src-tauri/target/release/bundle/macos/kame-shell.app
-          COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -czf ../dist/kame-shell-macos-aarch64.app.tar.gz -C src-tauri/target/release/bundle/macos kame-shell.app
-          if python3 -c 'import sys, tarfile; print(*tarfile.open(sys.argv[1]).getnames(), sep="\n")' ../dist/kame-shell-macos-aarch64.app.tar.gz | grep -E '(^|/)\._'; then
-            echo "AppleDouble files in the update" >&2; exit 1
-          fi
-          npx tauri signer sign ../dist/kame-shell-macos-aarch64.app.tar.gz
-          ls -l ../dist
-      - name: Upload
-        run: gh release upload "$TAG" dist/* --clobber -R "$GITHUB_REPOSITORY"
-
   publish:
-    needs: [server, windows-app, macos-app]
+    needs: [server, windows-app]
     runs-on: ubuntu-latest
+    timeout-minutes: 130
     steps:
+      - name: Wait for the macOS files
+        run: |
+          for _ in $(seq 240); do
+            uploaded=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets \
+              -q '.assets[] | select(.state == "uploaded") | .name' || true)
+            missing=""
+            for file in kame-server-macos-aarch64.tar.gz kame-server-macos-x86_64.tar.gz \
+              kame-shell-macos-aarch64.app.tar.gz kame-shell-macos-aarch64.app.tar.gz.sig; do
+              grep -qxF "$file" <<< "$uploaded" || missing="$missing $file"
+            done
+            if [ -z "$missing" ]; then exit 0; fi
+            sleep 30
+          done
+          echo "::error::Run scripts/release-macos.sh $TAG on a Mac, then rerun this job. Missing:$missing"
+          exit 1
       - name: Add checksums and publish
         run: |
           mkdir files && cd files

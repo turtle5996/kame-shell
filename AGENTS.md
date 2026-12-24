@@ -8,3 +8,8 @@
   Changing the search list has repeatedly broken the logins of other apps (agy: "exit status 45").
 - If the list is already broken, this restores it:
   `security list-keychains -d user -s ~/Library/Keychains/login.keychain-db`
+
+## Releasing
+
+- Push the `v*` tag, then run `scripts/release-macos.sh <tag>` on the MacBook (Turtleui-MacBookAir). CI builds only the
+  Linux and Windows files, and publishes the release once the macOS files are uploaded.
