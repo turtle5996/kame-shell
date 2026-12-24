@@ -271,3 +271,71 @@ pub(crate) async fn recent_transcript(
         Ok(body)
     }
 }
+
+fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Searches transcript entries across past calls, newest first, within `max_bytes`.
+pub(crate) async fn search_transcript(
+    db: &SqlitePool,
+    query: &str,
+    max_results: i64,
+    max_bytes: usize,
+) -> Result<String> {
+    let query = query.trim();
+    if query.is_empty() || max_results <= 0 || max_bytes == 0 {
+        return Ok(String::new());
+    }
+    let pattern = format!("%{}%", escape_like(query));
+    let rows = sqlx::query(
+        "SELECT role, text, created_at FROM live_call_entries
+         WHERE kind = 'transcript' AND text LIKE ? ESCAPE '\\'
+         ORDER BY id DESC
+         LIMIT ?",
+    )
+    .bind(pattern)
+    .bind(max_results)
+    .fetch_all(db)
+    .await?;
+
+    let mut lines = Vec::new();
+    let mut used = 0usize;
+    for row in rows {
+        let role: Option<String> = row.try_get("role")?;
+        let text: String = row.try_get("text")?;
+        let created_at: String = row.try_get("created_at")?;
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let speaker = match role.as_deref() {
+            Some("user") => "사용자",
+            Some("assistant") => "비서",
+            _ => "기타",
+        };
+        let when = created_at.get(..16).unwrap_or(&created_at).replace('T', " ");
+        let line = format!("[{when}] {speaker}: {}", text.replace('\n', " "));
+        let extra = if lines.is_empty() { line.len() } else { line.len() + 1 };
+        if used + extra > max_bytes {
+            if lines.is_empty() {
+                let mut end = max_bytes.min(line.len());
+                while end > 0 && !line.is_char_boundary(end) {
+                    end -= 1;
+                }
+                lines.push(line[..end].to_owned());
+            }
+            break;
+        }
+        used += extra;
+        lines.push(line);
+    }
+    Ok(lines.join("\n"))
+}

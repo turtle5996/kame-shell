@@ -160,6 +160,8 @@ fn openai_setup() {
     assert_eq!(session["tools"][1]["parameters"]["properties"]["ai"]["type"], "string");
     assert_eq!(session["tools"][4]["name"], WEB_SEARCH);
     assert_eq!(session["tools"][4]["parameters"]["required"], json!(["query"]));
+    assert_eq!(session["tools"][5]["name"], SEARCH_CALLS);
+    assert_eq!(session["tools"][5]["parameters"]["required"], json!(["query"]));
 }
 
 #[tokio::test]
@@ -887,4 +889,38 @@ async fn recent_transcript_keeps_tail_and_skips_tools() {
     assert!(text.contains("비서: 최신 답"), "{text}");
     assert!(!text.contains("아주 오래된 메시지"), "{text}");
     assert!(!text.contains("tool payload"), "{text}");
+}
+
+#[tokio::test]
+async fn search_calls_tool_finds_matching_transcripts_and_skips_tools() {
+    use crate::voice_live_log::{add, start};
+    let server = Server::start().await;
+    let db = &server.core.store.db;
+
+    let first = start(db, "gemini_live", "m").await.unwrap();
+    add(db, &first, "transcript", Some("user"), None, "맥북 배포 일정 알려줘").await.unwrap();
+    add(db, &first, "tool", Some("call"), Some(ASK_NODE), "맥북 tool payload").await.unwrap();
+    let second = start(db, "gemini_live", "m").await.unwrap();
+    add(db, &second, "transcript", Some("assistant"), None, "맥북 릴리스 100% 완료")
+        .await
+        .unwrap();
+
+    let found = run_tool(&server.core, &call("1", SEARCH_CALLS, json!({"query": "맥북"})))
+        .await
+        .unwrap();
+    assert!(!found.contains("tool payload"), "{found}");
+    let newest = found.find("맥북 릴리스 100% 완료").expect(&found);
+    let older = found.find("맥북 배포 일정 알려줘").expect(&found);
+    assert!(newest < older, "{found}");
+
+    let literal = run_tool(&server.core, &call("2", SEARCH_CALLS, json!({"query": "100%"})))
+        .await
+        .unwrap();
+    assert!(literal.contains("100% 완료"), "{literal}");
+    assert!(!literal.contains("배포 일정"), "{literal}");
+
+    let missing = run_tool(&server.core, &call("3", SEARCH_CALLS, json!({"query": "없는키워드"})))
+        .await
+        .unwrap();
+    assert!(missing.contains("찾지 못했습니다"), "{missing}");
 }

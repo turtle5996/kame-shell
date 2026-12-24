@@ -60,6 +60,8 @@ const MAX_SUMMARY_CHARS: usize = 200;
 /// Recent calls and transcript byte budget injected into new live sessions for continuity.
 const RECENT_CALLS: i64 = 2;
 const MAX_RECENT_TRANSCRIPT_BYTES: usize = 2000;
+const SEARCH_CALLS_LIMIT: i64 = 10;
+const MAX_SEARCH_CALLS_BYTES: usize = 2000;
 /// Both backends speak with this many samples per second.
 const OUTPUT_RATE: u32 = 24_000;
 const SESSION_SOURCE: &str = "voice";
@@ -68,6 +70,7 @@ const SPAWN_WORKER: &str = "kame_spawn_worker";
 const WORKER_STATUS: &str = "kame_worker_status";
 const END_CALL: &str = "kame_end_call";
 const WEB_SEARCH: &str = "kame_web_search";
+const SEARCH_CALLS: &str = "kame_search_calls";
 /// Time after `kame_end_call` for a farewell to finish before closing.
 const HANG_UP_DELAY: Duration =
     if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(2) };
@@ -119,7 +122,7 @@ struct Tool {
     parameters: &'static [(&'static str, &'static str, bool)],
 }
 
-const TOOLS: [Tool; 5] = [
+const TOOLS: [Tool; 6] = [
     Tool {
         name: ASK_NODE,
         description: "클러스터의 다른 서버(노드)에 있는 AI에게 메시지나 명령을 보내고 답을 받는다. \
@@ -158,6 +161,11 @@ const TOOLS: [Tool; 5] = [
         name: WEB_SEARCH,
         description: "최신 뉴스, 날씨, 가격, 문서 등 실시간 웹 정보가 필요할 때 로컬 AI CLI로 웹을 검색한다.",
         parameters: &[("query", "검색할 키워드 또는 질문", true)],
+    },
+    Tool {
+        name: SEARCH_CALLS,
+        description: "과거 라이브 통화 기록에서 키워드로 대화 내용을 검색한다.",
+        parameters: &[("query", "검색할 키워드 또는 문구", true)],
     },
 ];
 
@@ -354,6 +362,7 @@ async fn instructions(core: &Core) -> CoreResult<String> {
          {SPAWN_WORKER} 호출 시 `project`에 맞는 프로젝트 이름을 반드시 지정한다(그래야 메인 노드가 \
          아니라 그 프로젝트 채팅에 기록된다). 최신 정보나 실시간 사실 확인이 필요하면 웹 검색을 사용한다. 사용자가 분명히 요청했을 때만 실행하고, 실행 전에 무엇을 하는지 한마디로 알린다. \
          통화를 끝내 달라는 말이 있으면 짧은 작별 인사와 함께 {END_CALL} 도구를 쓴다. \
+         과거 통화 내용이 필요하면 {SEARCH_CALLS} 도구로 검색한다. \
          결과는 핵심만 전하고, 도구가 실패하면 지어내지 말고 실패했다고 말한다.\n\
          노드: {}\nAI: {}{projects_line}{shared}{persona_section}{recent_calls}",
         node_names.join(", "),
@@ -646,6 +655,21 @@ async fn run_tool(core: &AppState, call: &ToolCall) -> CoreResult<String> {
             }
         },
         WEB_SEARCH => web_search(core, &argument("query")?).await,
+        SEARCH_CALLS => {
+            let query = argument("query")?;
+            let found = voice_live_log::search_transcript(
+                &core.store.db,
+                &query,
+                SEARCH_CALLS_LIMIT,
+                MAX_SEARCH_CALLS_BYTES,
+            )
+            .await?;
+            if found.is_empty() {
+                Ok(format!("'{query}'에 대한 과거 통화 기록을 찾지 못했습니다."))
+            } else {
+                Ok(found)
+            }
+        }
         other => Err(AppError::bad_request(format!("there is no tool `{other}`"))),
     }
 }
