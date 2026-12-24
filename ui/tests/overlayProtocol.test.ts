@@ -64,3 +64,15 @@ test("stripCommonFolder removes the picked folder's name", async () => {
   assert.deepEqual(stripCommonFolder(["Hiyori/Hiyori.model3.json", "Hiyori/tex/a.png"]), ["Hiyori.model3.json", "tex/a.png"]);
   assert.deepEqual(stripCommonFolder(["a.model3.json", "tex/a.png"]), ["a.model3.json", "tex/a.png"]);
 });
+
+test("shouldClickThrough passes through only outside character, grip, and resize", async () => {
+  const { shouldClickThrough } = await import("../src/overlayProtocol.ts");
+  const grip = { left: 160, right: 180, top: 260, bottom: 280 };
+  const onChar = (x: number, y: number) => x >= 40 && x <= 140 && y >= 20 && y <= 260;
+
+  assert.equal(shouldClickThrough(10, 50, { resizing: false, grip, hit: onChar }), true);
+  assert.equal(shouldClickThrough(90, 120, { resizing: false, grip, hit: onChar }), false);
+  assert.equal(shouldClickThrough(170, 270, { resizing: false, grip, hit: onChar }), false);
+  assert.equal(shouldClickThrough(10, 50, { resizing: true, grip, hit: onChar }), false);
+  assert.equal(shouldClickThrough(10, 50, { resizing: false, grip, hit: null }), false);
+});

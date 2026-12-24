@@ -234,6 +234,37 @@ fn apply_layout(app: &AppHandle, expanded: bool, scale: Option<f64>, framing: Op
     Ok(())
 }
 
+/// Converts global cursor coordinates to overlay-local CSS pixels; pure for testing.
+fn cursor_in_window(cursor: (f64, f64), cursor_scale: f64, win_pos: (i32, i32), win_scale: f64) -> (f64, f64) {
+    (
+        cursor.0 / cursor_scale - f64::from(win_pos.0) / win_scale,
+        cursor.1 / cursor_scale - f64::from(win_pos.1) / win_scale,
+    )
+}
+
+/// Where the pointer is in the overlay, in CSS pixels, even while the overlay lets clicks through.
+#[tauri::command]
+pub fn overlay_cursor(app: AppHandle) -> Result<(f64, f64), String> {
+    let win = app.get_webview_window(LABEL).ok_or("no overlay")?;
+    let scale = win.scale_factor().map_err(|e| e.to_string())?;
+    let cursor = app.cursor_position().map_err(|e| e.to_string())?;
+    let at = win.inner_position().map_err(|e| e.to_string())?;
+    // macOS gives the pointer in pixels of the primary display, not of the window's.
+    let cursor_scale = if cfg!(target_os = "macos") {
+        app.primary_monitor().map_err(|e| e.to_string())?.map_or(scale, |m| m.scale_factor())
+    } else {
+        scale
+    };
+    Ok(cursor_in_window((cursor.x, cursor.y), cursor_scale, (at.x, at.y), scale))
+}
+
+/// Lets clicks go to whatever is behind the overlay.
+#[tauri::command]
+pub fn overlay_click_through(app: AppHandle, through: bool) -> Result<(), String> {
+    let win = app.get_webview_window(LABEL).ok_or("no overlay")?;
+    win.set_ignore_cursor_events(through).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub fn overlay_set_expanded(app: AppHandle, expanded: bool) -> Result<(), String> {
     apply_layout(&app, expanded, None, None)
@@ -313,5 +344,15 @@ mod tests {
         assert_eq!(layout_size(true, 1.0, true), (380.0, 340.0));
         assert_eq!(layout_size(false, 9.0, false), (592.0, 256.0));
         assert_eq!(layout_size(false, 0.1, false), (74.0, 32.0));
+    }
+
+    #[test]
+    fn cursor_in_window_converts_scales_and_monitors() {
+        // Retina single display (2x): window at logical (100, 200), cursor at logical (150, 260)
+        assert_eq!(cursor_in_window((300.0, 520.0), 2.0, (200, 400), 2.0), (50.0, 60.0));
+        // macOS mixed DPI: overlay on 1x external monitor at (-500, 100), primary is 2x Retina
+        assert_eq!(cursor_in_window((-900.0, 300.0), 2.0, (-500, 100), 1.0), (50.0, 50.0));
+        // Windows 150% DPI: both cursor and window position in physical px
+        assert_eq!(cursor_in_window((450.0, 300.0), 1.5, (300, 150), 1.5), (100.0, 100.0));
     }
 }

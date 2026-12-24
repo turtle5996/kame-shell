@@ -287,6 +287,8 @@ pub fn run() {
             overlay::overlay_toggle,
             overlay::overlay_show,
             overlay::overlay_hide,
+            overlay::overlay_cursor,
+            overlay::overlay_click_through,
             overlay::overlay_set_expanded,
             overlay::overlay_set_layout,
             overlay::overlay_set_shortcut,

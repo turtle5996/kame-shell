@@ -8,6 +8,7 @@ import {
   OVERLAY_LEVELS_EVENT,
   OVERLAY_STATE_EVENT,
   OVERLAY_VISIBILITY_EVENT,
+  shouldClickThrough,
   type OverlayAttachment,
   type OverlayCmd,
   type OverlayFraming,
@@ -84,14 +85,20 @@ function ResizeGrip({
   onResizeEnd: (finalScale: number) => void;
 }) {
   const drag = useRef<{ x: number; y: number; startScale: number; lastScale: number } | null>(null);
+  useEffect(() => () => {
+    delete document.body.dataset.resizing;
+  }, []);
   return (
     <div
       role="presentation"
       title="드래그해서 크기 조절"
+      data-grip
+      onLostPointerCapture={() => delete document.body.dataset.resizing}
       onPointerDown={(e) => {
         if (e.button !== 0) return;
         e.stopPropagation();
         e.currentTarget.setPointerCapture(e.pointerId);
+        document.body.dataset.resizing = "";
         drag.current = { x: e.screenX, y: e.screenY, startScale: scale, lastScale: scale };
       }}
       onPointerMove={(e) => {
@@ -114,6 +121,7 @@ function ResizeGrip({
         if (!d) return;
         e.stopPropagation();
         drag.current = null;
+        delete document.body.dataset.resizing;
         if (e.currentTarget.hasPointerCapture(e.pointerId)) {
           e.currentTarget.releasePointerCapture(e.pointerId);
         }
@@ -122,6 +130,7 @@ function ResizeGrip({
       onPointerCancel={() => {
         const d = drag.current;
         drag.current = null;
+        delete document.body.dataset.resizing;
         if (d) onResizeEnd(d.lastScale);
       }}
       className="absolute right-0 bottom-0 z-20 grid size-5 cursor-nwse-resize place-items-end p-1 text-white/0 transition-colors group-hover:text-white/45 hover:text-white/80"
@@ -191,6 +200,45 @@ function moodOf(s: OverlayState, level: OverlayLevels): OrbMood {
   return "listening";
 }
 
+/** While `on`, clicks beside the character and the resize grip go to the apps behind. */
+function useClickThrough(on: boolean, hit: HitRef) {
+  useEffect(() => {
+    if (!on) return;
+    let alive = true;
+    let through = false;
+    let timer = 0;
+    const poll = async () => {
+      try {
+        const [x, y] = await invoke<[number, number]>("overlay_cursor");
+        const grip = document.querySelector("[data-grip]")?.getBoundingClientRect();
+        const next = shouldClickThrough(x, y, {
+          resizing: "resizing" in document.body.dataset,
+          grip,
+          hit: hit.current,
+        });
+        if (alive && next !== through) {
+          through = next;
+          await invoke("overlay_click_through", { through });
+        }
+      } catch (err) {
+        console.warn("[overlay] click-through:", err);
+        if (alive && through) {
+          through = false;
+          run("overlay_click_through", { through: false });
+        }
+        return;
+      }
+      if (alive) timer = window.setTimeout(poll, 50);
+    };
+    void poll();
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+      run("overlay_click_through", { through: false });
+    };
+  }, [on, hit]);
+}
+
 function Pill({
   state,
   levels,
@@ -218,6 +266,7 @@ function Pill({
   const level = () => Math.max(levels.current.mic, levels.current.ai);
   const hit: HitRef = useRef(null);
   const onCharacter = (e: PointerEvent) => hit.current?.(e.clientX, e.clientY) ?? true;
+  useClickThrough(framing === "full" && state.avatarKind === "live2d" && !!state.avatar, hit);
 
   const startWindowDrag = (e: PointerEvent) => {
     if (e.button !== 0 || e.target !== e.currentTarget) return;

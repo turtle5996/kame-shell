@@ -155,3 +155,26 @@ export function eventToShortcut(e: KeyboardEvent): string | null {
   if (e.metaKey) parts.push("Meta");
   return [...parts, key].join("+");
 }
+
+export interface RectLike {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
+/** Whether a click at `(x, y)` in overlay CSS pixels should pass through to windows behind. */
+export function shouldClickThrough(
+  x: number,
+  y: number,
+  opts: {
+    resizing: boolean;
+    grip?: RectLike | null;
+    hit?: ((x: number, y: number) => boolean) | null;
+  },
+): boolean {
+  if (opts.resizing) return false;
+  const g = opts.grip;
+  if (g && x >= g.left && x <= g.right && y >= g.top && y <= g.bottom) return false;
+  return !(opts.hit?.(x, y) ?? true);
+}
