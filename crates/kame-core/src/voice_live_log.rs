@@ -187,3 +187,87 @@ pub(crate) async fn delete(db: &SqlitePool, id: &str) -> Result<()> {
     }
     Ok(())
 }
+
+/// Recent transcript lines from the latest `max_calls` calls, ordered oldest to newest,
+/// keeping the most recent lines within `max_bytes`.
+pub(crate) async fn recent_transcript(
+    db: &SqlitePool,
+    max_calls: i64,
+    max_bytes: usize,
+) -> Result<String> {
+    if max_calls <= 0 || max_bytes == 0 {
+        return Ok(String::new());
+    }
+    let call_ids: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM live_calls
+         WHERE EXISTS (SELECT 1 FROM live_call_entries e WHERE e.call_id = live_calls.id AND e.kind = 'transcript')
+         ORDER BY started_at DESC
+         LIMIT ?",
+    )
+    .bind(max_calls)
+    .fetch_all(db)
+    .await?;
+
+    let mut lines = Vec::new();
+    for call_id in call_ids.into_iter().rev() {
+        let rows = sqlx::query(
+            "SELECT role, text FROM live_call_entries
+             WHERE call_id = ? AND kind = 'transcript'
+             ORDER BY id ASC",
+        )
+        .bind(&call_id)
+        .fetch_all(db)
+        .await?;
+        if rows.is_empty() {
+            continue;
+        }
+        if !lines.is_empty() {
+            lines.push("---".to_owned());
+        }
+        for row in rows {
+            let role: Option<String> = row.try_get("role")?;
+            let text: String = row.try_get("text")?;
+            let text = text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            let speaker = match role.as_deref() {
+                Some("user") => "사용자",
+                Some("assistant") => "비서",
+                _ => "기타",
+            };
+            lines.push(format!("{speaker}: {}", text.replace('\n', " ")));
+        }
+    }
+
+    if lines.is_empty() {
+        return Ok(String::new());
+    }
+
+    let mut kept = Vec::new();
+    let mut used = 0usize;
+    let mut truncated = false;
+    for line in lines.into_iter().rev() {
+        let extra = if kept.is_empty() { line.len() } else { line.len() + 1 };
+        if used + extra > max_bytes {
+            if kept.is_empty() {
+                let mut start = line.len().saturating_sub(max_bytes);
+                while start < line.len() && !line.is_char_boundary(start) {
+                    start += 1;
+                }
+                kept.push(line[start..].to_owned());
+            }
+            truncated = true;
+            break;
+        }
+        used += extra;
+        kept.push(line);
+    }
+    kept.reverse();
+    let body = kept.join("\n");
+    if truncated {
+        Ok(format!("(이전 내용 생략)\n{body}"))
+    } else {
+        Ok(body)
+    }
+}

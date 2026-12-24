@@ -11,8 +11,8 @@ use crate::{
     chat,
     discord::shorten,
     error::{AppError, Result as CoreResult},
-    voice,
-    voice_live_log::CallLog,
+    persona, voice,
+    voice_live_log::{self, CallLog},
     workers, AppState, Core,
 };
 use axum::{
@@ -57,6 +57,9 @@ const MAX_CLIENT_MESSAGE: usize = 1024 * 1024;
 /// Kept short: all of it stays in the context of the call, which is paid for.
 const MAX_ANSWER_BYTES: usize = 1500;
 const MAX_SUMMARY_CHARS: usize = 200;
+/// Recent calls and transcript byte budget injected into new live sessions for continuity.
+const RECENT_CALLS: i64 = 2;
+const MAX_RECENT_TRANSCRIPT_BYTES: usize = 2000;
 /// Both backends speak with this many samples per second.
 const OUTPUT_RATE: u32 = 24_000;
 const SESSION_SOURCE: &str = "voice";
@@ -312,6 +315,31 @@ async fn instructions(core: &Core) -> CoreResult<String> {
         "" => String::new(),
         content => format!("\n\n모든 AI에게 사용자가 적어 둔 공통 메모리:\n{content}"),
     };
+    let persona_section = match nodes
+        .iter()
+        .find(|n| n.id == core.local_node_id)
+        .and_then(|n| n.primary_ai_profile_id.as_deref())
+    {
+        Some(profile_id) => match persona::live_context(core, profile_id).await {
+            Ok(section) => section,
+            Err(error) => {
+                tracing::warn!(%error, profile_id, "failed to load persona for live voice");
+                String::new()
+            }
+        },
+        None => String::new(),
+    };
+    let recent_calls =
+        match voice_live_log::recent_transcript(&core.store.db, RECENT_CALLS, MAX_RECENT_TRANSCRIPT_BYTES)
+            .await
+        {
+            Ok(text) if !text.is_empty() => format!("\n\n최근 통화 기록 (맥락 이어가기용):\n{text}"),
+            Ok(_) => String::new(),
+            Err(error) => {
+                tracing::warn!(%error, "failed to load recent live call transcripts");
+                String::new()
+            }
+        };
     let projects_line = if project_names.is_empty() {
         String::new()
     } else {
@@ -327,7 +355,7 @@ async fn instructions(core: &Core) -> CoreResult<String> {
          아니라 그 프로젝트 채팅에 기록된다). 최신 정보나 실시간 사실 확인이 필요하면 웹 검색을 사용한다. 사용자가 분명히 요청했을 때만 실행하고, 실행 전에 무엇을 하는지 한마디로 알린다. \
          통화를 끝내 달라는 말이 있으면 짧은 작별 인사와 함께 {END_CALL} 도구를 쓴다. \
          결과는 핵심만 전하고, 도구가 실패하면 지어내지 말고 실패했다고 말한다.\n\
-         노드: {}\nAI: {}{projects_line}{shared}",
+         노드: {}\nAI: {}{projects_line}{shared}{persona_section}{recent_calls}",
         node_names.join(", "),
         ais.join(", ")
     ))
