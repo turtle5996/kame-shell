@@ -11,7 +11,7 @@ import {
   type OverlayState,
 } from "./overlayProtocol";
 import { cubismCoreUrl, getCubismCoreVersion, subscribeCubismCore } from "./characterStore";
-import { usePreferences } from "./preferences";
+import { clampOverlayScale, usePreferences, setPreferences } from "./preferences";
 import type { LiveVoice } from "./useLiveVoice";
 
 const LEVEL_MS = 62;
@@ -77,7 +77,8 @@ export function useOverlayBridge({ live, activeNodeName, defaultBackend }: Optio
           l.start(wanted);
         } else if (cmd.type === "stop") l.stop();
         else if (cmd.type === "toggle_mute") l.toggleMute();
-        else if (cmd.type === "send_text") l.sendText(cmd.text);
+        else if (cmd.type === "send_text") l.sendText(cmd.text, cmd.attachments);
+        else if (cmd.type === "set_scale") setPreferences({ overlayScale: clampOverlayScale(cmd.scale) });
       }),
     ];
     invoke<boolean>("overlay_is_visible").then(setVisible).catch(() => {});

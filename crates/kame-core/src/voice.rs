@@ -126,6 +126,8 @@ pub(crate) async fn effective_live(core: &Core) -> Result<(VoiceSettings, ApiKey
                         live_computer_use_ai: hub.settings.live_computer_use_ai,
                         live_computer_use_model: hub.settings.live_computer_use_model,
                         live_computer_use_effort: hub.settings.live_computer_use_effort,
+                        live_character_name: hub.settings.live_character_name,
+                        live_character_persona: hub.settings.live_character_persona,
                         ..local
                     };
                     let keys = ApiKeys { google: hub.google.into(), openai: hub.openai.into() };
@@ -204,7 +206,11 @@ async fn put_settings(
             live_computer_use_model =
                 CASE WHEN ?18 IS NULL THEN live_computer_use_model ELSE NULLIF(?18, '') END,
             live_computer_use_effort =
-                CASE WHEN ?19 IS NULL THEN live_computer_use_effort ELSE NULLIF(?19, '') END
+                CASE WHEN ?19 IS NULL THEN live_computer_use_effort ELSE NULLIF(?19, '') END,
+            live_character_name =
+                CASE WHEN ?20 IS NULL THEN live_character_name ELSE NULLIF(?20, '') END,
+            live_character_persona =
+                CASE WHEN ?21 IS NULL THEN live_character_persona ELSE NULLIF(?21, '') END
          WHERE id = 'default'",
     )
     .bind(change.stt_backend)
@@ -226,6 +232,8 @@ async fn put_settings(
     .bind(change.live_computer_use_ai.as_deref().map(str::trim))
     .bind(change.live_computer_use_model.as_deref().map(str::trim))
     .bind(change.live_computer_use_effort.as_deref().map(str::trim))
+    .bind(change.live_character_name.as_deref().map(str::trim))
+    .bind(change.live_character_persona.as_deref().map(str::trim))
     .execute(&core.store.db)
     .await?;
     Ok(Json(load(&core).await?))
@@ -437,6 +445,8 @@ pub(crate) async fn load(core: &Core) -> Result<VoiceSettings> {
                 live_computer_use_ai: r.try_get("live_computer_use_ai")?,
                 live_computer_use_model: r.try_get("live_computer_use_model")?,
                 live_computer_use_effort: r.try_get("live_computer_use_effort")?,
+                live_character_name: r.try_get("live_character_name")?,
+                live_character_persona: r.try_get("live_character_persona")?,
             })
         })
         .fetch_one(&core.store.db)
@@ -517,6 +527,7 @@ mod tests {
             "live_override": false,
             "live_computer_use_ai": null, "live_computer_use_model": null,
             "live_computer_use_effort": null,
+            "live_character_name": null, "live_character_persona": null,
         });
         assert_eq!(api.call("GET", "/voice/settings", json!({})).await, (200, expected.clone()));
 
@@ -526,7 +537,8 @@ mod tests {
             "custom_tts_cmd": "tts --out {out} {text}",
             "live_backend": "gemini_live", "live_model": "gemini-x", "live_voice": "Kore", "live_idle_minutes": 30,
             "live_computer_use_ai": "claude", "live_computer_use_model": "sonnet",
-            "live_computer_use_effort": "low"});
+            "live_computer_use_effort": "low",
+            "live_character_name": "카메", "live_character_persona": "친절하고 유쾌한 말투로 답한다."});
         for (field, value) in change.as_object().unwrap() {
             expected[field] = value.clone();
         }
@@ -548,7 +560,7 @@ mod tests {
         }
         let clear = json!({"voice_id": "", "custom_tts_url": " ", "custom_tts_cmd": "",
             "live_model": "", "live_voice": "", "live_computer_use_ai": "", "live_computer_use_model": "",
-            "live_computer_use_effort": "",
+            "live_computer_use_effort": "", "live_character_name": "", "live_character_persona": "",
             "speech_rate": 99, "live_idle_minutes": 999});
         let (_, saved) = api.call("PUT", "/voice/settings", clear).await;
         for field in [
@@ -560,6 +572,8 @@ mod tests {
             "live_computer_use_ai",
             "live_computer_use_model",
             "live_computer_use_effort",
+            "live_character_name",
+            "live_character_persona",
         ] {
             expected[field] = Value::Null;
         }

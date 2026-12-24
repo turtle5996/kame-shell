@@ -23,7 +23,7 @@ export interface OverlayState {
   cubismCoreUrl?: string;
   /** Background opacity of the overlay card (0 to 1). */
   opacity?: number;
-  /** Size multiplier of the overlay window (0.8 to 2.5). */
+  /** Size multiplier of the overlay window (0.5 to 4.0). */
   scale?: number;
   /** Whether the character is shown full body or face and shoulders. */
   framing?: OverlayFraming;
@@ -45,11 +45,21 @@ export function isAvatarUrl(url: unknown, kind?: AvatarKind | ""): url is string
   return app || url.startsWith("data:image/");
 }
 
+export interface OverlayAttachment {
+  name: string;
+  mimeType: string;
+  /** Base64 payload (without data URL prefix) for images, or UTF-8 text content for text files. */
+  data: string;
+  size: number;
+  kind: "image" | "text" | "binary";
+}
+
 export type OverlayCmd =
   | { type: "start" }
   | { type: "stop" }
   | { type: "toggle_mute" }
-  | { type: "send_text"; text: string }
+  | { type: "send_text"; text: string; attachments?: OverlayAttachment[] }
+  | { type: "set_scale"; scale: number }
   | { type: "request_state" };
 
 export interface OverlayLevels {

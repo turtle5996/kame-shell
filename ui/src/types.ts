@@ -589,6 +589,10 @@ export interface VoiceSettings {
   live_computer_use_model?: string | null;
   /** Default reasoning effort (`low`, `medium`, `high`, `max`) for computer-use tasks. */
   live_computer_use_effort?: string | null;
+  /** Optional character name used for live voice calls. */
+  live_character_name?: string | null;
+  /** Optional personality / tone instructions for live voice calls. */
+  live_character_persona?: string | null;
 }
 
 /** Fields left out are unchanged; an empty key clears it. */

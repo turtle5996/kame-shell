@@ -14,8 +14,8 @@ const EXPANDED_BUST: (f64, f64) = (340.0, 280.0);
 const PILL_FULL: (f64, f64) = (150.0, 236.0);
 const EXPANDED_FULL: (f64, f64) = (380.0, 340.0);
 const DEFAULT_SCALE: f64 = 1.2;
-const MIN_SCALE: f64 = 0.8;
-const MAX_SCALE: f64 = 2.5;
+const MIN_SCALE: f64 = 0.5;
+const MAX_SCALE: f64 = 4.0;
 pub const DEFAULT_SHORTCUT: &str = "Alt+.";
 const EVENT: &str = "kame://overlay-visibility";
 
@@ -105,6 +105,7 @@ fn build(app: &AppHandle) -> Result<WebviewWindow, String> {
         .skip_taskbar(true)
         .resizable(false)
         .shadow(false)
+        .disable_drag_drop_handler()
         .visible(false)
         .build()
         .map_err(|e| e.to_string())?;
@@ -310,7 +311,7 @@ mod tests {
         assert_eq!(layout_size(false, 2.0, false), (296.0, 128.0));
         assert_eq!(layout_size(false, 1.0, true), (150.0, 236.0));
         assert_eq!(layout_size(true, 1.0, true), (380.0, 340.0));
-        assert_eq!(layout_size(false, 9.0, false), (370.0, 160.0));
-        assert_eq!(layout_size(false, 0.1, false), (118.0, 51.0));
+        assert_eq!(layout_size(false, 9.0, false), (592.0, 256.0));
+        assert_eq!(layout_size(false, 0.1, false), (74.0, 32.0));
     }
 }

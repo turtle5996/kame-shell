@@ -169,17 +169,25 @@ async fn refresh(core: &AppState, node: &Node) -> Result<()> {
     let address = node.address.as_deref().unwrap_or_default();
     let Ok(alive) = probe(address, token.as_deref()).await else { return Ok(()) };
     let (updated, changed) = core.store.heartbeat(&node.id).await?;
-    if !changed {
-        return Ok(());
+    if changed {
+        tracing::info!(node = updated.id, "a node is back online");
+        core.emit(ClientEvent::NodeStatus(updated.clone()));
     }
-    tracing::info!(node = updated.id, "a node is back online");
-    core.emit(ClientEvent::NodeStatus(updated.clone()));
     if token.is_some() && matches!(alive, Alive::Open(_)) {
         // Not awaited, as a slow sync must not hold up the checks of other nodes.
         let core = core.clone();
         tokio::spawn(async move {
             let synced = async {
-                Remote::open(&core, &updated).await?.sync(&core).await?;
+                let remote = Remote::open(&core, &updated).await?;
+                // A quick restart, as for an update, goes unnoticed, yet the
+                // new version may tell better whether there is a screen.
+                if !changed {
+                    let own = remote.own_node().await?;
+                    if own.is_none_or(|own| own.has_gui == updated.has_gui) {
+                        return Ok(());
+                    }
+                }
+                remote.sync(&core).await?;
                 remote::announce(&core, &updated.id).await
             };
             if let Err(error) = synced.await {
@@ -195,7 +203,7 @@ mod tests {
     use super::*;
     use crate::Core;
     use kame_ai::AiConfig;
-    use kame_protocol::{CreateNodeRequest, NodeMode, Os};
+    use kame_protocol::{CreateNodeRequest, NodeMode, Os, UpdateNodeRequest};
 
     #[test]
     fn addresses_become_urls() {
@@ -296,5 +304,18 @@ mod tests {
         // It is announced once, not on every pass.
         refresh_silent(&core, cutoff).await;
         assert!(events.try_recv().is_err());
+
+        // What an update changed is noticed even though it never went offline.
+        let real = core.store.node("pc").await.unwrap().has_gui;
+        let stale = UpdateNodeRequest { has_gui: Some(!real), ..Default::default() };
+        core.store.update_node("pc", stale).await.unwrap();
+        refresh_silent(&core, Utc::now() + chrono::Duration::seconds(60)).await;
+        let synced = async {
+            while !matches!(events.recv().await.unwrap(),
+                ClientEvent::ProfilesUpdated { node_id } if node_id == "pc")
+            {}
+        };
+        tokio::time::timeout(Duration::from_secs(10), synced).await.unwrap();
+        assert_eq!(core.store.node("pc").await.unwrap().has_gui, real);
     }
 }

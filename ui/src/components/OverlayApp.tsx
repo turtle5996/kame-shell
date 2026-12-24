@@ -1,18 +1,20 @@
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { useEffect, useRef, useState, type PointerEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type PointerEvent, type ReactNode } from "react";
 import { LIVE_NAMES, type LiveBackend } from "../liveAudio";
 import {
   OVERLAY_CMD_EVENT,
   OVERLAY_LEVELS_EVENT,
   OVERLAY_STATE_EVENT,
   OVERLAY_VISIBILITY_EVENT,
+  type OverlayAttachment,
   type OverlayCmd,
   type OverlayFraming,
   type OverlayLevels,
   type OverlayState,
 } from "../overlayProtocol";
+import { MAX_OVERLAY_SCALE, MIN_OVERLAY_SCALE } from "../preferences";
 import { OrbCanvas, type OrbMood } from "./OrbCanvas";
 
 const EMPTY: OverlayState = {
@@ -30,6 +32,105 @@ const EMPTY: OverlayState = {
   defaultBackend: null,
 };
 const DRAG_PX = 4;
+const MAX_TEXT_FILE_BYTES = 50 * 1024;
+const BASE_SIZES = {
+  pillBust: [148, 64] as const,
+  expandedBust: [340, 280] as const,
+  pillFull: [150, 236] as const,
+  expandedFull: [380, 340] as const,
+};
+
+const clampScale = (s: number) =>
+  Number.isFinite(s) ? Math.min(MAX_OVERLAY_SCALE, Math.max(MIN_OVERLAY_SCALE, s)) : 1.2;
+
+const isTextLikeFile = (file: File) =>
+  file.type.startsWith("text/") ||
+  ["application/json", "application/xml", "application/javascript", "application/typescript"].includes(file.type) ||
+  /\.(txt|md|markdown|json|ya?ml|toml|xml|csv|tsv|log|ini|conf|env|rs|ts|tsx|js|jsx|mjs|cjs|py|go|java|kt|c|h|cc|cpp|hpp|cs|rb|php|sh|bash|zsh|ps1|sql|html?|css|scss|svg)$/i.test(file.name);
+
+const readAsDataUrl = (file: File) =>
+  new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ""));
+    reader.onerror = () => reject(reader.error ?? new Error("read failed"));
+    reader.readAsDataURL(file);
+  });
+
+async function toOverlayAttachment(file: File): Promise<OverlayAttachment> {
+  if (file.type.startsWith("image/")) {
+    const url = await readAsDataUrl(file);
+    const comma = url.indexOf(",");
+    const data = comma >= 0 ? url.slice(comma + 1) : url;
+    return { name: file.name || "image.png", mimeType: file.type, data, size: file.size, kind: "image" };
+  }
+  if (isTextLikeFile(file)) {
+    const raw = await file.text();
+    const truncated = raw.length > MAX_TEXT_FILE_BYTES ? `${raw.slice(0, MAX_TEXT_FILE_BYTES)}\n…(잘림)` : raw;
+    return { name: file.name, mimeType: file.type || "text/plain", data: truncated, size: file.size, kind: "text" };
+  }
+  return { name: file.name, mimeType: file.type || "application/octet-stream", data: "", size: file.size, kind: "binary" };
+}
+
+function ResizeGrip({
+  scale,
+  baseSize,
+  onResize,
+  onResizeEnd,
+}: {
+  scale: number;
+  baseSize: readonly [number, number];
+  onResize: (next: number) => void;
+  onResizeEnd: (finalScale: number) => void;
+}) {
+  const drag = useRef<{ x: number; y: number; startScale: number; lastScale: number } | null>(null);
+  return (
+    <div
+      role="presentation"
+      title="드래그해서 크기 조절"
+      onPointerDown={(e) => {
+        if (e.button !== 0) return;
+        e.stopPropagation();
+        e.currentTarget.setPointerCapture(e.pointerId);
+        drag.current = { x: e.screenX, y: e.screenY, startScale: scale, lastScale: scale };
+      }}
+      onPointerMove={(e) => {
+        const d = drag.current;
+        if (!d) return;
+        e.stopPropagation();
+        const [bw, bh] = baseSize;
+        const dw = e.screenX - d.x;
+        const dh = e.screenY - d.y;
+        const sx = (bw * d.startScale + dw) / bw;
+        const sy = (bh * d.startScale + dh) / bh;
+        const next = clampScale(Math.round(Math.max(sx, sy) * 100) / 100);
+        if (next !== d.lastScale) {
+          d.lastScale = next;
+          onResize(next);
+        }
+      }}
+      onPointerUp={(e) => {
+        const d = drag.current;
+        if (!d) return;
+        e.stopPropagation();
+        drag.current = null;
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+        onResizeEnd(d.lastScale);
+      }}
+      onPointerCancel={() => {
+        const d = drag.current;
+        drag.current = null;
+        if (d) onResizeEnd(d.lastScale);
+      }}
+      className="absolute right-0 bottom-0 z-20 grid size-5 cursor-nwse-resize place-items-end p-1 text-white/0 transition-colors group-hover:text-white/45 hover:text-white/80"
+    >
+      <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" aria-hidden>
+        <path d="M9 3L3 9M9 6.5L6.5 9" />
+      </svg>
+    </div>
+  );
+}
 
 const cardStyle = (opacity: number | undefined) => {
   const a = typeof opacity === "number" && Number.isFinite(opacity) ? Math.min(1, Math.max(0, opacity)) : 0.9;
@@ -89,7 +190,23 @@ function moodOf(s: OverlayState, level: OverlayLevels): OrbMood {
   return "listening";
 }
 
-function Pill({ state, levels, onExpand, framing, scale }: { state: OverlayState; levels: React.RefObject<OverlayLevels>; onExpand: () => void; framing: OverlayFraming; scale: number }) {
+function Pill({
+  state,
+  levels,
+  onExpand,
+  onResize,
+  onResizeEnd,
+  framing,
+  scale,
+}: {
+  state: OverlayState;
+  levels: React.RefObject<OverlayLevels>;
+  onExpand: () => void;
+  onResize: (next: number) => void;
+  onResizeEnd: (finalScale: number) => void;
+  framing: OverlayFraming;
+  scale: number;
+}) {
   const down = useRef<{ x: number; y: number; dragged: boolean } | null>(null);
   const [mood, setMood] = useState<OrbMood>("idle");
   useEffect(() => {
@@ -99,11 +216,16 @@ function Pill({ state, levels, onExpand, framing, scale }: { state: OverlayState
   }, [state, levels]);
   const level = () => Math.max(levels.current.mic, levels.current.ai);
 
-  const onDown = (e: PointerEvent) => {
+  const startWindowDrag = (e: PointerEvent) => {
+    if (e.button !== 0 || e.target !== e.currentTarget) return;
+    void getCurrentWindow().startDragging().catch(() => {});
+  };
+  const onCharDown = (e: PointerEvent) => {
     if (e.button !== 0) return;
+    e.stopPropagation();
     down.current = { x: e.clientX, y: e.clientY, dragged: false };
   };
-  const onMove = (e: PointerEvent) => {
+  const onCharMove = (e: PointerEvent) => {
     const d = down.current;
     if (!d || d.dragged || e.buttons === 0) return;
     if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > DRAG_PX) {
@@ -111,54 +233,30 @@ function Pill({ state, levels, onExpand, framing, scale }: { state: OverlayState
       void getCurrentWindow().startDragging().catch(() => {});
     }
   };
-  const onUp = () => {
+  const onCharUp = (e: PointerEvent) => {
+    e.stopPropagation();
     const d = down.current;
     down.current = null;
     if (d && !d.dragged) onExpand();
   };
-  const hide = (
-    <button
-      type="button"
-      title="숨기기"
-      aria-label="숨기기"
-      onPointerDown={(e) => e.stopPropagation()}
-      onPointerUp={(e) => e.stopPropagation()}
-      onKeyDown={(e) => e.stopPropagation()}
-      onClick={(e) => {
-        e.stopPropagation();
-        run("overlay_hide");
-      }}
-      className="grid size-5 shrink-0 place-items-center rounded-full text-muted hover:bg-white/15 hover:text-text"
-    >
-      <Svg size={11}><path d="M6 6l12 12M18 6L6 18" /></Svg>
-    </button>
-  );
+
   if (framing === "full" && state.avatarKind === "live2d" && state.avatar) {
     return (
       <div
-        role="button"
-        tabIndex={0}
-        aria-label="미니 창 펼치기"
-        onPointerDown={onDown}
-        onPointerMove={onMove}
-        onPointerUp={onUp}
-        onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && onExpand()}
+        onPointerDown={startWindowDrag}
         style={cardStyle(state.opacity)}
-        className="relative flex h-full w-full cursor-pointer flex-col items-center rounded-2xl text-text select-none"
+        className="group relative flex h-full w-full flex-col items-center justify-center rounded-2xl text-text select-none"
       >
-        <div className="absolute top-1 right-1 z-10 flex items-center gap-0.5 text-muted">
-          {state.muted && state.status !== "idle" && (
-            <span title="음소거" className="grid size-5 place-items-center rounded-full bg-danger/15 text-danger">
-              <MicOff />
-            </span>
-          )}
-          {hide}
-        </div>
-        <div className="pointer-events-none absolute top-1.5 left-2 z-10 flex items-center gap-1 text-muted">
-          <span className={`size-2 rounded-full ${dotColor(state)}`} />
-          <Svg size={12}><path d="M6 15l6-6 6 6" /></Svg>
-        </div>
-        <div className="pointer-events-none flex min-h-0 flex-1 items-center justify-center pt-5 pb-1">
+        <div
+          role="button"
+          tabIndex={0}
+          aria-label="캐릭터 눌러서 미니 창 펼치기"
+          onPointerDown={onCharDown}
+          onPointerMove={onCharMove}
+          onPointerUp={onCharUp}
+          onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && onExpand()}
+          className="flex cursor-pointer items-center justify-center"
+        >
           <OrbCanvas
             mood={mood}
             level={level}
@@ -171,48 +269,69 @@ function Pill({ state, levels, onExpand, framing, scale }: { state: OverlayState
             cubismCoreUrl={state.cubismCoreUrl}
           />
         </div>
+        <ResizeGrip scale={scale} baseSize={BASE_SIZES.pillFull} onResize={onResize} onResizeEnd={onResizeEnd} />
       </div>
     );
   }
   const av = Math.round(40 * scale);
   return (
     <div
-      role="button"
-      tabIndex={0}
-      aria-label="미니 창 펼치기"
-      onPointerDown={onDown}
-      onPointerMove={onMove}
-      onPointerUp={onUp}
-      onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && onExpand()}
+      onPointerDown={startWindowDrag}
       style={cardStyle(state.opacity)}
-      className="flex h-full w-full cursor-pointer items-center gap-2 rounded-full border px-3 text-text select-none"
+      className="group relative flex h-full w-full items-center justify-center rounded-full border px-3 text-text select-none"
     >
-      <div className="relative">
+      <div
+        role="button"
+        tabIndex={0}
+        aria-label="캐릭터 눌러서 미니 창 펼치기"
+        onPointerDown={onCharDown}
+        onPointerMove={onCharMove}
+        onPointerUp={onCharUp}
+        onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && onExpand()}
+        className="relative cursor-pointer"
+      >
         <OrbCanvas mood={mood} level={level} size={av} expression={state.expression} avatar={state.avatar} avatarKind={state.avatarKind} cubismCoreUrl={state.cubismCoreUrl} />
-        <span className={`absolute right-0 bottom-0 size-2 rounded-full ring-2 ring-[#090c0d] ${dotColor(state)}`} />
+        <span className={`pointer-events-none absolute right-0 bottom-0 size-2 rounded-full ring-2 ring-[#090c0d] ${dotColor(state)}`} />
       </div>
-      <div className="flex min-w-0 flex-1 items-center justify-end gap-1 text-muted">
-        {state.muted && state.status !== "idle" && (
-          <span title="음소거" className="grid size-5 place-items-center rounded-full bg-danger/15 text-danger">
-            <MicOff />
-          </span>
-        )}
-        <Svg size={13}>
-          <path d="M6 15l6-6 6 6" />
-        </Svg>
-        {hide}
-      </div>
+      <ResizeGrip scale={scale} baseSize={BASE_SIZES.pillBust} onResize={onResize} onResizeEnd={onResizeEnd} />
     </div>
   );
 }
 
 const ICON_BTN = "grid size-6 place-items-center rounded-md text-muted hover:bg-white/10 hover:text-text";
 
-function Expanded({ state, levels, onCollapse, framing, scale }: { state: OverlayState; levels: React.RefObject<OverlayLevels>; onCollapse: () => void; framing: OverlayFraming; scale: number }) {
+interface AttachedFile {
+  id: number;
+  file: File;
+  preview?: string;
+}
+
+let nextAttachedId = 1;
+
+function Expanded({
+  state,
+  levels,
+  onCollapse,
+  onResize,
+  onResizeEnd,
+  framing,
+  scale,
+}: {
+  state: OverlayState;
+  levels: React.RefObject<OverlayLevels>;
+  onCollapse: () => void;
+  onResize: (next: number) => void;
+  onResizeEnd: (finalScale: number) => void;
+  framing: OverlayFraming;
+  scale: number;
+}) {
   const [reaction, setReaction] = useState(0);
   const full = framing === "full" && state.avatarKind === "live2d" && !!state.avatar;
   const [text, setText] = useState("");
   const [hint, setHint] = useState("");
+  const [files, setFiles] = useState<AttachedFile[]>([]);
+  const [draggingFile, setDraggingFile] = useState(false);
+  const dragDepth = useRef(0);
   const [mood, setMood] = useState<OrbMood>("idle");
   const active = state.status === "live" || state.status === "connecting";
   useEffect(() => {
@@ -220,17 +339,84 @@ function Expanded({ state, levels, onCollapse, framing, scale }: { state: Overla
     setMood(moodOf(state, levels.current));
     return () => clearInterval(id);
   }, [state, levels]);
+  useEffect(() => {
+    return () => {
+      files.forEach((f) => f.preview && URL.revokeObjectURL(f.preview));
+    };
+  }, []);
   const level = () => Math.max(levels.current.mic, levels.current.ai);
   const backend = state.backend ?? state.defaultBackend;
   const backendName = backend && Object.hasOwn(LIVE_NAMES, backend) ? LIVE_NAMES[backend as LiveBackend] : "";
   const label =
     state.status === "error" ? "오류" : state.status === "connecting" ? "연결 중…" : state.status === "live" ? (mood === "speaking" ? "말하는 중" : "듣는 중") : "대기 중";
 
-  const submit = () => {
+  const addFiles = (picked: Iterable<File>) => {
+    const added = [...picked].map((file) => ({
+      id: nextAttachedId++,
+      file,
+      preview: file.type.startsWith("image/") ? URL.createObjectURL(file) : undefined,
+    }));
+    if (added.length === 0) return;
+    setFiles((prev) => [...prev, ...added]);
+    setHint("");
+  };
+
+  const removeFile = (id: number) => {
+    setFiles((prev) => {
+      const target = prev.find((f) => f.id === id);
+      if (target?.preview) URL.revokeObjectURL(target.preview);
+      return prev.filter((f) => f.id !== id);
+    });
+  };
+
+  const hasFiles = (e: DragEvent) => Array.from(e.dataTransfer.types).includes("Files");
+
+  const onDragEnter = (e: DragEvent) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    dragDepth.current += 1;
+    setDraggingFile(true);
+  };
+  const onDragOver = (e: DragEvent) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  };
+  const onDragLeave = (e: DragEvent) => {
+    if (!hasFiles(e)) return;
+    dragDepth.current = Math.max(0, dragDepth.current - 1);
+    if (dragDepth.current === 0) setDraggingFile(false);
+  };
+  const onDrop = (e: DragEvent) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    dragDepth.current = 0;
+    setDraggingFile(false);
+    addFiles(e.dataTransfer.files);
+  };
+  const onPaste = (e: ClipboardEvent) => {
+    const { files: pasted, types } = e.clipboardData;
+    const richText = types.includes("text/plain") && types.includes("text/html");
+    if (pasted.length === 0 || richText) return;
+    e.preventDefault();
+    addFiles(pasted);
+  };
+
+  const submit = async () => {
     const t = text.trim();
-    if (!t) return;
+    if (!t && files.length === 0) return;
     if (!active) return setHint("통화를 시작한 뒤 보낼 수 있어요.");
-    send({ type: "send_text", text: t });
+    let attachments: OverlayAttachment[] = [];
+    if (files.length > 0) {
+      try {
+        attachments = await Promise.all(files.map((f) => toOverlayAttachment(f.file)));
+      } catch {
+        return setHint("첨부 파일을 읽지 못했어요.");
+      }
+    }
+    send({ type: "send_text", text: t, attachments: attachments.length > 0 ? attachments : undefined });
+    files.forEach((f) => f.preview && URL.revokeObjectURL(f.preview));
+    setFiles([]);
     setText("");
     setHint("");
   };
@@ -238,8 +424,18 @@ function Expanded({ state, levels, onCollapse, framing, scale }: { state: Overla
   return (
     <div
       style={cardStyle(state.opacity)}
-      className="flex h-full w-full flex-col rounded-2xl border text-text select-none"
+      onDragEnter={onDragEnter}
+      onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
+      onDrop={onDrop}
+      className={`group relative flex h-full w-full flex-col rounded-2xl border text-text select-none ${draggingFile ? "ring-2 ring-shell" : ""}`}
     >
+      {draggingFile && (
+        <div className="pointer-events-none absolute inset-0 z-30 grid place-items-center rounded-2xl bg-shell/15 text-xs font-medium text-shell backdrop-blur-[1px]">
+          여기에 놓아 첨부
+        </div>
+      )}
+
       <div
         data-tauri-drag-region
         onPointerDown={(e) => {
@@ -252,15 +448,17 @@ function Expanded({ state, levels, onCollapse, framing, scale }: { state: Overla
           {state.activeNodeName || "KAME"}
           {backendName && <span className="ml-1.5 rounded bg-white/10 px-1.5 py-px text-[10px]">{backendName}</span>}
         </span>
-        <button type="button" title="접기" aria-label="접기" className={ICON_BTN} onClick={onCollapse}>
-          <Svg><path d="M5 12h14" /></Svg>
-        </button>
-        <button type="button" title="메인 창 열기" aria-label="메인 창 열기" className={ICON_BTN} onClick={() => run("overlay_show_main")}>
-          <Svg><path d="M15 3h6v6M10 14L21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /></Svg>
-        </button>
-        <button type="button" title="숨기기" aria-label="숨기기" className={ICON_BTN} onClick={() => run("overlay_hide")}>
-          <Svg><path d="M6 6l12 12M18 6L6 18" /></Svg>
-        </button>
+        <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+          <button type="button" title="접기" aria-label="접기" className={ICON_BTN} onClick={onCollapse}>
+            <Svg><path d="M5 12h14" /></Svg>
+          </button>
+          <button type="button" title="메인 창 열기" aria-label="메인 창 열기" className={ICON_BTN} onClick={() => run("overlay_show_main")}>
+            <Svg><path d="M15 3h6v6M10 14L21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /></Svg>
+          </button>
+          <button type="button" title="숨기기" aria-label="숨기기" className={ICON_BTN} onClick={() => run("overlay_hide")}>
+            <Svg><path d="M6 6l12 12M18 6L6 18" /></Svg>
+          </button>
+        </div>
       </div>
 
       <div className="flex min-h-0 flex-1 items-center gap-3 px-3">
@@ -294,11 +492,33 @@ function Expanded({ state, levels, onCollapse, framing, scale }: { state: Overla
       </div>
 
       <div className="px-3 pb-1">
+        {files.length > 0 && (
+          <div className="mb-1.5 flex flex-wrap gap-1">
+            {files.map((f) => (
+              <span
+                key={f.id}
+                className="inline-flex max-w-full items-center gap-1 rounded-md border border-line bg-ink/80 px-1.5 py-0.5 text-[10px] text-text"
+              >
+                {f.preview && <img src={f.preview} alt="" className="size-4 rounded-sm object-cover" />}
+                <span className="max-w-[120px] truncate">{f.file.name}</span>
+                <button
+                  type="button"
+                  aria-label="첨부 제거"
+                  onClick={() => removeFile(f.id)}
+                  className="text-muted hover:text-text"
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
         <input
           value={text}
           onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && !e.nativeEvent.isComposing && submit()}
-          placeholder="AI에게 글로 보내기…"
+          onPaste={onPaste}
+          onKeyDown={(e) => e.key === "Enter" && !e.nativeEvent.isComposing && void submit()}
+          placeholder="AI에게 글로 보내기… (파일 드래그 첨부)"
           className="w-full rounded-lg border border-line bg-ink/60 px-2.5 py-1.5 text-xs outline-none focus:border-shell"
         />
         <div className="h-4 pt-0.5 text-[10px] text-muted">{hint}</div>
@@ -323,6 +543,13 @@ function Expanded({ state, levels, onCollapse, framing, scale }: { state: Overla
           {state.muted ? <MicOff /> : <Mic />}
         </button>
       </div>
+
+      <ResizeGrip
+        scale={scale}
+        baseSize={full ? BASE_SIZES.expandedFull : BASE_SIZES.expandedBust}
+        onResize={onResize}
+        onResizeEnd={onResizeEnd}
+      />
     </div>
   );
 }
@@ -331,7 +558,8 @@ export function OverlayApp() {
   const { state, levels } = useOverlayState();
   const [visible, setVisible] = useState(false);
   const [expanded, setExpanded] = useState(false);
-  const scale = state.scale ?? 1.2;
+  const [dragScale, setDragScale] = useState<number | null>(null);
+  const scale = dragScale ?? state.scale ?? 1.2;
   const framing: OverlayFraming = state.framing ?? "full";
   useEffect(() => {
     const off = listen<{ visible: boolean }>(OVERLAY_VISIBILITY_EVENT, (e) => {
@@ -343,10 +571,30 @@ export function OverlayApp() {
   useEffect(() => {
     run("overlay_set_layout", { expanded, scale, framing });
   }, [expanded, scale, framing]);
+  const onResizeEnd = (finalScale: number) => {
+    setDragScale(null);
+    send({ type: "set_scale", scale: finalScale });
+  };
   if (!visible) return null;
   return expanded ? (
-    <Expanded state={state} levels={levels} framing={framing} scale={scale} onCollapse={() => setExpanded(false)} />
+    <Expanded
+      state={state}
+      levels={levels}
+      framing={framing}
+      scale={scale}
+      onCollapse={() => setExpanded(false)}
+      onResize={setDragScale}
+      onResizeEnd={onResizeEnd}
+    />
   ) : (
-    <Pill state={state} levels={levels} framing={framing} scale={scale} onExpand={() => setExpanded(true)} />
+    <Pill
+      state={state}
+      levels={levels}
+      framing={framing}
+      scale={scale}
+      onExpand={() => setExpanded(true)}
+      onResize={setDragScale}
+      onResizeEnd={onResizeEnd}
+    />
   );
 }

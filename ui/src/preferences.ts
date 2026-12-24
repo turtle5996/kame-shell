@@ -60,8 +60,8 @@ export const MIN_VOLUME = 0.1;
 export const MAX_AUDIO_GAIN = 2;
 export const DEFAULT_OVERLAY_OPACITY = 0.9;
 export const DEFAULT_OVERLAY_SCALE = 1.2;
-export const MIN_OVERLAY_SCALE = 0.8;
-export const MAX_OVERLAY_SCALE = 2.5;
+export const MIN_OVERLAY_SCALE = 0.5;
+export const MAX_OVERLAY_SCALE = 4;
 
 export function clampOverlayScale(value: unknown, fallback = DEFAULT_OVERLAY_SCALE): number {
   return typeof value === "number" && Number.isFinite(value)

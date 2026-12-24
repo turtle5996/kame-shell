@@ -240,6 +240,11 @@ impl Dialect for Gemini {
             }
             LiveClientMsg::Text { text } if text.trim().is_empty() => return Ok(Vec::new()),
             LiveClientMsg::Text { text } => json!({"text": text}),
+            LiveClientMsg::Image { mime_type, data, .. } => {
+                STANDARD.decode(&data).map_err(|_| "image data is not valid Base64")?;
+                let mime = if mime_type.trim().is_empty() { "image/png" } else { mime_type.trim() };
+                json!({"media": {"mimeType": mime, "data": data}})
+            }
             LiveClientMsg::EndTurn => json!({"audioStreamEnd": true}),
         };
         Ok(vec![json!({"realtimeInput": input})])

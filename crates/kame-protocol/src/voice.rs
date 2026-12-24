@@ -56,6 +56,12 @@ pub struct VoiceSettings {
     /// Default reasoning effort (`low`, `medium`, `high`, `max`) for computer-use tasks.
     #[serde(default)]
     pub live_computer_use_effort: Option<String>,
+    /// Optional character name used for live voice calls.
+    #[serde(default)]
+    pub live_character_name: Option<String>,
+    /// Optional personality / tone instructions for live voice calls.
+    #[serde(default)]
+    pub live_character_persona: Option<String>,
 }
 
 /// The longest wait that can be set before an idle live call is ended.
@@ -108,6 +114,10 @@ pub struct UpdateVoiceSettings {
     pub live_computer_use_model: Option<String>,
     #[serde(default)]
     pub live_computer_use_effort: Option<String>,
+    #[serde(default)]
+    pub live_character_name: Option<String>,
+    #[serde(default)]
+    pub live_character_persona: Option<String>,
 }
 
 /// A voice that can be chosen for a TTS backend.
@@ -203,6 +213,13 @@ pub enum LiveClientMsg {
     Audio { data: String },
     /// Something typed instead of said. It is answered right away.
     Text { text: String },
+    /// An image dropped or pasted during the call.
+    Image {
+        mime_type: String,
+        data: String,
+        #[serde(default)]
+        name: Option<String>,
+    },
     /// Nothing more is said for now, such as when the microphone is turned off.
     EndTurn,
 }

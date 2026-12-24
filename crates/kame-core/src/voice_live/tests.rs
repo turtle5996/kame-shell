@@ -245,8 +245,19 @@ async fn ask_node_routes_to_matching_project() {
         .await
         .unwrap();
 
-    let text = instructions(&server.core, &LiveContext::default()).await.unwrap();
+    let text = instructions(&server.core, &LiveContext::default(), None, None).await.unwrap();
     assert!(text.contains("kame-shell"), "{text}");
+
+    let persona_text = instructions(
+        &server.core,
+        &LiveContext::default(),
+        Some("카메"),
+        Some("항상 반말로 유쾌하게 대답한다."),
+    )
+    .await
+    .unwrap();
+    assert!(persona_text.contains("이름: 카메"), "{persona_text}");
+    assert!(persona_text.contains("성격 및 말투: 항상 반말로 유쾌하게 대답한다."), "{persona_text}");
 
     let answer = run_tool(
         &server.core,
@@ -927,7 +938,7 @@ async fn computer_task_uses_active_node_and_model_settings() {
         computer_use_effort: Some("low".into()),
     };
 
-    let text = instructions(&server.core, &ctx).await.unwrap();
+    let text = instructions(&server.core, &ctx, None, None).await.unwrap();
     assert!(text.contains(&format!("현재 사용 중인 노드: {}", node.name)), "{text}");
     assert!(text.contains("현재 열려 있는 프로젝트: kame-shell"), "{text}");
 

@@ -5,6 +5,7 @@ import type { Browser } from "../useBrowser";
 import type { Transfers } from "../useTransfers";
 import { AutomationsSettings } from "./AutomationsSettings";
 import { BrowserSettings } from "./BrowserSettings";
+import { CharacterSettings } from "./CharacterSettings";
 import { ComputerUseSettings } from "./ComputerUseSettings";
 import { DiscordSettings } from "./DiscordSettings";
 import { SlackSettings } from "./SlackSettings";
@@ -114,6 +115,13 @@ const GROUPS = [
         hint: "AI와 말로 대화하는 방법을 정합니다.",
         icon: "M8 10a2 2 0 0 0 2-2V4a2 2 0 1 0-4 0v4a2 2 0 0 0 2 2zM3.5 7.5V8a4.5 4.5 0 0 0 9 0v-.5M8 12.5v2",
         terms: ["Voice", "라이브 통화", "실시간 음성 통화", "Gemini Live", "OpenAI Realtime", "음성 모드", "STT", "TTS", "Whisper", "Piper", "마이크", "눌러서 말하기", "핸즈프리", "VAD", "자동 음성 읽기", "언어", "말하기 속도", "보이스", "Edge TTS", "스피커", "오디오 장치"],
+      },
+      {
+        id: "character",
+        label: "캐릭터",
+        hint: "미니 창 캐릭터(Live2D·이미지)와 통화 성격·말투를 정합니다.",
+        icon: "M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12zM5.75 6.75h.01M10.25 6.75h.01M5.5 9.75c.7 1 1.55 1.5 2.5 1.5s1.8-.5 2.5-1.5",
+        terms: ["캐릭터", "성격", "말투", "페르소나", "라투디", "Live2D", "Cubism", "아바타", "오브", "오버레이", "미니 창", "단축키", "투명도", "표시 영역", "전신", "상반신"],
       },
       {
         id: "computer",
@@ -285,6 +293,7 @@ export function SettingsView(props: Props) {
       />
     ),
     voice: (active) => <VoiceSettings nodes={nodes} online={online} active={active} />,
+    character: (active) => <CharacterSettings online={online} active={active} />,
     computer: (active) => (
       <ComputerUseSettings
         nodes={nodes}

@@ -171,6 +171,20 @@ impl Dialect for OpenAi {
                 let item = json!({"type": "message", "role": "user", "content": content});
                 [Self::add_item(item)].into_iter().chain(self.respond()).collect()
             }
+            LiveClientMsg::Image { mime_type, data, name } => {
+                if STANDARD.decode(&data).is_err() {
+                    return Err("image data is not valid Base64".into());
+                }
+                let mime = if mime_type.trim().is_empty() { "image/png" } else { mime_type.trim() };
+                let url = format!("data:{mime};base64,{data}");
+                let mut content = vec![json!({"type": "input_image", "image_url": url})];
+                if let Some(n) = name.filter(|s| !s.trim().is_empty()) {
+                    content.push(json!({"type": "input_text", "text": format!("(첨부 이미지: {n})")}))
+                }
+                let item = json!({"type": "message", "role": "user", "content": content});
+                self.respond_next = true;
+                [Self::add_item(item)].into_iter().chain(self.respond()).collect()
+            }
             // Ends the turn if there is one. To commit the audio would be an error
             // when the pause was already noticed.
             LiveClientMsg::EndTurn => {

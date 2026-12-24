@@ -17,6 +17,7 @@ import {
   type TranscriptLine,
 } from "./liveAudio";
 import { getPreferences, usePreferences } from "./preferences";
+import type { OverlayAttachment } from "./overlayProtocol";
 
 export type LiveStatus = "idle" | "connecting" | "live" | "error";
 
@@ -44,7 +45,7 @@ interface Call {
   setMicVolume: (volume: number) => void;
   setVoiceVolume: (volume: number) => void;
   levels: () => LiveLevels;
-  sendText: (text: string) => boolean;
+  sendText: (text: string, attachments?: OverlayAttachment[]) => boolean;
   end: () => void;
 }
 
@@ -254,9 +255,28 @@ function openCall({ context, onEvent, onEnd, onFail }: Handlers): Call {
       player.setVolume(volume);
     },
     levels: () => ({ mic: muted ? 0 : micLevel, ai: player.level() }),
-    sendText: (text) => {
+    sendText: (text, attachments) => {
       if (!socket || socket.readyState !== WebSocket.OPEN) return false;
-      socket.send(JSON.stringify({ type: "text", text }));
+      const images = attachments?.filter((a) => a.kind === "image") ?? [];
+      for (const img of images) {
+        socket.send(
+          JSON.stringify({
+            type: "image",
+            mime_type: img.mimeType,
+            data: img.data,
+            name: img.name,
+          }),
+        );
+      }
+      const notes = (attachments ?? [])
+        .filter((a) => a.kind !== "image")
+        .map((a) => (a.kind === "text" ? `[첨부 파일: ${a.name}]\n${a.data}` : `[첨부 파일: ${a.name} (${a.mimeType || "binary"}, ${a.size} bytes)]`));
+      const combined = [text, ...notes].map((s) => s.trim()).filter(Boolean).join("\n\n");
+      if (combined) {
+        socket.send(JSON.stringify({ type: "text", text: combined }));
+      } else if (images.length === 0) {
+        return false;
+      }
       return true;
     },
   };
@@ -371,10 +391,15 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
     return Math.max(mic, ai);
   }, [levels]);
 
-  const sendText = useCallback((text: string): boolean => {
+  const sendText = useCallback((text: string, attachments?: OverlayAttachment[]): boolean => {
     const trimmed = text.trim();
-    if (!trimmed || !call.current?.sendText(trimmed)) return false;
-    setLog((lines) => [...lines, { kind: "transcript", role: "user", text: trimmed }]);
+    const list = attachments ?? [];
+    if ((!trimmed && list.length === 0) || !call.current?.sendText(trimmed, list)) return false;
+    const summary =
+      list.length > 0
+        ? [trimmed, ...list.map((a) => `[첨부: ${a.name}]`)].filter(Boolean).join(" ")
+        : trimmed;
+    setLog((lines) => [...lines, { kind: "transcript", role: "user", text: summary }]);
     return true;
   }, []);
 
