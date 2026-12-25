@@ -222,6 +222,8 @@ fn openai_setup() {
     assert_eq!(session["tools"][1]["parameters"]["properties"]["ai"]["type"], "string");
     assert_eq!(session["tools"][4]["name"], WEB_SEARCH);
     assert_eq!(session["tools"][4]["parameters"]["required"], json!(["query"]));
+    assert_eq!(session["tools"][7]["name"], SEARCH_CALLS);
+    assert_eq!(session["tools"][7]["parameters"]["required"], json!(["query"]));
 }
 
 #[tokio::test]
@@ -985,4 +987,100 @@ fn background_result_note_escapes_untrusted_text() {
     let parsed: Value = serde_json::from_str(&err_note).unwrap();
     assert_eq!(parsed["status"], "error");
     assert_eq!(parsed["data"], "timeout");
+}
+
+#[tokio::test]
+async fn instructions_include_main_ai_persona_and_recent_calls() {
+    use crate::voice_live_log::{add, start};
+    let server = Server::start().await;
+    let node = server.core.store.node(&server.core.local_node_id).await.unwrap();
+    let profile_id = node.primary_ai_profile_id.unwrap();
+
+    persona::save_persona(
+        &server.core,
+        &profile_id,
+        UpdatePersonaRequest {
+            role_title: None,
+            role_description: Some("voice assistant role".into()),
+            soul_md: Some("friendly and concise".into()),
+            memory_md: Some("# 개인 취향\n\n# 프로젝트\nkame-shell\n\n# 노드 정보\n".into()),
+            permission_mode: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let db = &server.core.store.db;
+    let first = start(db, "gemini_live", "m").await.unwrap();
+    add(db, &first, "transcript", Some("user"), None, "첫 통화").await.unwrap();
+    add(db, &first, "tool", Some("call"), Some(ASK_NODE), "ignored tool").await.unwrap();
+    add(db, &first, "transcript", Some("assistant"), None, "기억할게").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let second = start(db, "gemini_live", "m").await.unwrap();
+    add(db, &second, "transcript", Some("user"), None, "두 번째 통화").await.unwrap();
+
+    let text = instructions(&server.core, &LiveContext::default(), None, None).await.unwrap();
+    assert!(text.contains("# Role\nvoice assistant role"), "{text}");
+    assert!(text.contains("# SOUL.md\nfriendly and concise"), "{text}");
+    assert!(text.contains("# MEMORY.md\n# 프로젝트\nkame-shell"), "{text}");
+    assert!(!text.contains("# 개인 취향"), "{text}");
+    assert!(!text.contains("ignored tool"), "{text}");
+    let first_pos = text.find("사용자: 첫 통화").expect(&text);
+    let reply_pos = text.find("비서: 기억할게").expect(&text);
+    let second_pos = text.find("사용자: 두 번째 통화").expect(&text);
+    assert!(first_pos < reply_pos && reply_pos < second_pos, "{text}");
+}
+
+#[tokio::test]
+async fn recent_transcript_keeps_tail_and_skips_tools() {
+    use crate::voice_live_log::{add, recent_transcript, start};
+    let server = Server::start().await;
+    let db = &server.core.store.db;
+
+    assert_eq!(recent_transcript(db, 2, 100).await.unwrap(), "");
+
+    let id = start(db, "gemini_live", "m").await.unwrap();
+    add(db, &id, "transcript", Some("user"), None, "아주 오래된 메시지").await.unwrap();
+    add(db, &id, "tool", Some("call"), Some(ASK_NODE), "tool payload").await.unwrap();
+    add(db, &id, "transcript", Some("assistant"), None, "최신 답").await.unwrap();
+
+    let text = recent_transcript(db, 2, 30).await.unwrap();
+    assert!(text.starts_with("(이전 내용 생략)\n"), "{text}");
+    assert!(text.contains("비서: 최신 답"), "{text}");
+    assert!(!text.contains("아주 오래된 메시지"), "{text}");
+    assert!(!text.contains("tool payload"), "{text}");
+}
+
+#[tokio::test]
+async fn search_calls_tool_finds_matching_transcripts_and_skips_tools() {
+    use crate::voice_live_log::{add, start};
+    let server = Server::start().await;
+    let db = &server.core.store.db;
+
+    let first = start(db, "gemini_live", "m").await.unwrap();
+    add(db, &first, "transcript", Some("user"), None, "맥북 배포 일정 알려줘").await.unwrap();
+    add(db, &first, "tool", Some("call"), Some(ASK_NODE), "맥북 tool payload").await.unwrap();
+    let second = start(db, "gemini_live", "m").await.unwrap();
+    add(db, &second, "transcript", Some("assistant"), None, "맥북 릴리스 100% 완료")
+        .await
+        .unwrap();
+
+    let found = run_tool(&server.core, &call("1", SEARCH_CALLS, json!({"query": "맥북"})), &LiveContext::default())
+        .await
+        .unwrap();
+    assert!(!found.contains("tool payload"), "{found}");
+    let newest = found.find("맥북 릴리스 100% 완료").expect(&found);
+    let older = found.find("맥북 배포 일정 알려줘").expect(&found);
+    assert!(newest < older, "{found}");
+
+    let literal = run_tool(&server.core, &call("2", SEARCH_CALLS, json!({"query": "100%"})), &LiveContext::default())
+        .await
+        .unwrap();
+    assert!(literal.contains("100% 완료"), "{literal}");
+    assert!(!literal.contains("배포 일정"), "{literal}");
+
+    let missing = run_tool(&server.core, &call("3", SEARCH_CALLS, json!({"query": "없는키워드"})), &LiveContext::default())
+        .await
+        .unwrap();
+    assert!(missing.contains("찾지 못했습니다"), "{missing}");
 }

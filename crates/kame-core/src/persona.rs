@@ -347,6 +347,25 @@ pub(crate) async fn build_system_prompt(
     Ok(prompt)
 }
 
+/// Persona sections (Role, `SOUL.md`, `MEMORY.md`) formatted for live voice instructions.
+pub(crate) async fn live_context(state: &Core, profile_id: &str) -> Result<String> {
+    let persona = load_persona(state, profile_id).await?;
+    let mut out = String::new();
+    let memory = without_empty_headings(&persona.memory_md);
+    for (title, text, max) in [
+        ("Role", persona.role_description, MAX_PROMPT_SECTION),
+        (SOUL, persona.soul_md, MAX_PROMPT_SECTION),
+        (MEMORY, memory, MAX_MEMORY),
+    ] {
+        let text = text.trim();
+        if !text.is_empty() {
+            let text = kame_ai::truncate_middle(text.to_owned(), max);
+            let _ = write!(out, "\n\n# {title}\n{text}");
+        }
+    }
+    Ok(out)
+}
+
 /// A title as another server sent it, made to fit the limits here.
 pub(crate) fn clean_title(title: &str) -> Option<String> {
     let title: String = one_line(title).chars().take(MAX_TITLE_CHARS).collect();
