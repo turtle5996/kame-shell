@@ -1089,7 +1089,7 @@ dependencies = [
 
 [[package]]
 name = "kame-ai"
-version = "0.2.53"
+version = "0.2.54"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1109,7 +1109,7 @@ dependencies = [
 
 [[package]]
 name = "kame-browser"
-version = "0.2.53"
+version = "0.2.54"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1126,7 +1126,7 @@ dependencies = [
 
 [[package]]
 name = "kame-cli"
-version = "0.2.53"
+version = "0.2.54"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1145,7 +1145,7 @@ dependencies = [
 
 [[package]]
 name = "kame-core"
-version = "0.2.53"
+version = "0.2.54"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1180,7 +1180,7 @@ dependencies = [
 
 [[package]]
 name = "kame-node"
-version = "0.2.53"
+version = "0.2.54"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1200,7 +1200,7 @@ dependencies = [
 
 [[package]]
 name = "kame-protocol"
-version = "0.2.53"
+version = "0.2.54"
 dependencies = [
  "serde",
  "serde_json",
@@ -1208,7 +1208,7 @@ dependencies = [
 
 [[package]]
 name = "kame-voice"
-version = "0.2.53"
+version = "0.2.54"
 dependencies = [
  "axum",
  "base64 0.22.1",
