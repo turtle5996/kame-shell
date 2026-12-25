@@ -92,6 +92,26 @@ export function useTasks(link: Link) {
     (id: string) => change(id, () => call("DELETE", `/${encodeURIComponent(id)}`)),
     [change],
   );
+  const removeMany = useCallback(
+    async (ids: string[]) => {
+      if (ids.length === 0) return;
+      const target = new Set(ids);
+      setBusy((all) => new Set([...all, ...target]));
+      try {
+        const results = await Promise.allSettled(
+          ids.map((id) => call("DELETE", `/${encodeURIComponent(id)}`)),
+        );
+        const failed = results.find(
+          (r): r is PromiseRejectedResult => r.status === "rejected",
+        );
+        if (failed) throw failed.reason;
+      } finally {
+        await reload();
+        setBusy((all) => new Set([...all].filter((id) => !target.has(id))));
+      }
+    },
+    [reload],
+  );
 
-  return { list, error, busy, reload, create, move, remove };
+  return { list, error, busy, reload, create, move, remove, removeMany };
 }

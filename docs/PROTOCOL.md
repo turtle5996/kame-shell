@@ -365,6 +365,7 @@ AI에게 작업을 맡겨 백그라운드에서 여러 개를 동시에 실행�
 | `custom_tts_cmd` | `custom_cmd`용. `{text}`, `{out}`, `{rate}`, `{voice}`를 쓰는 명령. 셸을 거치지 않음 |
 | `live_backend` | `off`(기본) \| `gemini_live` \| `openai_realtime` (2.3 참조) |
 | `live_model` | 실시간 모델. `null`이면 백엔드 기본값 |
+| `live_output` | `model`(기본) \| `tts`. `tts`면 Gemini Live 답변을 `tts_backend`로 읽음 (2.3 참조) |
 
 - `voice_id`, `custom_tts_url`, `custom_tts_cmd`, `live_model`은 빈 문자열로 지웁니다.
 - `browser`는 UI가 직접 처리합니다. 이 설정에서 서버로 요청이 오면(Discord 등) 서버에서 쓸 수 있는 백엔드를 로컬부터 찾아 사용합니다.
@@ -451,11 +452,13 @@ AI에게 작업을 맡겨 백그라운드에서 여러 개를 동시에 실행�
 |---|---|
 | `{"type": "ready", "backend", "model", "sample_rate"}` | 준비 완료. 이때부터 오디오를 받음 |
 | `{"type": "audio", "data", "sample_rate"}` | Base64 PCM16 모노, **24kHz** |
+| `{"type": "speech", "mime_type", "data"}` | `audio` 대신 보내는 TTS 음성. Base64로 인코딩한 완전한 오디오 파일(문장 단위) |
 | `{"type": "transcript", "role", "text"}` | 한 차례의 전체 발화 내용. `role`은 `user` \| `assistant` |
 | `{"type": "interrupted"}` | 사용자가 끼어듦(Barge-in). 아직 재생하지 않은 오디오를 버려야 함 |
 | `{"type": "tool_status", "name", "status", "summary"?}` | 도구 실행 상태. `status`는 `running` \| `done` |
 | `{"type": "error", "message"}` | 오류. 계속할 수 없으면 이어서 연결을 닫음 |
 
+- TTS 음성: `live_output`이 `tts`, `live_backend`가 `gemini_live`, `tts_backend`가 `browser`가 아니고, 클라이언트가 `?speech=1`로 연결한 경우에만 `speech`를 보냅니다. 그 외에는 모델 목소리(`audio`)입니다.
 - 발화의 시작과 끝은 모델이 감지합니다. 설정이 꺼져 있거나 키가 없거나 30초 안에 준비되지 않으면 `error`를 보내고 연결을 닫습니다.
 - 모델이 쓸 수 있는 도구:
   - `kame_ask_node(node, message)`: 다른 노드의 메인 AI에게 묻고 답을 받습니다. 180초가 지나면 작업은 그 노드의 채팅에서 계속됩니다.

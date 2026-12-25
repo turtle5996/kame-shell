@@ -149,6 +149,7 @@ SQLite (WAL 모드, `sqlx` 마이그레이션)를 기본 저장소로 사용합�
 | `custom_tts_url`, `custom_tts_cmd` | TEXT | 사용자 지정 TTS 주소와 명령 (nullable) |
 | `live_backend` | TEXT | `off`(기본) \| `gemini_live` \| `openai_realtime` |
 | `live_model` | TEXT | 실시간 음성 모델 (nullable) |
+| `live_output` | TEXT | `model`(기본) \| `tts`: Gemini Live 답변을 TTS 설정의 목소리로 읽을지 여부 |
 
 컬럼 기본값과 달리 서버는 첫 사용 시 `stt_backend = 'browser'`, `tts_backend`는 macOS에서 `macos_say`, 그 외에는 `browser`로 행을 만듭니다.
 

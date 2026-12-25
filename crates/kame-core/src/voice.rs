@@ -4,7 +4,7 @@
 use crate::{
     error::{AppError, Result},
     failover, remote,
-    voice_live::{gemini, LIVE_BACKENDS},
+    voice_live::{gemini, LIVE_BACKENDS, LIVE_OUTPUTS},
     AppState, Core,
 };
 use axum::{
@@ -120,6 +120,7 @@ pub(crate) async fn effective_live(core: &Core) -> Result<(VoiceSettings, ApiKey
                         live_backend: hub.settings.live_backend,
                         live_model: hub.settings.live_model,
                         live_voice: hub.settings.live_voice,
+                        live_output: hub.settings.live_output,
                         live_idle_minutes: hub.settings.live_idle_minutes,
                         live_google_key_set: hub.settings.live_google_key_set,
                         live_openai_key_set: hub.settings.live_openai_key_set,
@@ -157,6 +158,7 @@ async fn put_settings(
         ("voice_mode", &change.voice_mode, &VOICE_MODES),
         ("language", &change.language, &LANGUAGES),
         ("live_backend", &change.live_backend, &LIVE_BACKENDS),
+        ("live_output", &change.live_output, &LIVE_OUTPUTS),
     ] {
         if value.as_deref().is_some_and(|value| !known.contains(&value)) {
             let known = known.join(", ");
@@ -210,7 +212,8 @@ async fn put_settings(
             live_character_name =
                 CASE WHEN ?20 IS NULL THEN live_character_name ELSE NULLIF(?20, '') END,
             live_character_persona =
-                CASE WHEN ?21 IS NULL THEN live_character_persona ELSE NULLIF(?21, '') END
+                CASE WHEN ?21 IS NULL THEN live_character_persona ELSE NULLIF(?21, '') END,
+            live_output = COALESCE(?22, live_output)
          WHERE id = 'default'",
     )
     .bind(change.stt_backend)
@@ -234,6 +237,7 @@ async fn put_settings(
     .bind(change.live_computer_use_effort.as_deref().map(str::trim))
     .bind(change.live_character_name.as_deref().map(str::trim))
     .bind(change.live_character_persona.as_deref().map(str::trim))
+    .bind(change.live_output)
     .execute(&core.store.db)
     .await?;
     Ok(Json(load(&core).await?))
@@ -343,7 +347,7 @@ async fn preview_voice(
 }
 
 /// Where the user puts Piper models.
-fn voices_dir(core: &Core) -> PathBuf {
+pub(crate) fn voices_dir(core: &Core) -> PathBuf {
     core.store.data_dir().join("voices")
 }
 
@@ -434,6 +438,7 @@ pub(crate) async fn load(core: &Core) -> Result<VoiceSettings> {
                 live_backend: r.try_get("live_backend")?,
                 live_model: r.try_get("live_model")?,
                 live_voice: r.try_get("live_voice")?,
+                live_output: r.try_get("live_output")?,
                 live_idle_minutes: r.try_get("live_idle_minutes")?,
                 live_google_key_set: r
                     .try_get::<Option<String>, _>("live_google_api_key")?
@@ -523,6 +528,7 @@ mod tests {
             "auto_speak_reply": false, "language": "auto", "voice_id": null,
             "speech_rate": 1.25, "custom_tts_url": null, "custom_tts_cmd": null,
             "live_backend": "off", "live_model": null, "live_voice": null, "live_idle_minutes": 10,
+            "live_output": "model",
             "live_google_key_set": false, "live_openai_key_set": false,
             "live_override": false,
             "live_computer_use_ai": null, "live_computer_use_model": null,
@@ -536,6 +542,7 @@ mod tests {
             "custom_tts_url": "http://localhost:8880/v1/audio/speech",
             "custom_tts_cmd": "tts --out {out} {text}",
             "live_backend": "gemini_live", "live_model": "gemini-x", "live_voice": "Kore", "live_idle_minutes": 30,
+            "live_output": "tts",
             "live_computer_use_ai": "claude", "live_computer_use_model": "sonnet",
             "live_computer_use_effort": "low",
             "live_character_name": "카메", "live_character_persona": "친절하고 유쾌한 말투로 답한다."});
@@ -550,6 +557,7 @@ mod tests {
             ("voice_mode", "on"),
             ("language", "xx"),
             ("live_backend", "siri"),
+            ("live_output", "speaker"),
             ("live_computer_use_effort", "extreme"),
             ("custom_tts_url", "file:///etc/passwd"),
             ("custom_tts_cmd", "sh -c 'tts {text}'"),

@@ -1,8 +1,10 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { liveVoiceUrl, type LiveVoiceContextParams } from "./api";
 import {
+  decodeFile,
   decodePcm,
   encodePcm,
+  inOrder,
   isLiveBackend,
   MIC_RATE,
   pcmChunker,
@@ -92,25 +94,34 @@ function createPlayer(context: AudioContext, initialVolume: number) {
   const window = new Float32Array(analyser.fftSize);
   const sources = new Set<AudioBufferSourceNode>();
   let nextPlayTime = 0;
+  const schedule = (buffer: AudioBuffer) => {
+    const source = context.createBufferSource();
+    source.buffer = buffer;
+    source.connect(gain);
+    source.onended = () => sources.delete(source);
+    sources.add(source);
+    if (nextPlayTime < context.currentTime) nextPlayTime = context.currentTime + LEAD_S;
+    source.start(nextPlayTime);
+    nextPlayTime += buffer.duration;
+  };
+  const files = inOrder(schedule);
   return {
     play(samples: Float32Array<ArrayBuffer>, rate: number) {
       if (samples.length === 0) return;
       const buffer = context.createBuffer(1, samples.length, rate);
       buffer.copyToChannel(samples, 0);
-      const source = context.createBufferSource();
-      source.buffer = buffer;
-      source.connect(gain);
-      source.onended = () => sources.delete(source);
-      sources.add(source);
-      if (nextPlayTime < context.currentTime) nextPlayTime = context.currentTime + LEAD_S;
-      source.start(nextPlayTime);
-      nextPlayTime += buffer.duration;
+      schedule(buffer);
+    },
+    /** A whole audio file, such as what TTS made. */
+    playFile(data: string) {
+      files.push(async () => context.decodeAudioData(decodeFile(data)));
     },
     setVolume(volume: number) {
       gain.gain.value = volume;
     },
     /** Barge-in: silence at once. */
     stop() {
+      files.reset();
       for (const source of sources) {
         source.onended = null;
         source.stop();
@@ -224,6 +235,7 @@ function openCall({ context, onEvent, onEnd, onFail }: Handlers): Call {
       }
       problem = event.type === "error" ? event.message : "";
       if (event.type === "audio") player.play(decodePcm(event.data), event.sample_rate);
+      else if (event.type === "speech") player.playFile(event.data);
       else if (event.type === "interrupted") player.stop();
       else if (event.type === "ready" && !ready) {
         ready = true;

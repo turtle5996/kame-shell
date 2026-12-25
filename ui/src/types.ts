@@ -594,6 +594,8 @@ export interface VoiceSettings {
   live_model?: string | null;
   /** Built-in voice name of the live backend; its default one when empty. */
   live_voice?: string | null;
+  /** Whose voice Gemini Live calls are heard in. Servers that do not know it leave it out. */
+  live_output?: "model" | "tts";
   /** Minutes without talk before a live call is ended; 0 never. Servers that do not know it leave it out. */
   live_idle_minutes?: number;
   /** Whether a key only for Gemini Live calls is saved; the key itself is never sent. */

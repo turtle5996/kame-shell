@@ -161,6 +161,45 @@ fn gemini_output() {
 }
 
 #[test]
+fn gemini_hands_its_words_to_tts() {
+    let mut gemini = Gemini::new("m", None).through_tts();
+    let mut on = |content: Value| gemini.on_server(&json!({"serverContent": content}));
+    let words = |text: &str| json!({"outputTranscription": {"text": text}});
+    let heard = |text: &str| json!({"inputTranscription": {"text": text}});
+    let say = |text: &str| Action::Say(text.into());
+    let interrupted = || Action::Tell(LiveServerMsg::Interrupted);
+
+    let part = json!({"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AQI="}});
+    assert_eq!(on(json!({"modelTurn": {"parts": [part]}})), []);
+    assert_eq!(on(words("네. 그리고")), [say("네.")]);
+    assert_eq!(
+        on(json!({"generationComplete": true})),
+        [say("그리고"), said(Role::Assistant, "네. 그리고")]
+    );
+    assert_eq!(on(json!({"turnComplete": true})), []);
+
+    // It may still be heard, though the model is done.
+    assert_eq!(on(heard(" ")), []);
+    assert_eq!(on(heard("잠깐")), [interrupted()]);
+    assert_eq!(on(heard("만")), []);
+
+    // Nothing was said since.
+    assert_eq!(on(json!({"turnComplete": true})), [said(Role::User, "잠깐만")]);
+    assert_eq!(on(heard("저기")), []);
+
+    // What is cut off is not said.
+    assert_eq!(on(words("그건")), [said(Role::User, "저기")]);
+    assert_eq!(on(json!({"interrupted": true})), [interrupted(), said(Role::Assistant, "그건")]);
+    assert_eq!(on(json!({"turnComplete": true})), []);
+
+    on(words("찾아볼게요"));
+    let calls = gemini.on_server(&json!({"toolCall": {"functionCalls": [
+        {"id": "1", "name": WORKER_STATUS, "args": {}},
+    ]}}));
+    assert_eq!(calls, [say("찾아볼게요"), Action::Call(call("1", WORKER_STATUS, json!({})))]);
+}
+
+#[test]
 fn gemini_tools() {
     let mut gemini = Gemini::new("m", None);
     let calls = gemini.on_server(&json!({"toolCall": {"functionCalls": [
@@ -572,7 +611,11 @@ impl Server {
     }
 
     async fn open(&self) -> Client {
-        let url = format!("ws://{}/ws/voice/live?token=t", self.address);
+        self.open_with("").await
+    }
+
+    async fn open_with(&self, query: &str) -> Client {
+        let url = format!("ws://{}/ws/voice/live?token=t{query}", self.address);
         Client(connect_async(url).await.unwrap().0)
     }
 }
@@ -1083,4 +1126,163 @@ async fn search_calls_tool_finds_matching_transcripts_and_skips_tools() {
         .await
         .unwrap();
     assert!(missing.contains("찾지 못했습니다"), "{missing}");
+}
+
+/// A Gemini Live call with TTS: `script` is what the TTS program does.
+#[cfg(unix)]
+async fn speaking(script: &str, steps: Vec<(&'static str, Vec<Value>)>) -> Server {
+    let server = Server::start().await;
+    server.configure("gemini_live").await;
+    let command = format!("sh -c '{script}; printf %s \"$KAME_TTS_TEXT\" > {{out}}' tts");
+    server
+        .change(json!({"live_output": "tts", "tts_backend": "custom_cmd",
+            "custom_tts_cmd": command}))
+        .await;
+    let base = backend(
+        "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+        steps,
+    );
+    server.save_key(Provider::Google, base.await).await;
+    server
+}
+
+fn words(text: &str) -> Value {
+    json!({"serverContent": {"outputTranscription": {"text": text}}})
+}
+
+fn complete() -> Value {
+    json!({"serverContent": {"generationComplete": true}})
+}
+
+fn setup() -> (&'static str, Vec<Value>) {
+    ("functionDeclarations", vec![json!({"setupComplete": {}})])
+}
+
+#[cfg(unix)]
+impl Client {
+    /// The text a `speech` or other message has; the audio is the text here.
+    async fn heard(&mut self) -> (String, String) {
+        let message = self.next().await.unwrap();
+        let kind = message["type"].as_str().unwrap().to_owned();
+        let text = match kind.as_str() {
+            "speech" => {
+                let audio = STANDARD.decode(message["data"].as_str().unwrap()).unwrap();
+                String::from_utf8(audio).unwrap()
+            }
+            "error" => message["message"].as_str().unwrap().to_owned(),
+            _ => message["text"].as_str().unwrap_or_default().to_owned(),
+        };
+        (kind, text)
+    }
+}
+
+fn of(kind: &str, text: &str) -> (String, String) {
+    (kind.into(), text.into())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tts_says_the_sentences_in_order() {
+    let server = speaking(
+        r#"case "$KAME_TTS_TEXT" in 첫*) sleep 0.3;; 둘*) exit 1;; 셋*) exit 1;; esac"#,
+        vec![
+            setup(),
+            (r#""data":"AAA=""#, vec![words("첫 문장. 둘째. 셋째. 넷"), words("째."), complete()]),
+            ("never", vec![]),
+        ],
+    )
+    .await;
+    let mut client = server.open_with("&speech=1").await;
+    assert_eq!(client.heard().await.0, "ready");
+    client.send(json!({"type": "audio", "data": "AAA="})).await;
+    assert_eq!(client.heard().await, of("transcript", "첫 문장. 둘째. 셋째. 넷째."));
+    assert_eq!(client.heard().await, of("speech", "첫 문장."));
+    // Told once, and the rest is still said.
+    let (kind, message) = client.heard().await;
+    assert!(kind == "error" && message.contains("TTS"), "{kind} {message}");
+    assert_eq!(client.heard().await, of("speech", "넷째."));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn nothing_old_is_said_after_an_interruption() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("finished");
+    let script = format!(
+        r#"case "$KAME_TTS_TEXT" in 느린*) sleep 1; touch "{}";; esac"#,
+        marker.display()
+    );
+    let server = speaking(
+        &script,
+        vec![
+            setup(),
+            (r#""data":"AAA=""#, vec![words("빠른 말. 느린 말. 남은 말."), complete()]),
+            (r#""data":"BBBB""#, vec![json!({"serverContent": {"interrupted": true}})]),
+            (r#""data":"CCCB""#, vec![words("새 대답."), complete()]),
+            ("never", vec![]),
+        ],
+    )
+    .await;
+    let mut client = server.open_with("&speech=1").await;
+    assert_eq!(client.heard().await.0, "ready");
+    client.send(json!({"type": "audio", "data": "AAA="})).await;
+    assert_eq!(client.heard().await.0, "transcript");
+    assert_eq!(client.heard().await, of("speech", "빠른 말."));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    client.send(json!({"type": "audio", "data": "BBBB"})).await;
+    assert_eq!(client.heard().await.0, "interrupted");
+    client.send(json!({"type": "audio", "data": "CCCB"})).await;
+    assert_eq!(client.heard().await, of("transcript", "새 대답."));
+    assert_eq!(client.heard().await, of("speech", "새 대답."));
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(!marker.exists(), "the TTS program went on");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_farewell_is_said_before_hanging_up() {
+    let server = speaking(
+        "sleep 0.5",
+        vec![
+            (
+                "functionDeclarations",
+                vec![
+                    json!({"setupComplete": {}}),
+                    words("안녕히 가세요."),
+                    json!({"toolCall": {"functionCalls": [{"id": "c", "name": END_CALL, "args": {}}]}}),
+                ],
+            ),
+            ("functionResponses", vec![]),
+            ("never", vec![]),
+        ],
+    )
+    .await;
+    let mut client = server.open_with("&speech=1").await;
+    assert_eq!(client.heard().await.0, "ready");
+    assert_eq!(client.heard().await.0, "tool_status");
+    assert_eq!(client.heard().await, of("speech", "안녕히 가세요."));
+    assert_eq!(client.heard().await.0, "ended");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn clients_that_do_not_ask_for_speech_keep_the_voice_of_the_model() {
+    let part = json!({"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AQI="}});
+    let server = speaking(
+        "true",
+        vec![
+            setup(),
+            (
+                r#""data":"AAA=""#,
+                vec![json!({"serverContent": {"modelTurn": {"parts": [part]}}}), words("네."), complete()],
+            ),
+            ("never", vec![]),
+        ],
+    )
+    .await;
+    let mut client = server.open().await;
+    assert_eq!(client.heard().await.0, "ready");
+    client.send(json!({"type": "audio", "data": "AAA="})).await;
+    client.expect(json!({"type": "audio", "data": "AQI=", "sample_rate": 24000})).await;
+    assert_eq!(client.heard().await, of("transcript", "네."));
 }

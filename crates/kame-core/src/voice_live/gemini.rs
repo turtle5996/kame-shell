@@ -1,6 +1,9 @@
 //! Gemini's Live API: <https://ai.google.dev/api/live>.
 
-use super::{socket_url, speech, transcript, Action, Dialect, ToolCall, ToolResult, SLOW_TOOLS, TOOLS};
+use super::{
+    socket_url, speaker::Splitter, speech, transcript, Action, Dialect, ToolCall, ToolResult,
+    SLOW_TOOLS, TOOLS,
+};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use kame_protocol::{LiveClientMsg, LiveServerMsg, Role};
 use serde::Serialize;
@@ -111,6 +114,10 @@ pub struct Gemini {
     spoken: String,
     /// The model has begun to answer.
     answering: bool,
+    /// Set if the answer is said by TTS, sentence by sentence, not by the model.
+    sentences: Option<Splitter>,
+    /// TTS was given something to say since the last interruption.
+    said_aloud: bool,
     /// Calls whose result is no longer wanted, as the user spoke meanwhile.
     canceled: HashSet<String>,
 }
@@ -124,6 +131,8 @@ impl Gemini {
             heard: String::new(),
             spoken: String::new(),
             answering: false,
+            sentences: None,
+            said_aloud: false,
             canceled: HashSet::new(),
         }
     }
@@ -133,6 +142,33 @@ impl Gemini {
         let code = if language == "en" { "en-US" } else { "ko-KR" };
         self.language = takes_language(&self.model).then_some(code);
         self
+    }
+
+    /// Drops the audio of the model and gives its words out to be said by TTS.
+    pub fn through_tts(mut self) -> Self {
+        self.sentences = Some(Splitter::default());
+        self
+    }
+
+    fn say(&mut self, sentences: impl IntoIterator<Item = String>, actions: &mut Vec<Action>) {
+        for sentence in sentences {
+            self.said_aloud = true;
+            actions.push(Action::Say(sentence));
+        }
+    }
+
+    /// The end of what there is to say, though no sentence ends there.
+    fn say_rest(&mut self, actions: &mut Vec<Action>) {
+        let rest = self.sentences.as_mut().and_then(Splitter::flush);
+        self.say(rest, actions);
+    }
+
+    fn interrupt(&mut self, actions: &mut Vec<Action>) {
+        if let Some(sentences) = &mut self.sentences {
+            sentences.clear();
+        }
+        self.said_aloud = false;
+        actions.push(Action::Tell(LiveServerMsg::Interrupted));
     }
 
     fn in_background(&self, tool: &str) -> bool {
@@ -151,12 +187,22 @@ impl Gemini {
         let is = |field: &str| content[field] == true;
         let piece = |field: &str| content[field]["text"].as_str().unwrap_or_default();
         if is("interrupted") {
-            actions.push(Action::Tell(LiveServerMsg::Interrupted));
+            self.interrupt(actions);
             // What is heard from here on belongs to the next turn.
             actions.extend(self.take_spoken());
             self.answering = false;
         }
-        self.heard.push_str(piece("inputTranscription"));
+        let heard = piece("inputTranscription");
+        // TTS may still be heard when the model no longer counts as talking, and
+        // so would not say that it was interrupted.
+        if self.said_aloud
+            && !self.answering
+            && self.heard.trim().is_empty()
+            && !heard.trim().is_empty()
+        {
+            self.interrupt(actions);
+        }
+        self.heard.push_str(heard);
         let parts = content["modelTurn"]["parts"].as_array().map_or(&[][..], Vec::as_slice);
         let said = piece("outputTranscription");
         if !self.answering && (!parts.is_empty() || !said.is_empty()) {
@@ -164,11 +210,17 @@ impl Gemini {
             actions.extend(self.take_heard());
         }
         self.spoken.push_str(said);
-        let audio = parts.iter().map(|part| &part["inlineData"]);
-        let audio =
-            audio.filter(|a| a["mimeType"].as_str().is_some_and(|m| m.starts_with("audio/")));
-        actions.extend(audio.filter_map(|a| a["data"].as_str()).map(speech));
+        if let Some(sentences) = &mut self.sentences {
+            let done = sentences.push(said);
+            self.say(done, actions);
+        } else {
+            let audio = parts.iter().map(|part| &part["inlineData"]);
+            let audio =
+                audio.filter(|a| a["mimeType"].as_str().is_some_and(|m| m.starts_with("audio/")));
+            actions.extend(audio.filter_map(|a| a["data"].as_str()).map(speech));
+        }
         if is("generationComplete") || is("turnComplete") {
+            self.say_rest(actions);
             actions.extend(self.take_heard());
             actions.extend(self.take_spoken());
         }
@@ -261,6 +313,7 @@ impl Dialect for Gemini {
         let calls = event["toolCall"]["functionCalls"].as_array();
         if calls.is_some() {
             actions.extend(self.take_heard());
+            self.say_rest(&mut actions);
         }
         actions.extend(calls.into_iter().flatten().map(|call| {
             Action::Call(ToolCall {

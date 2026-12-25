@@ -769,7 +769,8 @@ export interface LiveVoiceContextParams {
 /** Where a live call sends what it hears and gets the answers from. */
 export async function liveVoiceUrl(context?: LiveVoiceContextParams): Promise<string> {
   const { url, token } = await connect();
-  const query = new URLSearchParams({ token });
+  // `speech`: this client can play what TTS says, not only the model's PCM.
+  const query = new URLSearchParams({ token, speech: "1" });
   if (context?.nodeId) query.set("node_id", context.nodeId);
   if (context?.projectId) query.set("project_id", context.projectId);
   return `${url.replace(/^http/, "ws")}/ws/voice/live?${query}`;

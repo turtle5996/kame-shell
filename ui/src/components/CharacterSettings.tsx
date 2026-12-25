@@ -52,6 +52,9 @@ function PersonaCard({ online, active }: { online: boolean; active: boolean }) {
   const [persona, setPersona] = useState("");
   const [savedName, setSavedName] = useState("");
   const [savedPersona, setSavedPersona] = useState("");
+  // Unset with a server that does not know it.
+  const [output, setOutput] = useState<VoiceSettings["live_output"]>();
+  const [browserTts, setBrowserTts] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [loadError, setLoadError] = useState("");
   const saving = useJob();
@@ -63,6 +66,8 @@ function PersonaCard({ online, active }: { online: boolean; active: boolean }) {
     setPersona(nextPersona);
     setSavedName(nextName);
     setSavedPersona(nextPersona);
+    setOutput(settings.live_output);
+    setBrowserTts(settings.tts_backend === "browser");
     setLoaded(true);
     setLoadError("");
   };
@@ -96,11 +101,18 @@ function PersonaCard({ online, active }: { online: boolean; active: boolean }) {
     });
   };
 
+  // Saved at once, leaving what is typed below as it is.
+  const saveOutput = (live_output: VoiceSettings["live_output"]) => {
+    void saving.run("save", async () => {
+      setOutput((await api.saveVoiceSettings({ live_output })).live_output);
+    });
+  };
+
   return (
     <Card
       title="성격 · 말투"
       hint="실시간 음성 통화에서 캐릭터가 어떻게 말할지 정합니다. 다음 통화부터 적용됩니다."
-      keywords="성격 말투 페르소나 프롬프트 이름 캐릭터 통화"
+      keywords="성격 말투 페르소나 프롬프트 이름 캐릭터 통화 목소리 TTS"
     >
       <Row
         title="캐릭터 이름"
@@ -115,6 +127,29 @@ function PersonaCard({ online, active }: { online: boolean; active: boolean }) {
             disabled={!online || !loaded || busy}
             onChange={(e) => setName(e.target.value)}
           />
+        </div>
+      </Row>
+      <Row
+        title="통화 목소리"
+        hint={
+          browserTts
+            ? "음성 설정의 TTS가 '브라우저'라서 통화에는 쓸 수 없습니다. 다른 TTS 엔진을 고르면 선택할 수 있습니다."
+            : "'TTS 설정 사용'은 음성 설정의 TTS 엔진·목소리·속도로 말합니다. Gemini Live에서만, 다음 통화부터 적용됩니다."
+        }
+      >
+        <div className="w-52 shrink-0">
+          <select
+            aria-label="통화 목소리"
+            className={FIELD}
+            value={output ?? "model"}
+            disabled={!online || !output || busy}
+            onChange={(e) => saveOutput(e.target.value as VoiceSettings["live_output"])}
+          >
+            <option value="model">모델 기본 목소리</option>
+            <option value="tts" disabled={browserTts}>
+              TTS 설정 사용
+            </option>
+          </select>
         </div>
       </Row>
       <Block>
@@ -519,7 +554,7 @@ function OverlayCard() {
             onChange={(e) => setPreferences({ overlayScale: Number(e.target.value) / 100 })}
             className="min-w-0 flex-1 accent-shell"
           />
-          <output className="w-10 text-right font-semibold tabular-nums">{Math.round(overlayScale * 100)}%</output>
+          <output className="w-12 text-right font-semibold tabular-nums">{Math.round(overlayScale * 100)}%</output>
         </div>
       </Row>
       {tauri ? (

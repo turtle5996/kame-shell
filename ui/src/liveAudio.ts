@@ -72,6 +72,37 @@ export function decodePcm(base64: string): Float32Array<ArrayBuffer> {
   return samples;
 }
 
+/** The bytes of a `speech` message, which are a whole audio file. */
+export function decodeFile(base64: string): ArrayBuffer {
+  return Uint8Array.from(atob(base64), (c) => c.charCodeAt(0)).buffer;
+}
+
+/**
+ * Uses what asynchronous work gives in the order the work came. `reset` forgets
+ * what has not been used yet. Work that fails is skipped.
+ */
+export function inOrder<T>(use: (value: T) => void) {
+  let chain = Promise.resolve();
+  let generation = 0;
+  return {
+    push(work: () => Promise<T>) {
+      const mine = generation;
+      chain = chain
+        .then(async () => {
+          if (mine !== generation) return;
+          const value = await work();
+          if (mine === generation) use(value);
+        })
+        .catch(() => {});
+    },
+    reset() {
+      generation++;
+      // What was forgotten may never finish.
+      chain = Promise.resolve();
+    },
+  };
+}
+
 /** What was said in one turn. */
 export interface TranscriptLine {
   role: "user" | "assistant";
@@ -92,6 +123,8 @@ export type LiveEvent =
   /** The first one, unless it is an error. Nothing is heard before it. */
   | { type: "ready"; backend: string; model: string; sample_rate: number }
   | { type: "audio"; data: string; sample_rate: number }
+  /** Instead of `audio`, if the voice settings have TTS say the answers. */
+  | { type: "speech"; mime_type: string; data: string }
   | ({ type: "transcript" } & TranscriptLine)
   | { type: "interrupted" }
   | { type: "tool_status"; name: string; status: "running" | "done"; summary?: string }

@@ -190,6 +190,14 @@ function makeHitTest(app: import("pixi.js").Application, PIXI: typeof import("pi
     app.renderer.render(m as unknown as import("pixi.js").DisplayObject, { renderTexture: rt, clear: true });
     const pixels = extract.pixels(rt);
     rt.destroy(true);
+    let anyOpaque = false;
+    for (let i = 3; i < pixels.length; i += 4) {
+      if ((pixels[i] ?? 0) > 20) {
+        anyOpaque = true;
+        break;
+      }
+    }
+    if (!anyOpaque) return null;
     const opaque = (x: number, y: number) => x >= 0 && y >= 0 && x < w && y < h && (pixels[(y * w + x) * 4 + 3] ?? 0) > 20;
     return (clientX, clientY) => {
       const rect = view.getBoundingClientRect();
@@ -273,7 +281,7 @@ export default function Live2DCanvas({ src, coreUrl, mood, level = 0, size = 0, 
         backgroundAlpha: 0,
         antialias: true,
         autoDensity: true,
-        resolution: Math.min(window.devicePixelRatio || 1, 2),
+        resolution: Math.min(window.devicePixelRatio || 1, 2, 4096 / Math.max(w, h, 1)),
       });
       const m = await Live2DModel.from(src, { autoInteract: false });
       if (disposed) {

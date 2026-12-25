@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { decodePcm, encodePcm, pcmChunker, toolText, trackTools } from "../src/liveAudio.ts";
+import { decodeFile, decodePcm, encodePcm, inOrder, pcmChunker, toolText, trackTools } from "../src/liveAudio.ts";
 
 /** Everything the chunker makes of `seconds` of a tone, fed in blocks like the browser does. */
 function resample(rate: number, hz: number, seconds: number) {
@@ -47,4 +47,29 @@ test("the tool that started last is shown until every one is done", () => {
   running = trackTools(running, "kame_ask_node", true);
   assert.equal(toolText(running), "");
   assert.deepEqual(trackTools([], "unknown", true), []);
+});
+
+test("audio files are used in the order they came, unless forgotten", async () => {
+  const used: string[] = [];
+  const queue = inOrder<string>((v) => used.push(v));
+  const later = (value: string, ms: number) => () => new Promise<string>((done) => setTimeout(done, ms, value));
+  const settled = () => new Promise((done) => setTimeout(done, 60));
+  queue.push(later("a", 20));
+  queue.push(() => Promise.reject(new Error("not audio")));
+  queue.push(() => {
+    throw new Error("closed");
+  });
+  queue.push(later("b", 1));
+  await settled();
+  assert.deepEqual(used, ["a", "b"]);
+
+  queue.push(later("old", 20));
+  queue.push(later("older still", 1));
+  queue.reset();
+  // It does not wait for what was forgotten.
+  queue.push(later("new", 1));
+  await settled();
+  assert.deepEqual(used, ["a", "b", "new"]);
+
+  assert.deepEqual([...new Uint8Array(decodeFile("AQL/"))], [1, 2, 255]);
 });

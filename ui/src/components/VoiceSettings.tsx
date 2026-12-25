@@ -569,7 +569,10 @@ interface LiveCardProps {
   onChange: (update: VoiceSettingsChange) => void;
 }
 
-/** Speech-to-speech calls, which use neither the STT nor the TTS backend below. */
+/**
+ * Speech-to-speech calls, which do not use the STT backend below. Gemini Live
+ * ones can be said by the TTS one, as set with the character (`live_output`).
+ */
 function LiveCard({ config, nodes, online, busy, onChange }: LiveCardProps) {
   const live = useLiveVoiceContext();
   const backend = isLiveBackend(config.live_backend) ? config.live_backend : "off";

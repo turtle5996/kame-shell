@@ -74,6 +74,7 @@ fn settings(stt: &str, tts: &str) -> VoiceSettings {
         live_computer_use_ai: None,
         live_computer_use_model: None,
         live_computer_use_effort: None,
+        live_output: "model".into(),
         live_character_name: None,
         live_character_persona: None,
     }

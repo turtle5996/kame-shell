@@ -35,6 +35,10 @@ pub struct VoiceSettings {
     /// A built-in voice of the live backend; `None` is its default.
     #[serde(default)]
     pub live_voice: Option<String>,
+    /// Whose voice a Gemini Live call is heard in: `model` or `tts`, the one of
+    /// these settings.
+    #[serde(default = "default_live_output")]
+    pub live_output: String,
     /// A live call with nothing said for this long is ended; 0 never ends it.
     #[serde(default = "default_live_idle_minutes")]
     pub live_idle_minutes: u32,
@@ -75,6 +79,10 @@ fn default_live_backend() -> String {
     "off".into()
 }
 
+fn default_live_output() -> String {
+    "model".into()
+}
+
 fn default_live_idle_minutes() -> u32 {
     10
 }
@@ -97,6 +105,8 @@ pub struct UpdateVoiceSettings {
     pub live_model: Option<String>,
     #[serde(default)]
     pub live_voice: Option<String>,
+    #[serde(default)]
+    pub live_output: Option<String>,
     /// Values above `MAX_LIVE_IDLE_MINUTES` are lowered to it.
     #[serde(default)]
     pub live_idle_minutes: Option<u32>,
@@ -244,6 +254,9 @@ pub enum LiveServerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
     },
+    /// Base64 of a whole audio file that says a part of the answer, instead of
+    /// `audio`. Only for clients that asked for it with `speech=1`.
+    Speech { mime_type: String, data: String },
     /// Sets the on-screen Live2D avatar's expression or reaction.
     Expression { expression: String },
     /// The call was ended cleanly (for example, the AI hung up when asked).
@@ -315,6 +328,10 @@ mod tests {
             json!({"type": "transcript", "role": "assistant", "text": "네"})
         );
         assert_eq!(
+            to_json(LiveServerMsg::Speech { mime_type: "audio/wav".into(), data: "AAA=".into() }),
+            json!({"type": "speech", "mime_type": "audio/wav", "data": "AAA="})
+        );
+        assert_eq!(
             to_json(LiveServerMsg::Expression { expression: "angry".into() }),
             json!({"type": "expression", "expression": "angry"})
         );
@@ -335,6 +352,7 @@ mod tests {
         assert_eq!((settings.live_backend.as_str(), settings.live_model), ("off", None));
         assert_eq!(settings.live_voice, None);
         assert_eq!(settings.live_idle_minutes, 10);
+        assert_eq!(settings.live_output, "model");
         assert!(!settings.live_google_key_set && !settings.live_openai_key_set);
         assert!(!settings.live_override);
     }

@@ -15,7 +15,7 @@ const PILL_FULL: (f64, f64) = (150.0, 236.0);
 const EXPANDED_FULL: (f64, f64) = (380.0, 340.0);
 const DEFAULT_SCALE: f64 = 1.2;
 const MIN_SCALE: f64 = 0.5;
-const MAX_SCALE: f64 = 4.0;
+const MAX_SCALE: f64 = 10.0;
 pub const DEFAULT_SHORTCUT: &str = "Alt+.";
 const EVENT: &str = "kame://overlay-visibility";
 
@@ -36,6 +36,10 @@ impl Default for LayoutState {
 
 #[derive(Default)]
 struct LayoutState_(Mutex<LayoutState>);
+
+/// Serializes overlay window creation and show/hide across async calls and shortcut events.
+#[derive(Default)]
+struct LifecycleLock(Mutex<()>);
 
 fn clamp_scale(scale: f64) -> f64 {
     if scale.is_finite() { scale.clamp(MIN_SCALE, MAX_SCALE) } else { DEFAULT_SCALE }
@@ -139,6 +143,12 @@ fn emit(app: &AppHandle, visible: bool) {
 }
 
 fn set_visible(app: &AppHandle, visible: bool) -> Result<(), String> {
+    let lock = app.state::<LifecycleLock>();
+    let _guard = lock.0.lock().map_err(|e| e.to_string())?;
+    set_visible_locked(app, visible)
+}
+
+fn set_visible_locked(app: &AppHandle, visible: bool) -> Result<(), String> {
     if visible {
         let w = get_or_create(app)?;
         w.show().map_err(|e| e.to_string())?;
@@ -155,8 +165,10 @@ fn is_visible(app: &AppHandle) -> bool {
 }
 
 fn toggle(app: &AppHandle) -> Result<bool, String> {
+    let lock = app.state::<LifecycleLock>();
+    let _guard = lock.0.lock().map_err(|e| e.to_string())?;
     let next = !is_visible(app);
-    set_visible(app, next)?;
+    set_visible_locked(app, next)?;
     Ok(next)
 }
 
@@ -170,7 +182,13 @@ fn register(app: &AppHandle, spec: &str) -> Result<(), String> {
     }
     gs.on_shortcut(sc, |app, _, ev| {
         if ev.state == ShortcutState::Pressed {
-            let _ = toggle(app);
+            // Building a WebView2 window synchronously on the main/event-loop thread deadlocks on Windows.
+            let app = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                if let Err(e) = toggle(&app) {
+                    eprintln!("overlay: {e}");
+                }
+            });
         }
     })
     .map_err(|e| format!("단축키 등록 실패 / Failed to register '{spec}': {e}"))
@@ -180,6 +198,7 @@ fn register(app: &AppHandle, spec: &str) -> Result<(), String> {
 pub fn setup(app: &AppHandle) {
     app.manage(ShortcutState_::default());
     app.manage(LayoutState_::default());
+    app.manage(LifecycleLock::default());
     match register(app, DEFAULT_SHORTCUT) {
         Ok(()) => *app.state::<ShortcutState_>().0.lock().unwrap() = Some(DEFAULT_SHORTCUT.into()),
         Err(e) => eprintln!("overlay: {e}"),
@@ -187,18 +206,25 @@ pub fn setup(app: &AppHandle) {
 }
 
 #[tauri::command]
-pub fn overlay_toggle(app: AppHandle) -> Result<bool, String> {
-    toggle(&app)
+pub async fn overlay_toggle(app: AppHandle) -> Result<bool, String> {
+    // Must not run synchronously on the main thread: WebviewWindowBuilder::build() deadlocks WebView2 on Windows.
+    tauri::async_runtime::spawn_blocking(move || toggle(&app))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn overlay_show(app: AppHandle) -> Result<(), String> {
-    set_visible(&app, true)
+pub async fn overlay_show(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || set_visible(&app, true))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn overlay_hide(app: AppHandle) -> Result<(), String> {
-    set_visible(&app, false)
+pub async fn overlay_hide(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || set_visible(&app, false))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -342,7 +368,7 @@ mod tests {
         assert_eq!(layout_size(false, 2.0, false), (296.0, 128.0));
         assert_eq!(layout_size(false, 1.0, true), (150.0, 236.0));
         assert_eq!(layout_size(true, 1.0, true), (380.0, 340.0));
-        assert_eq!(layout_size(false, 9.0, false), (592.0, 256.0));
+        assert_eq!(layout_size(false, 15.0, false), (1480.0, 640.0));
         assert_eq!(layout_size(false, 0.1, false), (74.0, 32.0));
     }
 

@@ -32,6 +32,8 @@ export function TasksView({ tasks, systems, projects, online, onBack }: Props) {
   /** Only this server's tasks; null for all. */
   const [filter, setFilter] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
+  const [confirmingClear, setConfirmingClear] = useState(false);
+  const [clearing, setClearing] = useState(false);
   const [failure, setFailure] = useState("");
   /** A moved card is drawn anew in its next column, where it takes the focus back. */
   const moved = useRef<string>(undefined);
@@ -47,6 +49,21 @@ export function TasksView({ tasks, systems, projects, online, onBack }: Props) {
   const attempt = (what: string, job: Promise<void>) => {
     setFailure("");
     job.catch((e: Error) => setFailure(`${what} 못했습니다: ${e.message}`));
+  };
+
+  useEffect(() => {
+    setConfirmingClear(false);
+  }, [filter, visible.length === 0]);
+
+  const clearVisible = () => {
+    const ids = visible.map((t) => t.id);
+    if (ids.length === 0) return;
+    setConfirmingClear(false);
+    setClearing(true);
+    attempt(
+      "작업을 모두 삭제하지",
+      tasks.removeMany(ids).finally(() => setClearing(false)),
+    );
   };
 
   return (
@@ -75,14 +92,49 @@ export function TasksView({ tasks, systems, projects, online, onBack }: Props) {
             />
           ))}
         </div>
-        <button
-          type="button"
-          disabled={!online}
-          onClick={() => setCreating(true)}
-          className={`${PRIMARY} ml-auto`}
-        >
-          + 새 작업
-        </button>
+        <div className="ml-auto flex items-center gap-2">
+          {confirmingClear ? (
+            <div className="flex items-center gap-1.5 text-xs">
+              <span className="text-muted">
+                {chosen ? `${chosen.name} ` : ""}
+                {visible.length}개 모두 삭제할까요?
+              </span>
+              <button
+                type="button"
+                autoFocus
+                onClick={() => setConfirmingClear(false)}
+                className={BUTTON}
+              >
+                취소
+              </button>
+              <button
+                type="button"
+                disabled={!online || clearing}
+                onClick={clearVisible}
+                className={`${BUTTON} text-danger`}
+              >
+                삭제
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              disabled={!online || visible.length === 0 || clearing}
+              onClick={() => setConfirmingClear(true)}
+              className={`${BUTTON} text-muted hover:text-danger`}
+            >
+              {clearing ? "삭제 중…" : "모두 삭제"}
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={!online}
+            onClick={() => setCreating(true)}
+            className={PRIMARY}
+          >
+            + 새 작업
+          </button>
+        </div>
       </header>
 
       {error && <LoadError what="작업을" error={error} onRetry={() => void reload()} />}

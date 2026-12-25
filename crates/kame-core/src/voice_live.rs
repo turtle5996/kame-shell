@@ -4,6 +4,7 @@
 
 pub(crate) mod gemini;
 mod openai;
+mod speaker;
 #[cfg(test)]
 mod tests;
 
@@ -28,6 +29,7 @@ use kame_voice::ApiAccess;
 use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use speaker::Speaker;
 use std::time::Duration;
 use tokio::{
     net::TcpStream,
@@ -41,6 +43,7 @@ use tokio_tungstenite::{
 };
 
 pub(crate) const LIVE_BACKENDS: [&str; 3] = ["off", "gemini_live", "openai_realtime"];
+pub(crate) const LIVE_OUTPUTS: [&str; 2] = ["model", "tts"];
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// The user waits in silence for a tool. What takes longer goes on in its chat.
@@ -96,10 +99,14 @@ pub(crate) struct LiveContext {
 pub(crate) struct LiveQuery {
     pub node_id: Option<String>,
     pub project_id: Option<String>,
+    /// `1` if the client can play `speech` messages, so TTS may be used.
+    pub speech: Option<String>,
 }
 /// Time after `kame_end_call` for a farewell to finish before closing.
 const HANG_UP_DELAY: Duration =
     if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(2) };
+/// How much longer the farewell may take if TTS says it.
+const HANG_UP_WAIT: Duration = Duration::from_secs(13);
 /// How many workers are listed when no one is asked about.
 const LISTED_WORKERS: u32 = 5;
 /// What `live_idle_minutes` counts; short in tests so that they do not wait.
@@ -126,6 +133,8 @@ enum Action {
     /// The setup was accepted.
     Ready,
     Tell(LiveServerMsg),
+    /// A sentence for TTS to say.
+    Say(String),
     Reply(Value),
     Call(ToolCall),
     /// The session cannot go on.
@@ -289,7 +298,11 @@ struct Session {
 }
 
 impl Session {
-    fn new(settings: &VoiceSettings, keys: &kame_voice::ApiKeys) -> Result<Self, String> {
+    fn new(
+        settings: &VoiceSettings,
+        keys: &kame_voice::ApiKeys,
+        through_tts: bool,
+    ) -> Result<Self, String> {
         let model = |default: &str| settings.live_model.clone().unwrap_or_else(|| default.into());
         let key = |access: &ApiAccess, missing: &str| access.key.clone().ok_or(missing.to_owned());
         let idle = (settings.live_idle_minutes > 0).then(|| IDLE_UNIT * settings.live_idle_minutes);
@@ -302,10 +315,12 @@ impl Session {
                 )?;
                 let model = gemini::model_name(&model(gemini::DEFAULT_MODEL));
                 let request = gemini::request(keys.google.base_url.as_deref(), &key)?;
-                let dialect = Box::new(
-                    gemini::Gemini::new(&model, settings.live_voice.as_deref())
-                        .speaking(&settings.language),
-                );
+                let mut dialect = gemini::Gemini::new(&model, settings.live_voice.as_deref())
+                    .speaking(&settings.language);
+                if through_tts {
+                    dialect = dialect.through_tts();
+                }
+                let dialect = Box::new(dialect);
                 Ok(Self {
                     backend: gemini::BACKEND,
                     service: "Gemini",
@@ -350,8 +365,9 @@ pub(crate) async fn connect(
         active_project_id: clean(query.project_id),
         ..Default::default()
     };
+    let speech = query.speech.as_deref() == Some("1");
     upgrade.max_message_size(MAX_CLIENT_MESSAGE).on_upgrade(move |mut client| async move {
-        if let Err(message) = run(&core, &mut client, ctx).await {
+        if let Err(message) = run(&core, &mut client, ctx, speech).await {
             tracing::warn!(message, "live voice ended");
             // Fails if it is the client who is gone.
             let _ = tell(&mut client, LiveServerMsg::Error { message }).await;
@@ -360,13 +376,29 @@ pub(crate) async fn connect(
     })
 }
 
-async fn run(core: &AppState, client: &mut WebSocket, mut ctx: LiveContext) -> Result<(), String> {
+async fn run(
+    core: &AppState,
+    client: &mut WebSocket,
+    mut ctx: LiveContext,
+    speech: bool,
+) -> Result<(), String> {
     let text = |error: AppError| error.message;
     let (settings, keys) = voice::effective_live(core).await.map_err(text)?;
     ctx.computer_use_ai = settings.live_computer_use_ai.clone();
     ctx.computer_use_model = settings.live_computer_use_model.clone();
     ctx.computer_use_effort = settings.live_computer_use_effort.clone();
-    let session = Session::new(&settings, &keys)?;
+    let through_tts = speech
+        && settings.live_output == "tts"
+        && settings.live_backend == gemini::BACKEND
+        && settings.tts_backend != "browser";
+    let session = Session::new(&settings, &keys, through_tts)?;
+    let speaker = if through_tts {
+        // Those of the AI providers: the keys for live calls are only for those.
+        let keys = voice::api_keys(core).await.map_err(text)?;
+        Speaker::new(settings.clone(), keys, voice::voices_dir(core))
+    } else {
+        Speaker::default()
+    };
     let instructions = instructions(
         core,
         &ctx,
@@ -376,7 +408,7 @@ async fn run(core: &AppState, client: &mut WebSocket, mut ctx: LiveContext) -> R
     .await
     .map_err(text)?;
     let mut log = CallLog::new(&core.store.db);
-    let result = converse(core, client, session, &instructions, &ctx, &mut log).await;
+    let result = converse(core, client, session, speaker, &instructions, &ctx, &mut log).await;
     log.end(result.as_ref().err()).await;
     result
 }
@@ -513,6 +545,7 @@ async fn converse(
     core: &AppState,
     client: &mut WebSocket,
     session: Session,
+    mut speaker: Speaker,
     instructions: &str,
     ctx: &LiveContext,
     log: &mut CallLog,
@@ -534,6 +567,7 @@ async fn converse(
     let mut in_flight = 0usize;
     let (finished, mut results) = mpsc::unbounded_channel::<(ToolCall, ToolResult)>();
     loop {
+        let hang_up = hang_up_at.map(|at| speaker.done_by(at, at + HANG_UP_WAIT));
         tokio::select! {
             frame = client.recv(), if ready => {
                 let text = match frame {
@@ -549,6 +583,9 @@ async fn converse(
                 ) || matches!(&message, Ok(LiveClientMsg::Image { .. }))
                 {
                     last_activity = Instant::now();
+                }
+                if matches!(&message, Ok(LiveClientMsg::Text { .. })) {
+                    speaker.new_turn();
                 }
                 match message.and_then(|message| dialect.on_client(message)) {
                     Ok(events) => for event in events {
@@ -583,10 +620,20 @@ async fn converse(
                             LiveServerMsg::Ready { backend, model, sample_rate: OUTPUT_RATE }
                         }
                         Action::Tell(message) => {
+                            if message == LiveServerMsg::Interrupted {
+                                speaker.interrupt();
+                            }
                             if let LiveServerMsg::Transcript { role, text } = &message {
+                                if *role == Role::User {
+                                    speaker.new_turn();
+                                }
                                 log.add("transcript", Some(role.as_str()), None, text).await;
                             }
                             message
+                        }
+                        Action::Say(sentence) => {
+                            speaker.say(sentence);
+                            continue;
                         }
                         Action::Reply(event) => {
                             send(&mut upstream, service, event).await?;
@@ -674,15 +721,20 @@ async fn converse(
                     }
                 }
             }
+            Some(said) = speaker.next(), if speaker.busy() => {
+                last_activity = Instant::now();
+                let Some(message) = said else { continue };
+                if tell(client, message).await.is_err() { break }
+            }
             () = sleep_until(deadline), if !ready => return Err(too_slow()),
-            () = sleep_until(hang_up_at.unwrap_or_else(Instant::now)),
-                if hang_up_at.is_some() =>
+            () = sleep_until(hang_up.unwrap_or_else(Instant::now)),
+                if hang_up.is_some() =>
             {
                 let _ = tell(client, LiveServerMsg::Ended).await;
                 break;
             }
             () = sleep_until(last_activity + idle.unwrap_or_default()),
-                if ready && idle.is_some() && in_flight == 0 =>
+                if ready && idle.is_some() && in_flight == 0 && !speaker.busy() =>
             {
                 let message: String = "오랫동안 대화가 없어 라이브 통화를 자동으로 종료했습니다.".into();
                 log.end_reason = Some(message.clone());
@@ -726,6 +778,7 @@ fn is_activity(action: &Action) -> bool {
     matches!(
         action,
         Action::Call(_)
+            | Action::Say(_)
             | Action::Tell(
                 LiveServerMsg::Audio { .. }
                     | LiveServerMsg::Transcript { .. }
