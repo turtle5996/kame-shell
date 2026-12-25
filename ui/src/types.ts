@@ -622,10 +622,11 @@ export type VoiceSettingsChange = Partial<VoiceSettings> & {
   live_openai_api_key?: string;
 };
 
-/** A Korean voice of Gemini's extended library. */
+/** A Korean or Japanese voice of Gemini's extended library. */
 export interface LiveVoice {
   id: string;
   name: string;
+  language?: string | null;
   gender?: string | null;
   description?: string | null;
 }

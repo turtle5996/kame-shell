@@ -279,13 +279,16 @@ async fn voices(State(core): State<AppState>) -> Result<Json<VoiceList>> {
     Ok(Json(VoiceList { voices, voices_dir: dir.to_string_lossy().into_owned() }))
 }
 
-/// The Korean voices Gemini Live offers beyond its basic ones.
+/// The Korean and Japanese voices Gemini Live offers beyond its basic ones.
 async fn live_voices(State(core): State<AppState>) -> Result<Json<Vec<gemini::LibraryVoice>>> {
     let (_, keys) = effective_live(&core).await?;
     let key = keys.google.key.ok_or_else(|| {
-        AppError::new(StatusCode::NOT_IMPLEMENTED, "Gemini API 키를 저장하면 한국어 목소리를 불러옵니다.")
+        AppError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "Gemini API 키를 저장하면 한국어·일본어 목소리를 불러옵니다.",
+        )
     })?;
-    let voices = gemini::list_korean_voices(keys.google.base_url.as_deref(), &key).await;
+    let voices = gemini::list_library_voices(keys.google.base_url.as_deref(), &key).await;
     Ok(Json(voices.map_err(|e| AppError::new(StatusCode::BAD_GATEWAY, e))?))
 }
 

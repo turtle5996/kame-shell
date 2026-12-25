@@ -42,6 +42,8 @@ export interface Preferences {
   pinnedProjects: string[];
   /** Floating voice overlay can be called by its shortcut. */
   overlayEnabled: boolean;
+  /** Automatically start a live voice call when the floating overlay opens. */
+  overlayAutoCall: boolean;
   overlayShortcut: string;
   /** Data URL of a PNG/GIF/WebP character for the overlay; the blue orb when empty. */
   overlayAvatar: string;
@@ -104,6 +106,7 @@ const DEFAULTS: Preferences = {
   permissionsOnboardingDismissed: false,
   pinnedProjects: [],
   overlayEnabled: true,
+  overlayAutoCall: true,
   overlayShortcut: DEFAULT_OVERLAY_SHORTCUT,
   overlayAvatar: "",
   overlayAvatarKind: "",
@@ -158,6 +161,7 @@ function load(): Preferences {
         ? stored.pinnedProjects.filter((id) => typeof id === "string")
         : [],
       overlayEnabled: stored.overlayEnabled !== false,
+      overlayAutoCall: stored.overlayAutoCall !== false,
       overlayShortcut:
         typeof stored.overlayShortcut === "string" && stored.overlayShortcut
           ? stored.overlayShortcut

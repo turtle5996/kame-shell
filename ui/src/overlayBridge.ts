@@ -24,7 +24,7 @@ interface Options {
 
 /** Keeps the floating mini window in step with the call, and obeys its buttons. */
 export function useOverlayBridge({ live, activeNodeName, defaultBackend }: Options) {
-  const { overlayShortcut, overlayEnabled, overlayAvatar, overlayAvatarKind, overlayOpacity, overlayScale, overlayFraming } = usePreferences();
+  const { overlayShortcut, overlayEnabled, overlayAutoCall, overlayAvatar, overlayAvatarKind, overlayOpacity, overlayScale, overlayFraming } = usePreferences();
   const coreVersion = useSyncExternalStore(subscribeCubismCore, getCubismCoreVersion);
   const [visible, setVisible] = useState(false);
   const visibleRef = useRef(visible);
@@ -34,6 +34,8 @@ export function useOverlayBridge({ live, activeNodeName, defaultBackend }: Optio
   liveRef.current = live;
   const defaultRef = useRef(defaultBackend);
   defaultRef.current = defaultBackend;
+  const autoCallRef = useRef(overlayAutoCall);
+  autoCallRef.current = overlayAutoCall;
 
   const state: OverlayState = {
     status: live.status,
@@ -63,19 +65,28 @@ export function useOverlayBridge({ live, activeNodeName, defaultBackend }: Optio
   useEffect(() => {
     if (!isTauri()) return;
     const publish = () => void emit(OVERLAY_STATE_EVENT, stateRef.current).catch(() => {});
+    const startLive = () => {
+      const l = liveRef.current;
+      if (l.active) return;
+      const wanted = isLiveBackend(l.backend) ? l.backend : isLiveBackend(defaultRef.current) ? defaultRef.current : "gemini_live";
+      l.start(wanted);
+    };
     const offs = [
       listen<{ visible: boolean }>(OVERLAY_VISIBILITY_EVENT, (e) => {
+        const wasVisible = visibleRef.current;
+        visibleRef.current = e.payload.visible;
         setVisible(e.payload.visible);
-        if (e.payload.visible) publish();
+        if (e.payload.visible) {
+          publish();
+          if (!wasVisible && autoCallRef.current) startLive();
+        }
       }),
       listen<OverlayCmd>(OVERLAY_CMD_EVENT, (e) => {
         const l = liveRef.current;
         const cmd = e.payload;
         if (cmd.type === "request_state") publish();
-        else if (cmd.type === "start") {
-          const wanted = isLiveBackend(l.backend) ? l.backend : isLiveBackend(defaultRef.current) ? defaultRef.current : "gemini_live";
-          l.start(wanted);
-        } else if (cmd.type === "stop") l.stop();
+        else if (cmd.type === "start") startLive();
+        else if (cmd.type === "stop") l.stop();
         else if (cmd.type === "toggle_mute") l.toggleMute();
         else if (cmd.type === "send_text") l.sendText(cmd.text, cmd.attachments);
         else if (cmd.type === "set_scale") setPreferences({ overlayScale: clampOverlayScale(cmd.scale) });

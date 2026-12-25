@@ -72,31 +72,49 @@ fn gemini_speaks_the_language_of_the_settings() {
         json!({"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": "Kore"}}, "languageCode": "ko-KR"})
     );
     assert_eq!(speech("models/gemini-4-live", None, "en"), json!({"languageCode": "en-US"}));
+    assert_eq!(speech("models/gemini-4-live", None, "ja"), json!({"languageCode": "ja-JP"}));
     // It would refuse the call.
     assert_eq!(speech(gemini::DEFAULT_MODEL, None, "ko"), Value::Null);
 }
 
 #[tokio::test]
-async fn gemini_lists_korean_voices() {
+async fn gemini_lists_korean_and_japanese_voices() {
     let app = Router::new().route(
         "/v1beta/voices",
         any(|request: Request| async move {
             assert_eq!(request.headers()["x-goog-api-key"], "k");
-            assert!(request.uri().query().unwrap().contains("language_code=ko-KR"));
-            axum::Json(json!({"voices": [
-                {"id": "a", "display_name": "Ara", "language_code": "ko-KR", "gender": "female"},
-                {"id": "b", "language_code": "ko-kr", "description": "calm"},
-                {"id": "c", "language_code": "en-US"},
-                {"language_code": "ko-KR"},
-            ]}))
+            let query = request.uri().query().unwrap();
+            if query.contains("language_code=ko-KR") {
+                axum::Json(json!({"voices": [
+                    {"id": "a", "display_name": "Ara", "language_code": "ko-KR", "gender": "female", "description": "39-year-old Artist from Seoul."},
+                    {"id": "old_ko", "display_name": "OldKo", "language_code": "ko-KR", "gender": "male", "description": "40-year-old Narrator from Seoul."},
+                    {"id": "b", "language_code": "ko-kr", "description": "calm"},
+                    {"id": "c", "language_code": "en-US"},
+                    {"language_code": "ko-KR"},
+                ]}))
+            } else if query.contains("language_code=ja-JP") {
+                axum::Json(json!({"voices": [
+                    {"id": "j1", "display_name": "Yuki", "language_code": "ja-JP", "gender": "female", "description": "24-year-old Student from Tokyo."},
+                    {"id": "old_ja", "display_name": "OldJa", "language_code": "ja-JP", "gender": "female", "description": "52-year-old Teacher from Osaka."},
+                    {"id": "j2", "language_code": "en-US"},
+                ]}))
+            } else {
+                panic!("unexpected query: {query}");
+            }
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let voices = gemini::list_korean_voices(Some(&base), "k").await.unwrap();
-    let voices: Vec<_> = voices.iter().map(|v| (v.id.as_str(), v.name.as_str())).collect();
-    assert_eq!(voices, [("a", "Ara"), ("b", "b")]);
+    let voices = gemini::list_library_voices(Some(&base), "k").await.unwrap();
+    let voices: Vec<_> = voices
+        .iter()
+        .map(|v| (v.id.as_str(), v.name.as_str(), v.language.as_deref()))
+        .collect();
+    assert_eq!(
+        voices,
+        [("a", "Ara", Some("ko-KR")), ("b", "b", Some("ko-kr")), ("j1", "Yuki", Some("ja-JP"))]
+    );
 }
 
 #[test]

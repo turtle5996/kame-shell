@@ -438,7 +438,7 @@ function CharacterLibraryRows() {
 
 /** The floating mini window and its Live2D / image character. */
 function OverlayCard() {
-  const { overlayEnabled, overlayShortcut, overlayAvatar, overlayOpacity, overlayScale, overlayFraming } = usePreferences();
+  const { overlayEnabled, overlayAutoCall, overlayShortcut, overlayAvatar, overlayOpacity, overlayScale, overlayFraming } = usePreferences();
   const [recording, setRecording] = useState(false);
   const [error, setError] = useState("");
   const [avatarError, setAvatarError] = useState("");
@@ -491,6 +491,13 @@ function OverlayCard() {
           label="단축키로 미니 창 호출"
           checked={overlayEnabled}
           onChange={(overlayEnabled) => setPreferences({ overlayEnabled })}
+        />
+      </Row>
+      <Row title="열 때 자동으로 라이브 통화 시작" hint="단축키나 버튼으로 미니 창이 켜지면 바로 라이브 통화를 시작합니다.">
+        <Switch
+          label="열 때 자동으로 라이브 통화 시작"
+          checked={overlayAutoCall}
+          onChange={(overlayAutoCall) => setPreferences({ overlayAutoCall })}
         />
       </Row>
       {tauri && (

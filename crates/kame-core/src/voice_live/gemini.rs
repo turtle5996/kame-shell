@@ -36,47 +36,66 @@ pub fn request(base_url: Option<&str>, key: &str) -> Result<Request, String> {
 pub struct LibraryVoice {
     pub id: String,
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
     pub gender: Option<String>,
     pub description: Option<String>,
 }
 
-/// The Korean voices in a reply of `GET /v1beta/voices`.
-pub fn korean_voices(reply: &Value) -> Vec<LibraryVoice> {
+const MAX_VOICE_AGE: u32 = 40;
+
+fn voice_age(description: &str) -> Option<u32> {
+    let (before, after) = description.split_once("-year-old")?;
+    if after.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let trimmed = before.trim_end_matches(|c: char| c.is_ascii_digit());
+    if trimmed.chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    before[trimmed.len()..].parse().ok()
+}
+
+/// Voices matching `language_prefix` (e.g. `"ko"`, `"ja"`) in a reply of `GET /v1beta/voices`,
+/// excluding voices aged 40 or older.
+pub fn library_voices(reply: &Value, language_prefix: &str) -> Vec<LibraryVoice> {
     let voices = reply["voices"].as_array().map_or(&[][..], Vec::as_slice);
     let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    let prefix_dash = format!("{language_prefix}-");
     voices
         .iter()
         .filter(|v| {
             let language = v["language_code"].as_str().unwrap_or_default().to_lowercase();
-            language == "ko" || language.starts_with("ko-")
+            language == language_prefix || language.starts_with(&prefix_dash)
         })
         .filter_map(|v| {
             let id = text(&v["id"])?;
+            let description = text(&v["description"]);
+            if description.as_deref().and_then(voice_age).is_some_and(|age| age >= MAX_VOICE_AGE) {
+                return None;
+            }
             Some(LibraryVoice {
                 name: text(&v["display_name"]).unwrap_or_else(|| id.clone()),
+                language: text(&v["language_code"]),
                 gender: text(&v["gender"]),
-                description: text(&v["description"]),
+                description,
                 id,
             })
         })
         .collect()
 }
 
-/// <https://ai.google.dev/api/voices>
-pub async fn list_korean_voices(
-    base_url: Option<&str>,
+async fn fetch_language_voices(
+    client: &reqwest::Client,
+    url: &str,
     key: &str,
+    language_code: &str,
+    prefix: &str,
 ) -> Result<Vec<LibraryVoice>, String> {
     let failed = |e: reqwest::Error| format!("cannot list the voices of Gemini: {e}");
-    let url = format!("{}/v1beta/voices", base_url.unwrap_or(SERVER).trim_end_matches('/'));
-    let reply = reqwest::Client::builder()
-        // The key must not follow to another server.
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(failed)?
+    let reply = client
         .get(url)
-        .query(&[("type", "prebuilt"), ("language_code", "ko-KR"), ("page_size", "1000")])
+        .query(&[("type", "prebuilt"), ("language_code", language_code), ("page_size", "1000")])
         .header("x-goog-api-key", key)
         .send()
         .await
@@ -87,7 +106,28 @@ pub async fn list_korean_voices(
         let reason = body["error"]["message"].as_str().unwrap_or_default();
         return Err(format!("Gemini refused to list its voices ({status}) {reason}"));
     }
-    Ok(korean_voices(&body))
+    Ok(library_voices(&body, prefix))
+}
+
+/// Lists Korean and Japanese prebuilt voices from <https://ai.google.dev/api/voices>.
+pub async fn list_library_voices(
+    base_url: Option<&str>,
+    key: &str,
+) -> Result<Vec<LibraryVoice>, String> {
+    let failed = |e: reqwest::Error| format!("cannot list the voices of Gemini: {e}");
+    let url = format!("{}/v1beta/voices", base_url.unwrap_or(SERVER).trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        // The key must not follow to another server.
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(failed)?;
+    let (mut ko, ja) = tokio::try_join!(
+        fetch_language_voices(&client, &url, key, "ko-KR", "ko"),
+        fetch_language_voices(&client, &url, key, "ja-JP", "ja"),
+    )?;
+    ko.extend(ja);
+    Ok(ko)
 }
 
 /// Whether the model takes `languageCode`. Without one, these speak every
@@ -139,7 +179,11 @@ impl Gemini {
 
     /// Takes the language of the voice settings; `auto` is Korean, like the app.
     pub fn speaking(mut self, language: &str) -> Self {
-        let code = if language == "en" { "en-US" } else { "ko-KR" };
+        let code = match language {
+            "en" => "en-US",
+            "ja" => "ja-JP",
+            _ => "ko-KR",
+        };
         self.language = takes_language(&self.model).then_some(code);
         self
     }

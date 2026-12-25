@@ -64,22 +64,47 @@ export function sortVoices(voices: VoiceInfo[]): VoiceInfo[] {
   );
 }
 
-/** Short enough for a list: the name, the age and the region when it is not Seoul. */
-export function liveVoiceLabel({ name, description }: LiveVoice): string {
-  const age = /\b(\d+)-year-old\b/.exec(description ?? "")?.[1];
-  const region = /\bSpeaks (\w+) Korean\b/.exec(description ?? "")?.[1];
-  const dialect = region && region !== "Seoul" && (region === "Busan" ? "부산 말씨" : region);
-  return [name, age && `${age}세`, dialect].filter(Boolean).join(" · ");
+const MAX_LIVE_VOICE_AGE = 40;
+
+export function liveVoiceAge(description?: string | null): number | null {
+  const match = /\b(\d+)-year-old\b/.exec(description ?? "");
+  return match ? Number(match[1]) : null;
 }
 
-/** By gender, and by name with 2 before 10. Empty groups are left out. */
+export function isLiveVoiceUnder40({ description }: Pick<LiveVoice, "description">): boolean {
+  const age = liveVoiceAge(description);
+  return age === null || age < MAX_LIVE_VOICE_AGE;
+}
+
+/** Short enough for a list: the name, the age and the region when it is not Seoul/Tokyo. */
+export function liveVoiceLabel({ name, description }: LiveVoice): string {
+  const age = liveVoiceAge(description);
+  const region = /\bSpeaks (\w+) (?:Korean|Japanese)\b/.exec(description ?? "")?.[1];
+  const dialect =
+    region && region !== "Seoul" && region !== "Tokyo" && region !== "Standard"
+      ? region === "Busan"
+        ? "부산 말씨"
+        : region === "Kansai"
+          ? "간사이 말씨"
+          : region === "Osaka"
+            ? "오사카 말씨"
+            : region
+      : null;
+  return [name, age !== null && `${age}세`, dialect].filter(Boolean).join(" · ");
+}
+
+/** By language and gender, and by name with 2 before 10. Voices aged 40+ and empty groups are left out. */
 export function groupLiveVoices(voices: LiveVoice[]): [string, LiveVoice[]][] {
-  const sorted = [...voices].sort((a, b) => a.name.localeCompare(b.name, "en", { numeric: true }));
+  const sorted = voices
+    .filter(isLiveVoiceUnder40)
+    .sort((a, b) => a.name.localeCompare(b.name, "en", { numeric: true }));
   const of = (v: LiveVoice) => {
+    const lang = v.language?.toLowerCase().startsWith("ja") ? "일본어" : "한국어";
     const gender = v.gender?.toLowerCase();
-    return gender === "female" ? "한국어 · 여성" : gender === "male" ? "한국어 · 남성" : "한국어 · 기타";
+    const role = gender === "female" ? "여성" : gender === "male" ? "남성" : "기타";
+    return `${lang} · ${role}`;
   };
-  return ["한국어 · 여성", "한국어 · 남성", "한국어 · 기타"]
+  return ["한국어 · 여성", "한국어 · 남성", "한국어 · 기타", "일본어 · 여성", "일본어 · 남성", "일본어 · 기타"]
     .map((label): [string, LiveVoice[]] => [label, sorted.filter((v) => of(v) === label)])
     .filter(([, some]) => some.length > 0);
 }

@@ -13,7 +13,7 @@ import type {
 import { isLiveBackend } from "../liveAudio";
 import { useLiveVoiceContext } from "../useLiveVoice";
 import { playThroughSpeaker } from "../useVoice";
-import { groupLiveVoices, hasVoiceLibrary, isKorean, liveVoiceLabel, MAX_RATE, MIN_RATE, sortVoices, speechRate } from "../voices";
+import { groupLiveVoices, hasVoiceLibrary, isKorean, isLiveVoiceUnder40, liveVoiceLabel, MAX_RATE, MIN_RATE, sortVoices, speechRate } from "../voices";
 import { AudioDevices } from "./AudioDevices";
 import { LiveCallHistory } from "./LiveCallHistory";
 import { VoiceManager } from "./VoiceManager";
@@ -442,20 +442,21 @@ interface LiveFieldsProps {
 function LiveFields({ config, disabled, onChange, children }: LiveFieldsProps) {
   const backend = isLiveBackend(config.live_backend) ? config.live_backend : "off";
   const library = backend === "gemini_live" && hasVoiceLibrary(config.live_model);
-  const [korean, setKorean] = useState<LiveVoice[]>([]);
-  const [koreanError, setKoreanError] = useState("");
+  const [libraryVoices, setLibraryVoices] = useState<LiveVoice[]>([]);
+  const [libraryError, setLibraryError] = useState("");
   useEffect(() => {
-    setKorean([]);
-    setKoreanError("");
+    setLibraryVoices([]);
+    setLibraryError("");
     if (!library) return;
     let stale = false;
     api.liveVoices().then(
       (list) => {
         if (stale) return;
-        setKorean(list);
-        if (list.length === 0) setKoreanError("Google이 제공하는 한국어 목소리가 없습니다.");
+        const filtered = list.filter(isLiveVoiceUnder40);
+        setLibraryVoices(filtered);
+        if (filtered.length === 0) setLibraryError("Google이 제공하는 한국어·일본어 목소리가 없습니다.");
       },
-      (e: Error) => !stale && setKoreanError(`한국어 목소리를 불러오지 못했습니다: ${e.message}`),
+      (e: Error) => !stale && setLibraryError(`목소리 목록을 불러오지 못했습니다: ${e.message}`),
     );
     return () => {
       stale = true;
@@ -463,7 +464,7 @@ function LiveFields({ config, disabled, onChange, children }: LiveFieldsProps) {
     // A new key may be able to list them.
   }, [library, config.live_google_key_set]);
   const known = (voice: string) =>
-    backend !== "off" && (LIVE_VOICES[backend].includes(voice) || korean.some((v) => v.id === voice));
+    backend !== "off" && (LIVE_VOICES[backend].includes(voice) || libraryVoices.some((v) => v.id === voice));
   return (
     <>
       <Row title="통화 엔진">
@@ -480,12 +481,12 @@ function LiveFields({ config, disabled, onChange, children }: LiveFieldsProps) {
         <>
           <LiveKeyRow backend={backend} config={config} disabled={disabled} onChange={onChange} />
           <Row title="목소리 (선택)" hint={
-              koreanError || "아래 모델에서 쓸 수 있는 목소리만 나옵니다. 다음 통화부터 적용됩니다."
+              libraryError || "아래 모델에서 쓸 수 있는 목소리만 나옵니다. 다음 통화부터 적용됩니다."
             }
           >
             <select
               aria-label="목소리 (선택)"
-              title={korean.find((v) => v.id === config.live_voice)?.description ?? undefined}
+              title={libraryVoices.find((v) => v.id === config.live_voice)?.description ?? undefined}
               value={config.live_voice ?? ""}
               disabled={disabled}
               onChange={(e) => onChange({ live_voice: e.target.value })}
@@ -498,7 +499,7 @@ function LiveFields({ config, disabled, onChange, children }: LiveFieldsProps) {
                   {!library && " (이 모델에서 지원 안 될 수 있음)"}
                 </option>
               )}
-              {groupLiveVoices(korean).map(([label, voices]) => (
+              {groupLiveVoices(libraryVoices).map(([label, voices]) => (
                 <optgroup key={label} label={label}>
                   {voices.map((voice) => (
                     <option key={voice.id} value={voice.id}>
