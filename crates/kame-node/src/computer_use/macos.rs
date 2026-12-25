@@ -17,6 +17,7 @@ const MAX_SCREENSHOT_BYTES: u64 = 32 * 1024 * 1024;
 /// Cap the longest edge sent to vision models to cut upload and token latency.
 const MAX_SCREENSHOT_EDGE: u32 = 1280;
 const JPEG_QUALITY: &str = "75";
+const LIVE_JPEG_QUALITY: &str = "65";
 /// Long enough to answer a permission prompt that appears on first use.
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// Programs read the clipboard shortly after they receive the shortcut.
@@ -121,6 +122,41 @@ impl ComputerUseDriver for MacDriver {
     async fn hotkey(&self, keys: &[String]) -> Result<()> {
         input(&chord(keys)?).await
     }
+}
+
+pub(super) async fn live_frame(max_height: u32) -> Result<Screenshot> {
+    let dir = tempfile::Builder::new().prefix("kame-screen-").tempdir()?;
+    let path = dir.path().join("screen.jpg");
+    let mut command = Command::new("/usr/sbin/screencapture");
+    command.args(["-x", "-m", "-t", "jpg"]).arg(&path);
+    run(command, "").await?;
+    let original = tokio::fs::read(&path).await.map_err(|_| {
+        NodeError::ComputerUse("no screenshot was taken; is Screen Recording allowed?".into())
+    })?;
+    let unreadable = || NodeError::ComputerUse("the screenshot is not a JPEG".into());
+    let (orig_w, orig_h) = jpeg_size(&original).ok_or_else(unreadable)?;
+
+    let small = dir.path().join("frame.jpg");
+    let mut command = Command::new("/usr/bin/sips");
+    if orig_h > max_height {
+        command.args(["--resampleHeight", &max_height.to_string()]);
+    }
+    command
+        .args(["-s", "format", "jpeg", "-s", "formatOptions", LIVE_JPEG_QUALITY])
+        .arg(&path)
+        .arg("--out")
+        .arg(&small);
+    run(command, "").await?;
+    let jpeg = tokio::fs::read(&small).await?;
+    let (width, height) = jpeg_size(&jpeg).ok_or_else(unreadable)?;
+    let scale = display_scale(orig_w, orig_h).await? * (f64::from(width) / f64::from(orig_w));
+    Ok(Screenshot {
+        mime_type: "image/jpeg".into(),
+        data_base64: BASE64_STANDARD.encode(jpeg),
+        width,
+        height,
+        scale,
+    })
 }
 
 fn unexpected(error: impl std::fmt::Display) -> NodeError {

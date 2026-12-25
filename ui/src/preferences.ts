@@ -35,6 +35,8 @@ export interface Preferences {
   micVolume: number;
   /** Output gain for live voice (Gemini Live / OpenAI Realtime) playback (0 to MAX_AUDIO_GAIN). */
   liveVoiceVolume: number;
+  /** Enable browser/OS echo cancellation (Voice Processing / call mode). Turning off prevents speaker ducking. */
+  micEchoCancellation: boolean;
   quotaDisplayMode: QuotaDisplayMode;
   /** The macOS permissions were offered once; they stay in the settings. */
   permissionsOnboardingDismissed: boolean;
@@ -102,6 +104,7 @@ const DEFAULTS: Preferences = {
   speakerDeviceId: "",
   micVolume: 1,
   liveVoiceVolume: 1,
+  micEchoCancellation: true,
   quotaDisplayMode: "remaining",
   permissionsOnboardingDismissed: false,
   pinnedProjects: [],
@@ -155,6 +158,7 @@ function load(): Preferences {
       speakerDeviceId: typeof stored.speakerDeviceId === "string" ? stored.speakerDeviceId : "",
       micVolume: clampAudioGain(stored.micVolume),
       liveVoiceVolume: clampAudioGain(stored.liveVoiceVolume),
+      micEchoCancellation: stored.micEchoCancellation !== false,
       quotaDisplayMode: stored.quotaDisplayMode === "used" ? "used" : "remaining",
       permissionsOnboardingDismissed: stored.permissionsOnboardingDismissed === true,
       pinnedProjects: Array.isArray(stored.pinnedProjects)

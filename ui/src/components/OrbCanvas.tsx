@@ -17,6 +17,8 @@ interface Props {
   reactionTick?: number;
   /** Expression requested by the live call AI. */
   expression?: { name: string; seq: number } | null;
+  /** True while the user is dragging the overlay window. */
+  dragging?: boolean;
   /** URL of an image or a Live2D .model3.json; the particle orb when empty. */
   avatar?: string;
   avatarKind?: AvatarKind;
@@ -60,7 +62,7 @@ const makeMotes = (): Mote[] =>
   }));
 
 /** A small swirl of blue motes, or a character inside a glowing ring. */
-export function OrbCanvas({ mood, level = 0, size, height, framing = "bust", reactionTick, expression, avatar = "", avatarKind, cubismCoreUrl, hitRef }: Props) {
+export function OrbCanvas({ mood, level = 0, size, height, framing = "bust", reactionTick, expression, dragging = false, avatar = "", avatarKind, cubismCoreUrl, hitRef }: Props) {
   const [live2dFailed, setLive2dFailed] = useState(false);
   useEffect(() => setLive2dFailed(false), [avatar, avatarKind, cubismCoreUrl]);
   const useLive2d = !!avatar && avatarKind === "live2d" && !live2dFailed;
@@ -168,6 +170,7 @@ export function OrbCanvas({ mood, level = 0, size, height, framing = "bust", rea
             hitRef={hitRef}
             reactionTick={reactionTick}
             expression={expression}
+            dragging={dragging}
             onError={(err) => {
               console.error("[Live2D] Falling back to orb:", avatar, err);
               setLive2dFailed(true);

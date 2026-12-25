@@ -1,5 +1,7 @@
 import { useEffect, useRef } from "react";
+import { matchLive2DExpression, type ExpressionEntry } from "../characterStore";
 import { useMotion } from "../preferences";
+import { type AvatarSnapshot, SNAPSHOT_PX, toJpeg } from "../avatarSnapshot";
 import type { OverlayFraming } from "../overlayProtocol";
 import type { OrbMood } from "./OrbCanvas";
 
@@ -19,6 +21,8 @@ interface Props {
   reactionTick?: number;
   /** Expression requested by the live call AI. */
   expression?: { name: string; seq: number } | null;
+  /** True while the user is dragging the overlay window. */
+  dragging?: boolean;
   onError: (err: unknown) => void;
   /** Gets a test of whether a point of the window is on the character. */
   hitRef?: HitRef;
@@ -178,6 +182,60 @@ function findVisibleBounds(app: import("pixi.js").Application, PIXI: typeof impo
   }
 }
 
+const WHOLE: VisibleBounds = { x0: 0, y0: 0, x1: 1, y1: 1, headX0: 0, headX1: 1 };
+
+/**
+ * Cubism Core 6 moved `renderOrders` from `model.drawables.renderOrders` to
+ * `model.renderOrders`, while pixi-live2d-display 0.4 still reads the old path.
+ */
+function fixRenderOrders(m: Model) {
+  const rawModel = m.internalModel.coreModel._model;
+  if (rawModel?.drawables && !rawModel.drawables.renderOrders && rawModel.renderOrders) {
+    Object.defineProperty(rawModel.drawables, "renderOrders", {
+      configurable: true,
+      get: () => rawModel.renderOrders,
+    });
+  }
+}
+
+/** Fits the whole body; `rawW` and `rawH` are the size of the model at scale 1. */
+function frameFull(m: Model, b: VisibleBounds, rawW: number, rawH: number, w: number, h: number) {
+  const visW = Math.max(1, rawW * (b.x1 - b.x0));
+  const visH = Math.max(1, rawH * (b.y1 - b.y0));
+  const scale = Math.min((w * 0.94) / visW, (h * 0.94) / visH);
+  m.anchor.set(0, 0);
+  m.scale.set(scale);
+  m.x = w / 2 - rawW * ((b.x0 + b.x1) / 2) * scale;
+  m.y = h / 2 - rawH * ((b.y0 + b.y1) / 2) * scale;
+}
+
+/** Draws the whole character once, off the screen. */
+export async function captureLive2DSnapshot(src: string, coreUrl: string): Promise<AvatarSnapshot> {
+  await loadCore(coreUrl);
+  const PIXI = await import("pixi.js");
+  const { Live2DModel } = (await import("pixi-live2d-display/cubism4")) as unknown as Live2DModule;
+  Live2DModel.registerTicker(PIXI.Ticker);
+  const app = new PIXI.Application({
+    width: SNAPSHOT_PX,
+    height: SNAPSHOT_PX,
+    backgroundAlpha: 0,
+    antialias: true,
+    autoStart: false,
+    preserveDrawingBuffer: true,
+  });
+  try {
+    const m = await Live2DModel.from(src, { autoInteract: false });
+    fixRenderOrders(m);
+    const [rawW, rawH] = [m.width, m.height];
+    frameFull(m, findVisibleBounds(app, PIXI, m) ?? WHOLE, rawW, rawH, SNAPSHOT_PX, SNAPSHOT_PX);
+    app.stage.addChild(m as unknown as import("pixi.js").DisplayObject);
+    app.render();
+    return toJpeg(app.view, SNAPSHOT_PX, SNAPSHOT_PX);
+  } finally {
+    app.destroy(true, { children: true, texture: true, baseTexture: true });
+  }
+}
+
 /** How far outside the drawn pixels a click still counts, in CSS pixels. */
 const HIT_SLOP = 4;
 
@@ -228,9 +286,13 @@ function motionEntries(im: InternalModel): Entry[] {
   return out;
 }
 
-function expressionEntries(im: InternalModel): Entry[] {
+function expressionEntries(im: InternalModel): ExpressionEntry[] {
   const defs = im.motionManager.expressionManager?.definitions ?? im.settings?.expressions ?? [];
-  return defs.map((d, index) => ({ group: "", index, key: `${d.Name ?? ""} ${baseName(d)}` }));
+  return defs.map((d, index) => {
+    const fileBase = baseName(d);
+    const name = (d.Name ?? "").trim() || fileBase;
+    return { group: "", index, name, fileBase, key: `${d.Name ?? ""} ${fileBase}` };
+  });
 }
 
 const pick = (list: Entry[], re: RegExp): Entry | null => {
@@ -245,7 +307,7 @@ const RE = {
   angry: /angry/i,
   sad: /sad/i,
   shy: /shy/i,
-  surprise: /surprise/i,
+  surprise: /surprise|shock|startle|odoroki|bikkuri|놀람|놀라|깜짝|驚/i,
   think: /think|trouble|worry|confus/i,
   wave: /wave/i,
   point: /point/i,
@@ -254,13 +316,13 @@ const RE = {
 };
 
 /** A Live2D Cubism 4 character, framed on its face and upper body or its whole body. */
-export default function Live2DCanvas({ src, coreUrl, mood, level = 0, size = 0, width, height, framing = "bust", reactionTick = 0, expression = null, onError, hitRef }: Props) {
+export default function Live2DCanvas({ src, coreUrl, mood, level = 0, size = 0, width, height, framing = "bust", reactionTick = 0, expression = null, dragging = false, onError, hitRef }: Props) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const moving = useMotion();
   const w = width ?? size;
   const h = height ?? size;
-  const live = useRef({ mood, level, moving, onError, reaction: reactionTick, expression });
-  live.current = { mood, level, moving, onError, reaction: reactionTick, expression };
+  const live = useRef({ mood, level, moving, onError, reaction: reactionTick, expression, dragging });
+  live.current = { mood, level, moving, onError, reaction: reactionTick, expression, dragging };
 
   useEffect(() => {
     const view = canvas.current;
@@ -289,29 +351,18 @@ export default function Live2DCanvas({ src, coreUrl, mood, level = 0, size = 0, 
         return;
       }
 
-      // Cubism Core 6 moved `renderOrders` from `model.drawables.renderOrders`
-      // to `model.renderOrders`, while pixi-live2d-display 0.4 still reads the old path.
-      const rawModel = m.internalModel.coreModel._model;
-      if (rawModel?.drawables && !rawModel.drawables.renderOrders && rawModel.renderOrders) {
-        Object.defineProperty(rawModel.drawables, "renderOrders", {
-          configurable: true,
-          get: () => rawModel.renderOrders,
-        });
-      }
+      fixRenderOrders(m);
 
       // Frame using visible opaque pixels, ignoring transparent canvas
       // margins and off-center props such as tails.
       const rawW = m.width;
       const rawH = m.height;
-      const b = findVisibleBounds(app, PIXI, m) ?? { x0: 0, y0: 0, x1: 1, y1: 1, headX0: 0, headX1: 1 };
+      const b = findVisibleBounds(app, PIXI, m) ?? WHOLE;
       const visW = Math.max(1, rawW * (b.x1 - b.x0));
       const visH = Math.max(1, rawH * (b.y1 - b.y0));
       m.anchor.set(0, 0);
       if (framing === "full") {
-        const scale = Math.min((w * 0.94) / visW, (h * 0.94) / visH);
-        m.scale.set(scale);
-        m.x = w / 2 - rawW * ((b.x0 + b.x1) / 2) * scale;
-        m.y = h / 2 - rawH * ((b.y0 + b.y1) / 2) * scale;
+        frameFull(m, b, rawW, rawH, w, h);
       } else {
         const headW = Math.max(1, rawW * (b.headX1 - b.headX0));
         const headCx = (b.headX0 + b.headX1) / 2;
@@ -370,25 +421,35 @@ export default function Live2DCanvas({ src, coreUrl, mood, level = 0, size = 0, 
         wave: RE.wave,
       };
       const applyEmotion = (name: string): boolean => {
-        const re = exprMap[name];
-        if (!re) {
+        const lower = name.trim().toLowerCase();
+        if (!lower || lower === "neutral") {
           setExpr(null);
           return false;
         }
-        const expr = pick(exprs, re);
+        const re = exprMap[lower] ?? null;
+        const expr = matchLive2DExpression(exprs, name, re);
         if (expr) setExpr(expr);
-        playMotion(pick(motions, re), 3);
+        if (re) playMotion(pick(motions, re), 3);
         return !!expr;
       };
 
       let mouth = 0;
+      let nod = 0;
+      let smoothAmp = 0.55;
+      let smoothLively = 0.85;
+      let smoothTiltZ = 0;
+      let smoothLiftY = 0;
+      let smoothDrag = 0;
       let blinkAt = performance.now() + 2200 + Math.random() * 2800;
       let t = 0;
       let last = performance.now();
       let prevMood: OrbMood | null = null;
+      let prevDragging = false;
+      let dragExprHasFile = false;
       let seenReaction = live.current.reaction;
       let seenExprSeq = live.current.expression?.seq ?? 0;
       let activeEmotion = "";
+      let activeEmotionRaw = "";
       let activeEmotionHasFile = false;
       let emotionUntil = 0;
       let reactUntil = 0;
@@ -398,48 +459,64 @@ export default function Live2DCanvas({ src, coreUrl, mood, level = 0, size = 0, 
         const now = performance.now();
         const dt = Math.min(0.1, (now - last) / 1000);
         last = now;
-        const { mood: md, level: lv, moving: mv, reaction, expression: extExpr } = live.current;
+        const { mood: md, level: lv, moving: mv, reaction, expression: extExpr, dragging: isDragging } = live.current;
         const core = im.coreModel;
 
         // Lip sync is always driven by the audio level, last, so motions and expressions never override it.
         const raw = md === "speaking" ? clamp01(typeof lv === "function" ? lv() : lv) : 0;
         mouth += (raw - mouth) * (raw > mouth ? 0.5 : 0.25);
-        core.setParameterValueById("ParamMouthOpenY", clamp01(mouth * 1.8));
+        const dragMouth = isDragging && md !== "speaking" && !dragExprHasFile ? 0.28 : 0;
+        core.setParameterValueById("ParamMouthOpenY", clamp01(Math.max(mouth * 1.8, dragMouth)));
         if (!mv) return;
 
         try {
+          if (isDragging !== prevDragging) {
+            prevDragging = isDragging;
+            if (isDragging) {
+              dragExprHasFile = applyEmotion("surprised");
+            } else if (activeEmotion && (!emotionUntil || now <= emotionUntil)) {
+              activeEmotionHasFile = applyEmotion(activeEmotionRaw || activeEmotion);
+            } else {
+              applyMoodExpr(md);
+            }
+          }
           if (extExpr && extExpr.seq !== seenExprSeq) {
             seenExprSeq = extExpr.seq;
-            const name = extExpr.name.trim().toLowerCase();
-            if (name === "neutral") {
+            const rawName = extExpr.name.trim();
+            const lower = rawName.toLowerCase();
+            if (!lower || lower === "neutral") {
               activeEmotion = "";
+              activeEmotionRaw = "";
               activeEmotionHasFile = false;
               emotionUntil = 0;
-              applyMoodExpr(md);
+              if (!isDragging) applyMoodExpr(md);
             } else {
-              activeEmotion = name;
-              activeEmotionHasFile = applyEmotion(name);
+              activeEmotion = lower;
+              activeEmotionRaw = rawName;
+              activeEmotionHasFile = isDragging ? false : applyEmotion(rawName);
               emotionUntil = now + 7000;
             }
           }
           if (md !== prevMood) {
             prevMood = md;
-            if (!activeEmotion) applyMoodExpr(md);
+            if (!isDragging && !activeEmotion) applyMoodExpr(md);
           }
           if (reaction !== seenReaction) {
             seenReaction = reaction;
             const picks = ["wave", "happy", "surprised"] as const;
             const name = picks[Math.floor(Math.random() * picks.length)] ?? "happy";
             activeEmotion = name;
-            activeEmotionHasFile = applyEmotion(name);
+            activeEmotionRaw = name;
+            activeEmotionHasFile = isDragging ? false : applyEmotion(name);
             reactUntil = now + 1000;
             emotionUntil = now + 3000;
           }
           if (emotionUntil && now > emotionUntil) {
             emotionUntil = 0;
             activeEmotion = "";
+            activeEmotionRaw = "";
             activeEmotionHasFile = false;
-            applyMoodExpr(md);
+            if (!isDragging) applyMoodExpr(md);
           }
         } catch {
           // expressive extras must never break rendering
@@ -455,9 +532,15 @@ export default function Live2DCanvas({ src, coreUrl, mood, level = 0, size = 0, 
           if (k >= 1) blinkAt = now + (Math.random() < 0.12 ? 130 : 2500 + Math.random() * 3500);
         }
 
-        const lively = md === "speaking" ? 1.2 : 0.85;
-        t += dt * lively;
-        const amp = md === "speaking" ? 0.8 : 0.55;
+        const blend = Math.min(1, dt * 4.5);
+        smoothLively += ((md === "speaking" ? 1.15 : 0.85) - smoothLively) * blend;
+        t += dt * smoothLively;
+        smoothAmp += ((md === "speaking" ? 0.8 : 0.55) - smoothAmp) * blend;
+        smoothTiltZ += ((md === "listening" ? 2.5 : 0) - smoothTiltZ) * blend;
+        smoothLiftY += ((md === "thinking" ? 3 : 0) - smoothLiftY) * blend;
+        smoothDrag += ((isDragging ? 1 : 0) - smoothDrag) * Math.min(1, dt * 10);
+        const targetNod = md === "speaking" ? Math.min(1, mouth * 1.4) : 0;
+        nod += (targetNod - nod) * Math.min(1, dt * 3.5);
         const react = now < reactUntil ? Math.sin(((reactUntil - now) / 1000) * Math.PI * 2) * ((reactUntil - now) / 1000) : 0;
 
         // Calm gaze shifts.
@@ -469,17 +552,21 @@ export default function Live2DCanvas({ src, coreUrl, mood, level = 0, size = 0, 
         gx += (tgx - gx) * Math.min(1, dt * 6);
         gy += (tgy - gy) * Math.min(1, dt * 6);
 
+        const dragSway = smoothDrag > 0.01 ? Math.sin(now / 110) * 3.5 * smoothDrag : 0;
         const add = (id: string, v: number) => core.addParameterValueById(id, v);
-        add("ParamAngleX", Math.sin(t * 0.7) * 2.6 * amp);
-        add("ParamAngleY", (md === "thinking" ? 3 : 0) + Math.sin(t * 1.0) * 1.6 * amp + mouth * 2 + react * 4);
-        add("ParamAngleZ", Math.sin(t * 0.5 + 1) * 1.8 * amp + (md === "listening" ? 2.5 : 0));
-        add("ParamBodyAngleX", Math.sin(t * 0.45 + 0.5) * 1.4 * amp);
+        add("ParamAngleX", Math.sin(t * 0.7) * 2.6 * smoothAmp);
+        add("ParamAngleY", smoothLiftY + Math.sin(t * 1.0) * 1.6 * smoothAmp + nod * 1.6 + react * 4 + smoothDrag * 2);
+        add("ParamAngleZ", Math.sin(t * 0.5 + 1) * 1.8 * smoothAmp + smoothTiltZ + dragSway);
+        add("ParamBodyAngleX", Math.sin(t * 0.45 + 0.5) * 1.4 * smoothAmp + dragSway * 0.6);
         add("ParamBreath", 0.35 + Math.sin(now / 1200) * 0.28);
         add("ParamEyeBallX", gx);
         add("ParamEyeBallY", gy);
 
         // Subtle procedural fallback only when an explicit emotion has no matching .exp3.json file.
-        if (activeEmotion && !activeEmotionHasFile) {
+        if (isDragging && !dragExprHasFile) {
+          add("ParamBrowLY", 0.75);
+          add("ParamBrowRY", 0.75);
+        } else if (!isDragging && activeEmotion && !activeEmotionHasFile) {
           if (activeEmotion === "angry") {
             add("ParamBrowLY", -0.8);
             add("ParamBrowRY", -0.8);

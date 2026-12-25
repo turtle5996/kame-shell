@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { MAX_AUDIO_GAIN, setPreferences, usePreferences } from "../preferences";
-import { BUTTON, Card, FIELD, OutcomeText, Row, useJob } from "./SettingsParts";
+import { BUTTON, Card, FIELD, OutcomeText, Row, Switch, useJob } from "./SettingsParts";
 
 const canChooseSpeaker =
   typeof HTMLMediaElement !== "undefined" && "setSinkId" in HTMLMediaElement.prototype;
@@ -70,7 +70,7 @@ interface Props {
 
 /** Which microphone and speaker this window uses; stored here, as other machines have other ones. */
 export function AudioDevices({ active, browserStt, browserTts }: Props) {
-  const { micDeviceId, speakerDeviceId, micVolume, liveVoiceVolume } = usePreferences();
+  const { micDeviceId, speakerDeviceId, micVolume, liveVoiceVolume, micEchoCancellation } = usePreferences();
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const job = useJob<"refresh">();
   const micPercent = Math.round(micVolume * 100);
@@ -90,7 +90,7 @@ export function AudioDevices({ active, browserStt, browserTts }: Props) {
     <Card
       title="오디오 장치 (마이크 · 스피커)"
       hint="이 창에만 적용됩니다."
-      keywords="마이크 스피커 입력 출력 장치 이어폰 airpods usb"
+      keywords="마이크 스피커 입력 출력 장치 이어폰 airpods usb 에코 제거 통화 모드 덕킹 소리"
       action={
         <button
           type="button"
@@ -190,6 +190,16 @@ export function AudioDevices({ active, browserStt, browserTts }: Props) {
             </button>
           )}
         </div>
+      </Row>
+      <Row
+        title="에코 제거 (통화 모드)"
+        hint="끄면 통화 시작 시 스피커·다른 앱 소리가 줄어들지 않습니다. 다음 통화부터 적용됩니다."
+      >
+        <Switch
+          label="에코 제거 (통화 모드)"
+          checked={micEchoCancellation}
+          onChange={(checked) => setPreferences({ micEchoCancellation: checked })}
+        />
       </Row>
     </Card>
   );

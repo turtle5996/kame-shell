@@ -77,6 +77,7 @@ fn settings(stt: &str, tts: &str) -> VoiceSettings {
         live_output: "model".into(),
         live_character_name: None,
         live_character_persona: None,
+        live_character_appearance: None,
     }
 }
 

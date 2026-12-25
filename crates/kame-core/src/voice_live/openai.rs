@@ -185,6 +185,10 @@ impl Dialect for OpenAi {
                 self.respond_next = true;
                 [Self::add_item(item)].into_iter().chain(self.respond()).collect()
             }
+            // Only Gemini can watch the screen.
+            LiveClientMsg::VideoFrame { .. }
+            | LiveClientMsg::ScreenStream { .. }
+            | LiveClientMsg::AvatarInteraction { .. } => Vec::new(),
             // Ends the turn if there is one. To commit the audio would be an error
             // when the pause was already noticed.
             LiveClientMsg::EndTurn => {

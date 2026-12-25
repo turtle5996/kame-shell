@@ -68,6 +68,14 @@ struct Local {
 struct Core(OnceCell<Local>);
 
 /// Connects on the first call; a failure is reported and can be retried.
+/// A frame of this machine's screen, for sharing it in a live call.
+#[tauri::command]
+async fn capture_screen_frame(max_height: Option<u32>) -> Result<kame_protocol::Screenshot, String> {
+    kame_node::computer_use::capture_live_frame(max_height.unwrap_or(480))
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn core_connection(
     app: tauri::AppHandle,
@@ -280,6 +288,7 @@ pub fn run() {
             characters::characters_remove_cubism_core,
             core_connection,
             resolve_connection,
+            capture_screen_frame,
             finder::reveal_in_finder,
             finder::save_download,
             macos::macos_permissions,

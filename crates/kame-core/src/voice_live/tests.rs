@@ -304,7 +304,7 @@ async fn ask_node_routes_to_matching_project() {
         .await
         .unwrap();
 
-    let text = instructions(&server.core, &LiveContext::default(), None, None).await.unwrap();
+    let text = instructions(&server.core, &LiveContext::default(), None, None, None).await.unwrap();
     assert!(text.contains("kame-shell"), "{text}");
 
     let persona_text = instructions(
@@ -312,6 +312,7 @@ async fn ask_node_routes_to_matching_project() {
         &LiveContext::default(),
         Some("카메"),
         Some("항상 반말로 유쾌하게 대답한다."),
+        None,
     )
     .await
     .unwrap();
@@ -999,9 +1000,10 @@ async fn computer_task_uses_active_node_and_model_settings() {
         computer_use_ai: None,
         computer_use_model: Some("sonnet".into()),
         computer_use_effort: Some("low".into()),
+        ..Default::default()
     };
 
-    let text = instructions(&server.core, &ctx, None, None).await.unwrap();
+    let text = instructions(&server.core, &ctx, None, None, None).await.unwrap();
     assert!(text.contains(&format!("현재 사용 중인 노드: {}", node.name)), "{text}");
     assert!(text.contains("현재 열려 있는 프로젝트: kame-shell"), "{text}");
 
@@ -1080,7 +1082,7 @@ async fn instructions_include_main_ai_persona_and_recent_calls() {
     let second = start(db, "gemini_live", "m").await.unwrap();
     add(db, &second, "transcript", Some("user"), None, "두 번째 통화").await.unwrap();
 
-    let text = instructions(&server.core, &LiveContext::default(), None, None).await.unwrap();
+    let text = instructions(&server.core, &LiveContext::default(), None, None, None).await.unwrap();
     assert!(text.contains("# Role\nvoice assistant role"), "{text}");
     assert!(text.contains("# SOUL.md\nfriendly and concise"), "{text}");
     assert!(text.contains("# MEMORY.md\n# 프로젝트\nkame-shell"), "{text}");
@@ -1303,4 +1305,228 @@ async fn clients_that_do_not_ask_for_speech_keep_the_voice_of_the_model() {
     client.send(json!({"type": "audio", "data": "AAA="})).await;
     client.expect(json!({"type": "audio", "data": "AQI=", "sample_rate": 24000})).await;
     assert_eq!(client.heard().await, of("transcript", "네."));
+}
+
+#[test]
+fn custom_live2d_expressions_are_parsed_and_resolved() {
+    let parsed = parse_expressions(Some(
+        r#"["Blush", "하트눈", "neutral", "blush", "  ", "exp_05"]"#.into(),
+    ));
+    assert_eq!(parsed, vec!["Blush", "하트눈", "exp_05"]);
+
+    assert_eq!(resolve_expression(Some("blush"), &parsed), "Blush");
+    assert_eq!(resolve_expression(Some("하트눈"), &parsed), "하트눈");
+    assert_eq!(resolve_expression(Some("happy"), &parsed), "happy");
+    assert_eq!(resolve_expression(Some("custom_wink"), &parsed), "custom_wink");
+    assert_eq!(resolve_expression(Some("neutral"), &parsed), "neutral");
+    assert_eq!(resolve_expression(Some("  "), &parsed), "neutral");
+}
+
+#[tokio::test]
+async fn instructions_list_model_expressions_when_provided() {
+    let server = Server::start().await;
+    let ctx = LiveContext {
+        avatar_expressions: vec!["Blush".into(), "하트눈".into(), "glasses".into()],
+        ..Default::default()
+    };
+    let text = instructions(&server.core, &ctx, None, None, None).await.unwrap();
+    assert!(text.contains("neutral, Blush, 하트눈, glasses"), "{text}");
+
+    let default_text = instructions(&server.core, &LiveContext::default(), None, None, None).await.unwrap();
+    assert!(default_text.contains("사용 가능한 기본 표정: neutral, happy"), "{default_text}");
+}
+
+#[tokio::test]
+async fn set_expression_passes_through_custom_model_expressions() {
+    let server = Server::start().await;
+    server.configure("gemini_live").await;
+    let base = backend(
+        "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+        vec![
+            (
+                "Blush",
+                vec![
+                    json!({"setupComplete": {}}),
+                    json!({"toolCall": {"functionCalls": [
+                        {"id": "e1", "name": SET_EXPRESSION, "args": {"expression": "blush"}},
+                        {"id": "e2", "name": SET_EXPRESSION, "args": {"expression": "하트눈"}},
+                    ]}}),
+                ],
+            ),
+            ("functionResponses", vec![]),
+            ("functionResponses", vec![]),
+        ],
+    );
+    server.save_key(Provider::Google, base.await).await;
+
+    let mut client = server.open_with("&expressions=%5B%22Blush%22%2C%22%ED%95%98%ED%8A%B8%EB%88%88%22%5D").await;
+    assert_eq!(client.next().await.unwrap()["type"], "ready");
+    client.expect(json!({"type": "expression", "expression": "Blush"})).await;
+    client.expect(json!({"type": "expression", "expression": "하트눈"})).await;
+}
+
+#[test]
+fn gemini_takes_frames_of_the_screen() {
+    let mut gemini = Gemini::new("m", None);
+    let frame = |mime: &str, data: &str| LiveClientMsg::VideoFrame {
+        mime_type: mime.into(),
+        data: data.into(),
+    };
+    assert_eq!(
+        gemini.on_client(frame("", "AAA=")).unwrap(),
+        [json!({"realtimeInput": {"video": {"mimeType": "image/jpeg", "data": "AAA="}}})]
+    );
+    assert!(gemini.on_client(frame("image/jpeg", "%")).is_err());
+    let stopped = LiveClientMsg::ScreenStream { active: false };
+    assert_eq!(gemini.on_client(stopped.clone()).unwrap(), Vec::<Value>::new());
+    assert_eq!(OpenAi::new("m", None).on_client(stopped).unwrap(), Vec::<Value>::new());
+    assert_eq!(OpenAi::new("m", None).on_client(frame("", "AAA=")).unwrap(), Vec::<Value>::new());
+}
+
+fn live_stream(id: &str, action: &str) -> Value {
+    json!({"toolCall": {"functionCalls": [
+        {"id": id, "name": LIVE_STREAM, "args": {"action": action}},
+    ]}})
+}
+
+fn shared(summary: &str) -> Value {
+    json!({"type": "tool_status", "name": LIVE_STREAM, "status": "done", "summary": summary})
+}
+
+#[tokio::test]
+async fn the_screen_is_shared_only_while_asked_for() {
+    let server = Server::start().await;
+    server.configure("gemini_live").await;
+    let base = backend(
+        "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+        vec![
+            setup(),
+            // The frame sent before sharing was started never gets here.
+            (r#""text":"go""#, vec![live_stream("s1", "start")]),
+            ("functionResponses", vec![]),
+            (r#""video":{"data":"AQI=""#, vec![live_stream("s2", "stop")]),
+            ("functionResponses", vec![]),
+            (r#""text":"bye""#, vec![]),
+        ],
+    );
+    server.save_key(Provider::Google, base.await).await;
+
+    let mut client = server.open().await;
+    assert_eq!(client.next().await.unwrap()["type"], "ready");
+    let frame = |data: &str| json!({"type": "video_frame", "mime_type": "image/jpeg", "data": data});
+    client.send(frame("AAA=")).await;
+    client.send(json!({"type": "text", "text": "go"})).await;
+    client.expect(json!({"type": "screen_stream", "active": true})).await;
+    client.expect(shared("화면 공유 시작")).await;
+    client.send(frame("AQI=")).await;
+    client.expect(json!({"type": "screen_stream", "active": false})).await;
+    client.expect(shared("화면 공유 중지")).await;
+    client.send(frame("AAA=")).await;
+    client.send(json!({"type": "text", "text": "bye"})).await;
+    let end = client.next().await.unwrap();
+    assert!(end["message"].as_str().unwrap().contains("script over"), "{end}");
+}
+
+#[tokio::test]
+async fn screen_sharing_stops_by_itself() {
+    let server = Server::start().await;
+    server.configure("gemini_live").await;
+    let base = backend(
+        "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+        vec![
+            ("functionDeclarations", vec![json!({"setupComplete": {}}), live_stream("s", "start")]),
+            ("functionResponses", vec![]),
+            ("never", vec![]),
+        ],
+    );
+    server.save_key(Provider::Google, base.await).await;
+
+    let mut client = server.open().await;
+    assert_eq!(client.next().await.unwrap()["type"], "ready");
+    client.expect(json!({"type": "screen_stream", "active": true})).await;
+    client.expect(shared("화면 공유 시작")).await;
+    client.expect(json!({"type": "screen_stream", "active": false})).await;
+}
+
+#[tokio::test]
+async fn only_gemini_shares_the_screen() {
+    let server = Server::start().await;
+    server.configure("openai_realtime").await;
+    let start = json!({"type": "response.output_item.done", "item": {
+        "type": "function_call", "status": "completed", "call_id": "c", "name": LIVE_STREAM,
+        "arguments": r#"{"action": "start"}"#,
+    }});
+    let base = backend(
+        "/v1/realtime",
+        vec![
+            (
+                r#""type":"session.update""#,
+                vec![json!({"type": "session.updated"}), start],
+            ),
+            ("Gemini Live", vec![]),
+            ("never", vec![]),
+        ],
+    );
+    server.save_key(Provider::Openai, base.await + "/v1").await;
+
+    let mut client = server.open().await;
+    assert_eq!(client.next().await.unwrap()["type"], "ready");
+    client.expect(shared("실시간 화면 공유는 Gemini Live에서만 지원합니다.")).await;
+}
+
+#[tokio::test]
+async fn the_model_knows_the_character_is_itself() {
+    let server = Server::start().await;
+    let prompt = async |kind: Option<&str>, looks: Option<&str>| {
+        let ctx = LiveContext { avatar_kind: kind.map(Into::into), ..Default::default() };
+        instructions(&server.core, &ctx, None, None, looks).await.unwrap()
+    };
+    for (kind, looks) in [(None, None), (None, Some("  ")), (Some("orb"), None)] {
+        let text = prompt(kind, looks).await;
+        assert!(!text.contains("캐릭터가 바로 너다"), "{text}");
+    }
+    for kind in ["live2d", "image"] {
+        let text = prompt(Some(kind), None).await;
+        assert!(text.contains("캐릭터가 바로 너다") && text.contains(INTERACTION_TAG), "{text}");
+        assert!(!text.contains("너의 외형"), "{text}");
+    }
+    let text = prompt(None, Some(" 은발에 파란 눈 ")).await;
+    assert!(text.contains("캐릭터가 바로 너다"), "{text}");
+    assert!(text.contains("- 너의 외형: 은발에 파란 눈\n"), "{text}");
+}
+
+#[tokio::test]
+async fn the_character_reacts_when_touched_but_not_too_often() {
+    let server = Server::start().await;
+    server.configure("gemini_live").await;
+    server.change(json!({"live_character_appearance": "은발에 파란 눈"})).await;
+    let base = backend(
+        "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+        vec![
+            ("너의 외형: 은발에 파란 눈", vec![json!({"setupComplete": {}})]),
+            ("[캐릭터 상호작용] 사용자가 화면 위 너를 잡아", vec![]),
+            // Neither the unknown kind nor the click right after gets here.
+            (r#""text":"go""#, vec![words("네"), complete()]),
+            ("[캐릭터 상호작용] 사용자가 화면 위 너를 톡", vec![]),
+        ],
+    );
+    server.save_key(Provider::Google, base.await).await;
+
+    let mut client = server.open_with("&avatar_kind=live2d").await;
+    assert_eq!(client.next().await.unwrap()["type"], "ready");
+    let touch = |kind: &str| json!({"type": "avatar_interaction", "kind": kind});
+    client.send(touch("tickle")).await;
+    client.send(touch("drag_start")).await;
+    client.send(touch("click")).await;
+    client.send(json!({"type": "text", "text": "go"})).await;
+    client.expect(json!({"type": "transcript", "role": "assistant", "text": "네"})).await;
+    tokio::time::sleep(INTERACTION_COOLDOWN).await;
+    client.send(touch("click")).await;
+    let end = client.next().await.unwrap();
+    assert!(end["message"].as_str().unwrap().contains("script over"), "{end}");
+
+    let calls = crate::voice_live_log::list(&server.core.store.db, 50).await.unwrap();
+    let log = crate::voice_live_log::detail(&server.core.store.db, &calls[0].id).await.unwrap();
+    let texts: Vec<_> = log.entries.iter().map(|e| e.text.as_str()).collect();
+    assert_eq!(texts, ["네"]);
 }

@@ -53,6 +53,7 @@ use windows_sys::{
 /// Cap the longest edge sent to vision models to cut upload and token latency.
 const MAX_SCREENSHOT_EDGE: i32 = 1280;
 const JPEG_QUALITY: u32 = 75;
+const LIVE_JPEG_QUALITY: u32 = 65;
 const JPEG_ENCODER: GUID = GUID::from_u128(0x557cf401_1a04_11d3_9a73_0000f81ef32e);
 const ENCODER_QUALITY: GUID = GUID::from_u128(0x1d5be4b5_fa4a_452d_9cdd_5db35105e7eb);
 const ENCODER_VALUE_LONG: u32 = 4;
@@ -130,13 +131,26 @@ fn failed(what: &str) -> NodeError {
 
 // ---- screenshot ----
 
+pub(super) async fn live_frame(max_height: u32) -> Result<Screenshot> {
+    let max_height = i32::try_from(max_height).unwrap_or(i32::MAX);
+    on_desktop(move || {
+        capture(|width, height| fit_height(width, height, max_height), LIVE_JPEG_QUALITY)
+    })
+    .await
+}
+
 fn screenshot() -> Result<Screenshot> {
+    capture(fit, JPEG_QUALITY)
+}
+
+/// The main display as a JPEG of the size `size` gives for that of the screen.
+fn capture(size: impl FnOnce(i32, i32) -> (i32, i32), quality: u32) -> Result<Screenshot> {
     let (screen_w, screen_h) =
         unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
     if screen_w <= 0 || screen_h <= 0 {
         return Err(NodeError::ComputerUse("there is no display".into()));
     }
-    let (width, height) = fit(screen_w, screen_h);
+    let (width, height) = size(screen_w, screen_h);
     let dir = tempfile::Builder::new().prefix("kame-screen-").tempdir()?;
     let path = dir.path().join("screen.jpg");
     unsafe {
@@ -155,7 +169,7 @@ fn screenshot() -> Result<Screenshot> {
         let copied = if copied == 0 { Err(failed("the screenshot")) } else { Ok(()) };
         // GDI+ cannot read a bitmap that is still selected.
         SelectObject(memory, old);
-        let saved = copied.and_then(|()| save_jpeg(bitmap, &path));
+        let saved = copied.and_then(|()| save_jpeg(bitmap, &path, quality));
         DeleteObject(bitmap);
         DeleteDC(memory);
         ReleaseDC(null_mut(), screen);
@@ -180,9 +194,19 @@ fn fit(width: i32, height: i32) -> (i32, i32) {
     (scaled(width), scaled(height))
 }
 
+/// The size of a shared frame, which is limited by its height alone.
+fn fit_height(width: i32, height: i32, max_height: i32) -> (i32, i32) {
+    if height <= max_height {
+        return (width, height);
+    }
+    let scaled = (i64::from(width) * i64::from(max_height) + i64::from(height) / 2)
+        / i64::from(height);
+    (scaled.max(1) as i32, max_height)
+}
+
 /// # Safety
 /// `bitmap` must be a valid bitmap that is not selected into a device context.
-unsafe fn save_jpeg(bitmap: *mut c_void, path: &Path) -> Result<()> {
+unsafe fn save_jpeg(bitmap: *mut c_void, path: &Path, mut quality: u32) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let check = |status: i32| match status {
@@ -195,7 +219,6 @@ unsafe fn save_jpeg(bitmap: *mut c_void, path: &Path) -> Result<()> {
     let mut image = null_mut();
     let mut saved = check(GdipCreateBitmapFromHBITMAP(bitmap, null_mut(), &mut image));
     if saved.is_ok() {
-        let mut quality = JPEG_QUALITY;
         let options = EncoderParameters {
             Count: 1,
             Parameter: [EncoderParameter {
@@ -494,6 +517,8 @@ mod tests {
         assert_eq!(fit(2560, 1440), (1280, 720));
         assert_eq!(fit(1440, 2560), (720, 1280));
         assert_eq!(fit(1024, 768), (1024, 768));
+        assert_eq!(fit_height(2560, 1440, 480), (853, 480));
+        assert_eq!(fit_height(640, 400, 480), (640, 400));
     }
 
     #[tokio::test]

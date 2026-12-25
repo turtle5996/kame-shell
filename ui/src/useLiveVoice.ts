@@ -19,7 +19,9 @@ import {
   type TranscriptLine,
 } from "./liveAudio";
 import { getPreferences, usePreferences } from "./preferences";
-import type { OverlayAttachment } from "./overlayProtocol";
+import { loadLive2DExpressions } from "./characterStore";
+import { shareScreen } from "./screenShare";
+import type { AvatarInteraction, OverlayAttachment } from "./overlayProtocol";
 
 export type LiveStatus = "idle" | "connecting" | "live" | "error";
 
@@ -48,12 +50,15 @@ interface Call {
   setVoiceVolume: (volume: number) => void;
   levels: () => LiveLevels;
   sendText: (text: string, attachments?: OverlayAttachment[]) => boolean;
+  sendInteraction: (kind: AvatarInteraction) => void;
+  stopScreenShare: () => void;
   end: () => void;
 }
 
 interface Handlers {
   context?: LiveVoiceContextParams;
   onEvent: (event: LiveEvent) => void;
+  onScreenShare: (active: boolean, error?: string) => void;
   /** The server ended the call cleanly. */
   onEnd: () => void;
   /** The call is over without the user having ended it. */
@@ -62,12 +67,12 @@ interface Handlers {
 
 const openMicrophone = async () => {
   if (!navigator.mediaDevices) throw new Error("이 환경에서는 마이크를 사용할 수 없습니다.");
-  const { micDeviceId } = getPreferences();
+  const { micDeviceId, micEchoCancellation } = getPreferences();
   return navigator.mediaDevices
     .getUserMedia({
       audio: {
-        // Otherwise the AI hears itself and interrupts its own answer.
-        echoCancellation: true,
+        // Otherwise the AI hears itself and interrupts its own answer; disabling avoids OS call-mode ducking.
+        echoCancellation: micEchoCancellation,
         noiseSuppression: true,
         autoGainControl: true,
         // The system's microphone takes over while the chosen one is unplugged.
@@ -139,7 +144,7 @@ function createPlayer(context: AudioContext, initialVolume: number) {
 }
 
 /** Call it from a click: browsers keep audio that starts by itself silent. */
-function openCall({ context, onEvent, onEnd, onFail }: Handlers): Call {
+function openCall({ context, onEvent, onScreenShare, onEnd, onFail }: Handlers): Call {
   // At the rate of the answers, so that no piece is resampled on its own, which would click.
   const output = new AudioContext({ sampleRate: VOICE_RATE });
   // At the rate of the device: not every browser resamples a microphone.
@@ -156,10 +161,35 @@ function openCall({ context, onEvent, onEnd, onFail }: Handlers): Call {
   let muted = false;
   let micGain = initialPrefs.micVolume;
   let micLevel = 0;
+  let endShare: (() => void) | undefined;
+
+  const stopSharing = () => {
+    endShare?.();
+    endShare = undefined;
+    onScreenShare(false);
+  };
+  /** The server drops frames from then on. */
+  const tellNotSharing = () => {
+    if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "screen_stream", active: false }));
+  };
+  const startSharing = (ws: WebSocket) => {
+    if (endShare) return;
+    onScreenShare(true);
+    endShare = shareScreen({
+      ready: () => ws.readyState === WebSocket.OPEN && ws.bufferedAmount <= MAX_WAITING,
+      send: (frame) => ws.send(JSON.stringify({ type: "video_frame", ...frame })),
+      onStop: (error) => {
+        endShare = undefined;
+        tellNotSharing();
+        onScreenShare(false, error);
+      },
+    });
+  };
 
   const end = () => {
     if (ended) return;
     ended = true;
+    stopSharing();
     if (processor) processor.onaudioprocess = null;
     stream?.getTracks().forEach((track) => track.stop());
     player.stop();
@@ -204,13 +234,18 @@ function openCall({ context, onEvent, onEnd, onFail }: Handlers): Call {
   };
 
   const run = async () => {
-    const { speakerDeviceId } = getPreferences();
+    const { speakerDeviceId, overlayAvatar, overlayAvatarKind } = getPreferences();
     const sink = output as AudioContext & { setSinkId?: (id: string) => Promise<void> };
     // The system's speaker takes over while the chosen one is unplugged.
     if (speakerDeviceId) void sink.setSinkId?.(speakerDeviceId).catch(() => {});
 
     // First, as a call that nobody can speak in should not cost anything.
-    const microphone = await openMicrophone();
+    const [microphone, expressions] = await Promise.all([
+      openMicrophone(),
+      overlayAvatarKind === "live2d" && overlayAvatar
+        ? loadLive2DExpressions(overlayAvatar)
+        : Promise.resolve<string[]>([]),
+    ]);
     if (ended) return microphone.getTracks().forEach((track) => track.stop());
     stream = microphone;
     applyMute();
@@ -218,7 +253,11 @@ function openCall({ context, onEvent, onEnd, onFail }: Handlers): Call {
       track.onended = () => fail("마이크 연결이 끊어져 통화를 마쳤습니다.");
     });
 
-    const url = await liveVoiceUrl(context);
+    const url = await liveVoiceUrl({
+      ...context,
+      ...(expressions.length > 0 && { expressions }),
+      ...(overlayAvatar && { avatarKind: overlayAvatarKind || "image" }),
+    });
     if (ended) return;
     const ws = new WebSocket(url);
     socket = ws;
@@ -237,6 +276,10 @@ function openCall({ context, onEvent, onEnd, onFail }: Handlers): Call {
       if (event.type === "audio") player.play(decodePcm(event.data), event.sample_rate);
       else if (event.type === "speech") player.playFile(event.data);
       else if (event.type === "interrupted") player.stop();
+      else if (event.type === "screen_stream") {
+        if (event.active) startSharing(ws);
+        else stopSharing();
+      }
       else if (event.type === "ready" && !ready) {
         ready = true;
         capture(microphone, ws);
@@ -256,6 +299,10 @@ function openCall({ context, onEvent, onEnd, onFail }: Handlers): Call {
 
   return {
     end,
+    stopScreenShare: () => {
+      stopSharing();
+      tellNotSharing();
+    },
     mute: (next) => {
       muted = next;
       applyMute();
@@ -265,6 +312,9 @@ function openCall({ context, onEvent, onEnd, onFail }: Handlers): Call {
     },
     setVoiceVolume: (volume) => {
       player.setVolume(volume);
+    },
+    sendInteraction: (kind) => {
+      if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "avatar_interaction", kind }));
     },
     levels: () => ({ mic: muted ? 0 : micLevel, ai: player.level() }),
     sendText: (text, attachments) => {
@@ -318,6 +368,7 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
   const [error, setError] = useState("");
   const [expression, setExpression] = useState<AvatarExpression | null>(null);
   const exprSeq = useRef(0);
+  const [screenSharing, setScreenSharing] = useState(false);
   const call = useRef<Call | null>(null);
 
   const stop = useCallback(() => {
@@ -348,6 +399,10 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
     try {
       call.current = openCall({
         context: contextRef.current,
+        onScreenShare: (active, error) => {
+          setScreenSharing(active);
+          if (error) setError(error);
+        },
         onEnd: () => {
           call.current = null;
           setStatus("idle");
@@ -395,6 +450,10 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
     call.current?.mute(!muted);
   }, [muted]);
 
+  const stopScreenShare = useCallback(() => call.current?.stopScreenShare(), []);
+
+  const sendInteraction = useCallback((kind: AvatarInteraction) => call.current?.sendInteraction(kind), []);
+
   /** Read for every frame of the meter; as a state it would render the whole window each time. */
   const levels = useCallback(() => call.current?.levels() ?? SILENT, []);
   /** The louder of both sides, from 0 to 1. */
@@ -433,8 +492,8 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
 
   const active = status === "connecting" || status === "live";
   return useMemo(
-    () => ({ status, active, muted, backend, transcript, log, toolStatus, error, expression, level, levels, start, stop, toggleMute, sendText }),
-    [status, active, muted, backend, transcript, log, toolStatus, error, expression, level, levels, start, stop, toggleMute, sendText],
+    () => ({ status, active, muted, backend, transcript, log, toolStatus, error, expression, level, levels, start, stop, toggleMute, sendText, sendInteraction, screenSharing, stopScreenShare }),
+    [status, active, muted, backend, transcript, log, toolStatus, error, expression, level, levels, start, stop, toggleMute, sendText, sendInteraction, screenSharing, stopScreenShare],
   );
 }
 

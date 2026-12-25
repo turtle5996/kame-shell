@@ -56,6 +56,20 @@ pub fn platform_driver() -> Box<dyn ComputerUseDriver> {
     return Box::new(UnsupportedDriver);
 }
 
+/// One small JPEG of the main display, for sharing the screen in a live call.
+/// It is the user who shares their screen, so it needs no Computer Use consent.
+pub async fn capture_live_frame(max_height: u32) -> Result<Screenshot> {
+    #[cfg(target_os = "macos")]
+    return macos::live_frame(max_height.max(1)).await;
+    #[cfg(windows)]
+    return windows::live_frame(max_height.max(1)).await;
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = max_height;
+        unsupported("live_frame")
+    }
+}
+
 /// Computer Use needs a desktop and the user's explicit consent.
 pub fn authorize(node: &Node) -> Result<()> {
     if !node.has_gui {

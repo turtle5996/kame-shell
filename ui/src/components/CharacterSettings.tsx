@@ -1,6 +1,7 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
+import { captureAvatar } from "../avatarSnapshot";
 import {
   type CharacterEntry,
   type CharacterLibrary,
@@ -12,10 +13,10 @@ import {
   removeCubismCore,
   setCubismCore,
 } from "../characterStore";
-import { DEFAULT_OVERLAY_SHORTCUT, eventToShortcut, formatShortcut } from "../overlayProtocol";
+import { type AvatarKind, DEFAULT_OVERLAY_SHORTCUT, eventToShortcut, formatShortcut } from "../overlayProtocol";
 import { MAX_OVERLAY_SCALE, MIN_OVERLAY_SCALE, setPreferences, usePreferences } from "../preferences";
 import type { VoiceSettings } from "../types";
-import { Block, BUTTON, Card, FIELD, OutcomeText, PRIMARY, Row, Switch, useJob } from "./SettingsParts";
+import { Block, BUTTON, Card, FIELD, type Outcome, OutcomeText, PRIMARY, Row, Switch, useJob } from "./SettingsParts";
 
 const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
 const IMAGE_TYPES = ["image/png", "image/gif", "image/webp"];
@@ -46,18 +47,38 @@ function formatBytes(n: number): string {
   return `${(n / 1024 / 1024).toFixed(1)}MB`;
 }
 
-/** Name and personality prompt injected into live voice calls. */
-function PersonaCard({ online, active }: { online: boolean; active: boolean }) {
+/** A character that was just chosen; `src` is empty for the orb. */
+interface PickedAvatar {
+  src: string;
+  kind: AvatarKind;
+}
+
+/** Name, personality and looks, injected into live voice calls. */
+function PersonaCard({ online, active, picked }: { online: boolean; active: boolean; picked: PickedAvatar | null }) {
+  const { overlayAvatar, overlayAvatarKind } = usePreferences();
   const [name, setName] = useState("");
   const [persona, setPersona] = useState("");
   const [savedName, setSavedName] = useState("");
   const [savedPersona, setSavedPersona] = useState("");
+  const [appearance, setAppearance] = useState("");
+  const [savedAppearance, setSavedAppearance] = useState("");
+  // False with a server that does not know it.
+  const [knowsAppearance, setKnowsAppearance] = useState(false);
   // Unset with a server that does not know it.
   const [output, setOutput] = useState<VoiceSettings["live_output"]>();
   const [browserTts, setBrowserTts] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [loadError, setLoadError] = useState("");
   const saving = useJob();
+  const [analyzing, setAnalyzing] = useState(false);
+  const [analysis, setAnalysis] = useState<Outcome>();
+  const analysisRun = useRef(0);
+
+  const applyAppearance = ({ live_character_appearance: next }: VoiceSettings) => {
+    setAppearance(next ?? "");
+    setSavedAppearance(next ?? "");
+    setKnowsAppearance(next !== undefined);
+  };
 
   const apply = (settings: VoiceSettings) => {
     const nextName = settings.live_character_name ?? "";
@@ -66,6 +87,7 @@ function PersonaCard({ online, active }: { online: boolean; active: boolean }) {
     setPersona(nextPersona);
     setSavedName(nextName);
     setSavedPersona(nextPersona);
+    applyAppearance(settings);
     setOutput(settings.live_output);
     setBrowserTts(settings.tts_backend === "browser");
     setLoaded(true);
@@ -88,18 +110,54 @@ function PersonaCard({ online, active }: { online: boolean; active: boolean }) {
     };
   }, [active, online]);
 
-  const dirty = name !== savedName || persona !== savedPersona;
-  const busy = saving.working !== undefined;
+  const dirty = name !== savedName || persona !== savedPersona || appearance !== savedAppearance;
+  const busy = saving.working !== undefined || analyzing;
 
   const save = () => {
     void saving.run("save", async () => {
       const saved = await api.saveVoiceSettings({
         live_character_name: name.trim(),
         live_character_persona: persona.trim(),
+        ...(knowsAppearance && { live_character_appearance: appearance.trim() }),
       });
       apply(saved);
     });
   };
+
+  /** Looks at the character and saves what it sees, leaving the other fields as they are. */
+  const analyze = async ({ src, kind }: PickedAvatar) => {
+    const id = ++analysisRun.current;
+    const current = () => analysisRun.current === id;
+    setAnalyzing(true);
+    setAnalysis(undefined);
+    try {
+      let live_character_appearance = "";
+      if (src) {
+        const { mimeType, data } = await captureAvatar(src, kind);
+        if (!current()) return;
+        live_character_appearance = (await api.describeAvatar(mimeType, data)).description;
+        // Another character was chosen meanwhile.
+        if (!current()) return;
+      }
+      const saved = await api.saveVoiceSettings({ live_character_appearance });
+      if (!current()) return;
+      applyAppearance(saved);
+      if (src) setAnalysis({ ok: true, message: "외형을 분석해 저장했습니다. 다음 통화부터 적용됩니다." });
+    } catch (err) {
+      if (!current()) return;
+      const reason = err instanceof Error ? err.message : String(err);
+      setAnalysis({ ok: false, message: `외형을 분석하지 못해 이전 설명을 그대로 둡니다: ${reason}` });
+    } finally {
+      if (current()) setAnalyzing(false);
+    }
+  };
+
+  const handled = useRef(picked);
+  useEffect(() => {
+    if (!picked || picked === handled.current) return;
+    handled.current = picked;
+    if (online && knowsAppearance) void analyze(picked);
+  }, [picked, online, knowsAppearance]);
 
   // Saved at once, leaving what is typed below as it is.
   const saveOutput = (live_output: VoiceSettings["live_output"]) => {
@@ -188,6 +246,41 @@ function PersonaCard({ online, active }: { online: boolean; active: boolean }) {
           disabled={!online || !loaded || busy}
           onChange={(e) => setPersona(e.target.value)}
         />
+        <div className="mt-4 mb-2 flex items-start justify-between gap-2">
+          <div className="min-w-0">
+            <label htmlFor="character-appearance" className="font-medium">
+              캐릭터 외형 설명
+            </label>
+            <div className="mt-0.5 text-xs break-words text-muted">
+              {loaded && !knowsAppearance
+                ? "서버를 업데이트하면 사용할 수 있습니다."
+                : "AI가 화면 속 자기 모습을 알 수 있도록 통화에 함께 전달합니다. 자동 분석은 캐릭터 이미지를 Gemini로 보냅니다."}
+            </div>
+          </div>
+          <button
+            type="button"
+            className={`${BUTTON} shrink-0`}
+            disabled={!online || !loaded || !knowsAppearance || busy || !overlayAvatar}
+            title={overlayAvatar ? undefined : "먼저 캐릭터를 선택하세요."}
+            onClick={() => void analyze({ src: overlayAvatar, kind: overlayAvatarKind || "image" })}
+          >
+            {analyzing ? "분석 중…" : "외형 자동 분석"}
+          </button>
+        </div>
+        <textarea
+          id="character-appearance"
+          rows={3}
+          className={`${FIELD} w-full resize-y`}
+          placeholder="예: 은발 단발머리에 파란 눈, 흰 후드티를 입은 차분한 분위기의 캐릭터."
+          value={appearance}
+          disabled={!online || !loaded || !knowsAppearance || busy}
+          onChange={(e) => setAppearance(e.target.value)}
+        />
+        {analyzing ? (
+          <p role="status" className="mt-1 text-xs text-muted">캐릭터 외형을 분석하는 중…</p>
+        ) : (
+          analysis && <OutcomeText outcome={analysis} className="mt-1" />
+        )}
         <div className="mt-2 flex items-center justify-between gap-2">
           <div className="min-h-5 text-xs">
             {saving.outcome ? (
@@ -197,7 +290,7 @@ function PersonaCard({ online, active }: { online: boolean; active: boolean }) {
             ) : null}
           </div>
           <div className="flex items-center gap-2">
-            {(name || persona) && (
+            {(name || persona || appearance) && (
               <button
                 type="button"
                 className={BUTTON}
@@ -205,6 +298,7 @@ function PersonaCard({ online, active }: { online: boolean; active: boolean }) {
                 onClick={() => {
                   setName("");
                   setPersona("");
+                  setAppearance("");
                 }}
               >
                 기본값으로
@@ -216,7 +310,7 @@ function PersonaCard({ online, active }: { online: boolean; active: boolean }) {
               disabled={!online || !loaded || busy || !dirty}
               onClick={save}
             >
-              {busy ? "저장 중…" : "저장"}
+              {saving.working !== undefined ? "저장 중…" : "저장"}
             </button>
           </div>
         </div>
@@ -226,7 +320,7 @@ function PersonaCard({ online, active }: { online: boolean; active: boolean }) {
 }
 
 /** Characters saved in the app's data folder, with no size limit. */
-function CharacterLibraryRows() {
+function CharacterLibraryRows({ onPick }: { onPick: (picked: PickedAvatar) => void }) {
   const { overlayAvatarId, overlayAvatarKind, overlayAvatar } = usePreferences();
   const [library, setLibrary] = useState<CharacterLibrary | null>(null);
   const [busy, setBusy] = useState("");
@@ -242,12 +336,15 @@ function CharacterLibraryRows() {
   );
   useEffect(() => void refresh(), [refresh]);
 
-  const select = (item: CharacterEntry | null) =>
+  const select = (item: CharacterEntry | null) => {
+    if ((item?.id ?? "") === overlayAvatarId && (item || !overlayAvatar)) return;
     setPreferences(
       item
         ? { overlayAvatar: characterAssetUrl(item), overlayAvatarKind: item.kind, overlayAvatarId: item.id }
         : { overlayAvatar: "", overlayAvatarKind: "", overlayAvatarId: "" },
     );
+    onPick(item ? { src: characterAssetUrl(item), kind: item.kind } : { src: "", kind: "image" });
+  };
 
   const job = async (label: string, work: () => Promise<unknown>) => {
     setError("");
@@ -437,7 +534,7 @@ function CharacterLibraryRows() {
 }
 
 /** The floating mini window and its Live2D / image character. */
-function OverlayCard() {
+function OverlayCard({ onPick }: { onPick: (picked: PickedAvatar) => void }) {
   const { overlayEnabled, overlayAutoCall, overlayShortcut, overlayAvatar, overlayOpacity, overlayScale, overlayFraming } = usePreferences();
   const [recording, setRecording] = useState(false);
   const [error, setError] = useState("");
@@ -479,7 +576,11 @@ function OverlayCard() {
     if (!IMAGE_TYPES.includes(file.type)) return setAvatarError("PNG, GIF, WebP 이미지만 쓸 수 있습니다.");
     if (file.size > MAX_AVATAR_BYTES) return setAvatarError("2MB 이하의 이미지만 쓸 수 있습니다.");
     const reader = new FileReader();
-    reader.onload = () => setPreferences({ overlayAvatar: String(reader.result), overlayAvatarKind: "image", overlayAvatarId: "" });
+    reader.onload = () => {
+      const src = String(reader.result);
+      setPreferences({ overlayAvatar: src, overlayAvatarKind: "image", overlayAvatarId: "" });
+      onPick({ src, kind: "image" });
+    };
     reader.onerror = () => setAvatarError("이미지를 읽지 못했습니다.");
     reader.readAsDataURL(file);
   };
@@ -565,7 +666,7 @@ function OverlayCard() {
         </div>
       </Row>
       {tauri ? (
-        <CharacterLibraryRows />
+        <CharacterLibraryRows onPick={onPick} />
       ) : (
         <Row
           title="캐릭터 외형"
@@ -589,7 +690,10 @@ function OverlayCard() {
               <button
                 type="button"
                 className={BUTTON}
-                onClick={() => setPreferences({ overlayAvatar: "", overlayAvatarKind: "", overlayAvatarId: "" })}
+                onClick={() => {
+                  setPreferences({ overlayAvatar: "", overlayAvatarKind: "", overlayAvatarId: "" });
+                  onPick({ src: "", kind: "image" });
+                }}
               >
                 기본 오브로 되돌리기
               </button>
@@ -607,10 +711,11 @@ interface Props {
 }
 
 export function CharacterSettings({ online, active }: Props) {
+  const [picked, setPicked] = useState<PickedAvatar | null>(null);
   return (
     <>
-      <PersonaCard online={online} active={active} />
-      <OverlayCard />
+      <PersonaCard online={online} active={active} picked={picked} />
+      <OverlayCard onPick={setPicked} />
     </>
   );
 }

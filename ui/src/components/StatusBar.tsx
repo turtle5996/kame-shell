@@ -88,6 +88,17 @@ export function StatusBar({
           online={link === "online"}
           onSettings={onVoiceSettings}
         />
+        {live.screenSharing && (
+          <button
+            type="button"
+            title="클릭하면 화면 공유를 끕니다"
+            onClick={live.stopScreenShare}
+            className="flex items-center gap-1.5 rounded-full border border-danger/50 bg-danger/10 px-2.5 py-0.5 text-danger hover:bg-danger/20"
+          >
+            <span className="size-1.5 animate-pulse rounded-full bg-danger" />
+            화면 공유 중 · 끄기
+          </button>
+        )}
         <UpdatePill count={outdatedCount} onOpen={onOpenUpdateSettings} />
       </div>
       <UsagePill

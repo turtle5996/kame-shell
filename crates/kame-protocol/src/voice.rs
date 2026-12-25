@@ -66,6 +66,9 @@ pub struct VoiceSettings {
     /// Optional personality / tone instructions for live voice calls.
     #[serde(default)]
     pub live_character_persona: Option<String>,
+    /// What the on-screen character looks like, so that the AI knows itself.
+    #[serde(default)]
+    pub live_character_appearance: Option<String>,
 }
 
 /// The longest wait that can be set before an idle live call is ended.
@@ -128,6 +131,21 @@ pub struct UpdateVoiceSettings {
     pub live_character_name: Option<String>,
     #[serde(default)]
     pub live_character_persona: Option<String>,
+    #[serde(default)]
+    pub live_character_appearance: Option<String>,
+}
+
+/// A picture of the on-screen character to be put into words.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DescribeAvatarRequest {
+    pub mime_type: String,
+    /// Base64.
+    pub data: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DescribeAvatarResponse {
+    pub description: String,
 }
 
 /// A voice that can be chosen for a TTS backend.
@@ -232,6 +250,13 @@ pub enum LiveClientMsg {
     },
     /// Nothing more is said for now, such as when the microphone is turned off.
     EndTurn,
+    /// Base64 of one frame of the shared screen, about one a second.
+    VideoFrame { mime_type: String, data: String },
+    /// `false` once the user stops sharing or the screen cannot be captured.
+    ScreenStream { active: bool },
+    /// The user did something to the on-screen character: `drag_start` or `click`.
+    #[serde(rename = "avatar_interaction")]
+    AvatarInteraction { kind: String },
 }
 
 /// Server → client messages on `/ws/voice/live`.
@@ -259,6 +284,8 @@ pub enum LiveServerMsg {
     Speech { mime_type: String, data: String },
     /// Sets the on-screen Live2D avatar's expression or reaction.
     Expression { expression: String },
+    /// Tells the client to start or stop sharing its screen.
+    ScreenStream { active: bool },
     /// The call was ended cleanly (for example, the AI hung up when asked).
     Ended,
     /// The connection is closed afterwards if it cannot go on.
@@ -313,6 +340,18 @@ mod tests {
             ),
             (json!({"type": "text", "text": "hi"}), LiveClientMsg::Text { text: "hi".into() }),
             (json!({"type": "end_turn"}), LiveClientMsg::EndTurn),
+            (
+                json!({"type": "video_frame", "mime_type": "image/jpeg", "data": "AAA="}),
+                LiveClientMsg::VideoFrame { mime_type: "image/jpeg".into(), data: "AAA=".into() },
+            ),
+            (
+                json!({"type": "screen_stream", "active": false}),
+                LiveClientMsg::ScreenStream { active: false },
+            ),
+            (
+                json!({"type": "avatar_interaction", "kind": "drag_start"}),
+                LiveClientMsg::AvatarInteraction { kind: "drag_start".into() },
+            ),
         ] {
             assert_eq!(serde_json::from_value::<LiveClientMsg>(message).unwrap(), expected);
         }
@@ -336,6 +375,10 @@ mod tests {
             json!({"type": "expression", "expression": "angry"})
         );
         assert_eq!(
+            to_json(LiveServerMsg::ScreenStream { active: true }),
+            json!({"type": "screen_stream", "active": true})
+        );
+        assert_eq!(
             to_json(tool("running", None)),
             json!({"type": "tool_status", "name": "t", "status": "running"})
         );
@@ -353,6 +396,7 @@ mod tests {
         assert_eq!(settings.live_voice, None);
         assert_eq!(settings.live_idle_minutes, 10);
         assert_eq!(settings.live_output, "model");
+        assert_eq!(settings.live_character_appearance, None);
         assert!(!settings.live_google_key_set && !settings.live_openai_key_set);
         assert!(!settings.live_override);
     }

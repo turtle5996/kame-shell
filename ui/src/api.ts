@@ -717,6 +717,9 @@ export const api = {
     if (!res.ok) throw new Error(`미리 듣기 실패 (HTTP ${res.status})`);
     return URL.createObjectURL(await res.blob());
   },
+  /** Puts a picture (base64, without the data: prefix) of the character into words. */
+  describeAvatar: (mime_type: string, data: string) =>
+    call<{ description: string }>("POST", "/voice/describe-avatar", { mime_type, data }),
   testVoice: () => call<VoiceTestResult>("POST", "/voice/test"),
   /** Past live voice calls, the newest first. */
   liveCalls: () => call<LiveCallSummary[]>("GET", "/voice/live/calls"),
@@ -764,6 +767,9 @@ export const api = {
 export interface LiveVoiceContextParams {
   nodeId?: string | null;
   projectId?: string | null;
+  expressions?: string[];
+  /** The character the user sees; left out for the orb. */
+  avatarKind?: "live2d" | "image";
 }
 
 /** Where a live call sends what it hears and gets the answers from. */
@@ -773,6 +779,10 @@ export async function liveVoiceUrl(context?: LiveVoiceContextParams): Promise<st
   const query = new URLSearchParams({ token, speech: "1" });
   if (context?.nodeId) query.set("node_id", context.nodeId);
   if (context?.projectId) query.set("project_id", context.projectId);
+  if (context?.expressions && context.expressions.length > 0) {
+    query.set("expressions", JSON.stringify(context.expressions));
+  }
+  if (context?.avatarKind) query.set("avatar_kind", context.avatarKind);
   return `${url.replace(/^http/, "ws")}/ws/voice/live?${query}`;
 }
 

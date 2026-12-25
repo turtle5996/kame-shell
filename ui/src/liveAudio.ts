@@ -130,6 +130,8 @@ export type LiveEvent =
   | { type: "tool_status"; name: string; status: "running" | "done"; summary?: string }
   /** Sets the on-screen Live2D avatar's expression or reaction. */
   | { type: "expression"; expression: string }
+  /** Starts or stops sharing the screen. */
+  | { type: "screen_stream"; active: boolean }
   /** The call was ended cleanly (e.g. the AI hung up when asked). */
   | { type: "ended" }
   /** The connection closes afterwards if the call cannot go on. */
@@ -139,6 +141,7 @@ const TOOL_TEXT: Record<string, string> = {
   kame_ask_node: "⚡ 서버에 요청 중…",
   kame_spawn_worker: "⚡ 워커 시작 중…",
   kame_end_call: "⚡ 통화 종료 중…",
+  kame_live_stream: "⚡ 화면 공유 전환 중…",
 };
 
 /** Tools can run at the same time, even the same one twice. */

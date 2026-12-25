@@ -53,6 +53,7 @@ export function useOverlayBridge({ live, activeNodeName, defaultBackend }: Optio
     framing: overlayFraming,
     expression: live.expression,
     defaultBackend,
+    screenSharing: live.screenSharing,
   };
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -88,7 +89,9 @@ export function useOverlayBridge({ live, activeNodeName, defaultBackend }: Optio
         else if (cmd.type === "start") startLive();
         else if (cmd.type === "stop") l.stop();
         else if (cmd.type === "toggle_mute") l.toggleMute();
+        else if (cmd.type === "stop_screen_share") l.stopScreenShare();
         else if (cmd.type === "send_text") l.sendText(cmd.text, cmd.attachments);
+        else if (cmd.type === "avatar_interaction") l.sendInteraction(cmd.kind);
         else if (cmd.type === "set_scale") setPreferences({ overlayScale: clampOverlayScale(cmd.scale) });
       }),
     ];
@@ -96,7 +99,7 @@ export function useOverlayBridge({ live, activeNodeName, defaultBackend }: Optio
     return () => offs.forEach((p) => void p.then((off) => off()));
   }, []);
 
-  const { status, muted, backend, transcript, toolStatus, error, expression, active } = live;
+  const { status, muted, backend, transcript, toolStatus, error, expression, active, screenSharing } = live;
   useEffect(() => {
     const wasActive = wasActiveRef.current;
     wasActiveRef.current = active;
@@ -108,7 +111,7 @@ export function useOverlayBridge({ live, activeNodeName, defaultBackend }: Optio
   useEffect(() => {
     if (!isTauri()) return;
     void emit(OVERLAY_STATE_EVENT, stateRef.current).catch(() => {});
-  }, [status, muted, backend, transcript, toolStatus, error, expression, activeNodeName, overlayAvatar, overlayAvatarKind, coreVersion, overlayOpacity, overlayScale, overlayFraming, defaultBackend]);
+  }, [status, muted, backend, transcript, toolStatus, error, expression, activeNodeName, overlayAvatar, overlayAvatarKind, coreVersion, overlayOpacity, overlayScale, overlayFraming, defaultBackend, screenSharing]);
 
   const sending = visible && live.active;
   useEffect(() => {

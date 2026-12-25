@@ -4,16 +4,21 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type PointerEvent, type ReactNode } from "react";
 import { LIVE_NAMES, type LiveBackend } from "../liveAudio";
 import {
+  cooldown,
+  INTERACTION_COOLDOWN_MS,
   OVERLAY_CMD_EVENT,
   OVERLAY_LEVELS_EVENT,
   OVERLAY_STATE_EVENT,
   OVERLAY_VISIBILITY_EVENT,
+  scaleFromDrag,
   shouldClickThrough,
+  type AvatarInteraction,
   type OverlayAttachment,
   type OverlayCmd,
   type OverlayFraming,
   type OverlayLevels,
   type OverlayState,
+  type ResizeCorner,
 } from "../overlayProtocol";
 import { MAX_OVERLAY_SCALE, MIN_OVERLAY_SCALE } from "../preferences";
 import type { HitRef } from "./Live2DCanvas";
@@ -41,9 +46,6 @@ const BASE_SIZES = {
   pillFull: [150, 236] as const,
   expandedFull: [380, 340] as const,
 };
-
-const clampScale = (s: number) =>
-  Number.isFinite(s) ? Math.min(MAX_OVERLAY_SCALE, Math.max(MIN_OVERLAY_SCALE, s)) : 1.2;
 
 const isTextLikeFile = (file: File) =>
   file.type.startsWith("text/") ||
@@ -74,11 +76,13 @@ async function toOverlayAttachment(file: File): Promise<OverlayAttachment> {
 }
 
 function ResizeGrip({
+  corner = "bottom-right",
   scale,
   baseSize,
   onResize,
   onResizeEnd,
 }: {
+  corner?: ResizeCorner;
   scale: number;
   baseSize: readonly [number, number];
   onResize: (next: number) => void;
@@ -88,6 +92,7 @@ function ResizeGrip({
   useEffect(() => () => {
     delete document.body.dataset.resizing;
   }, []);
+  const topLeft = corner === "top-left";
   return (
     <div
       role="presentation"
@@ -105,12 +110,15 @@ function ResizeGrip({
         const d = drag.current;
         if (!d) return;
         e.stopPropagation();
-        const [bw, bh] = baseSize;
-        const dw = e.screenX - d.x;
-        const dh = e.screenY - d.y;
-        const sx = (bw * d.startScale + dw) / bw;
-        const sy = (bh * d.startScale + dh) / bh;
-        const next = clampScale(Math.round(Math.max(sx, sy) * 100) / 100);
+        const next = scaleFromDrag(
+          corner,
+          d.startScale,
+          e.screenX - d.x,
+          e.screenY - d.y,
+          baseSize,
+          MIN_OVERLAY_SCALE,
+          MAX_OVERLAY_SCALE,
+        );
         if (next !== d.lastScale) {
           d.lastScale = next;
           onResize(next);
@@ -133,12 +141,33 @@ function ResizeGrip({
         delete document.body.dataset.resizing;
         if (d) onResizeEnd(d.lastScale);
       }}
-      className="absolute right-0 bottom-0 z-20 grid size-5 cursor-nwse-resize place-items-end p-1 text-white/0 transition-colors group-hover:text-white/45 hover:text-white/80"
+      className={`absolute z-20 grid size-5 cursor-nwse-resize p-1 text-white/0 transition-colors group-hover:text-white/45 hover:text-white/80 ${
+        topLeft ? "top-0 left-0 place-items-start" : "right-0 bottom-0 place-items-end"
+      }`}
     >
       <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" aria-hidden>
-        <path d="M9 3L3 9M9 6.5L6.5 9" />
+        <path d={topLeft ? "M1 7L7 1M1 3.5L3.5 1" : "M9 3L3 9M9 6.5L6.5 9"} />
       </svg>
     </div>
+  );
+}
+
+function ResizeGrips({
+  scale,
+  baseSize,
+  onResize,
+  onResizeEnd,
+}: {
+  scale: number;
+  baseSize: readonly [number, number];
+  onResize: (next: number) => void;
+  onResizeEnd: (finalScale: number) => void;
+}) {
+  return (
+    <>
+      <ResizeGrip corner="top-left" scale={scale} baseSize={baseSize} onResize={onResize} onResizeEnd={onResizeEnd} />
+      <ResizeGrip corner="bottom-right" scale={scale} baseSize={baseSize} onResize={onResize} onResizeEnd={onResizeEnd} />
+    </>
   );
 }
 
@@ -151,6 +180,13 @@ const cardStyle = (opacity: number | undefined) => {
 };
 
 const send = (cmd: OverlayCmd) => void emit(OVERLAY_CMD_EVENT, cmd);
+const mayDrag = cooldown(INTERACTION_COOLDOWN_MS);
+const mayClick = cooldown(INTERACTION_COOLDOWN_MS);
+/** Lets the AI react to what is done to its character during a call. */
+const interact = (state: OverlayState, kind: AvatarInteraction) => {
+  if (state.status !== "live") return;
+  if ((kind === "drag_start" ? mayDrag : mayClick)()) send({ type: "avatar_interaction", kind });
+};
 const run = (command: string, args?: Record<string, unknown>) => void invoke(command, args).catch(() => {});
 
 function Svg({ children, size = 14 }: { children: ReactNode; size?: number }) {
@@ -191,16 +227,80 @@ function useOverlayState() {
   return { state, levels };
 }
 
-function moodOf(s: OverlayState, level: OverlayLevels): OrbMood {
+const SPEAKING_HOLD_MS = 380;
+
+function moodOf(s: OverlayState, level: OverlayLevels, holdSpeaking = false): OrbMood {
   if (s.status === "error") return "error";
   if (s.status === "connecting") return "connecting";
   if (s.status !== "live") return "idle";
-  if (level.ai > 0.03) return "speaking";
+  if (level.ai > 0.03 || holdSpeaking) return "speaking";
   if (s.toolStatus) return "thinking";
   return "listening";
 }
 
-/** While `on`, clicks beside the character and the resize grip go to the apps behind. */
+function useStableMood(state: OverlayState, levels: React.RefObject<OverlayLevels>): OrbMood {
+  const [mood, setMood] = useState<OrbMood>(() => moodOf(state, levels.current));
+  const lastSpokeAt = useRef(0);
+  useEffect(() => {
+    const update = () => {
+      const now = Date.now();
+      if (state.status === "live" && levels.current.ai > 0.03) lastSpokeAt.current = now;
+      else if (state.status !== "live") lastSpokeAt.current = 0;
+      const hold = lastSpokeAt.current > 0 && now - lastSpokeAt.current < SPEAKING_HOLD_MS;
+      setMood(moodOf(state, levels.current, hold));
+    };
+    update();
+    const id = setInterval(update, 80);
+    return () => clearInterval(id);
+  }, [state, levels]);
+  return mood;
+}
+
+/** Tracks user-initiated window drags so the character reacts with a surprised face while moved. */
+function useWindowDrag(state: OverlayState) {
+  const [dragging, setDragging] = useState(false);
+  const draggingRef = useRef(false);
+  const timerRef = useRef<number | null>(null);
+
+  const scheduleEnd = (ms: number) => {
+    if (timerRef.current !== null) clearTimeout(timerRef.current);
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      draggingRef.current = false;
+      setDragging(false);
+    }, ms);
+  };
+
+  useEffect(() => {
+    let alive = true;
+    const unlisten = getCurrentWindow().onMoved(() => {
+      if (!alive || !draggingRef.current || "resizing" in document.body.dataset) return;
+      scheduleEnd(600);
+    });
+    return () => {
+      alive = false;
+      if (timerRef.current !== null) clearTimeout(timerRef.current);
+      void unlisten.then((off) => off()).catch(() => {});
+    };
+  }, []);
+
+  const beginDrag = () => {
+    draggingRef.current = true;
+    setDragging(true);
+    interact(state, "drag_start");
+    scheduleEnd(900);
+    void getCurrentWindow()
+      .startDragging()
+      .catch(() => {})
+      .finally(() => {
+        if (draggingRef.current) scheduleEnd(450);
+      });
+  };
+
+  return { dragging, beginDrag };
+}
+
+/** While `on`, clicks beside the character, the resize grip and `data-interactive` go to the apps behind. */
 function useClickThrough(on: boolean, hit: HitRef) {
   useEffect(() => {
     if (!on) return;
@@ -210,10 +310,10 @@ function useClickThrough(on: boolean, hit: HitRef) {
     const poll = async () => {
       try {
         const [x, y] = await invoke<[number, number]>("overlay_cursor");
-        const grip = document.querySelector("[data-grip]")?.getBoundingClientRect();
+        const grips = Array.from(document.querySelectorAll("[data-grip], [data-interactive]"), (el) => el.getBoundingClientRect());
         const next = shouldClickThrough(x, y, {
           resizing: "resizing" in document.body.dataset,
-          grip,
+          grips,
           hit: hit.current,
         });
         if (alive && next !== through) {
@@ -239,6 +339,22 @@ function useClickThrough(on: boolean, hit: HitRef) {
   }, [on, hit]);
 }
 
+/** Shows that the AI sees the screen, and stops it. */
+function SharingBadge({ className = "" }: { className?: string }) {
+  return (
+    <div
+      data-interactive
+      className={`z-20 flex items-center gap-1 rounded-full bg-red-600 py-0.5 pr-0.5 pl-1.5 text-[10px] leading-4 whitespace-nowrap text-white ${className}`}
+    >
+      <span className="size-1.5 animate-pulse rounded-full bg-white" />
+      화면 공유 중
+      <button type="button" onClick={() => send({ type: "stop_screen_share" })} className="rounded-full bg-black/30 px-1.5 hover:bg-black/50">
+        중지
+      </button>
+    </div>
+  );
+}
+
 function Pill({
   state,
   levels,
@@ -257,12 +373,8 @@ function Pill({
   scale: number;
 }) {
   const down = useRef<{ x: number; y: number; dragged: boolean } | null>(null);
-  const [mood, setMood] = useState<OrbMood>("idle");
-  useEffect(() => {
-    const id = setInterval(() => setMood(moodOf(state, levels.current)), 150);
-    setMood(moodOf(state, levels.current));
-    return () => clearInterval(id);
-  }, [state, levels]);
+  const mood = useStableMood(state, levels);
+  const { dragging, beginDrag } = useWindowDrag(state);
   const level = () => Math.max(levels.current.mic, levels.current.ai);
   const hit: HitRef = useRef(null);
   const onCharacter = (e: PointerEvent) => hit.current?.(e.clientX, e.clientY) ?? true;
@@ -270,13 +382,13 @@ function Pill({
 
   const startWindowDrag = (e: PointerEvent) => {
     if (e.button !== 0 || e.target !== e.currentTarget) return;
-    void getCurrentWindow().startDragging().catch(() => {});
+    beginDrag();
   };
   const onCharDown = (e: PointerEvent) => {
     if (e.button !== 0) return;
     e.stopPropagation();
     // Beside the character, a press only moves the window.
-    if (!onCharacter(e)) return void getCurrentWindow().startDragging().catch(() => {});
+    if (!onCharacter(e)) return beginDrag();
     down.current = { x: e.clientX, y: e.clientY, dragged: false };
   };
   const onCharMove = (e: PointerEvent<HTMLElement>) => {
@@ -285,7 +397,7 @@ function Pill({
     if (!d || d.dragged || e.buttons === 0) return;
     if (Math.hypot(e.clientX - d.x, e.clientY - d.y) > DRAG_PX) {
       d.dragged = true;
-      void getCurrentWindow().startDragging().catch(() => {});
+      beginDrag();
     }
   };
   const onCharUp = (e: PointerEvent) => {
@@ -320,12 +432,14 @@ function Pill({
             height={Math.round(206 * scale)}
             framing="full"
             expression={state.expression}
+            dragging={dragging}
             avatar={state.avatar}
             avatarKind={state.avatarKind}
             cubismCoreUrl={state.cubismCoreUrl}
           />
         </div>
-        <ResizeGrip scale={scale} baseSize={BASE_SIZES.pillFull} onResize={onResize} onResizeEnd={onResizeEnd} />
+        {state.screenSharing && <SharingBadge className="absolute top-1 left-1/2 -translate-x-1/2" />}
+        <ResizeGrips scale={scale} baseSize={BASE_SIZES.pillFull} onResize={onResize} onResizeEnd={onResizeEnd} />
       </div>
     );
   }
@@ -346,10 +460,11 @@ function Pill({
         onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && onExpand()}
         className="relative cursor-pointer"
       >
-        <OrbCanvas mood={mood} level={level} size={av} expression={state.expression} avatar={state.avatar} avatarKind={state.avatarKind} cubismCoreUrl={state.cubismCoreUrl} />
+        <OrbCanvas mood={mood} level={level} size={av} expression={state.expression} dragging={dragging} avatar={state.avatar} avatarKind={state.avatarKind} cubismCoreUrl={state.cubismCoreUrl} />
         <span className={`pointer-events-none absolute right-0 bottom-0 size-2 rounded-full ring-2 ring-[#090c0d] ${dotColor(state)}`} />
       </div>
-      <ResizeGrip scale={scale} baseSize={BASE_SIZES.pillBust} onResize={onResize} onResizeEnd={onResizeEnd} />
+      {state.screenSharing && <SharingBadge className="absolute top-0 left-1/2 -translate-x-1/2" />}
+      <ResizeGrips scale={scale} baseSize={BASE_SIZES.pillBust} onResize={onResize} onResizeEnd={onResizeEnd} />
     </div>
   );
 }
@@ -388,13 +503,11 @@ function Expanded({
   const [files, setFiles] = useState<AttachedFile[]>([]);
   const [draggingFile, setDraggingFile] = useState(false);
   const dragDepth = useRef(0);
-  const [mood, setMood] = useState<OrbMood>("idle");
+  const [reactionTick, setReactionTick] = useState(0);
+  const pressed = useRef<{ x: number; y: number } | null>(null);
+  const mood = useStableMood(state, levels);
+  const { dragging, beginDrag } = useWindowDrag(state);
   const active = state.status === "live" || state.status === "connecting";
-  useEffect(() => {
-    const id = setInterval(() => setMood(moodOf(state, levels.current)), 150);
-    setMood(moodOf(state, levels.current));
-    return () => clearInterval(id);
-  }, [state, levels]);
   useEffect(() => {
     return () => {
       files.forEach((f) => f.preview && URL.revokeObjectURL(f.preview));
@@ -495,7 +608,9 @@ function Expanded({
       <div
         data-tauri-drag-region
         onPointerDown={(e) => {
-          if (e.button === 0 && e.target === e.currentTarget) void getCurrentWindow().startDragging().catch(() => {});
+          if (e.button === 0 && !(e.target instanceof HTMLElement && e.target.closest("button"))) {
+            beginDrag();
+          }
         }}
         className="flex items-center gap-1.5 px-3 pt-2 pb-1"
       >
@@ -517,13 +632,23 @@ function Expanded({
         </div>
       </div>
 
+      {state.screenSharing && <SharingBadge className="mx-3 self-start" />}
+
       <div className="flex min-h-0 flex-1 items-center gap-3 px-3">
         <div
           role="button"
           tabIndex={-1}
-          aria-label="캐릭터 눌러서 미니 창 접기"
+          aria-label="캐릭터 톡 누르기"
+          onPointerDown={(e) => (pressed.current = { x: e.clientX, y: e.clientY })}
           onPointerMove={(e) => (e.currentTarget.style.cursor = (hit.current?.(e.clientX, e.clientY) ?? true) ? "pointer" : "default")}
-          onClick={(e) => (hit.current?.(e.clientX, e.clientY) ?? true) && onCollapse()}
+          onClick={(e) => {
+            const p = pressed.current;
+            pressed.current = null;
+            if (p && Math.hypot(e.clientX - p.x, e.clientY - p.y) > DRAG_PX) return;
+            if (!(hit.current?.(e.clientX, e.clientY) ?? true)) return;
+            setReactionTick((n) => n + 1);
+            interact(state, "click");
+          }}
           className="shrink-0"
         >
           <OrbCanvas
@@ -533,7 +658,9 @@ function Expanded({
             size={full ? Math.round(136 * scale) : Math.round(72 * scale)}
             height={full ? Math.round(210 * scale) : undefined}
             framing={full ? "full" : "bust"}
+            reactionTick={reactionTick}
             expression={state.expression}
+            dragging={dragging}
             avatar={state.avatar}
             avatarKind={state.avatarKind}
             cubismCoreUrl={state.cubismCoreUrl}
@@ -607,7 +734,7 @@ function Expanded({
         </button>
       </div>
 
-      <ResizeGrip
+      <ResizeGrips
         scale={scale}
         baseSize={full ? BASE_SIZES.expandedFull : BASE_SIZES.expandedBust}
         onResize={onResize}

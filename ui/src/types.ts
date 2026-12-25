@@ -614,6 +614,8 @@ export interface VoiceSettings {
   live_character_name?: string | null;
   /** Optional personality / tone instructions for live voice calls. */
   live_character_persona?: string | null;
+  /** What the on-screen character looks like. Servers that do not know it leave it out. */
+  live_character_appearance?: string | null;
 }
 
 /** Fields left out are unchanged; an empty key clears it. */

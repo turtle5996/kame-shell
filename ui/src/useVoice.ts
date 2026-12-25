@@ -218,11 +218,11 @@ function record(language: string, handsFree: boolean, onRecorded: () => void): C
 
   const run = async () => {
     if (!navigator.mediaDevices || typeof MediaRecorder === "undefined") throw new Error(NOT_ALLOWED);
-    const { micDeviceId } = getPreferences();
+    const { micDeviceId, micEchoCancellation } = getPreferences();
     const stream = await navigator.mediaDevices
       .getUserMedia({
         audio: {
-          echoCancellation: true,
+          echoCancellation: micEchoCancellation,
           noiseSuppression: true,
           // The system's microphone takes over while the chosen one is unplugged.
           ...(micDeviceId && { deviceId: { ideal: micDeviceId } }),

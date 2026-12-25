@@ -14,6 +14,8 @@ use tokio_tungstenite::tungstenite::{client::IntoClientRequest, handshake::clien
 pub const BACKEND: &str = "gemini_live";
 pub const DEFAULT_MODEL: &str = "models/gemini-2.5-flash-native-audio-preview-12-2025";
 const SERVER: &str = "https://generativelanguage.googleapis.com";
+/// Puts pictures into words, outside of a call.
+const VISION_MODEL: &str = "gemini-flash-latest";
 const PATH: &str = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
 /// Models are listed with and without the prefix.
@@ -128,6 +130,51 @@ pub async fn list_library_voices(
     )?;
     ko.extend(ja);
     Ok(ko)
+}
+
+/// Has a model that sees images answer `prompt` about one, given as Base64.
+pub async fn describe_image(
+    base_url: Option<&str>,
+    key: &str,
+    mime_type: &str,
+    data: &str,
+    prompt: &str,
+) -> Result<String, String> {
+    let failed = |e: reqwest::Error| format!("Gemini로 이미지를 분석하지 못했습니다: {e}");
+    let url = format!(
+        "{}/v1beta/models/{VISION_MODEL}:generateContent",
+        base_url.unwrap_or(SERVER).trim_end_matches('/')
+    );
+    let client = reqwest::Client::builder()
+        // The key must not follow to another server.
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(failed)?;
+    let body = json!({
+        "contents": [{"role": "user", "parts": [
+            {"inlineData": {"mimeType": mime_type, "data": data}},
+            {"text": prompt},
+        ]}],
+    });
+    let reply =
+        client.post(url).header("x-goog-api-key", key).json(&body).send().await.map_err(failed)?;
+    let status = reply.status();
+    let reply: Value = if status.is_success() {
+        reply.json().await.map_err(failed)?
+    } else {
+        reply.json().await.unwrap_or_default()
+    };
+    if !status.is_success() {
+        let detail = reply["error"]["message"].as_str().unwrap_or_default();
+        return Err(format!("Gemini로 이미지를 분석하지 못했습니다 ({status}): {detail}"));
+    }
+    let parts = reply["candidates"][0]["content"]["parts"].as_array();
+    let text: String = parts.into_iter().flatten().filter_map(|p| p["text"].as_str()).collect();
+    match text.trim() {
+        "" => Err("Gemini가 이미지 설명을 돌려주지 않았습니다.".into()),
+        text => Ok(text.to_owned()),
+    }
 }
 
 /// Whether the model takes `languageCode`. Without one, these speak every
@@ -342,6 +389,14 @@ impl Dialect for Gemini {
                 json!({"media": {"mimeType": mime, "data": data}})
             }
             LiveClientMsg::EndTurn => json!({"audioStreamEnd": true}),
+            LiveClientMsg::VideoFrame { mime_type, data } => {
+                STANDARD.decode(&data).map_err(|_| "video data is not valid Base64")?;
+                let mime = if mime_type.trim().is_empty() { "image/jpeg" } else { mime_type.trim() };
+                json!({"video": {"mimeType": mime, "data": data}})
+            }
+            LiveClientMsg::ScreenStream { .. } | LiveClientMsg::AvatarInteraction { .. } => {
+                return Ok(Vec::new())
+            }
         };
         Ok(vec![json!({"realtimeInput": input})])
     }

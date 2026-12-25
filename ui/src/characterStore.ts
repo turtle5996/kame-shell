@@ -119,3 +119,81 @@ export async function removeCubismCore(): Promise<void> {
   await invoke<void>("characters_remove_cubism_core");
   notifyCubismCoreChanged();
 }
+
+const MAX_LIVE2D_EXPRESSIONS = 64;
+
+/** Extracts all expression names from a Live2D Cubism 4 `.model3.json` object. */
+export function extractLive2DExpressions(modelJson: unknown): string[] {
+  if (!modelJson || typeof modelJson !== "object") return [];
+  const root = modelJson as Record<string, unknown>;
+  const refs = (root.FileReferences ?? root.fileReferences ?? root) as Record<string, unknown>;
+  const list = refs?.Expressions ?? refs?.expressions;
+  if (!Array.isArray(list)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const rawName = typeof rec.Name === "string" ? rec.Name : typeof rec.name === "string" ? rec.name : "";
+    const rawFile = typeof rec.File === "string" ? rec.File : typeof rec.file === "string" ? rec.file : "";
+    const fileBase = (rawFile.split("/").pop() ?? "").replace(/\.exp3\.json$/i, "");
+    const name = rawName.trim() || fileBase.trim();
+    if (!name) continue;
+    const key = name.toLowerCase();
+    if (key === "neutral" || seen.has(key)) continue;
+    seen.add(key);
+    out.push(name);
+    if (out.length >= MAX_LIVE2D_EXPRESSIONS) break;
+  }
+  return out;
+}
+
+/** Reads the Live2D `.model3.json` at `avatarUrl` and returns its expression names. */
+export async function loadLive2DExpressions(avatarUrl: string): Promise<string[]> {
+  if (!avatarUrl || !/\.model3\.json(?:$|\?)/i.test(avatarUrl)) return [];
+  try {
+    const res = await fetch(avatarUrl);
+    if (!res.ok) return [];
+    return extractLive2DExpressions(await res.json());
+  } catch {
+    return [];
+  }
+}
+
+export interface ExpressionEntry {
+  group: string;
+  index: number;
+  name: string;
+  fileBase: string;
+  key: string;
+}
+
+/** Matches a requested expression name against all expressions in a Live2D model. */
+export function matchLive2DExpression(
+  exprs: ExpressionEntry[],
+  rawName: string,
+  fallbackRe?: RegExp | null,
+): ExpressionEntry | null {
+  const trimmed = rawName.trim();
+  const lower = trimmed.toLowerCase();
+  if (!lower || lower === "neutral") return null;
+
+  const exact = exprs.find(
+    (e) => e.name.toLowerCase() === lower || e.fileBase.toLowerCase() === lower,
+  );
+  if (exact) return exact;
+
+  if (fallbackRe) {
+    const hits = exprs.filter((e) => fallbackRe.test(e.key));
+    if (hits.length) return hits[Math.floor(Math.random() * hits.length)] ?? null;
+  }
+
+  return (
+    exprs.find(
+      (e) =>
+        e.name.toLowerCase().includes(lower) ||
+        e.fileBase.toLowerCase().includes(lower) ||
+        e.key.toLowerCase().includes(lower),
+    ) ?? null
+  );
+}

@@ -30,6 +30,7 @@ export interface OverlayState {
   /** Expression requested by the live call AI. */
   expression?: { name: string; seq: number } | null;
   defaultBackend: string | null;
+  screenSharing?: boolean;
 }
 
 export type AvatarKind = "image" | "live2d";
@@ -54,12 +55,30 @@ export interface OverlayAttachment {
   kind: "image" | "text" | "binary";
 }
 
+/** What the user did to the character, for the AI to react to. */
+export type AvatarInteraction = "drag_start" | "click";
+
+export const INTERACTION_COOLDOWN_MS = 6000;
+
+/** Lets one call through per `ms`. */
+export function cooldown(ms: number, now: () => number = Date.now): () => boolean {
+  let last = -Infinity;
+  return () => {
+    const at = now();
+    if (at - last < ms) return false;
+    last = at;
+    return true;
+  };
+}
+
 export type OverlayCmd =
   | { type: "start" }
   | { type: "stop" }
   | { type: "toggle_mute" }
+  | { type: "stop_screen_share" }
   | { type: "send_text"; text: string; attachments?: OverlayAttachment[] }
   | { type: "set_scale"; scale: number }
+  | { type: "avatar_interaction"; kind: AvatarInteraction }
   | { type: "request_state" };
 
 export interface OverlayLevels {
@@ -163,6 +182,30 @@ export interface RectLike {
   bottom: number;
 }
 
+export type ResizeCorner = "top-left" | "bottom-right";
+
+/** Computes the next overlay scale from a corner resize drag delta. */
+export function scaleFromDrag(
+  corner: ResizeCorner,
+  startScale: number,
+  dx: number,
+  dy: number,
+  baseSize: readonly [number, number],
+  minScale: number,
+  maxScale: number,
+): number {
+  const sign = corner === "top-left" ? -1 : 1;
+  const [bw, bh] = baseSize;
+  const dsx = (sign * dx) / bw;
+  const dsy = (sign * dy) / bh;
+  const delta = Math.abs(dsx) >= Math.abs(dsy) ? dsx : dsy;
+  const raw = Math.round((startScale + delta) * 100) / 100;
+  return Number.isFinite(raw) ? Math.min(maxScale, Math.max(minScale, raw)) : startScale;
+}
+
+const inRect = (x: number, y: number, r: RectLike | null | undefined) =>
+  !!r && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+
 /** Whether a click at `(x, y)` in overlay CSS pixels should pass through to windows behind. */
 export function shouldClickThrough(
   x: number,
@@ -170,11 +213,11 @@ export function shouldClickThrough(
   opts: {
     resizing: boolean;
     grip?: RectLike | null;
+    grips?: readonly (RectLike | null | undefined)[];
     hit?: ((x: number, y: number) => boolean) | null;
   },
 ): boolean {
   if (opts.resizing) return false;
-  const g = opts.grip;
-  if (g && x >= g.left && x <= g.right && y >= g.top && y <= g.bottom) return false;
+  if (inRect(x, y, opts.grip) || opts.grips?.some((g) => inRect(x, y, g))) return false;
   return !(opts.hit?.(x, y) ?? true);
 }
