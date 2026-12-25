@@ -180,12 +180,11 @@ const cardStyle = (opacity: number | undefined) => {
 };
 
 const send = (cmd: OverlayCmd) => void emit(OVERLAY_CMD_EVENT, cmd);
-const mayDrag = cooldown(INTERACTION_COOLDOWN_MS);
 const mayClick = cooldown(INTERACTION_COOLDOWN_MS);
-/** Lets the AI react to what is done to its character during a call. */
+/** Lets the AI react when the user explicitly clicks its character during a call. */
 const interact = (state: OverlayState, kind: AvatarInteraction) => {
   if (state.status !== "live") return;
-  if ((kind === "drag_start" ? mayDrag : mayClick)()) send({ type: "avatar_interaction", kind });
+  if (mayClick()) send({ type: "avatar_interaction", kind });
 };
 const run = (command: string, args?: Record<string, unknown>) => void invoke(command, args).catch(() => {});
 
@@ -257,7 +256,7 @@ function useStableMood(state: OverlayState, levels: React.RefObject<OverlayLevel
 }
 
 /** Tracks user-initiated window drags so the character reacts with a surprised face while moved. */
-function useWindowDrag(state: OverlayState) {
+function useWindowDrag() {
   const [dragging, setDragging] = useState(false);
   const draggingRef = useRef(false);
   const timerRef = useRef<number | null>(null);
@@ -287,7 +286,6 @@ function useWindowDrag(state: OverlayState) {
   const beginDrag = () => {
     draggingRef.current = true;
     setDragging(true);
-    interact(state, "drag_start");
     scheduleEnd(900);
     void getCurrentWindow()
       .startDragging()
@@ -374,7 +372,7 @@ function Pill({
 }) {
   const down = useRef<{ x: number; y: number; dragged: boolean } | null>(null);
   const mood = useStableMood(state, levels);
-  const { dragging, beginDrag } = useWindowDrag(state);
+  const { dragging, beginDrag } = useWindowDrag();
   const level = () => Math.max(levels.current.mic, levels.current.ai);
   const hit: HitRef = useRef(null);
   const onCharacter = (e: PointerEvent) => hit.current?.(e.clientX, e.clientY) ?? true;
@@ -506,7 +504,7 @@ function Expanded({
   const [reactionTick, setReactionTick] = useState(0);
   const pressed = useRef<{ x: number; y: number } | null>(null);
   const mood = useStableMood(state, levels);
-  const { dragging, beginDrag } = useWindowDrag(state);
+  const { dragging, beginDrag } = useWindowDrag();
   const active = state.status === "live" || state.status === "connecting";
   useEffect(() => {
     return () => {
