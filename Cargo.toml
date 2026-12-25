@@ -6,7 +6,7 @@ members = ["crates/*"]
 exclude = ["ui/src-tauri"]
 
 [workspace.package]
-version = "0.2.51"
+version = "0.2.52"
 edition = "2021"
 publish = false
 license = "MIT"
