@@ -23,6 +23,18 @@ pub struct Node {
     /// A token for the node's own API is saved. The token itself is never sent.
     #[serde(default)]
     pub has_api_token: bool,
+    /// The user opted in to turning the machine on with Wake-on-LAN.
+    #[serde(default)]
+    pub wol_enabled: bool,
+    /// `AA:BB:CC:DD:EE:FF`.
+    #[serde(default)]
+    pub wol_mac: Option<String>,
+    /// An IPv4 address with an optional port; `255.255.255.255:9` when missing.
+    #[serde(default)]
+    pub wol_broadcast: Option<String>,
+    /// The node that sends the packet; every one that is online when missing.
+    #[serde(default)]
+    pub wol_relay_node_id: Option<String>,
 }
 
 /// Chooses the main AI of a node.
@@ -49,7 +61,7 @@ pub struct CreateNodeRequest {
     pub api_token: Option<String>,
 }
 
-/// Fields left out are unchanged; an empty `address` or `api_token` clears it.
+/// Fields left out are unchanged; an empty `address`, `api_token` or `wol_*` text clears it.
 /// Not `Debug`, as it carries a secret.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct UpdateNodeRequest {
@@ -58,6 +70,29 @@ pub struct UpdateNodeRequest {
     pub api_token: Option<String>,
     pub accent_color: Option<String>,
     pub has_gui: Option<bool>,
+    pub wol_enabled: Option<bool>,
+    pub wol_mac: Option<String>,
+    pub wol_broadcast: Option<String>,
+    pub wol_relay_node_id: Option<String>,
+}
+
+/// Asks a server to send a Wake-on-LAN packet from its own network.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WolSendRequest {
+    pub mac: String,
+    #[serde(default)]
+    pub broadcast: Option<String>,
+}
+
+/// Whether a packet was sent, which does not tell if the machine woke up.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WolResult {
+    pub ok: bool,
+    /// Ids of the nodes that sent it.
+    pub sent_from: Vec<String>,
+    /// Ids of the nodes that could not.
+    pub failed: Vec<String>,
+    pub message: String,
 }
 
 /// Outcome of a connection test. An unreachable node is a result, not an error.

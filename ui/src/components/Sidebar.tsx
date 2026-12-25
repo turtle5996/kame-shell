@@ -86,6 +86,9 @@ interface Props {
   onDelete: (project: Project) => Promise<void>;
   onSettings: () => void;
   onAutomations: () => void;
+  onOpenHub: () => void;
+  /** The all-servers hub is showing. */
+  hubOpen: boolean;
   onOpenTasks: () => void;
   /** The task board is showing. */
   tasksOpen: boolean;
@@ -100,7 +103,7 @@ export function Sidebar(props: Props) {
   const { worktrees, activeWorktreeId, onCreateWorktree, onDeleteWorktree } = props;
   const { onTerminal, inFinder, pinnedIds, onPin } = props;
   const { onSettings, onAutomations, automationCount } = props;
-  const { onOpenTasks, tasksOpen, taskCount } = props;
+  const { onOpenHub, hubOpen, onOpenTasks, tasksOpen, taskCount } = props;
   const statuses = useWorkspaceStatus();
   const [collapsed, setCollapsed] = useState(false);
   const [query, setQuery] = useState("");
@@ -163,6 +166,21 @@ export function Sidebar(props: Props) {
         </IconButton>
       </div>
       <div className="px-2 text-muted">
+        <button
+          type="button"
+          aria-current={hubOpen ? "page" : undefined}
+          onClick={onOpenHub}
+          className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 hover:text-text ${
+            hubOpen ? "bg-shell-deep/50 text-text" : "hover:bg-raised"
+          }`}
+        >
+          전체 서버
+          {nodes.length > 0 && (
+            <span className="text-[11px] tabular-nums" aria-label={`서버 ${nodes.length}대`}>
+              {nodes.length}
+            </span>
+          )}
+        </button>
         <button
           type="button"
           aria-current={tasksOpen ? "page" : undefined}

@@ -663,6 +663,80 @@ async fn nodes_can_be_pinged() {
 }
 
 #[tokio::test]
+async fn wake_on_lan_settings_are_saved_and_validated() {
+    let server = Server::start().await;
+    let body = json!({"name": "pc", "os": "windows", "address": ""});
+    let (_, node) = server.post("/nodes", body).await;
+    assert_eq!((&node["wol_enabled"], &node["wol_mac"]), (&json!(false), &Value::Null));
+    let change = async |body: Value| server.call(Method::PATCH, "/nodes/pc", body).await;
+    let refused = async || server.post("/nodes/pc/wake", Value::Null).await.0;
+
+    assert_eq!(change(json!({"wol_mac": "aa-bb-cc-dd-ee-ff"})).await.1["wol_mac"], "AA:BB:CC:DD:EE:FF");
+    assert_eq!(refused().await, StatusCode::BAD_REQUEST); // still off
+    let (_, node) = change(json!({"wol_enabled": true, "wol_relay_node_id": "hub"})).await;
+    assert_eq!((&node["wol_mac"], &node["wol_relay_node_id"]), (&json!("AA:BB:CC:DD:EE:FF"), &json!("hub")));
+    for bad in [
+        json!({"wol_mac": "AA:BB"}),
+        json!({"wol_broadcast": "nas"}),
+        json!({"wol_relay_node_id": "pc"}),
+    ] {
+        assert_eq!(change(bad).await.0, StatusCode::BAD_REQUEST);
+    }
+    let unknown = json!({"wol_relay_node_id": "nope"});
+    assert_eq!(change(unknown).await.0, StatusCode::NOT_FOUND);
+
+    let cleared = json!({"wol_mac": "", "wol_broadcast": "", "wol_relay_node_id": ""});
+    let (_, node) = change(cleared).await;
+    assert_eq!(node["wol_enabled"], true);
+    assert!(node["wol_mac"].is_null() && node["wol_relay_node_id"].is_null(), "{node}");
+    assert_eq!(refused().await, StatusCode::BAD_REQUEST); // no MAC address
+    assert_eq!(server.post("/nodes/nope/wake", Value::Null).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        server.post("/wol/send", json!({"mac": "nope"})).await.0,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn servers_are_woken_by_the_relay_or_by_all() {
+    let (a, _b) = paired().await;
+    let lan = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let packet = async || {
+        let mut buffer = [0; 200];
+        let received = tokio::time::timeout(Duration::from_secs(5), lan.recv(&mut buffer)).await;
+        assert_eq!(received.expect("a packet in time").unwrap(), 102);
+    };
+    a.post("/nodes", json!({"name": "pc", "os": "windows", "address": "127.0.0.1:1"})).await;
+    let settings = json!({
+        "wol_enabled": true,
+        "wol_mac": "AA:BB:CC:DD:EE:FF",
+        "wol_broadcast": lan.local_addr().unwrap().to_string(),
+    });
+    a.call(Method::PATCH, "/nodes/pc", settings).await;
+
+    let (status, result) = a.post("/nodes/pc/wake", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["ok"], true);
+    assert_eq!((&result["sent_from"], &result["failed"]), (&json!(["hub", "myserver"]), &json!([])));
+    packet().await;
+    packet().await;
+
+    for relay in ["hub", "myserver"] {
+        a.call(Method::PATCH, "/nodes/pc", json!({"wol_relay_node_id": relay})).await;
+        let (_, result) = a.post("/nodes/pc/wake", Value::Null).await;
+        assert_eq!(result["sent_from"], json!([relay]), "{result}");
+        packet().await;
+    }
+
+    // A relay that cannot be reached is a result, not an error.
+    a.post("/nodes", json!({"name": "gone", "os": "linux", "address": "127.0.0.1:1", "api_token": "t"})).await;
+    a.call(Method::PATCH, "/nodes/pc", json!({"wol_relay_node_id": "gone"})).await;
+    let (status, result) = a.post("/nodes/pc/wake", Value::Null).await;
+    assert_eq!((status, &result["ok"]), (StatusCode::OK, &json!(false)));
+    assert_eq!(result["failed"], json!(["gone"]));
+}
+
+#[tokio::test]
 async fn profiles_can_be_created_and_changed() {
     let server = Server::start().await;
     let body = json!({"name": "My Opus", "provider": "anthropic", "model": "claude-opus-5-5"});

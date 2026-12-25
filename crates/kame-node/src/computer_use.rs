@@ -125,6 +125,10 @@ mod tests {
             computer_use_enabled,
             primary_ai_profile_id: None,
             has_api_token: false,
+            wol_enabled: false,
+            wol_mac: None,
+            wol_broadcast: None,
+            wol_relay_node_id: None,
         }
     }
 

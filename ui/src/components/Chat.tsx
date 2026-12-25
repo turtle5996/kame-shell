@@ -204,6 +204,9 @@ function selectionWithin(element: Element): string {
   return selection.toString();
 }
 
+/** Messages shown at first, and added by each click on the button above them. */
+const HISTORY_PAGE = 100;
+
 interface LogProps {
   chat: Chat;
   color: string;
@@ -241,6 +244,25 @@ export function MessageLog(props: LogProps) {
   const workersOf = projectId === undefined ? sessionProject : projectId;
   useWorkerChecks(busy && workersOf !== undefined);
   const dispatches = useDispatches(workersOf ?? null, nodeId ?? chat.session?.node_id, visible);
+
+  /** The oldest message shown; those before it wait for the reader to ask. */
+  const [firstId, setFirstId] = useState<string>();
+  let first = messages.findIndex((m) => m.id === firstId);
+  if (first < 0) {
+    first = Math.max(0, messages.length - HISTORY_PAGE);
+    if (messages[first]) setFirstId(messages[first]!.id);
+  }
+  /** Distance to the end while older messages are added above, so the reader stays in place. */
+  const fromEnd = useRef<number>(undefined);
+  const showOlder = () => {
+    if (log.current) fromEnd.current = log.current.scrollHeight - log.current.scrollTop;
+    following.current = false;
+    setFirstId(messages[Math.max(0, first - HISTORY_PAGE)]!.id);
+  };
+  useLayoutEffect(() => {
+    if (log.current && fromEnd.current !== undefined) log.current.scrollTop = log.current.scrollHeight - fromEnd.current;
+    fromEnd.current = undefined;
+  }, [firstId]);
 
   // Follow the reply unless the user has scrolled up to read.
   const following = useRef(true);
@@ -299,7 +321,16 @@ export function MessageLog(props: LogProps) {
       >
         <div ref={content} className={`flex flex-col ${className}`}>
           {ready && messages.length === 0 && !error && <p className="text-muted">{intro}</p>}
-          {messages.map((m) => (
+          {first > 0 && (
+            <button
+              type="button"
+              onClick={showOlder}
+              className="self-center rounded-full border border-line px-3 py-1 text-xs text-muted hover:bg-raised hover:text-text"
+            >
+              이전 메시지 더 보기
+            </button>
+          )}
+          {messages.slice(first).map((m) => (
             <Bubble
               key={m.id}
               id={m.id}
@@ -974,6 +1005,18 @@ export function UserText({ content, files = [], onOpen }: UserTextProps) {
 
 const Bubble = memo(function Bubble({ id, role, content, files, color, duration }: BubbleProps) {
   const [opened, setOpened] = useState<Attachment>();
+  const box = useRef<HTMLDivElement>(null);
+  // Skipped only once measured, so scrolling up never meets a guessed height.
+  useEffect(() => {
+    const el = box.current!;
+    const observer = new ResizeObserver(() => {
+      if (el.offsetHeight === 0) return;
+      el.dataset.measured = "";
+      observer.disconnect();
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
   const user = role === "user";
   const attached = files && files.length > 0 && (
     <>
@@ -982,7 +1025,7 @@ const Bubble = memo(function Bubble({ id, role, content, files, color, duration 
     </>
   );
   return user ? (
-    <div data-message={id} className="flex max-w-[85%] flex-col gap-2 self-end rounded-lg bg-raised px-3 py-2">
+    <div ref={box} data-message={id} className="message flex max-w-[85%] flex-col gap-2 self-end rounded-lg bg-raised px-3 py-2">
       {attached}
       {content && (
         <div className="break-words whitespace-pre-wrap">
@@ -991,7 +1034,7 @@ const Bubble = memo(function Bubble({ id, role, content, files, color, duration 
       )}
     </div>
   ) : (
-    <div data-message={id} className="flex flex-col gap-2 border-l-2 pl-4" style={{ borderColor: color }}>
+    <div ref={box} data-message={id} className="message flex flex-col gap-2 border-l-2 pl-4" style={{ borderColor: color }}>
       {content && <Markdown content={content} />}
       {attached}
       {duration && (

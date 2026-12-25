@@ -63,6 +63,15 @@ textarea:focus-visible,
   box-shadow: 0 25px 50px -12px rgb(0 0 0 / 0.25);
 }
 
+/* Messages out of view cost no layout or paint. They keep the height they last had. */
+.message {
+  contain-intrinsic-size: auto 80px;
+}
+
+.message[data-measured] {
+  content-visibility: auto;
+}
+
 /*
  * Hub <-> workspace zoom. Only transform and opacity change, so the compositor
  * does the work. `visibility` flips at the far end, which stops the hidden

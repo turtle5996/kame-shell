@@ -7,7 +7,7 @@ use crate::{
     remote_exec::RemoteFile,
     settings, shared_memory, slack,
     store::non_empty,
-    tasks, telegram, terminal, transfer, update, voice, voice_live, voice_live_log, workers,
+    tasks, telegram, terminal, transfer, update, voice, voice_live, voice_live_log, wol, workers,
     worktrees, AppState,
     Core,
 };
@@ -100,6 +100,7 @@ pub fn router(core: AppState) -> Router {
         .merge(preview::routes())
         .merge(automations::routes())
         .merge(tasks::routes())
+        .merge(wol::routes())
         .merge(workers::routes())
         .merge(worktrees::routes())
         .merge(crate::project_copy::routes())
@@ -214,8 +215,16 @@ async fn update_node(
     Path(id): Path<String>,
     Json(body): Json<UpdateNodeRequest>,
 ) -> Result<Json<Node>> {
+    let wol_changed = body.wol_enabled.is_some()
+        || body.wol_mac.is_some()
+        || body.wol_broadcast.is_some()
+        || body.wol_relay_node_id.is_some();
     let node = core.store.update_node(&id, body).await?;
     core.emit(ClientEvent::NodeStatus(node.clone()));
+    if wol_changed {
+        // Any server may be the one that is asked to wake it.
+        mesh::spawn_broadcast(core);
+    }
     Ok(Json(node))
 }
 

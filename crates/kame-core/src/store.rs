@@ -5,7 +5,7 @@ use crate::{
     browse,
     error::{AppError, Result},
     pair::Pairing,
-    persona, ping,
+    persona, ping, wol,
     worktrees::{self, same_path},
 };
 use axum::http::StatusCode;
@@ -62,6 +62,10 @@ pub(crate) fn node(r: SqliteRow) -> sqlx::Result<Node> {
         computer_use_enabled: r.try_get("computer_use_enabled")?,
         primary_ai_profile_id: r.try_get("primary_ai_profile_id")?,
         has_api_token: r.try_get::<Option<&str>, _>("api_token")?.is_some(),
+        wol_enabled: r.try_get("wol_enabled")?,
+        wol_mac: r.try_get("wol_mac")?,
+        wol_broadcast: r.try_get("wol_broadcast")?,
+        wol_relay_node_id: r.try_get("wol_relay_node_id")?,
     })
 }
 
@@ -211,6 +215,20 @@ pub(crate) fn node_address(value: &str) -> Result<Option<String>> {
     Ok(address)
 }
 
+/// `None` when empty.
+fn wol_mac(value: &str) -> Result<Option<String>> {
+    if value.trim().is_empty() {
+        return Ok(None);
+    }
+    wol::normalize_mac(value).map(Some)
+}
+
+/// `None` when empty, which means the default.
+fn wol_broadcast(value: &str) -> Result<Option<String>> {
+    wol::parse_broadcast(Some(value))?;
+    Ok(non_empty(Some(value.trim().to_owned())))
+}
+
 /// An empty level, which means the default, is kept.
 pub(crate) fn effort_level(value: Option<String>) -> Result<Option<String>> {
     let level = value.map(|e| e.trim().to_owned());
@@ -307,7 +325,7 @@ impl Store {
         .await?)
     }
 
-    /// Fields left out are unchanged; an empty address or token is cleared.
+    /// Fields left out are unchanged; empty ones that are optional are cleared.
     pub async fn update_node(&self, id: &str, change: UpdateNodeRequest) -> Result<Node> {
         let current = self.node(id).await?;
         if let Some(name) = &change.name {
@@ -318,6 +336,18 @@ impl Store {
             change.accent_color.map(|c| color(Some(c), &current.accent_color)).transpose()?;
         let address = change.address.as_deref().map(node_address).transpose()?;
         let token = change.api_token.as_deref().map(api_token).transpose()?;
+        let mac = change.wol_mac.as_deref().map(wol_mac).transpose()?;
+        let broadcast = change.wol_broadcast.as_deref().map(wol_broadcast).transpose()?;
+        let relay = change.wol_relay_node_id.map(|id| non_empty(Some(id.trim().to_owned())));
+        if let Some(Some(relay)) = &relay {
+            if relay == id {
+                return Err(AppError::bad_request("a server cannot wake itself"));
+            }
+            // One that another server told of may be unknown here, and stays.
+            if current.wol_relay_node_id.as_ref() != Some(relay) {
+                self.node(relay).await?;
+            }
+        }
         sqlx::query(
             "UPDATE nodes SET
                 name = coalesce(?1, name),
@@ -325,8 +355,12 @@ impl Store {
                 has_gui = coalesce(?3, has_gui),
                 computer_use_enabled = computer_use_enabled AND coalesce(?3, has_gui),
                 address = iif(?4, ?5, address),
-                api_token = iif(?6, ?7, api_token)
-             WHERE id = ?8 RETURNING *",
+                api_token = iif(?6, ?7, api_token),
+                wol_enabled = coalesce(?8, wol_enabled),
+                wol_mac = iif(?9, ?10, wol_mac),
+                wol_broadcast = iif(?11, ?12, wol_broadcast),
+                wol_relay_node_id = iif(?13, ?14, wol_relay_node_id)
+             WHERE id = ?15 RETURNING *",
         )
         .bind(name)
         .bind(accent_color)
@@ -335,6 +369,13 @@ impl Store {
         .bind(address.flatten())
         .bind(token.is_some())
         .bind(token.flatten())
+        .bind(change.wol_enabled)
+        .bind(mac.is_some())
+        .bind(mac.flatten())
+        .bind(broadcast.is_some())
+        .bind(broadcast.flatten())
+        .bind(relay.is_some())
+        .bind(relay.flatten())
         .bind(id)
         .try_map(node)
         .fetch_optional(&self.db)
@@ -458,6 +499,36 @@ impl Store {
         .fetch_one(&self.db)
         .await?;
         Ok((updated, false))
+    }
+
+    /// Takes over the Wake-on-LAN settings that another server has for node `id`,
+    /// with `relay` being the id here. Returns the node if that changed it.
+    pub(crate) async fn adopt_wol(
+        &self,
+        id: &str,
+        peer: &MeshPeer,
+        relay: Option<&str>,
+    ) -> Result<Option<Node>> {
+        // Servers that know nothing must not make the others forget.
+        let Some(mac) = wol_mac(peer.wol_mac.as_deref().unwrap_or_default())? else {
+            return Ok(None);
+        };
+        let broadcast = wol_broadcast(peer.wol_broadcast.as_deref().unwrap_or_default())?;
+        Ok(sqlx::query(
+            "UPDATE nodes SET wol_enabled = ?1, wol_mac = ?2, wol_broadcast = ?3,
+                wol_relay_node_id = ?4
+             WHERE id = ?5 AND (wol_enabled, wol_mac, wol_broadcast, wol_relay_node_id)
+                IS NOT (?1, ?2, ?3, ?4)
+             RETURNING *",
+        )
+        .bind(peer.wol_enabled)
+        .bind(mac)
+        .bind(broadcast)
+        .bind(relay)
+        .bind(id)
+        .try_map(node)
+        .fetch_optional(&self.db)
+        .await?)
     }
 
     pub(crate) async fn node_api_token(&self, id: &str) -> Result<Option<String>> {

@@ -839,6 +839,48 @@ async fn mesh_lists_are_merged() {
     assert_eq!(request.send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
 }
 
+#[tokio::test]
+async fn wake_on_lan_settings_reach_every_server() {
+    let a = Instance::start("a", "A").await;
+    let b = Instance::start("own-b", "B").await;
+    a.pair(&b).await;
+    eventually("A knows B", async || a.knows(&b).await).await;
+    eventually("B knows A", async || b.knows(&a).await).await;
+    let nodes = a.core.store.nodes().await.unwrap();
+    let b_id = nodes.into_iter().find(|n| n.id != "a").unwrap().id;
+    assert_ne!(b_id, "own-b");
+
+    let settings = json!({"wol_enabled": true, "wol_mac": "AA:BB:CC:DD:EE:FF",
+        "wol_broadcast": "10.0.0.255"});
+    a.call(Method::PATCH, &format!("/nodes/{b_id}"), settings.clone()).await;
+    let mut settings = settings;
+    settings["wol_relay_node_id"] = json!(b_id);
+    a.call(Method::PATCH, "/nodes/a", settings).await;
+    // Also the server itself, and the relay by its id there.
+    eventually("B knows the settings", async || {
+        let own = b.core.store.node("own-b").await.unwrap();
+        let other = b.core.store.node("a").await.unwrap();
+        own.wol_enabled
+            && own.wol_mac.as_deref() == Some("AA:BB:CC:DD:EE:FF")
+            && own.wol_broadcast.as_deref() == Some("10.0.0.255")
+            && other.wol_enabled
+            && other.wol_relay_node_id.as_deref() == Some("own-b")
+    })
+    .await;
+
+    // An older server does not know of them, which changes nothing.
+    let peer = json!({"id": "a", "name": "A", "os": "linux", "address": a.address,
+        "api_token": a.token, "is_main_host": true, "has_gui": false});
+    b.call(Method::POST, "/nodes/mesh-sync", json!({"peers": [peer]})).await;
+    assert!(b.core.store.node("a").await.unwrap().wol_enabled);
+
+    a.call(Method::PATCH, &format!("/nodes/{b_id}"), json!({"wol_enabled": false})).await;
+    eventually("B knows it is off", async || {
+        !b.core.store.node("own-b").await.unwrap().wol_enabled
+    })
+    .await;
+}
+
 /// Waits until clients are told that the automations changed.
 async fn automations_updated(instance: &Instance) -> impl std::future::Future<Output = ()> {
     let url = format!("ws://{}/ws/client?token={}", instance.address, instance.token);

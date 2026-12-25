@@ -748,16 +748,32 @@ export function createGalaxy(canvas: HTMLCanvasElement, { onPlace, onCamera }: H
 
   const paint = () => draw(still() ? 4000 : performance.now(), 0);
 
+  /** Sizes the pixel buffer to the scene, or gives its memory back while nobody sees it. */
+  function fit(): boolean {
+    if (!scene) return false;
+    const hidden = paused || document.hidden;
+    const ratio = Math.min(window.devicePixelRatio || 1, 2);
+    const width = hidden ? 1 : Math.round(scene.width * ratio);
+    const height = hidden ? 1 : Math.round(scene.height * ratio);
+    // Assigning a size clears the canvas, so only do it when it changed.
+    if (canvas.width === width && canvas.height === height) return false;
+    canvas.width = width;
+    canvas.height = height;
+    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+    return true;
+  }
+
   /** Starts, stops, or (with reduced motion) paints one still frame. */
   function refresh() {
     cancelAnimationFrame(frame);
     frame = 0;
+    const cleared = fit();
     if (paused || document.hidden || !scene) return;
-    if (still()) paint();
-    else {
-      last = performance.now();
-      frame = requestAnimationFrame(tick);
-    }
+    // Paint now, so coming back never shows an empty frame.
+    if (cleared || still()) paint();
+    if (still()) return;
+    last = performance.now();
+    frame = requestAnimationFrame(tick);
   }
 
   document.addEventListener("visibilitychange", refresh);
@@ -765,15 +781,7 @@ export function createGalaxy(canvas: HTMLCanvasElement, { onPlace, onCamera }: H
   return {
     setScene(next: Scene) {
       scene = next;
-      const ratio = Math.min(window.devicePixelRatio || 1, 2);
-      const width = Math.round(next.width * ratio);
-      const height = Math.round(next.height * ratio);
-      // Assigning a size clears the canvas, so only do it when it changed.
-      if (canvas.width !== width || canvas.height !== height) {
-        canvas.width = width;
-        canvas.height = height;
-      }
-      ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+      fit();
       nerves = next.servers.slice(1).map(connect);
       const byId = new Map(bodies(next).map((b) => [b.id, b]));
       members = [...byId.values()];

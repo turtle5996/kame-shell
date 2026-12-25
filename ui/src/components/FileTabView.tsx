@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { api } from "../api";
 import { diffGutters, diffRuns, type DiffKind } from "../diff";
 import { FILE_MANAGER, joinProjectPath, revealInFinder } from "../finder";
@@ -6,6 +6,9 @@ import type { OpenTab } from "../openTabs";
 import type { Project } from "../types";
 import { workspaceKey } from "../useWorktrees";
 import { ExternalFolderIcon } from "./Icons";
+
+/** CodeMirror is only loaded once a file is opened. */
+const CodeEditor = lazy(() => import("./CodeEditor"));
 
 interface Props {
   project: Project;
@@ -157,7 +160,7 @@ export const useDirty = (project: Project | null, worktreeId: string | null | un
     () => tab.kind === "file" && project !== null && drafts.has(draftKey(project, worktreeId, tab.path)),
   );
 
-/** A textarea only knows `\n`. */
+/** The editor only knows `\n`. */
 const toLf = (content: string) => content.replace(/\r\n/g, "\n");
 
 interface EditorProps {
@@ -179,9 +182,6 @@ function Editor({ project, worktreeId, path, loaded, onSaved }: EditorProps) {
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState("");
   const dirty = text !== toLf(base);
-  const gutter = useRef<HTMLPreElement>(null);
-  const lines = useMemo(() => text.split("\n").length, [text]);
-  const numbers = useMemo(() => Array.from({ length: lines }, (_, i) => i + 1).join("\n"), [lines]);
 
   // Read again: shown at once, unless there are edits. Those are only overwritten on request.
   useLayoutEffect(() => {
@@ -246,39 +246,16 @@ function Editor({ project, worktreeId, path, loaded, onSaved }: EditorProps) {
         if (isS && (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey) {
           e.preventDefault();
           void save();
-        } else if (e.key === "Escape" && !e.nativeEvent.isComposing) {
+        } else if (e.key === "Escape" && !e.defaultPrevented && !e.nativeEvent.isComposing) {
           // This Escape only leaves the editor, not the workspace.
           e.preventDefault();
           (e.target as HTMLElement).blur();
         }
       }}
     >
-      <div className="flex min-h-0 flex-1">
-        <div aria-hidden className="shrink-0 overflow-hidden border-r border-line">
-          <pre
-            ref={gutter}
-            className="min-w-12 py-3 pr-3 pl-4 text-right font-mono text-[13px] leading-5 text-muted/60"
-          >
-            {numbers}
-          </pre>
-        </div>
-        <textarea
-          aria-label={`${path} 편집`}
-          value={text}
-          onChange={(e) => change(e.target.value)}
-          readOnly={working}
-          wrap="off"
-          spellCheck={false}
-          autoCapitalize="off"
-          autoCorrect="off"
-          // Moved rather than scrolled: the gutter has no scrollbar that would make it shorter too.
-          onScroll={(e) => {
-            if (gutter.current) gutter.current.style.transform = `translateY(${-e.currentTarget.scrollTop}px)`;
-          }}
-          placeholder="빈 파일입니다."
-          className="selectable min-w-0 flex-1 resize-none bg-transparent px-4 py-3 font-mono text-[13px] leading-5 outline-none placeholder:font-sans placeholder:text-muted"
-        />
-      </div>
+      <Suspense fallback={<p className="min-h-0 flex-1 px-5 py-3 text-muted">불러오는 중…</p>}>
+        <CodeEditor key={key} path={path} value={text} readOnly={working} onChange={change} ariaLabel={`${path} 편집`} />
+      </Suspense>
       <div className="flex items-center gap-2 border-t border-line px-4 py-1.5 text-xs">
         <p
           role="status"

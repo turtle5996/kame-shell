@@ -161,6 +161,12 @@ export function App() {
     [current, systems, visit],
   );
   const leave = useCallback(() => setTarget(null), []);
+  const openHub = useCallback(() => {
+    setTarget(null);
+    setTasksOpen(false);
+    setTerminalId(null);
+    visit(null);
+  }, [visit]);
   const openTasks = useCallback(() => {
     setTarget(null);
     setTasksOpen(true);
@@ -345,6 +351,8 @@ export function App() {
             onDelete={deleteProject}
             onSettings={openSettings}
             onAutomations={openAutomations}
+            onOpenHub={openHub}
+            hubOpen={target === null && !tasksOpen && !terminalShowing && serverId === null}
             onOpenTasks={openTasks}
             tasksOpen={tasksOpen}
             taskCount={tasks.list?.filter((t) => columnOf(t) !== "done").length ?? 0}

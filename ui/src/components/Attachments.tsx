@@ -82,6 +82,8 @@ export function PendingFiles({ files, numbers, mentioned, onRemove, onMove, onMe
                 <img
                   src={api.attachmentUrl(uploaded.id)}
                   alt=""
+                  loading="lazy"
+                  decoding="async"
                   draggable={false}
                   className="size-9 rounded object-cover"
                 />
@@ -153,6 +155,8 @@ export function MessageFiles({ files, numbered, onOpen }: MessageFilesProps) {
             <img
               src={api.attachmentUrl(file.id)}
               alt={file.name}
+              loading="lazy"
+              decoding="async"
               draggable={false}
               onError={() => setBroken((all) => [...all, file.id])}
               className="max-h-48 max-w-full rounded-lg border border-line"
@@ -181,7 +185,7 @@ export function ImageLightbox({ image, onClose }: { image: Attachment; onClose: 
   const url = api.attachmentUrl(image.id);
   return (
     <Lightbox label={image.name} downloadUrl={url} downloadName={image.name} onClose={onClose}>
-      <img src={url} alt={image.name} />
+      <img src={url} alt={image.name} decoding="async" />
     </Lightbox>
   );
 }

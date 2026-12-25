@@ -17,6 +17,16 @@ pub struct MeshPeer {
     /// Its main AI ("sun"), by the sender's id for it. Only the sender tells its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_ai_profile_id: Option<String>,
+    #[serde(default)]
+    pub wol_enabled: bool,
+    /// Without it the sender knows no Wake-on-LAN settings, or is an older version.
+    #[serde(default)]
+    pub wol_mac: Option<String>,
+    #[serde(default)]
+    pub wol_broadcast: Option<String>,
+    /// By the sender's id for it.
+    #[serde(default)]
+    pub wol_relay_node_id: Option<String>,
 }
 
 impl fmt::Debug for MeshPeer {
@@ -30,6 +40,10 @@ impl fmt::Debug for MeshPeer {
             .field("is_main_host", &self.is_main_host)
             .field("has_gui", &self.has_gui)
             .field("primary_ai_profile_id", &self.primary_ai_profile_id)
+            .field("wol_enabled", &self.wol_enabled)
+            .field("wol_mac", &self.wol_mac)
+            .field("wol_broadcast", &self.wol_broadcast)
+            .field("wol_relay_node_id", &self.wol_relay_node_id)
             .finish()
     }
 }
@@ -76,8 +90,20 @@ mod tests {
             is_main_host: false,
             has_gui: false,
             primary_ai_profile_id: None,
+            wol_enabled: false,
+            wol_mac: None,
+            wol_broadcast: None,
+            wol_relay_node_id: None,
         };
         let text = format!("{:?}", MeshSyncRequest { peers: vec![peer] });
         assert!(text.contains("100.64.0.1") && !text.contains("s3cret"), "{text}");
+    }
+
+    #[test]
+    fn peers_of_older_servers_have_no_wake_on_lan() {
+        let peer = r#"{"id":"nas","name":"NAS","os":"linux","address":"nas","api_token":"t",
+            "is_main_host":false,"has_gui":false}"#;
+        let peer: MeshPeer = serde_json::from_str(peer).unwrap();
+        assert!(!peer.wol_enabled && peer.wol_mac.is_none());
     }
 }

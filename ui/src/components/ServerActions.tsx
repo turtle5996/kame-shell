@@ -1,9 +1,12 @@
 import { useId, useState, type FormEvent } from "react";
 import { api } from "../api";
 import type { Node, NodePing, UpdateNodeRequest } from "../types";
+import { WolForm } from "./WolForm";
 
 interface Props {
   node: Node;
+  /** All servers, any of which can wake this one. */
+  nodes: Node[];
   /** The machine running the connected kame-core, which cannot be deleted. */
   isLocal: boolean;
   online: boolean;
@@ -16,22 +19,24 @@ interface Props {
 
 const BUTTON = "shrink-0 rounded-md border border-line px-3 py-1 hover:bg-line disabled:opacity-40";
 
-/** Connection test, API token, promotion to Main Host and removal of a remote server. */
-export function ServerActions({ node, isLocal, online, onSetMainHost, onUpdate, onDelete, onRefresh }: Props) {
-  const [working, setWorking] = useState<"ping" | "token" | "main" | "delete">();
+/** Connection test, API token, Wake-on-LAN, promotion to Main Host and removal of a remote server. */
+export function ServerActions({ node, nodes, isLocal, online, onSetMainHost, onUpdate, onDelete, onRefresh }: Props) {
+  const [working, setWorking] = useState<"ping" | "token" | "wol" | "main" | "delete">();
   const [confirming, setConfirming] = useState(false);
   const [result, setResult] = useState<NodePing>();
   const [error, setError] = useState("");
   const [editing, setEditing] = useState(false);
   const [token, setToken] = useState("");
-  const [saved, setSaved] = useState(false);
+  const [saved, setSaved] = useState<"token" | "wol">();
+  const [wolOpen, setWolOpen] = useState(false);
   const tokenId = useId();
+  const wolId = useId();
   const disabled = !online || working !== undefined;
 
   const run = async (what: NonNullable<typeof working>, job: () => Promise<void>) => {
     setWorking(what);
     setResult(undefined);
-    setSaved(false);
+    setSaved(undefined);
     setError("");
     try {
       await job();
@@ -54,7 +59,13 @@ export function ServerActions({ node, isLocal, online, onSetMainHost, onUpdate, 
       await onUpdate(node.id, { api_token: token.trim() });
       setToken("");
       setEditing(false);
-      setSaved(true);
+      setSaved("token");
+    });
+  const saveWol = (request: UpdateNodeRequest) =>
+    run("wol", async () => {
+      await onUpdate(node.id, request);
+      setWolOpen(false);
+      setSaved("wol");
     });
 
   return (
@@ -98,6 +109,21 @@ export function ServerActions({ node, isLocal, online, onSetMainHost, onUpdate, 
                 )}
               </button>
             )}
+            <button
+              type="button"
+              aria-expanded={wolOpen}
+              aria-controls={wolId}
+              title="Wake-on-LAN으로 이 서버의 전원을 켭니다"
+              onClick={() => setWolOpen(!wolOpen)}
+              className={BUTTON}
+            >
+              WoL
+              {node.wol_enabled && (
+                <span role="img" aria-label="사용 중" className="ml-1 text-shell">
+                  ✓
+                </span>
+              )}
+            </button>
             <button type="button" disabled={disabled} onClick={() => void ping()} className={BUTTON}>
               {working === "ping" ? "테스트 중…" : "연결 테스트"}
             </button>
@@ -157,6 +183,18 @@ export function ServerActions({ node, isLocal, online, onSetMainHost, onUpdate, 
           </button>
         </div>
       </form>
+      <div id={wolId} hidden={!wolOpen} className="mt-2">
+        {/* Mounted anew, so it starts from what is saved. */}
+        {wolOpen && (
+          <WolForm
+            node={node}
+            nodes={nodes}
+            disabled={disabled}
+            saving={working === "wol"}
+            onSave={(request) => void saveWol(request)}
+          />
+        )}
+      </div>
       <p
         role="status"
         className="selectable text-xs break-words"
@@ -168,7 +206,8 @@ export function ServerActions({ node, isLocal, online, onSetMainHost, onUpdate, 
               : `✕ 연결 실패 · ${result.message}`}
           </span>
         )}
-        {saved && (
+        {saved === "wol" && <span className="block text-shell">✓ WoL 설정을 저장했습니다</span>}
+        {saved === "token" && (
           <span className="block text-shell">✓ 토큰을 저장했습니다 · 연결 테스트를 실행하세요</span>
         )}
         {error && <span className="block text-danger">✕ {error}</span>}

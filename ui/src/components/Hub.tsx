@@ -21,6 +21,7 @@ import {
   FolderPlusIcon,
   GlobeIcon,
   PencilIcon,
+  PowerIcon,
   RefreshIcon,
   SettingsIcon,
   SparklesIcon,
@@ -476,6 +477,15 @@ export const Hub = memo(function Hub(props: Props) {
       await onRefresh().catch(() => undefined);
       return { ok, message: `${node.name}: ${ok ? `연결됨 · ${latency_ms}ms` : `연결 실패 · ${message}`}` };
     });
+  const [waking, setWaking] = useState(false);
+  const wake = async (node: Node) => {
+    setWaking(true);
+    await run(async () => {
+      const { ok, message } = await api.wakeNode(node.id);
+      return { ok, message: `${node.name}: ${message}` };
+    });
+    setWaking(false);
+  };
   const setMainHost = (node: Node) =>
     run(async () => {
       await onSetMainHost(node.id);
@@ -705,6 +715,23 @@ export const Hub = memo(function Hub(props: Props) {
             className="flex shrink-0 items-center gap-1.5 rounded-full border border-line bg-panel/80 px-3 py-1 hover:border-shell/60 hover:bg-raised disabled:pointer-events-none disabled:opacity-40"
           >
             <TerminalIcon size={13} /> 터미널
+          </button>
+        )}
+        {visited?.node.wol_enabled && visited.node.wol_mac && (
+          <button
+            type="button"
+            disabled={!online || visited.node.mode !== "offline" || waking}
+            title={
+              !online
+                ? "Main Host에 연결되어 있지 않습니다"
+                : visited.node.mode !== "offline"
+                  ? "서버가 이미 온라인입니다"
+                  : `Wake-on-LAN으로 ${visited.node.name}의 전원 켜기`
+            }
+            onClick={() => void wake(visited.node)}
+            className="flex shrink-0 items-center gap-1.5 rounded-full border border-line bg-panel/80 px-3 py-1 enabled:hover:border-shell/60 enabled:hover:bg-raised disabled:opacity-40"
+          >
+            <PowerIcon size={13} /> {waking ? "켜는 중…" : "전원 켜기"}
           </button>
         )}
       </div>

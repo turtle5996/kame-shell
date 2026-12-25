@@ -18,6 +18,12 @@ export interface Node {
   primary_ai_profile_id?: string | null;
   /** Whether a token for this server's own kame-core is stored; the token itself is never sent. */
   has_api_token?: boolean;
+  /** Wake-on-LAN; missing on older servers. */
+  wol_enabled?: boolean;
+  wol_mac?: string | null;
+  wol_broadcast?: string | null;
+  /** The server that sends the packet; all that are online when missing. */
+  wol_relay_node_id?: string | null;
 }
 
 export interface CreateNodeRequest {
@@ -30,9 +36,22 @@ export interface CreateNodeRequest {
   api_token?: string;
 }
 
-/** Omitted fields keep their value. */
+/** Omitted fields keep their value; an empty text clears it. */
 export interface UpdateNodeRequest {
   api_token?: string;
+  wol_enabled?: boolean;
+  wol_mac?: string;
+  wol_broadcast?: string;
+  wol_relay_node_id?: string;
+}
+
+/** Whether a Wake-on-LAN packet was sent, not whether the server woke up. */
+export interface WolResult {
+  ok: boolean;
+  /** Ids of servers, like `failed`. */
+  sent_from: string[];
+  failed: string[];
+  message: string;
 }
 
 /** Lets another kame-core add this server in one step. */

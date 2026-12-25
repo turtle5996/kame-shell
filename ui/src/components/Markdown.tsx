@@ -270,6 +270,8 @@ function LocalImage({ path, alt }: { path: string; alt: string }) {
           <img
             src={src}
             alt={alt}
+            loading="lazy"
+            decoding="async"
             draggable
             onDragStart={(e) => {
               e.dataTransfer.setData("DownloadURL", `application/octet-stream:${filename}:${dlUrl}`);
@@ -293,7 +295,7 @@ function LocalImage({ path, alt }: { path: string; alt: string }) {
       </span>
       {open && (
         <Lightbox label={alt} downloadUrl={dlUrl} downloadName={filename} onClose={() => setOpen(false)}>
-          <img src={src} alt={alt} />
+          <img src={src} alt={alt} decoding="async" />
         </Lightbox>
       )}
     </>

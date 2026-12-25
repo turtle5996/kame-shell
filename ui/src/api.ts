@@ -67,6 +67,7 @@ import type {
   LiveCallSummary,
   WorkerInfo,
   Worktree,
+  WolResult,
 } from "./types";
 import { toVoiceList } from "./voices";
 
@@ -420,6 +421,8 @@ export const api = {
     call<Node>("PATCH", `/nodes/${nodeId}`, request),
   deleteNode: (nodeId: string) => call<void>("DELETE", `/nodes/${nodeId}`),
   pingNode: (nodeId: string) => call<NodePing>("POST", `/nodes/${nodeId}/ping`),
+  /** Sends a Wake-on-LAN packet to a server that has it enabled. */
+  wakeNode: (nodeId: string) => call<WolResult>("POST", `/nodes/${nodeId}/wake`),
   /** The code other servers use to add the one this window is connected to. */
   getPairCode: () => call<PairCode>("GET", "/pair"),
   pairNode: (pairing_code: string) => call<Node>("POST", "/nodes/pair", { pairing_code }),

@@ -112,6 +112,7 @@ function MeshSync({
 
 function SystemSettings({
   system,
+  systems,
   localNodeId,
   online,
   onPrimaryAi,
@@ -155,6 +156,7 @@ function SystemSettings({
       {(!node.is_main_host || node.address) && (
         <ServerActions
           node={node}
+          nodes={systems.map((s) => s.node)}
           isLocal={node.id === localNodeId}
           online={online}
           onSetMainHost={onSetMainHost}

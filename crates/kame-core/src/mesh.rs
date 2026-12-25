@@ -48,6 +48,8 @@ async fn receive(
     let mut result = MeshSyncResult { added: 0, updated: 0, skipped_self: 0 };
     let mut nodes = Vec::new();
     let mut main_host = None;
+    // The ids here of the peers.
+    let mut ids = Vec::new();
     // Whether the sender takes this server for the Main Host, if it says so.
     let mut is_main_host = None;
     // Two lists at once would register the same server twice.
@@ -55,6 +57,7 @@ async fn receive(
     for peer in &request.peers {
         if is_self(peer) {
             result.skipped_self += 1;
+            ids.push((peer, core.local_node_id.clone()));
             is_main_host = Some(is_main_host.unwrap_or(false) || peer.is_main_host);
             continue;
         }
@@ -80,7 +83,24 @@ async fn receive(
             None => node,
         };
         core.emit(ClientEvent::NodeStatus(node.clone()));
+        ids.push((peer, node.id.clone()));
         nodes.push((node.id, peer.primary_ai_profile_id.clone()));
+    }
+
+    // Last, as the server that wakes another may come after it in the list.
+    for (peer, id) in &ids {
+        let relay = peer.wol_relay_node_id.as_deref().map(|relay| {
+            let known = ids.iter().find(|(other, _)| other.id == relay);
+            known.map_or(relay, |(_, id)| id.as_str())
+        });
+        match core.store.adopt_wol(id, peer, relay).await {
+            Ok(Some(node)) => core.emit(ClientEvent::NodeStatus(node)),
+            Ok(None) => {}
+            Err(error) if error.status.is_client_error() => {
+                tracing::warn!(%error, ?peer, "ignored the Wake-on-LAN settings of a peer");
+            }
+            Err(error) => return Err(error),
+        }
     }
 
     // Every server is born as its own Main Host, so the sender's view counts.
@@ -207,6 +227,10 @@ pub(crate) async fn broadcast_mesh(core: &Core) -> Result<MeshBroadcastResult> {
         is_main_host: main_host.as_ref() == Some(&node.id),
         has_gui: node.has_gui,
         primary_ai_profile_id: None,
+        wol_enabled: node.wol_enabled,
+        wol_mac: node.wol_mac.clone(),
+        wol_broadcast: node.wol_broadcast.clone(),
+        wol_relay_node_id: node.wol_relay_node_id.clone(),
     };
     let mut own = None;
     let mut others = Vec::new();

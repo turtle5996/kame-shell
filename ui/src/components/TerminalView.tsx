@@ -87,7 +87,7 @@ export function TerminalView(props: Props) {
       fontFamily: FONT,
       fontSize: 13,
       cursorBlink: true,
-      scrollback: 10_000,
+      scrollback: 3_000,
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
