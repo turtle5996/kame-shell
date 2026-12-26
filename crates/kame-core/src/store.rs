@@ -1429,6 +1429,15 @@ impl Store {
         Ok(created)
     }
 
+    /// The outside thread that a session belongs to, if any.
+    pub(crate) async fn thread_id(&self, session_id: &str) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar("SELECT external_thread_id FROM sessions WHERE id = ?")
+            .bind(session_id)
+            .fetch_optional(&self.db)
+            .await?
+            .flatten())
+    }
+
     /// Sets or clears a session's model override.
     pub(crate) async fn set_session_model(&self, id: &str, model: Option<&str>) -> Result<()> {
         sqlx::query("UPDATE sessions SET model = ? WHERE id = ?")

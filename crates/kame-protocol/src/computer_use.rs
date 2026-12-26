@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 pub enum ComputerUseAction {
     Screenshot,
     ListWindows,
+    /// An http(s) URL in the browser, or an application by name.
+    Open {
+        target: String,
+    },
     Click {
         x: i32,
         y: i32,
@@ -71,6 +75,10 @@ mod tests {
         for (value, action) in [
             (json!({"type": "screenshot"}), ComputerUseAction::Screenshot),
             (json!({"type": "list_windows"}), ComputerUseAction::ListWindows),
+            (
+                json!({"type": "open", "target": "Safari"}),
+                ComputerUseAction::Open { target: "Safari".into() },
+            ),
             (json!({"type": "click", "x": -5, "y": 7}), ComputerUseAction::Click { x: -5, y: 7 }),
             (
                 json!({"type": "type_text", "text": "hi"}),

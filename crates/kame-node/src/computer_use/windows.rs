@@ -71,6 +71,25 @@ impl ComputerUseDriver for WindowsDriver {
         on_desktop(screenshot).await
     }
 
+    async fn open(&self, target: &str) -> Result<()> {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // The target goes through the environment, so it is never read as a script.
+        let status = tokio::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg("$ErrorActionPreference = 'Stop'; Start-Process -FilePath $env:KAME_OPEN_TARGET")
+            .env("KAME_OPEN_TARGET", target)
+            .creation_flags(CREATE_NO_WINDOW)
+            .kill_on_drop(true)
+            .status();
+        let status = tokio::time::timeout(Duration::from_secs(15), status)
+            .await
+            .map_err(|_| NodeError::ComputerUse("Windows did not respond in time".into()))??;
+        if !status.success() {
+            return Err(NodeError::ComputerUse(format!("cannot open `{target}`")));
+        }
+        Ok(())
+    }
+
     async fn list_windows(&self) -> Result<Vec<WindowInfo>> {
         on_desktop(|| Ok(windows())).await
     }

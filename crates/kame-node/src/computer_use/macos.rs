@@ -102,6 +102,15 @@ impl ComputerUseDriver for MacDriver {
         serde_json::from_str(&osascript("JavaScript", LIST_WINDOWS).await?).map_err(unexpected)
     }
 
+    async fn open(&self, target: &str) -> Result<()> {
+        let mut command = Command::new("/usr/bin/open");
+        if !super::is_web_url(target) {
+            command.arg("-a");
+        }
+        command.arg(target);
+        run(command, "").await.map(drop)
+    }
+
     async fn click(&self, x: i32, y: i32) -> Result<()> {
         input(&format!("click at {{{x}, {y}}}")).await
     }

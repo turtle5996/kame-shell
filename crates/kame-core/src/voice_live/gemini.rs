@@ -13,7 +13,7 @@ use tokio_tungstenite::tungstenite::{client::IntoClientRequest, handshake::clien
 
 pub const BACKEND: &str = "gemini_live";
 pub const DEFAULT_MODEL: &str = "models/gemini-2.5-flash-native-audio-preview-12-2025";
-const SERVER: &str = "https://generativelanguage.googleapis.com";
+pub(super) const SERVER: &str = "https://generativelanguage.googleapis.com";
 /// Puts pictures into words, outside of a call.
 const VISION_MODEL: &str = "gemini-flash-latest";
 const PATH: &str = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";

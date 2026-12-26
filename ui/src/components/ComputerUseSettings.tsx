@@ -4,6 +4,8 @@ import { baseModel, modelEntries } from "../modelList";
 import { OS_NAMES, hasGui, type AiProfile, type Node, type VoiceSettings, type VoiceSettingsChange } from "../types";
 import { Card, Empty, FIELD, Guide, Row, Segmented, Switch } from "./SettingsParts";
 
+const DIRECT_AI = "gemini_flash_direct";
+const DIRECT_LABEL = "Gemini Flash 직접 실행 (초고속 · API)";
 const EFFORT_OPTIONS: [string, string][] = [
   ["", "기본"],
   ["low", "낮음"],
@@ -179,11 +181,14 @@ export function ComputerUseSettings({ nodes, profiles, online, active, onCompute
   const older = entries.filter((e) => e.older);
   const modelKnown = !currentModel || entries.some((e) => e.id === currentModel);
 
-  const aiKnown = !savedAi || profiles.some((p) => p.id === savedAi);
+  const direct = savedAi === DIRECT_AI;
+  const aiKnown = !savedAi || direct || profiles.some((p) => p.id === savedAi);
   const disabled = !online || !activeConfig || saving;
 
   const hubSummary = useMemo(() => {
-    const aiName = config?.live_computer_use_ai
+    const aiName = config?.live_computer_use_ai === DIRECT_AI
+      ? DIRECT_LABEL
+      : config?.live_computer_use_ai
       ? (profiles.find((p) => p.id === config.live_computer_use_ai)?.name ?? config.live_computer_use_ai)
       : "노드 기본 AI";
     const modelName = config?.live_computer_use_model || "기본 모델";
@@ -192,7 +197,9 @@ export function ComputerUseSettings({ nodes, profiles, online, active, onCompute
     return `허브: ${aiName} · ${modelName} · 추론 ${effortLabel}`;
   }, [config, profiles]);
 
-  const modelHint = modelsFailed
+  const modelHint = direct
+    ? "저장된 Gemini API 키를 사용합니다. 기본 모델은 gemini-2.5-flash입니다."
+    : modelsFailed
     ? "CLI에서 모델 목록을 불러오지 못했습니다. 새로고침을 눌러 다시 시도하세요."
     : selectedProfile
       ? !savedAi && !selected
@@ -296,6 +303,7 @@ export function ComputerUseSettings({ nodes, profiles, online, active, onCompute
                     className={`${FIELD} max-w-64`}
                   >
                     <option value="">현재 노드의 기본 AI</option>
+                    <option value={DIRECT_AI}>{DIRECT_LABEL}</option>
                     {profiles.map((profile) => (
                       <option key={profile.id} value={profile.id}>
                         {profile.name} ({profile.provider})

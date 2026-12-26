@@ -4,7 +4,9 @@ use crate::{
     error::{AppError, Result},
     permissions, persona, quota, remote, remote_exec, settings, shared_memory,
     store::{new_id, now},
-    transfer, worktrees, AppState, Core,
+    transfer,
+    voice_live::{COMPUTER_TASK_TAG, COMPUTER_THREAD_PREFIX},
+    worktrees, AppState, Core,
 };
 use axum::http::StatusCode;
 use kame_ai::AiProvider;
@@ -14,6 +16,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 /// Most recent messages sent as context, besides the summary of compacted ones.
 const HISTORY_LIMIT: i64 = 30;
+/// Computer tasks stand on their own, and long histories only slow them down.
+const COMPUTER_HISTORY_LIMIT: i64 = 6;
 /// Earlier messages are resent every turn, so only the start and end of tool output
 /// and of other very long ones are kept.
 const MAX_TOOL_OUTPUT: usize = 8 * 1024;
@@ -435,7 +439,14 @@ async fn run(
     }
     let user_message =
         store.add_message_with(&new_id(), &session.id, Role::User, content, attachments).await?;
-    let history = store.history(&session.id, HISTORY_LIMIT).await?;
+    // Another server's chat has no thread id here, only the request's tag.
+    let computer_task = content.starts_with(COMPUTER_TASK_TAG)
+        || store
+            .thread_id(&session.id)
+            .await?
+            .is_some_and(|id| id.starts_with(COMPUTER_THREAD_PREFIX));
+    let limit = if computer_task { COMPUTER_HISTORY_LIMIT } else { HISTORY_LIMIT };
+    let history = store.history(&session.id, limit).await?;
     let mut attachments_dir = None;
     if history.iter().any(|m| !m.attachments.is_empty()) && profile.backend_type == BackendType::Cli
     {
@@ -461,7 +472,8 @@ async fn run(
         }
     }
     let cli_session_id = match profile.provider {
-        Provider::ClaudeCli => store.cli_session_id(&session.id).await?,
+        // A resumed CLI session would keep all of its history.
+        Provider::ClaudeCli if !computer_task => store.cli_session_id(&session.id).await?,
         _ => None,
     };
     let mut request = ChatRequest {

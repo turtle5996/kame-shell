@@ -2,6 +2,7 @@
 //! server to the model and back, which keeps the API key here and lets the model
 //! use the other machines.
 
+mod fast_cu;
 pub(crate) mod gemini;
 mod openai;
 mod speaker;
@@ -78,6 +79,11 @@ const WORKER_STATUS: &str = "kame_worker_status";
 const END_CALL: &str = "kame_end_call";
 const WEB_SEARCH: &str = "kame_web_search";
 const COMPUTER_TASK: &str = "kame_computer_task";
+const QUICK_ACTION: &str = "kame_quick_action";
+/// Opens what a computer task asks of an AI in its chat.
+pub(crate) const COMPUTER_TASK_TAG: &str = "[라이브 음성 컴퓨터 작업]";
+/// The chats of computer tasks, one for each node and project.
+pub(crate) const COMPUTER_THREAD_PREFIX: &str = "voice:cu:";
 const SET_EXPRESSION: &str = "kame_set_expression";
 const SEARCH_CALLS: &str = "kame_search_calls";
 const LIVE_STREAM: &str = "kame_live_stream";
@@ -214,7 +220,7 @@ struct Tool {
     parameters: &'static [(&'static str, &'static str, bool)],
 }
 
-const TOOLS: [Tool; 9] = [
+const TOOLS: [Tool; 10] = [
     Tool {
         name: ASK_NODE,
         description: "클러스터의 다른 서버(노드)에 있는 AI에게 메시지나 명령을 보내고 답을 받는다. \
@@ -257,7 +263,8 @@ const TOOLS: [Tool; 9] = [
     Tool {
         name: COMPUTER_TASK,
         description:
-            "컴퓨터 작업(CLI/셸, 웹 브라우저, 화면 확인, GUI 앱 조작)을 별도 실행 세션에 맡겨 처리하고 짧은 결과 요약만 받는다. \
+            "여러 단계이거나 화면을 확인하며 해야 하는 복잡한 컴퓨터 작업(CLI/셸, 웹 브라우저, 화면 확인, GUI 앱 조작)을 별도 실행 세션에 맡겨 처리하고 짧은 결과 요약만 받는다. \
+             앱·URL 열기, 단축키, 클릭, 입력처럼 한 번에 끝나는 일은 kame_quick_action을 쓴다. \
              스크린샷은 통화에 포함되지 않아 토큰을 아낄 수 있다. 사용자가 노드를 따로 말하지 않으면 묻지 말고 현재 사용 중인 노드에서 바로 실행한다.",
         parameters: &[
             ("goal", "수행할 작업 내용. 맥락 없이도 이해되도록 구체적으로 쓴다.", true),
@@ -276,6 +283,21 @@ const TOOLS: [Tool; 9] = [
                 "사용자가 특정 모델(예: sonnet, opus, helium, neon 등)을 직접 말했을 때만 지정한다.",
                 false,
             ),
+        ],
+    },
+    Tool {
+        name: QUICK_ACTION,
+        description:
+            "한 번에 끝나는 조작을 노드에서 AI 에이전트 없이 즉시 실행한다: 앱·URL 열기, 단축키(예: 탭 닫기 cmd+w), \
+             클릭, 글자 입력, 창 목록. 여러 단계이거나 결과 화면을 보고 판단해야 하면 kame_computer_task를 쓴다.",
+        parameters: &[
+            ("action", "open, hotkey, click, type, list_windows 중 하나", true),
+            ("target", "open: http(s) URL 또는 앱 이름", false),
+            ("keys", "hotkey: `+`로 이은 키. 예: cmd+w, ctrl+t, enter", false),
+            ("x", "click: 화면 가로 위치, 0(왼쪽)~1000(오른쪽). 위치를 화면에서 확인했을 때만", false),
+            ("y", "click: 화면 세로 위치, 0(위)~1000(아래)", false),
+            ("text", "type: 입력할 글자", false),
+            ("node", "노드의 이름 또는 ID. 생략하면 현재 사용 중인 노드", false),
         ],
     },
     Tool {
@@ -622,8 +644,9 @@ async fn instructions(
         "너는 여러 서버를 하나로 묶는 개발 셸 kame-shell의 음성 비서다. 사용자가 다른 언어를 쓰지 \
          않는 한 자연스러운 한국어로, 말하듯 짧고 명확하게 답한다. 코드, 긴 경로, 마크다운은 소리 \
          내어 읽지 말고 요약한다.\n\
-         다른 서버에 묻거나 시킬 일은 {ASK_NODE}, 화면 확인·브라우저·GUI 앱 조작 등 컴퓨터 작업은 \
-         {COMPUTER_TASK}, 오래 걸리는 코딩 작업은 {SPAWN_WORKER}, 워커의 진행 상황은 {WORKER_STATUS} \
+         다른 서버에 묻거나 시킬 일은 {ASK_NODE}, 앱·URL 열기, 탭 닫기(cmd+w, Windows는 ctrl+w) 같은 \
+         단축키, 클릭, 글자 입력, 창 목록처럼 한 번에 끝나는 조작은 바로 {QUICK_ACTION}, 여러 단계이거나 \
+         화면을 확인하며 해야 하는 컴퓨터 작업은 {COMPUTER_TASK}, 오래 걸리는 코딩 작업은 {SPAWN_WORKER}, 워커의 진행 상황은 {WORKER_STATUS} \
          도구를 쓴다. 노드 선택 우선순위: 1) 사용자가 말한 노드 → 2) 현재 사용 중인 노드 → 3) 메인 \
          호스트. 별도 언급이 없으면 어느 노드인지 묻지 말고 현재 사용 중인 노드에서 바로 진행한다. \
          삭제·결제·전송 같은 위험한 작업만 실행 전에 한 번 확인한다. 특정 프로젝트와 관련된 요청이면 \
@@ -1075,6 +1098,11 @@ async fn run_tool(core: &AppState, call: &ToolCall, ctx: &LiveContext) -> CoreRe
             }
         },
         WEB_SEARCH => web_search(core, &argument("query")?).await,
+        QUICK_ACTION => {
+            let nodes = core.store.nodes().await?;
+            let node = computer_node(&nodes, ctx, optional("node").as_deref())?;
+            fast_cu::quick_action(core, &node.id, &call.arguments).await
+        }
         COMPUTER_TASK => {
             computer_task(
                 core,
@@ -1287,22 +1315,22 @@ async fn computer_task(
     model_override: Option<String>,
 ) -> CoreResult<String> {
     let nodes = core.store.nodes().await?;
-    let node = if let Some(name) = node_name.as_deref() {
-        find_node(&nodes, name)?
-    } else if let Some(id) = ctx.active_node_id.as_deref() {
-        nodes
-            .iter()
-            .find(|n| n.id == id)
-            .or_else(|| nodes.iter().find(|n| n.is_main_host))
-            .or_else(|| nodes.first())
-            .ok_or_else(|| AppError::bad_request("no node is available for computer tasks"))?
-    } else {
-        nodes
-            .iter()
-            .find(|n| n.is_main_host)
-            .or_else(|| nodes.first())
-            .ok_or_else(|| AppError::bad_request("no node is available for computer tasks"))?
+    let node = computer_node(&nodes, ctx, node_name.as_deref())?;
+    let model_override = model_override.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let setting = |value: &'_ Option<String>| {
+        value.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
     };
+    // A model of another provider asked for by name needs that provider's CLI.
+    if setting(&ctx.computer_use_ai).as_deref() == Some(fast_cu::DIRECT_AI)
+        && model_override.is_none_or(|m| m.contains("gemini"))
+    {
+        let saved = setting(&ctx.computer_use_model);
+        let model = model_override.or(saved.as_deref());
+        let task = fast_cu::run_task(core, &node.id, model, &goal);
+        return timeout(COMPUTER_TASK_TIMEOUT, task)
+            .await
+            .map_err(|_| AppError::bad_request("computer task timed out"))?;
+    }
 
     let projects = core.store.projects().await?;
     let project = if let Some(wanted) = project_name.as_deref() {
@@ -1320,8 +1348,8 @@ async fn computer_task(
 
     let project_id = project.as_ref().map(|p| p.id.as_str());
     let thread = match project_id {
-        Some(pid) => format!("voice:cu:{}:{pid}", node.id),
-        None => format!("voice:cu:{}", node.id),
+        Some(pid) => format!("{COMPUTER_THREAD_PREFIX}{}:{pid}", node.id),
+        None => format!("{COMPUTER_THREAD_PREFIX}{}", node.id),
     };
     let session = core
         .store
@@ -1329,9 +1357,6 @@ async fn computer_task(
         .await?;
 
     let chosen_model = model_override
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
         .or_else(|| ctx.computer_use_model.as_deref().map(str::trim).filter(|s| !s.is_empty()));
     core.store.set_session_model(&session.id, chosen_model).await?;
     let chosen_effort =
@@ -1344,7 +1369,7 @@ async fn computer_task(
         "참고: 이 노드는 GUI computer_use 권한이 꺼져 있으므로 1) CLI/셸과 2) kame browser(CDP)만 사용하라."
     };
     let message = format!(
-        "[라이브 음성 컴퓨터 작업]\n\
+        "{COMPUTER_TASK_TAG}\n\
          실행 우선순위: 1) CLI/셸 명령 2) kame browser(CDP) {gui_note}\n\
          파괴적 작업(삭제·결제·전송)은 실행하지 말고 확인이 필요하다고 알려라.\n\
          결과는 핵심만 1~2문장으로 짧게 요약하라.\n\n\
@@ -1366,6 +1391,23 @@ async fn computer_task(
         return Err(AppError::bad_request(format!("{} sent an empty reply", node.name)));
     }
     Ok(kame_ai::truncate_middle(answer, MAX_ANSWER_BYTES))
+}
+
+/// The node a computer action is for: the one named -> the one in use -> the main host.
+fn computer_node<'a>(
+    nodes: &'a [Node],
+    ctx: &LiveContext,
+    name: Option<&str>,
+) -> CoreResult<&'a Node> {
+    if let Some(name) = name {
+        return find_node(nodes, name);
+    }
+    ctx.active_node_id
+        .as_deref()
+        .and_then(|id| nodes.iter().find(|n| n.id == id))
+        .or_else(|| nodes.iter().find(|n| n.is_main_host))
+        .or_else(|| nodes.first())
+        .ok_or_else(|| AppError::bad_request("no node is available for computer tasks"))
 }
 
 fn resolve_computer_use_ai(

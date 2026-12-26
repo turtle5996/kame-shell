@@ -312,17 +312,25 @@ async fn use_computer(
     State(core): State<AppState>,
     Path(id): Path<String>,
     Json(action): Json<ComputerUseAction>,
-) -> Result<Response> {
-    let node = core.store.node(&id).await?;
-    let remote = remote::of(&core, &node.id).await?;
+) -> Result<Json<ComputerUseResult>> {
+    computer_action(&core, &id, &action).await.map(Json)
+}
+
+/// Runs a Computer Use action on a node, here or on its own server.
+pub(crate) async fn computer_action(
+    core: &AppState,
+    node_id: &str,
+    action: &ComputerUseAction,
+) -> Result<ComputerUseResult> {
+    let node = core.store.node(node_id).await?;
+    let remote = remote::of(core, &node.id).await?;
     // Refused actions never reach the node, so they are not activity either.
     computer_use::authorize(&node)?;
-    let _activity = Activity::begin(&core, &node.id, "computer_use").await?;
+    let _activity = Activity::begin(core, &node.id, "computer_use").await?;
     Ok(match remote {
         // The user's consent given on that machine is checked there as well.
-        Some(remote) => Json(remote.use_computer(&action).await?).into_response(),
-        None => Json(computer_use::execute(core.computer.as_ref(), &node, action).await?)
-            .into_response(),
+        Some(remote) => remote.decode(remote.use_computer(action).await?)?,
+        None => computer_use::execute(core.computer.as_ref(), &node, action.clone()).await?,
     })
 }
 

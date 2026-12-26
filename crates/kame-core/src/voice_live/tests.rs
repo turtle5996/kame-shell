@@ -279,8 +279,8 @@ fn openai_setup() {
     assert_eq!(session["tools"][1]["parameters"]["properties"]["ai"]["type"], "string");
     assert_eq!(session["tools"][4]["name"], WEB_SEARCH);
     assert_eq!(session["tools"][4]["parameters"]["required"], json!(["query"]));
-    assert_eq!(session["tools"][7]["name"], SEARCH_CALLS);
-    assert_eq!(session["tools"][7]["parameters"]["required"], json!(["query"]));
+    assert_eq!(session["tools"][8]["name"], SEARCH_CALLS);
+    assert_eq!(session["tools"][8]["parameters"]["required"], json!(["query"]));
 }
 
 #[tokio::test]
@@ -1529,4 +1529,192 @@ async fn the_character_reacts_when_touched_but_not_too_often() {
     let log = crate::voice_live_log::detail(&server.core.store.db, &calls[0].id).await.unwrap();
     let texts: Vec<_> = log.entries.iter().map(|e| e.text.as_str()).collect();
     assert_eq!(texts, ["네"]);
+}
+
+// ---- computer use without an agent ----
+
+/// A desktop that records what is done to it.
+#[derive(Clone, Default)]
+struct Desktop(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl Desktop {
+    fn done(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+    fn record(&self, what: String) -> kame_node::Result<()> {
+        self.0.lock().unwrap().push(what);
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl kame_node::ComputerUseDriver for Desktop {
+    async fn screenshot(&self) -> kame_node::Result<Screenshot> {
+        self.record("screenshot".into())?;
+        Ok(Screenshot {
+            mime_type: "image/png".into(),
+            data_base64: "AAA=".into(),
+            width: 2000,
+            height: 1000,
+            scale: 2.0,
+        })
+    }
+    async fn open(&self, target: &str) -> kame_node::Result<()> {
+        self.record(format!("open {target}"))
+    }
+    async fn click(&self, x: i32, y: i32) -> kame_node::Result<()> {
+        self.record(format!("click {x} {y}"))
+    }
+    async fn hotkey(&self, keys: &[String]) -> kame_node::Result<()> {
+        self.record(format!("hotkey {}", keys.join("+")))
+    }
+}
+
+/// A core whose machine has [`Desktop`] and allows Computer Use.
+async fn with_desktop(desktop: &Desktop) -> (AppState, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let machine = kame_node::Machine {
+        id: "desk".into(),
+        name: "desk".into(),
+        os: Os::current(),
+        has_gui: true,
+    };
+    let driver = Box::new(desktop.clone());
+    let core =
+        Core::open_on(dir.path(), "t".into(), Box::new(NoKeys), &machine, driver).await.unwrap();
+    core.store.set_computer_use(&core.local_node_id, true).await.unwrap();
+    (core, dir)
+}
+
+#[tokio::test]
+async fn quick_actions_go_straight_to_the_desktop() {
+    let desktop = Desktop::default();
+    let (core, _dir) = with_desktop(&desktop).await;
+    let ctx = LiveContext::default();
+    let run = async |arguments| run_tool(&core, &call("1", QUICK_ACTION, arguments), &ctx).await;
+    for arguments in [
+        json!({"action": "open", "target": "https://example.com"}),
+        json!({"action": "hotkey", "keys": "cmd + w"}),
+        // Thousandths of a 2000x1000 image with two pixels to a point.
+        json!({"action": "click", "x": "500", "y": 100}),
+    ] {
+        run(arguments).await.unwrap();
+    }
+    assert_eq!(
+        desktop.done(),
+        ["open https://example.com", "hotkey cmd+w", "screenshot", "click 500 50"]
+    );
+    for bad in [
+        json!({"action": "screenshot"}),
+        json!({"action": "open", "target": "/bin/sh"}),
+        json!({"action": "click", "x": "1001", "y": "0"}),
+        json!({"action": "type"}),
+    ] {
+        assert!(run(bad.clone()).await.is_err(), "{bad}");
+    }
+    core.store.set_computer_use(&core.local_node_id, false).await.unwrap();
+    assert!(run(json!({"action": "hotkey", "keys": "enter"})).await.is_err());
+    assert_eq!(desktop.done().len(), 4);
+}
+
+#[tokio::test]
+async fn gemini_flash_runs_computer_tasks_directly() {
+    let asked = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let requests = asked.clone();
+    let app = Router::new().route(
+        "/v1beta/models/gemini-2.5-flash:generateContent",
+        any(move |axum::Json(body): axum::Json<Value>| async move {
+            let turn = {
+                let mut requests = requests.lock().unwrap();
+                requests.push(body);
+                requests.len()
+            };
+            let calls = |name: &str, args: Value| {
+                json!([{"functionCall": {"name": name, "args": args}, "thoughtSignature": "s"}])
+            };
+            let parts = match turn {
+                1 | 2 => calls("screenshot", json!({})),
+                3 => calls("click", json!({"x": "1000", "y": "1000"})),
+                _ => json!([{"text": " 끝났어요 "}]),
+            };
+            axum::Json(json!({"candidates": [{"content": {"role": "model", "parts": parts}}]}))
+        }),
+    );
+    let desktop = Desktop::default();
+    let (core, _dir) = with_desktop(&desktop).await;
+    let saved = ProviderSettings {
+        api_key: Some("secret-key".into()),
+        base_url: Some(format!("http://{}", serve(app).await)),
+        ..Default::default()
+    };
+    core.store.save_provider_settings(Provider::Google, &saved).await.unwrap();
+    let ctx =
+        LiveContext { computer_use_ai: Some("gemini_flash_direct".into()), ..Default::default() };
+    let task = call("1", COMPUTER_TASK, json!({"goal": "버튼 눌러"}));
+
+    assert_eq!(run_tool(&core, &task, &ctx).await.unwrap(), "끝났어요");
+    assert_eq!(desktop.done(), ["screenshot", "screenshot", "click 1000 500"]);
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 4);
+    assert_eq!(asked[0]["contents"][0]["parts"][0]["text"], "버튼 눌러");
+    assert_eq!(asked[1]["contents"][1]["parts"][0]["thoughtSignature"], "s");
+    assert_eq!(asked[1]["contents"][2]["parts"][1]["inlineData"]["data"], "AAA=");
+    // Only the newest screen is sent again.
+    let last = asked[3].to_string();
+    assert_eq!(last.matches("inlineData").count(), 1, "{last}");
+    assert!(core.store.sessions(None, None).await.unwrap().is_empty());
+}
+
+/// Tells how many messages it was given.
+struct Counting(AiProfile);
+#[async_trait]
+impl AiProvider for Counting {
+    fn backend_type(&self) -> BackendType {
+        self.0.backend_type
+    }
+    async fn stream_chat(
+        &self,
+        request: ChatRequest,
+        tx: mpsc::Sender<StreamEvent>,
+    ) -> anyhow::Result<TokenUsageRecord> {
+        let text = request.messages.len().to_string();
+        tx.send(StreamEvent::Delta { text }).await?;
+        Ok(TokenUsageRecord {
+            backend_type: self.0.backend_type,
+            provider: self.0.provider,
+            model: request.model,
+            input_tokens: 1,
+            output_tokens: 1,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            estimated_cost_usd: 0.0,
+        })
+    }
+}
+
+struct Counter;
+impl ProviderFactory for Counter {
+    fn create(&self, p: &AiProfile, _: &ProviderSettings) -> anyhow::Result<Arc<dyn AiProvider>> {
+        Ok(Arc::new(Counting(p.clone())))
+    }
+    fn detect_binary(&self, _: Provider) -> Option<std::path::PathBuf> {
+        Some("/fake/bin".into())
+    }
+}
+
+#[tokio::test]
+async fn computer_task_chats_keep_a_short_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::open(dir.path(), "t".into(), Box::new(Counter)).await.unwrap();
+    let node = core.store.node(&core.local_node_id).await.unwrap();
+    let ai = node.primary_ai_profile_id.unwrap();
+    for (thread, given) in [("voice:cu:n", "6"), ("voice:n", "11")] {
+        let session = core.store.thread_session("voice", thread, &node.id, &ai).await.unwrap();
+        for n in 0..10 {
+            let role = if n % 2 == 0 { Role::User } else { Role::Assistant };
+            core.store.add_message(&crate::store::new_id(), &session.id, role, "x").await.unwrap();
+        }
+        let reply = chat::send(core.clone(), session.id, "hi".into(), Vec::new()).await.unwrap();
+        assert_eq!(reply.assistant_message.content, given, "{thread}");
+    }
 }

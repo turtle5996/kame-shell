@@ -23,6 +23,10 @@ pub trait ComputerUseDriver: Send + Sync {
     async fn list_windows(&self) -> Result<Vec<WindowInfo>> {
         unsupported("list_windows")
     }
+    /// `target` has passed [`check_target`].
+    async fn open(&self, _target: &str) -> Result<()> {
+        unsupported("open")
+    }
     async fn click(&self, _x: i32, _y: i32) -> Result<()> {
         unsupported("click")
     }
@@ -81,6 +85,25 @@ pub fn authorize(node: &Node) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn is_web_url(target: &str) -> bool {
+    target.starts_with("https://") || target.starts_with("http://")
+}
+
+/// Opening a file or another scheme could run anything, so only web pages and
+/// application names are taken.
+fn check_target(target: &str) -> Result<()> {
+    let name = !target.starts_with('-') && !target.contains(['/', '\\', ':']);
+    if target.trim().is_empty()
+        || target.chars().any(char::is_control)
+        || !(name || is_web_url(target))
+    {
+        return Err(NodeError::Invalid(
+            "only http(s) URLs and application names can be opened".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Runs `action` on this machine, which must be `node`.
 pub async fn execute(
     driver: &dyn ComputerUseDriver,
@@ -94,6 +117,10 @@ pub async fn execute(
         }
         ComputerUseAction::ListWindows => {
             return Ok(ComputerUseResult::Windows { windows: driver.list_windows().await? });
+        }
+        ComputerUseAction::Open { target } => {
+            check_target(&target)?;
+            driver.open(&target).await?;
         }
         ComputerUseAction::Click { x, y } => driver.click(x, y).await?,
         ComputerUseAction::TypeText { text } => {
@@ -154,6 +181,18 @@ mod tests {
         assert!(matches!(run(false, true).await, Err(NodeError::NoGui(_))));
         assert!(matches!(run(true, false).await, Err(NodeError::ComputerUseDisabled(_))));
         assert_eq!(run(true, true).await.unwrap(), ComputerUseResult::Done);
+    }
+
+    #[test]
+    fn only_web_pages_and_applications_are_opened() {
+        for ok in ["https://example.com/a?b=c", "http://localhost:3000", "Google Chrome", "메모"]
+        {
+            assert!(check_target(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "-a", "file:///etc/passwd", "/bin/sh", "..\\x.exe", "ms-settings:", "a\nb"]
+        {
+            assert!(check_target(bad).is_err(), "{bad}");
+        }
     }
 
     #[tokio::test]
