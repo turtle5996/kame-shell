@@ -13,7 +13,7 @@ use crate::{
     chat,
     discord::shorten,
     error::{AppError, Result as CoreResult},
-    persona, voice,
+    persona, quota, remote, voice,
     voice_live_log::{self, CallLog},
     workers, AppState, Core,
 };
@@ -87,6 +87,7 @@ pub(crate) const COMPUTER_THREAD_PREFIX: &str = "voice:cu:";
 const SET_EXPRESSION: &str = "kame_set_expression";
 const SEARCH_CALLS: &str = "kame_search_calls";
 const LIVE_STREAM: &str = "kame_live_stream";
+const CLI_QUOTA: &str = "kame_cli_quota";
 /// Screen sharing that was forgotten about stops by itself.
 const SCREEN_STREAM_MAX_DURATION: Duration =
     if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(600) };
@@ -220,11 +221,13 @@ struct Tool {
     parameters: &'static [(&'static str, &'static str, bool)],
 }
 
-const TOOLS: [Tool; 10] = [
+const TOOLS: [Tool; 11] = [
     Tool {
         name: ASK_NODE,
         description: "클러스터의 다른 서버(노드)에 있는 AI에게 메시지나 명령을 보내고 답을 받는다. \
-                      특정 프로젝트에 관한 요청이면 project를 꼭 지정해서 그 프로젝트 채팅에 기록한다.",
+                      특정 프로젝트에 관한 요청이면 project를 꼭 지정해서 그 프로젝트 채팅에 기록한다. \
+                      기획·설계·기능 구현처럼 여러 번에 걸쳐 설명하는 작업은 사용자가 설명을 마치고 \
+                      진행을 확인하기 전에는 먼저 호출하지 않는다.",
         parameters: &[
             ("node", "노드의 이름 또는 ID", true),
             ("message", "그 노드의 AI에게 전할 내용. 맥락 없이도 이해되도록 완전하게 쓴다.", true),
@@ -238,7 +241,9 @@ const TOOLS: [Tool; 10] = [
     Tool {
         name: SPAWN_WORKER,
         description:
-            "백그라운드에서 일하는 코딩 워커를 시작한다. 완료를 기다리지 않고 바로 돌아온다.",
+            "백그라운드에서 일하는 코딩 워커를 시작한다. 완료를 기다리지 않고 바로 돌아온다. \
+             사용자가 기획·요구사항을 설명하는 도중에는 절대 먼저 시작하지 말고, 설명이 끝나고 \
+             \"진행해\", \"시작해\"처럼 실행을 확인한 뒤에만 호출한다.",
         parameters: &[
             ("ai", "일을 맡을 AI: claude 또는 antigravity", true),
             ("prompt", "워커가 할 일. 맥락 없이도 이해되도록 완전하게 쓴다.", true),
@@ -322,6 +327,24 @@ const TOOLS: [Tool; 10] = [
             "사용자의 화면을 실시간으로 함께 보는 화면 공유를 켜거나 끈다. 사용자가 \"화면 같이 보자\", \
              \"화면공유 켜/꺼\"처럼 분명히 요청했을 때만 호출하고, 요청 없이 스스로 시작하지 않는다.",
         parameters: &[("action", "start(시작) 또는 stop(중지)", true)],
+    },
+    Tool {
+        name: CLI_QUOTA,
+        description:
+            "Claude, Antigravity, Codex 등 AI CLI의 남은 사용량(한도·리셋 시각·오늘 API 비용)을 확인한다. \
+             노드를 지정하지 않으면 현재 사용 중인 노드(없으면 메인 호스트)를 조회한다.",
+        parameters: &[
+            (
+                "node",
+                "조회할 노드의 이름 또는 ID. 생략하면 현재 사용 중인 노드(없으면 메인 호스트)를 쓴다.",
+                false,
+            ),
+            (
+                "refresh",
+                "캐시를 무시하고 최신 값을 강제 조회하려면 \"true\". 생략하면 최근 60초 캐시를 쓴다.",
+                false,
+            ),
+        ],
     },
 ];
 
@@ -649,7 +672,14 @@ async fn instructions(
          화면을 확인하며 해야 하는 컴퓨터 작업은 {COMPUTER_TASK}, 오래 걸리는 코딩 작업은 {SPAWN_WORKER}, 워커의 진행 상황은 {WORKER_STATUS} \
          도구를 쓴다. 노드 선택 우선순위: 1) 사용자가 말한 노드 → 2) 현재 사용 중인 노드 → 3) 메인 \
          호스트. 별도 언급이 없으면 어느 노드인지 묻지 말고 현재 사용 중인 노드에서 바로 진행한다. \
-         삭제·결제·전송 같은 위험한 작업만 실행 전에 한 번 확인한다. 특정 프로젝트와 관련된 요청이면 \
+         실행 타이밍 구분: {QUICK_ACTION}, {COMPUTER_TASK}, {WEB_SEARCH}, {WORKER_STATUS}, {SEARCH_CALLS}, {CLI_QUOTA} \
+         같은 즉각적인 컴퓨터 조작·조회 작업은 지체 없이 바로 실행한다(단, 삭제·결제·전송 같은 위험한 \
+         조작만 먼저 확인). AI CLI 남은 사용량이나 한도를 물으면 {CLI_QUOTA} 도구로 확인한다. 반대로 기능 구현·기획·설계·리팩터링처럼 내용이 길거나 여러 문장에 걸쳐 \
+         설명하는 작업은 {ASK_NODE}나 {SPAWN_WORKER}를 설명 도중에 성급하게 호출하지 않는다. 사용자가 \
+         아이디어를 말하거나 설명을 이어 가는 중이면 먼저 끝까지 듣고 짧게 맞장구치거나 요점을 정리해 \
+         되물어본 뒤, 사용자가 \"진행해\", \"시작해\", \"시켜줘\"처럼 실행 의사를 분명히 밝히면 그때 \
+         한 번에 정리해서 호출한다(단, 단순 상태 확인처럼 한 문장으로 끝나는 짧은 요청은 바로 실행해도 된다). \
+         특정 프로젝트와 관련된 요청이면 \
          {ASK_NODE}나 {SPAWN_WORKER} 호출 시 `project`에 맞는 프로젝트 이름을 반드시 지정한다(그래야 \
          메인 노드가 아니라 그 프로젝트 채팅에 기록된다). 최신 정보나 실시간 사실 확인이 필요하면 웹 \
          검색을 사용한다. 사용자가 분명히 요청했을 때만 실행하고, 실행 전에 무엇을 하는지 한마디로 알린다. \
@@ -966,6 +996,10 @@ fn asked(call: &ToolCall) -> String {
             }
         }
         END_CALL => "통화 종료".into(),
+        CLI_QUOTA => {
+            let node = text("node");
+            if node.is_empty() { "CLI 사용량 확인".into() } else { format!("{node} CLI 사용량 확인") }
+        }
         _ => call.arguments.to_string(),
     }
 }
@@ -1128,6 +1162,17 @@ async fn run_tool(core: &AppState, call: &ToolCall, ctx: &LiveContext) -> CoreRe
             } else {
                 Ok(found)
             }
+        }
+        CLI_QUOTA => {
+            let nodes = core.store.nodes().await?;
+            let node = computer_node(&nodes, ctx, optional("node").as_deref())?;
+            let refresh = optional("refresh")
+                .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+            let response = match remote::of(core, &node.id).await? {
+                Some(remote) => remote.quotas(refresh).await?,
+                None => quota::local(core, refresh).await?,
+            };
+            Ok(format_quotas(&node.name, &response))
         }
         other => Err(AppError::bad_request(format!("there is no tool `{other}`"))),
     }
@@ -1491,4 +1536,51 @@ fn find_project<'a>(
         let names = names.join(", ");
         AppError::bad_request(format!("no single project matches `{wanted}`; there are: {names}"))
     })
+}
+
+/// Formats a node's CLI quota response into a short Korean summary for voice readout.
+fn format_quotas(node_name: &str, response: &NodeQuotasResponse) -> String {
+    if response.providers.is_empty() {
+        return format!("{node_name} 노드에 조회 가능한 AI CLI가 없습니다.");
+    }
+    let today = chrono::Local::now().date_naive();
+    let mut lines = vec![format!("[{node_name} CLI 사용량]")];
+    for provider in &response.providers {
+        if let Some(err) = &provider.error {
+            lines.push(format!("- {}: 조회 실패 ({err})", provider.name));
+            continue;
+        }
+        if !provider.buckets.is_empty() {
+            let parts: Vec<String> = provider
+                .buckets
+                .iter()
+                .map(|b| {
+                    let label = if b.label.trim().is_empty() { &b.window } else { &b.label };
+                    let reset = b
+                        .reset_at
+                        .as_deref()
+                        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                        .map(|dt| {
+                            let local = dt.with_timezone(&chrono::Local);
+                            if local.date_naive() == today {
+                                format!(", {} 리셋", local.format("%H:%M"))
+                            } else {
+                                format!(", {} 리셋", local.format("%m/%d %H:%M"))
+                            }
+                        })
+                        .unwrap_or_default();
+                    format!(
+                        "{label} 남음 {:.0}% (사용 {:.0}%{reset})",
+                        b.remaining_percent, b.used_percent
+                    )
+                })
+                .collect();
+            lines.push(format!("- {}: {}", provider.name, parts.join(" / ")));
+        } else if let Some(cost) = provider.today_cost_usd.filter(|&c| c > 0.0) {
+            lines.push(format!("- {}: 오늘 API 비용 ${cost:.2}", provider.name));
+        } else {
+            lines.push(format!("- {}: 기록된 한도 없음", provider.name));
+        }
+    }
+    kame_ai::truncate_middle(lines.join("\n"), MAX_ANSWER_BYTES)
 }

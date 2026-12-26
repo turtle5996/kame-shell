@@ -2,11 +2,16 @@
 
 import http from 'node:http';
 import https from 'node:https';
+import { PassThrough } from 'node:stream';
 
 /** What Discord sends and plays: 16-bit stereo at 48 kHz. */
 export const DISCORD_RATE = 48_000;
 /** What speech recognition works with internally; anything more is only larger. */
 export const SPEECH_RATE = 16_000;
+/** Jitter pre-buffer before starting Discord playback of live audio. */
+export const LIVE_PREBUFFER_MS = 140;
+/** Max wait before flushing a short live utterance smaller than the pre-buffer. */
+export const LIVE_PREBUFFER_FLUSH_MS = 160;
 
 const FACTOR = DISCORD_RATE / SPEECH_RATE;
 const BYTES_PER_FRAME = 4;
@@ -151,6 +156,74 @@ export function createTranscriptBuffer() {
 export function* pcmFrames(pcm) {
   const size = (DISCORD_RATE / 50) * BYTES_PER_FRAME;
   for (let at = 0; at < pcm.length; at += size) yield pcm.subarray(at, at + size);
+}
+
+/**
+ * Buffers the start of a live audio turn before handing a PassThrough stream to
+ * Discord's AudioPlayer, absorbing WebSocket chunk jitter without underruns.
+ */
+export function createLiveAudioBuffer({
+  onStart,
+  prebufferMs = LIVE_PREBUFFER_MS,
+  flushDelayMs = LIVE_PREBUFFER_FLUSH_MS,
+}) {
+  const prebufferBytes = Math.ceil((prebufferMs / 1000) * DISCORD_RATE * BYTES_PER_FRAME);
+  let stream = null;
+  let pending = [];
+  let pendingBytes = 0;
+  let flushTimer = null;
+
+  const clearTimer = () => {
+    if (!flushTimer) return;
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  };
+
+  const writeFrames = (target, chunk) => {
+    for (const frame of pcmFrames(chunk)) target.write(frame);
+  };
+
+  const start = () => {
+    clearTimer();
+    if (pendingBytes === 0) return;
+    const next = new PassThrough({ highWaterMark: 128 * 1024 });
+    const queued = pending;
+    pending = [];
+    pendingBytes = 0;
+    for (const chunk of queued) writeFrames(next, chunk);
+    stream = next;
+    onStart(next);
+  };
+
+  const push = (pcm48k) => {
+    if (!pcm48k || pcm48k.length === 0) return;
+    if (stream && !stream.destroyed) {
+      writeFrames(stream, pcm48k);
+      return;
+    }
+    stream = null;
+    pending.push(pcm48k);
+    pendingBytes += pcm48k.length;
+    if (pendingBytes >= prebufferBytes) {
+      start();
+    } else if (!flushTimer) {
+      flushTimer = setTimeout(start, flushDelayMs);
+      flushTimer.unref?.();
+    }
+  };
+
+  const reset = () => {
+    clearTimer();
+    pending = [];
+    pendingBytes = 0;
+    if (stream) {
+      const old = stream;
+      stream = null;
+      old.destroy();
+    }
+  };
+
+  return { push, reset };
 }
 
 /** Parts of at most `max` characters, preferably whole lines or else words. */

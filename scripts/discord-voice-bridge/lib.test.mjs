@@ -101,6 +101,49 @@ test('transcript buffer groups chunks by role and flushes on role change', () =>
   assert.equal(buf.flush(), null);
 });
 
+test('live audio buffer pre-buffers before starting and resets cleanly', async () => {
+  const started = [];
+  const buf = lib.createLiveAudioBuffer({
+    onStart: (stream) => started.push(stream),
+    prebufferMs: 40, // 2 * 3840 = 7680 bytes
+    flushDelayMs: 30,
+  });
+
+  const frame = Buffer.alloc(3840, 1);
+  buf.push(frame);
+  assert.equal(started.length, 0);
+
+  const frame2 = Buffer.alloc(3840, 2);
+  buf.push(frame2);
+  assert.equal(started.length, 1);
+
+  const frame3 = Buffer.alloc(3840, 3);
+  buf.push(frame3);
+  assert.equal(started.length, 1);
+
+  const received = Buffer.concat([
+    started[0].read(),
+    started[0].read(),
+    started[0].read(),
+  ].filter(Boolean));
+  assert.equal(received.length, 3840 * 3);
+  assert.equal(received[0], 1);
+  assert.equal(received[3840], 2);
+  assert.equal(received[7680], 3);
+
+  // Reset destroys the active stream and re-arms pre-buffering for the next turn.
+  buf.reset();
+  assert.equal(started[0].destroyed, true);
+
+  // Short utterance flushes after flushDelayMs even below prebufferMs.
+  buf.push(frame);
+  assert.equal(started.length, 1);
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.equal(started.length, 2);
+  assert.equal(started[1].read().length, 3840);
+  buf.reset();
+});
+
 test('the API is asked with the token', async (t) => {
   const server = http.createServer((request, response) => {
     const chunks = [];

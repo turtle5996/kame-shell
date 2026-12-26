@@ -1718,3 +1718,64 @@ async fn computer_task_chats_keep_a_short_history() {
         assert_eq!(reply.assistant_message.content, given, "{thread}");
     }
 }
+
+#[test]
+fn cli_quota_tool_and_formatting() {
+    assert!(TOOLS.iter().any(|t| t.name == CLI_QUOTA));
+    let empty = NodeQuotasResponse {
+        node_id: "n1".into(),
+        fetched_at: "2026-12-26T00:00:00Z".into(),
+        providers: vec![],
+    };
+    assert!(format_quotas("macbook", &empty).contains("조회 가능한 AI CLI가 없습니다"));
+
+    let populated = NodeQuotasResponse {
+        node_id: "n1".into(),
+        fetched_at: "2026-12-26T00:00:00Z".into(),
+        providers: vec![
+            ProviderQuota {
+                provider: "claude_cli".into(),
+                name: "Claude".into(),
+                plan: None,
+                reset_at: None,
+                buckets: vec![QuotaBucket {
+                    id: "5h".into(),
+                    label: "5시간".into(),
+                    window: "5h".into(),
+                    used_percent: 35.0,
+                    remaining_percent: 65.0,
+                    reset_at: Some("2026-12-26T12:00:00Z".into()),
+                }],
+                today_cost_usd: None,
+                status: "live".into(),
+                error: None,
+            },
+            ProviderQuota {
+                provider: "agy_cli".into(),
+                name: "Antigravity".into(),
+                plan: None,
+                reset_at: None,
+                buckets: vec![],
+                today_cost_usd: None,
+                status: "unavailable".into(),
+                error: Some("not installed".into()),
+            },
+            ProviderQuota {
+                provider: "anthropic".into(),
+                name: "Claude API".into(),
+                plan: None,
+                reset_at: None,
+                buckets: vec![],
+                today_cost_usd: Some(1.25),
+                status: "estimated".into(),
+                error: None,
+            },
+        ],
+    };
+    let text = format_quotas("macbook", &populated);
+    assert!(text.contains("[macbook CLI 사용량]"));
+    assert!(text.contains("Claude: 5시간 남음 65% (사용 35%"));
+    assert!(text.contains("리셋)"));
+    assert!(text.contains("Antigravity: 조회 실패 (not installed)"));
+    assert!(text.contains("Claude API: 오늘 API 비용 $1.25"));
+}

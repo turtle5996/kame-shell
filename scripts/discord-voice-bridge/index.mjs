@@ -7,7 +7,7 @@
 // its stdin is closed, which works on every platform and if kame-core crashes.
 
 import { once } from 'node:events';
-import { PassThrough, Readable } from 'node:stream';
+import { Readable } from 'node:stream';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
   AudioPlayerStatus,
@@ -23,6 +23,7 @@ import { Client, Events, GatewayIntentBits } from 'discord.js';
 import prism from 'prism-media';
 import {
   SPEECH_RATE,
+  createLiveAudioBuffer,
   encodeWav,
   kameApi,
   liveWsUrl,
@@ -34,8 +35,12 @@ import {
   wavToDiscordPcm,
 } from './lib.mjs';
 
-/** A pause this long ends what somebody says. */
+/** A pause this long ends what somebody says in turn-based mode. */
 const SILENCE_MS = 550;
+/** Longer pause in live mode so breathing/mid-sentence pauses do not prematurely end a turn. */
+const LIVE_SILENCE_MS = 1400;
+/** Tolerance for jitter gaps between live audio chunks (50 * 20ms = 1s) before going Idle. */
+const LIVE_MAX_MISSED_FRAMES = 50;
 /** Anything shorter is a cough or a click. */
 const MIN_SPEECH_MS = 300;
 /** Fits kame-core's limit for requests. */
@@ -81,14 +86,24 @@ const client = new Client({
   // What an AI writes must not be able to ping anybody.
   allowedMentions: { parse: [] },
 });
-const player = createAudioPlayer();
+const player = createAudioPlayer({
+  behaviors: { maxMissedFrames: LIVE_MAX_MISSED_FRAMES },
+});
 let connection = null;
 let textChannel = null;
 let sessionId = process.env.SESSION_ID?.trim() || null;
 let leaving = false;
 let liveMode = false;
 let liveWs = null;
-let liveOutStream = null;
+const liveAudio = createLiveAudioBuffer({
+  onStart: (stream) => {
+    if (leaving) {
+      stream.destroy();
+      return;
+    }
+    player.play(createAudioResource(stream, { inputType: StreamType.Raw }));
+  },
+});
 
 // ---- leaving ----
 
@@ -138,16 +153,17 @@ let work = Promise.resolve();
 function onSpeech(userId) {
   // Other bots, such as those that play music.
   if (leaving || client.users.cache.get(userId)?.bot) return;
-  // Barge-in: whoever speaks is listened to.
-  interrupt();
+  const isLive = liveMode && liveWs?.readyState === WebSocket.OPEN;
+  // Turn-based mode uses local barge-in; live mode lets the upstream VAD decide `interrupted`.
+  if (!isLive) interrupt();
   if (recording.has(userId)) return;
   recording.add(userId);
 
   const stream = connection.receiver.subscribe(userId, {
-    end: { behavior: EndBehaviorType.AfterSilence, duration: SILENCE_MS },
+    end: { behavior: EndBehaviorType.AfterSilence, duration: isLive ? LIVE_SILENCE_MS : SILENCE_MS },
   });
   const decoder = new prism.opus.Decoder({ rate: 48_000, channels: 2, frameSize: 960 });
-  if (liveMode && liveWs?.readyState === WebSocket.OPEN) {
+  if (isLive) {
     let carry = Buffer.alloc(0);
     let sentAudio = false;
     const sendChunk = (pcm) => {
@@ -325,21 +341,14 @@ async function detectLiveVoice() {
 }
 
 function stopLivePlayback() {
-  if (!liveOutStream) return;
-  const stream = liveOutStream;
-  liveOutStream = null;
-  stream.destroy();
+  liveAudio.reset();
 }
 
 function playLiveAudio(base64) {
   if (!base64 || leaving) return;
   const pcm48k = upsample24kMonoTo48kStereo(Buffer.from(base64, 'base64'));
   if (pcm48k.length === 0) return;
-  if (!liveOutStream || liveOutStream.destroyed) {
-    liveOutStream = new PassThrough();
-    player.play(createAudioResource(liveOutStream, { inputType: StreamType.Raw }));
-  }
-  liveOutStream.write(pcm48k);
+  liveAudio.push(pcm48k);
 }
 
 async function onLiveMessage(raw) {
@@ -522,8 +531,8 @@ player.on(AudioPlayerStatus.Idle, () => {
   stopLivePlayback();
 });
 player.on(AudioPlayerStatus.Playing, () => {
-  // Somebody may have started to speak while the audio was being prepared.
-  if (recording.size > 0) interrupt();
+  // Somebody may have started to speak while the audio was being prepared (turn-based mode only).
+  if (!liveMode && recording.size > 0) interrupt();
 });
 
 // ---- connecting ----

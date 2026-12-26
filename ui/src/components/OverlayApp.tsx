@@ -4,15 +4,12 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type PointerEvent, type ReactNode } from "react";
 import { LIVE_NAMES, type LiveBackend } from "../liveAudio";
 import {
-  cooldown,
-  INTERACTION_COOLDOWN_MS,
   OVERLAY_CMD_EVENT,
   OVERLAY_LEVELS_EVENT,
   OVERLAY_STATE_EVENT,
   OVERLAY_VISIBILITY_EVENT,
   scaleFromDrag,
   shouldClickThrough,
-  type AvatarInteraction,
   type OverlayAttachment,
   type OverlayCmd,
   type OverlayFraming,
@@ -180,12 +177,6 @@ const cardStyle = (opacity: number | undefined) => {
 };
 
 const send = (cmd: OverlayCmd) => void emit(OVERLAY_CMD_EVENT, cmd);
-const mayClick = cooldown(INTERACTION_COOLDOWN_MS);
-/** Lets the AI react when the user explicitly clicks its character during a call. */
-const interact = (state: OverlayState, kind: AvatarInteraction) => {
-  if (state.status !== "live") return;
-  if (mayClick()) send({ type: "avatar_interaction", kind });
-};
 const run = (command: string, args?: Record<string, unknown>) => void invoke(command, args).catch(() => {});
 
 function Svg({ children, size = 14 }: { children: ReactNode; size?: number }) {
@@ -645,7 +636,6 @@ function Expanded({
             if (p && Math.hypot(e.clientX - p.x, e.clientY - p.y) > DRAG_PX) return;
             if (!(hit.current?.(e.clientX, e.clientY) ?? true)) return;
             setReactionTick((n) => n + 1);
-            interact(state, "click");
           }}
           className="shrink-0"
         >
