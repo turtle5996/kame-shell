@@ -13,6 +13,31 @@ export const LIVE_NAMES: Record<LiveBackend, string> = {
 export const isLiveBackend = (value: unknown): value is LiveBackend =>
   typeof value === "string" && Object.hasOwn(LIVE_NAMES, value);
 
+/**
+ * The three kinds of processing go together: with call mode off, any one of them
+ * would have WebKit set up the OS voice processing, which then sends silence.
+ */
+export function micConstraints(micDeviceId: string, echoCancellation: boolean): MediaTrackConstraints {
+  return {
+    echoCancellation,
+    noiseSuppression: echoCancellation,
+    autoGainControl: echoCancellation,
+    // The system's microphone takes over while the chosen one is unplugged.
+    ...(micDeviceId && { deviceId: { ideal: micDeviceId } }),
+  };
+}
+
+/** One channel out of all of them: a USB microphone may speak into only one of its two. */
+export function mixChannels(channels: readonly Float32Array[]): Float32Array {
+  const first = channels[0] ?? new Float32Array();
+  if (channels.length <= 1) return first;
+  const mixed = new Float32Array(first.length);
+  for (const channel of channels) {
+    for (let i = 0; i < mixed.length; i++) mixed[i]! += channel[i]! / channels.length;
+  }
+  return mixed;
+}
+
 /** Loudness (RMS) of samples from -1 to 1. */
 export function rms(samples: Float32Array): number {
   let sum = 0;

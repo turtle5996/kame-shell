@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { decodeFile, decodePcm, encodePcm, inOrder, pcmChunker, toolText, trackTools } from "../src/liveAudio.ts";
+import {
+  decodeFile,
+  decodePcm,
+  encodePcm,
+  inOrder,
+  micConstraints,
+  mixChannels,
+  pcmChunker,
+  toolText,
+  trackTools,
+} from "../src/liveAudio.ts";
 
 /** Everything the chunker makes of `seconds` of a tone, fed in blocks like the browser does. */
 function resample(rate: number, hz: number, seconds: number) {
@@ -72,4 +82,24 @@ test("audio files are used in the order they came, unless forgotten", async () =
   assert.deepEqual(used, ["a", "b", "new"]);
 
   assert.deepEqual([...new Uint8Array(decodeFile("AQL/"))], [1, 2, 255]);
+});
+
+test("call mode turns all microphone processing on or off together", () => {
+  assert.deepEqual(micConstraints("", false), {
+    echoCancellation: false,
+    noiseSuppression: false,
+    autoGainControl: false,
+  });
+  assert.deepEqual(micConstraints("usb", true), {
+    echoCancellation: true,
+    noiseSuppression: true,
+    autoGainControl: true,
+    deviceId: { ideal: "usb" },
+  });
+});
+
+test("the channels of a microphone are averaged into one", () => {
+  const mono = Float32Array.of(0.5, -0.5);
+  assert.equal(mixChannels([mono]), mono);
+  assert.deepEqual([...mixChannels([Float32Array.of(1, 0.5), Float32Array.of(0, -0.5)])], [0.5, 0]);
 });

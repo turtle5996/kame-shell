@@ -245,13 +245,19 @@ fn gemini_talks_during_slow_tools() {
         let slow = tools.iter().filter(|t| t["behavior"] == "NON_BLOCKING");
         slow.map(|t| t["name"].as_str().unwrap().to_owned()).collect()
     };
-    assert_eq!(background(gemini::DEFAULT_MODEL), [ASK_NODE, WEB_SEARCH]);
-    assert_eq!(background("models/gemini-live-1"), [ASK_NODE, WEB_SEARCH]);
+    assert_eq!(background(gemini::DEFAULT_MODEL), [ASK_NODE, WEB_SEARCH, SET_EXPRESSION]);
+    assert_eq!(background("models/gemini-live-1"), [ASK_NODE, WEB_SEARCH, SET_EXPRESSION]);
+
+    let silent = Gemini::new("models/gemini-4-live", None)
+        .tool_result(&call("1", SET_EXPRESSION, json!({})), &Ok("x".into()));
+    assert_eq!(silent[0]["toolResponse"]["functionResponses"][0]["scheduling"], "SILENT");
 
     // It refuses both fields.
     let old = "models/gemini-3.1-flash-live-preview";
     assert!(background(old).is_empty());
     let answer = Gemini::new(old, None).tool_result(&call("1", WEB_SEARCH, json!({})), &Ok("x".into()));
+    assert!(answer[0]["toolResponse"]["functionResponses"][0]["scheduling"].is_null());
+    let answer = Gemini::new(old, None).tool_result(&call("1", SET_EXPRESSION, json!({})), &Ok("x".into()));
     assert!(answer[0]["toolResponse"]["functionResponses"][0]["scheduling"].is_null());
     // Quick ones are answered as before.
     let answer = Gemini::new("m", None).tool_result(&call("1", WORKER_STATUS, json!({})), &Ok("x".into()));
@@ -1778,4 +1784,77 @@ fn cli_quota_tool_and_formatting() {
     assert!(text.contains("리셋)"));
     assert!(text.contains("Antigravity: 조회 실패 (not installed)"));
     assert!(text.contains("Claude API: 오늘 API 비용 $1.25"));
+}
+
+#[test]
+fn gemini_strips_leaked_tool_code_and_recovers_expression() {
+    let mut gemini = Gemini::new("models/gemini-4-live", None).through_tts();
+    let mut actions = Vec::new();
+    for chunk in [
+        "화사한 초록색 비키니가 예쁩니다.\n<tool_",
+        "code>kame_set_expression(expression=\"Smile\")</tool_",
+        "code> a < b",
+    ] {
+        actions.extend(gemini.on_server(&json!({
+            "serverContent": {"outputTranscription": {"text": chunk}}
+        })));
+    }
+    actions.extend(gemini.on_server(&json!({"serverContent": {"turnComplete": true}})));
+
+    assert!(actions.contains(&Action::Expression("Smile".into())), "{actions:?}");
+    let spoken: Vec<_> = actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Tell(LiveServerMsg::Transcript { role: Role::Assistant, text }) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(spoken, ["화사한 초록색 비키니가 예쁩니다.\n a < b"]);
+    let tts: Vec<_> = actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Say(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(tts.iter().all(|s| !s.contains("tool_code") && !s.contains("kame_set_expression")), "{tts:?}");
+}
+
+#[test]
+fn gemini_drops_non_expression_tool_code_without_empty_transcript() {
+    let mut gemini = Gemini::new("models/gemini-4-live", None);
+    let mut actions = gemini.on_server(&json!({
+        "serverContent": {
+            "outputTranscription": {"text": "<tool_code>unknown_tool(x=\"1\")</tool_code>"}
+        }
+    }));
+    actions.extend(gemini.on_server(&json!({"serverContent": {"turnComplete": true}})));
+    assert!(actions.is_empty(), "{actions:?}");
+}
+
+#[tokio::test]
+async fn leaked_tool_code_expression_resolves_and_strips_transcript() {
+    let server = Server::start().await;
+    server.configure("gemini_live").await;
+    let base = backend(
+        "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+        vec![(
+            "Smile",
+            vec![
+                json!({"setupComplete": {}}),
+                json!({"serverContent": {
+                    "outputTranscription": {
+                        "text": "반가워요! <tool_code>kame_set_expression(expression=\"smile\")</tool_code>"
+                    },
+                    "turnComplete": true,
+                }}),
+            ],
+        )],
+    );
+    server.save_key(Provider::Google, base.await).await;
+
+    let mut client = server.open_with("&expressions=%5B%22Smile%22%5D").await;
+    assert_eq!(client.next().await.unwrap()["type"], "ready");
+    client.expect(json!({"type": "expression", "expression": "Smile"})).await;
+    client.expect(json!({"type": "transcript", "role": "assistant", "text": "반가워요!"})).await;
 }

@@ -6,7 +6,9 @@ import {
   encodePcm,
   inOrder,
   isLiveBackend,
+  micConstraints,
   MIC_RATE,
+  mixChannels,
   pcmChunker,
   rms,
   toLevel,
@@ -44,6 +46,36 @@ const MAX_WAITING = 128 * 1024;
 const LEAD_S = 0.05;
 const SILENT: LiveLevels = { mic: 0, ai: 0 };
 
+/**
+ * Mixes the microphone to mono on the audio thread and hands it over in blocks.
+ * Loaded from a Blob, so that the bundle needs no script file of its own.
+ */
+const CAPTURE_WORKLET = `
+registerProcessor("kame-capture", class extends AudioWorkletProcessor {
+  block = new Float32Array(2048);
+  length = 0;
+  process([channels]) {
+    if (!channels || channels.length === 0) return true;
+    for (let i = 0; i < channels[0].length; i++) {
+      let sum = 0;
+      for (const channel of channels) sum += channel[i];
+      this.block[this.length++] = sum / channels.length;
+      if (this.length === this.block.length) {
+        this.port.postMessage(this.block, [this.block.buffer]);
+        this.block = new Float32Array(2048);
+        this.length = 0;
+      }
+    }
+    return true;
+  }
+});
+`;
+
+/** macOS may suspend or interrupt audio on its own. */
+const resumeAudio = (context: AudioContext) => {
+  if (context.state !== "running" && context.state !== "closed") void context.resume().catch(() => {});
+};
+
 interface Call {
   mute: (muted: boolean) => void;
   setMicVolume: (volume: number) => void;
@@ -68,16 +100,13 @@ interface Handlers {
 const openMicrophone = async () => {
   if (!navigator.mediaDevices) throw new Error("이 환경에서는 마이크를 사용할 수 없습니다.");
   const { micDeviceId, micEchoCancellation } = getPreferences();
-  return navigator.mediaDevices
-    .getUserMedia({
-      audio: {
-        // Otherwise the AI hears itself and interrupts its own answer; disabling avoids OS call-mode ducking.
-        echoCancellation: micEchoCancellation,
-        noiseSuppression: true,
-        autoGainControl: true,
-        // The system's microphone takes over while the chosen one is unplugged.
-        ...(micDeviceId && { deviceId: { ideal: micDeviceId } }),
-      },
+  const media = navigator.mediaDevices;
+  return media
+    // Without echo cancellation the AI hears itself and interrupts its own answer; disabling avoids OS call-mode ducking.
+    .getUserMedia({ audio: micConstraints(micDeviceId, micEchoCancellation) })
+    .catch((e: DOMException) => {
+      if (e.name !== "OverconstrainedError") throw e;
+      return media.getUserMedia({ audio: micDeviceId ? { deviceId: { ideal: micDeviceId } } : true });
     })
     .catch((e: DOMException) => {
       throw new Error(
@@ -113,12 +142,14 @@ function createPlayer(context: AudioContext, initialVolume: number) {
   return {
     play(samples: Float32Array<ArrayBuffer>, rate: number) {
       if (samples.length === 0) return;
+      resumeAudio(context);
       const buffer = context.createBuffer(1, samples.length, rate);
       buffer.copyToChannel(samples, 0);
       schedule(buffer);
     },
     /** A whole audio file, such as what TTS made. */
     playFile(data: string) {
+      resumeAudio(context);
       files.push(async () => context.decodeAudioData(decodeFile(data)));
     },
     setVolume(volume: number) {
@@ -129,7 +160,9 @@ function createPlayer(context: AudioContext, initialVolume: number) {
       files.reset();
       for (const source of sources) {
         source.onended = null;
-        source.stop();
+        try {
+          source.stop();
+        } catch {}
         source.disconnect();
       }
       sources.clear();
@@ -146,17 +179,25 @@ function createPlayer(context: AudioContext, initialVolume: number) {
 /** Call it from a click: browsers keep audio that starts by itself silent. */
 function openCall({ context, onEvent, onScreenShare, onEnd, onFail }: Handlers): Call {
   // At the rate of the answers, so that no piece is resampled on its own, which would click.
-  const output = new AudioContext({ sampleRate: VOICE_RATE });
-  // At the rate of the device: not every browser resamples a microphone.
-  const input = new AudioContext();
-  void output.resume();
-  void input.resume();
+  let output: AudioContext;
+  try {
+    output = new AudioContext({ sampleRate: VOICE_RATE });
+  } catch {
+    output = new AudioContext();
+  }
+  resumeAudio(output);
   const initialPrefs = getPreferences();
   const player = createPlayer(output, initialPrefs.liveVoiceVolume);
 
   let stream: MediaStream | undefined;
   let socket: WebSocket | undefined;
-  let processor: ScriptProcessorNode | undefined;
+  // Made once the microphone is open, to match its device.
+  let input: AudioContext | undefined;
+  // Held until the end: WebKit may collect a node nobody refers to, which then hears silence.
+  let source: MediaStreamAudioSourceNode | undefined;
+  let captureNode: AudioWorkletNode | ScriptProcessorNode | undefined;
+  let sinkGain: GainNode | undefined;
+  let workletUrl: string | undefined;
   let ended = false;
   let muted = false;
   let micGain = initialPrefs.micVolume;
@@ -190,11 +231,18 @@ function openCall({ context, onEvent, onScreenShare, onEnd, onFail }: Handlers):
     if (ended) return;
     ended = true;
     stopSharing();
-    if (processor) processor.onaudioprocess = null;
+    if (captureNode) {
+      if ("port" in captureNode) captureNode.port.onmessage = null;
+      else captureNode.onaudioprocess = null;
+    }
+    source?.disconnect();
+    captureNode?.disconnect();
+    sinkGain?.disconnect();
+    if (workletUrl) URL.revokeObjectURL(workletUrl);
     stream?.getTracks().forEach((track) => track.stop());
     player.stop();
     socket?.close();
-    void input.close();
+    void input?.close();
     void output.close();
   };
   const fail = (message: string) => {
@@ -205,32 +253,56 @@ function openCall({ context, onEvent, onScreenShare, onEnd, onFail }: Handlers):
   // Silence still goes out, so the AI can tell that the user has finished.
   const applyMute = () => stream?.getAudioTracks().forEach((track) => (track.enabled = !muted));
 
-  const capture = (microphone: MediaStream, ws: WebSocket) => {
-    const push = pcmChunker(input.sampleRate, MIC_RATE, CHUNK, (pcm) => {
+  const capture = async (context: AudioContext, microphone: MediaStream, ws: WebSocket) => {
+    const push = pcmChunker(context.sampleRate, MIC_RATE, CHUNK, (pcm) => {
       if (ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > MAX_WAITING) return;
       ws.send(JSON.stringify({ type: "audio", data: encodePcm(pcm) }));
     });
-    // Deprecated, but an AudioWorklet needs a script file of its own next to the
-    // bundle, and the work is too little to be worth one.
-    let scaled = new Float32Array(2048);
-    processor = input.createScriptProcessor(2048, 1, 1);
-    processor.onaudioprocess = (e) => {
-      const samples = e.inputBuffer.getChannelData(0);
-      let frame: Float32Array = samples;
+    /** The samples are changed in place. */
+    const hear = (samples: Float32Array) => {
       if (micGain !== 1) {
-        if (scaled.length !== samples.length) scaled = new Float32Array(samples.length);
         for (let i = 0; i < samples.length; i++) {
           const v = samples[i]! * micGain;
-          scaled[i] = v > 1 ? 1 : v < -1 ? -1 : v;
+          samples[i] = v > 1 ? 1 : v < -1 ? -1 : v;
         }
-        frame = scaled;
       }
-      micLevel = toLevel(rms(frame));
-      push(frame);
+      micLevel = toLevel(rms(samples));
+      push(samples);
     };
-    input.createMediaStreamSource(microphone).connect(processor);
-    // It only runs while connected; its output stays silent.
-    processor.connect(input.destination);
+    source = context.createMediaStreamSource(microphone);
+    if (context.audioWorklet) {
+      const url = URL.createObjectURL(new Blob([CAPTURE_WORKLET], { type: "text/javascript" }));
+      workletUrl = url;
+      try {
+        await context.audioWorklet.addModule(url);
+        if (ended) return;
+        const node = new AudioWorkletNode(context, "kame-capture");
+        node.port.onmessage = (e: MessageEvent<Float32Array>) => hear(e.data);
+        captureNode = node;
+      } catch {
+        URL.revokeObjectURL(url);
+        workletUrl = undefined;
+      }
+    }
+    if (ended) return;
+    if (!captureNode) {
+      const node = context.createScriptProcessor(2048, Math.min(32, Math.max(1, source.channelCount || 1)), 1);
+      node.onaudioprocess = (e) => {
+        const { inputBuffer } = e;
+        const channels = Array.from({ length: inputBuffer.numberOfChannels }, (_, i) => inputBuffer.getChannelData(i));
+        const mixed = mixChannels(channels);
+        // The browser's own buffer is not to be written to.
+        hear(channels.length === 1 ? mixed.slice() : mixed);
+      };
+      captureNode = node;
+    }
+    sinkGain = context.createGain();
+    sinkGain.gain.value = 0;
+    source.connect(captureNode);
+    // It only runs while it leads to the speaker.
+    captureNode.connect(sinkGain);
+    sinkGain.connect(context.destination);
+    resumeAudio(context);
   };
 
   const run = async () => {
@@ -249,6 +321,14 @@ function openCall({ context, onEvent, onScreenShare, onEnd, onFail }: Handlers):
     if (ended) return microphone.getTracks().forEach((track) => track.stop());
     stream = microphone;
     applyMute();
+    const recording = new AudioContext();
+    input = recording;
+    for (const audio of [recording, output]) {
+      audio.addEventListener("statechange", () => {
+        if (!ended) resumeAudio(audio);
+      });
+      resumeAudio(audio);
+    }
     microphone.getAudioTracks().forEach((track) => {
       track.onended = () => fail("마이크 연결이 끊어져 통화를 마쳤습니다.");
     });
@@ -282,7 +362,7 @@ function openCall({ context, onEvent, onScreenShare, onEnd, onFail }: Handlers):
       }
       else if (event.type === "ready" && !ready) {
         ready = true;
-        capture(microphone, ws);
+        capture(recording, microphone, ws).catch(() => fail("마이크 소리를 처리하지 못했습니다."));
       }
       onEvent(event);
     };

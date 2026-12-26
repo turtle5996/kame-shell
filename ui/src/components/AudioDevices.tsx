@@ -193,7 +193,7 @@ export function AudioDevices({ active, browserStt, browserTts }: Props) {
       </Row>
       <Row
         title="에코 제거 (통화 모드)"
-        hint="끄면 통화 시작 시 스피커·다른 앱 소리가 줄어들지 않습니다. 다음 통화부터 적용됩니다."
+        hint="끄면 OS가 스피커·다른 앱 소리를 줄이거나 음질을 떨어뜨리지 않습니다. 다음 통화부터 적용됩니다."
       >
         <Switch
           label="에코 제거 (통화 모드)"

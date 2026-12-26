@@ -2,7 +2,7 @@
 
 use super::{
     socket_url, speaker::Splitter, speech, transcript, Action, Dialect, ToolCall, ToolResult,
-    SLOW_TOOLS, TOOLS,
+    SET_EXPRESSION, SILENT_TOOLS, SLOW_TOOLS, TOOLS,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use kame_protocol::{LiveClientMsg, LiveServerMsg, Role};
@@ -207,6 +207,8 @@ pub struct Gemini {
     said_aloud: bool,
     /// Calls whose result is no longer wanted, as the user spoke meanwhile.
     canceled: HashSet<String>,
+    /// Strips leaked `<tool_code>...</tool_code>` tags from streamed transcripts.
+    tool_code: ToolCodeFilter,
 }
 
 impl Gemini {
@@ -221,6 +223,7 @@ impl Gemini {
             sentences: None,
             said_aloud: false,
             canceled: HashSet::new(),
+            tool_code: ToolCodeFilter::default(),
         }
     }
 
@@ -266,6 +269,32 @@ impl Gemini {
         SLOW_TOOLS.contains(&tool) && talks_during_tools(&self.model)
     }
 
+    fn is_silent(&self, tool: &str) -> bool {
+        SILENT_TOOLS.contains(&tool) && talks_during_tools(&self.model)
+    }
+
+    fn emit_leaked_expressions(&self, codes: Vec<String>, actions: &mut Vec<Action>) {
+        for code in codes {
+            if let Some(expression) = extract_leaked_expression(&code) {
+                actions.push(Action::Expression(expression));
+            }
+        }
+    }
+
+    fn flush_tool_code(&mut self, actions: &mut Vec<Action>, speak: bool) {
+        let (rest, codes) = self.tool_code.flush();
+        self.emit_leaked_expressions(codes, actions);
+        if !rest.is_empty() {
+            self.spoken.push_str(&rest);
+            if speak {
+                if let Some(sentences) = &mut self.sentences {
+                    let done = sentences.push(&rest);
+                    self.say(done, actions);
+                }
+            }
+        }
+    }
+
     fn take_heard(&mut self) -> Option<Action> {
         transcript(Role::User, &std::mem::take(&mut self.heard))
     }
@@ -278,6 +307,7 @@ impl Gemini {
         let is = |field: &str| content[field] == true;
         let piece = |field: &str| content[field]["text"].as_str().unwrap_or_default();
         if is("interrupted") {
+            self.flush_tool_code(actions, false);
             self.interrupt(actions);
             // What is heard from here on belongs to the next turn.
             actions.extend(self.take_spoken());
@@ -300,17 +330,23 @@ impl Gemini {
             self.answering = true;
             actions.extend(self.take_heard());
         }
-        self.spoken.push_str(said);
-        if let Some(sentences) = &mut self.sentences {
-            let done = sentences.push(said);
-            self.say(done, actions);
-        } else {
+        let (clean, codes) = self.tool_code.push(said);
+        self.emit_leaked_expressions(codes, actions);
+        if !clean.is_empty() {
+            self.spoken.push_str(&clean);
+            if let Some(sentences) = &mut self.sentences {
+                let done = sentences.push(&clean);
+                self.say(done, actions);
+            }
+        }
+        if self.sentences.is_none() {
             let audio = parts.iter().map(|part| &part["inlineData"]);
             let audio =
                 audio.filter(|a| a["mimeType"].as_str().is_some_and(|m| m.starts_with("audio/")));
             actions.extend(audio.filter_map(|a| a["data"].as_str()).map(speech));
         }
         if is("generationComplete") || is("turnComplete") {
+            self.flush_tool_code(actions, true);
             self.say_rest(actions);
             actions.extend(self.take_heard());
             actions.extend(self.take_spoken());
@@ -343,7 +379,7 @@ impl Dialect for Gemini {
                     "description": tool.description,
                     "parameters": tool.schema("OBJECT", "STRING"),
                 });
-                if self.in_background(tool.name) {
+                if self.in_background(tool.name) || self.is_silent(tool.name) {
                     declaration["behavior"] = json!("NON_BLOCKING");
                 }
                 declaration
@@ -412,6 +448,7 @@ impl Dialect for Gemini {
         let calls = event["toolCall"]["functionCalls"].as_array();
         if calls.is_some() {
             actions.extend(self.take_heard());
+            self.flush_tool_code(&mut actions, true);
             self.say_rest(&mut actions);
         }
         actions.extend(calls.into_iter().flatten().map(|call| {
@@ -436,10 +473,112 @@ impl Dialect for Gemini {
             Err(error) => json!({"error": error}),
         };
         let mut answer = json!({"id": call.id, "name": call.name, "response": response});
-        if self.in_background(&call.name) {
+        if self.is_silent(&call.name) {
+            // Silent so changing expression does not trigger a repeated speech turn.
+            answer["scheduling"] = json!("SILENT");
+        } else if self.in_background(&call.name) {
             // Told once the model has finished its sentence.
             answer["scheduling"] = json!("WHEN_IDLE");
         }
         vec![json!({"toolResponse": {"functionResponses": [answer]}})]
     }
+}
+
+const TOOL_CODE_OPEN: &str = "<tool_code>";
+const TOOL_CODE_CLOSE: &str = "</tool_code>";
+
+/// Strips leaked `<tool_code>...</tool_code>` blocks from streamed transcripts
+/// and returns their bodies so safe calls like `kame_set_expression` can be recovered.
+#[derive(Default)]
+struct ToolCodeFilter {
+    buf: String,
+    in_tag: bool,
+}
+
+impl ToolCodeFilter {
+    fn push(&mut self, chunk: &str) -> (String, Vec<String>) {
+        if chunk.is_empty() {
+            return (String::new(), Vec::new());
+        }
+        self.buf.push_str(chunk);
+        let mut visible = String::new();
+        let mut codes = Vec::new();
+        loop {
+            if self.in_tag {
+                let Some(end) = find_ascii_ci(&self.buf, TOOL_CODE_CLOSE) else { break };
+                let body = self.buf[..end].trim();
+                if !body.is_empty() {
+                    codes.push(body.to_owned());
+                }
+                self.buf.drain(..end + TOOL_CODE_CLOSE.len());
+                self.in_tag = false;
+            } else if let Some(start) = find_ascii_ci(&self.buf, TOOL_CODE_OPEN) {
+                visible.push_str(&self.buf[..start]);
+                self.buf.drain(..start + TOOL_CODE_OPEN.len());
+                self.in_tag = true;
+            } else {
+                let keep = trailing_tag_prefix_len(&self.buf, TOOL_CODE_OPEN);
+                let emit = self.buf.len() - keep;
+                if emit > 0 {
+                    visible.push_str(&self.buf[..emit]);
+                    self.buf.drain(..emit);
+                }
+                break;
+            }
+        }
+        (visible, codes)
+    }
+
+    fn flush(&mut self) -> (String, Vec<String>) {
+        let rest = std::mem::take(&mut self.buf);
+        if self.in_tag {
+            self.in_tag = false;
+            let body = rest.trim();
+            let codes = if body.is_empty() { Vec::new() } else { vec![body.to_owned()] };
+            (String::new(), codes)
+        } else {
+            (rest, Vec::new())
+        }
+    }
+}
+
+fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return None;
+    }
+    h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn trailing_tag_prefix_len(text: &str, tag: &str) -> usize {
+    let bytes = text.as_bytes();
+    let tag_bytes = tag.as_bytes();
+    let max = bytes.len().min(tag_bytes.len().saturating_sub(1));
+    for len in (1..=max).rev() {
+        if bytes[bytes.len() - len..].eq_ignore_ascii_case(&tag_bytes[..len]) {
+            return len;
+        }
+    }
+    0
+}
+
+fn extract_leaked_expression(code: &str) -> Option<String> {
+    let idx = code.find(SET_EXPRESSION)?;
+    let after = &code[idx + SET_EXPRESSION.len()..];
+    let open = after.find('(')?;
+    let args = &after[open + 1..];
+    let close = args.find(')')?;
+    let mut inner = args[..close].trim();
+    if let Some(rest) = inner.strip_prefix("expression") {
+        let rest = rest.trim_start();
+        if let Some(after_eq) = rest.strip_prefix('=') {
+            inner = after_eq.trim_start();
+        }
+    }
+    let quote = inner.chars().next().filter(|&c| c == '"' || c == '\'')?;
+    let rest = &inner[quote.len_utf8()..];
+    let end = rest.find(quote)?;
+    let value = rest[..end].trim();
+    (!value.is_empty()).then(|| value.to_owned())
 }

@@ -26,7 +26,7 @@ import { CopyIcon, GlobeIcon, MicIcon, PaperclipIcon, PencilIcon, RefreshIcon, S
 import { Markdown, openExternal } from "./Markdown";
 import { copyText } from "./PairCode";
 import { PermissionCard } from "./PermissionCard";
-import { WorkerProgressCard } from "./WorkerProgressCard";
+import { Chevron, WorkerProgressCard } from "./WorkerProgressCard";
 
 /** A thin ring with a gap that goes round. */
 function Spinner({ color }: { color: string }) {
@@ -796,6 +796,7 @@ interface QueuedProps {
 
 /** Messages that go out one after another, each once the reply before it is done. */
 function QueuedMessages({ queue, held, onEdit, onRemove, onResume }: QueuedProps) {
+  const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState<{ id: string; text: string }>();
   const save = () => {
     if (!editing) return;
@@ -805,22 +806,36 @@ function QueuedMessages({ queue, held, onEdit, onRemove, onResume }: QueuedProps
     setEditing(undefined);
   };
   return (
-    <section aria-label="대기 중인 메시지" className="rounded-lg border border-line bg-panel/60 p-1.5 text-xs">
-      <div className="flex items-center justify-between px-1.5 pb-1 text-muted">
-        <span>
-          대기 중 {queue.length}개 · {held ? "멈춤" : "응답이 끝나면 차례로 보냅니다"}
-        </span>
+    <section aria-label="대기 중인 메시지" className="rounded-lg border border-line bg-panel/60 text-xs">
+      <div className="flex items-center gap-2 px-1.5 py-1 text-muted">
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={() => {
+            if (open) setEditing(undefined);
+            setOpen(!open);
+          }}
+          className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-1.5 py-0.5 text-left hover:bg-line/50"
+        >
+          <span className="min-w-0 truncate">
+            대기 중 {queue.length}개 · {held ? "멈춤" : "응답이 끝나면 차례로 보냅니다"}
+          </span>
+          <span className="ml-auto shrink-0">
+            <Chevron open={open} />
+          </span>
+        </button>
         {held && (
           <button
             type="button"
             onClick={onResume}
-            className="rounded-md border border-shell/50 px-2 py-0.5 text-shell hover:bg-shell/10"
+            className="shrink-0 rounded-md border border-shell/50 px-2 py-0.5 text-shell hover:bg-shell/10"
           >
             이어서 보내기
           </button>
         )}
       </div>
-      <ol className="flex flex-col gap-1">
+      {open && (
+      <ol className="flex max-h-60 flex-col gap-1 overflow-y-auto border-t border-line p-1.5">
         {queue.map((item, i) => (
           <li key={item.id} className="group flex items-start gap-2 rounded-md bg-raised/60 px-2 py-1">
             <span className="shrink-0 pt-px text-muted tabular-nums">{i + 1}</span>
@@ -874,6 +889,7 @@ function QueuedMessages({ queue, held, onEdit, onRemove, onResume }: QueuedProps
           </li>
         ))}
       </ol>
+      )}
     </section>
   );
 }

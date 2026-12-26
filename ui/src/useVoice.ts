@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { api, onEvent, readBase64 } from "./api";
+import { micConstraints } from "./liveAudio";
 import { getPreferences } from "./preferences";
 import type { Message, VoiceMode, VoiceSettings } from "./types";
 import { SentenceBuffer, SpeechQueue, type Utterance } from "./voiceStream";
@@ -219,14 +220,12 @@ function record(language: string, handsFree: boolean, onRecorded: () => void): C
   const run = async () => {
     if (!navigator.mediaDevices || typeof MediaRecorder === "undefined") throw new Error(NOT_ALLOWED);
     const { micDeviceId, micEchoCancellation } = getPreferences();
-    const stream = await navigator.mediaDevices
-      .getUserMedia({
-        audio: {
-          echoCancellation: micEchoCancellation,
-          noiseSuppression: true,
-          // The system's microphone takes over while the chosen one is unplugged.
-          ...(micDeviceId && { deviceId: { ideal: micDeviceId } }),
-        },
+    const media = navigator.mediaDevices;
+    const stream = await media
+      .getUserMedia({ audio: micConstraints(micDeviceId, micEchoCancellation) })
+      .catch((e: DOMException) => {
+        if (e.name !== "OverconstrainedError") throw e;
+        return media.getUserMedia({ audio: micDeviceId ? { deviceId: { ideal: micDeviceId } } : true });
       })
       .catch((e: DOMException) => {
         throw new Error(e.name === "NotFoundError" ? "연결된 마이크가 없습니다." : NOT_ALLOWED);
