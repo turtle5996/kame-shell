@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { liveVoiceUrl, type LiveVoiceContextParams } from "./api";
 import {
+  createAutoGain,
   decodeFile,
   decodePcm,
   encodePcm,
@@ -253,13 +254,15 @@ function openCall({ context, onEvent, onScreenShare, onEnd, onFail }: Handlers):
   // Silence still goes out, so the AI can tell that the user has finished.
   const applyMute = () => stream?.getAudioTracks().forEach((track) => (track.enabled = !muted));
 
-  const capture = async (context: AudioContext, microphone: MediaStream, ws: WebSocket) => {
+  const capture = async (context: AudioContext, microphone: MediaStream, ws: WebSocket, autoGain: boolean) => {
     const push = pcmChunker(context.sampleRate, MIC_RATE, CHUNK, (pcm) => {
       if (ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > MAX_WAITING) return;
       ws.send(JSON.stringify({ type: "audio", data: encodePcm(pcm) }));
     });
+    const agc = autoGain ? createAutoGain(context.sampleRate) : undefined;
     /** The samples are changed in place. */
     const hear = (samples: Float32Array) => {
+      agc?.(samples);
       if (micGain !== 1) {
         for (let i = 0; i < samples.length; i++) {
           const v = samples[i]! * micGain;
@@ -306,7 +309,7 @@ function openCall({ context, onEvent, onScreenShare, onEnd, onFail }: Handlers):
   };
 
   const run = async () => {
-    const { speakerDeviceId, overlayAvatar, overlayAvatarKind } = getPreferences();
+    const { speakerDeviceId, overlayAvatar, overlayAvatarKind, micEchoCancellation } = getPreferences();
     const sink = output as AudioContext & { setSinkId?: (id: string) => Promise<void> };
     // The system's speaker takes over while the chosen one is unplugged.
     if (speakerDeviceId) void sink.setSinkId?.(speakerDeviceId).catch(() => {});
@@ -362,7 +365,7 @@ function openCall({ context, onEvent, onScreenShare, onEnd, onFail }: Handlers):
       }
       else if (event.type === "ready" && !ready) {
         ready = true;
-        capture(recording, microphone, ws).catch(() => fail("마이크 소리를 처리하지 못했습니다."));
+        capture(recording, microphone, ws, !micEchoCancellation).catch(() => fail("마이크 소리를 처리하지 못했습니다."));
       }
       onEvent(event);
     };

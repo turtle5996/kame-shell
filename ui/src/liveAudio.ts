@@ -48,6 +48,44 @@ export function rms(samples: Float32Array): number {
 /** Speech is rarely louder than an RMS of 0.2, which fills the meter. */
 export const toLevel = (loudness: number) => Math.min(1, loudness * 5);
 
+const AGC_TARGET_RMS = 0.12;
+const AGC_NOISE_FLOOR = 0.002;
+const AGC_MIN_GAIN = 0.5;
+const AGC_MAX_GAIN = 16;
+const AGC_ATTACK_S = 0.03;
+const AGC_RELEASE_S = 0.15;
+const AGC_PEAK_CEILING = 0.95;
+
+/**
+ * Software automatic gain control for call-mode-off capture, so quiet USB mics
+ * reach normal speech level without turning on OS Voice Processing (which ducks speakers).
+ */
+export function createAutoGain(sampleRate: number) {
+  let gain = 1;
+  return (samples: Float32Array) => {
+    if (samples.length === 0) return;
+    let sum = 0;
+    let peak = 0;
+    for (let i = 0; i < samples.length; i++) {
+      const v = samples[i]!;
+      sum += v * v;
+      const a = v < 0 ? -v : v;
+      if (a > peak) peak = a;
+    }
+    const level = Math.sqrt(sum / samples.length);
+    if (level > AGC_NOISE_FLOOR) {
+      const desired = Math.min(AGC_MAX_GAIN, Math.max(AGC_MIN_GAIN, AGC_TARGET_RMS / level));
+      const tau = desired < gain ? AGC_ATTACK_S : AGC_RELEASE_S;
+      const alpha = 1 - Math.exp(-samples.length / sampleRate / tau);
+      gain += (desired - gain) * alpha;
+    }
+    const applied = peak > 0 ? Math.min(gain, AGC_PEAK_CEILING / peak) : gain;
+    if (applied < gain) gain = applied;
+    if (applied === 1) return;
+    for (let i = 0; i < samples.length; i++) samples[i] = samples[i]! * applied;
+  };
+}
+
 /**
  * Turns a stream of microphone samples into 16-bit chunks at another rate. Each
  * output sample is the average of the time it covers, across calls too.

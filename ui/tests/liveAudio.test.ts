@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  createAutoGain,
   decodeFile,
   decodePcm,
   encodePcm,
@@ -8,6 +9,7 @@ import {
   micConstraints,
   mixChannels,
   pcmChunker,
+  rms,
   toolText,
   trackTools,
 } from "../src/liveAudio.ts";
@@ -102,4 +104,26 @@ test("the channels of a microphone are averaged into one", () => {
   const mono = Float32Array.of(0.5, -0.5);
   assert.equal(mixChannels([mono]), mono);
   assert.deepEqual([...mixChannels([Float32Array.of(1, 0.5), Float32Array.of(0, -0.5)])], [0.5, 0]);
+});
+
+test("auto gain boosts quiet speech without pumping silence or clipping peaks", () => {
+  const agc = createAutoGain(48_000);
+  // Silence stays below the noise floor and is not boosted.
+  const quietNoise = new Float32Array(2048).fill(0.0005);
+  agc(quietNoise);
+  assert.ok(rms(quietNoise) < 0.001, `noise boosted: ${rms(quietNoise)}`);
+
+  // Quiet speech (like MATA C10 without OS AGC, ~0.0054 RMS) ramps up to speech level.
+  let block = new Float32Array(128);
+  for (let i = 0; i < 400; i++) {
+    block = Float32Array.from({ length: 128 }, (_, j) => 0.008 * Math.sin((2 * Math.PI * 220 * (i * 128 + j)) / 48_000));
+    agc(block);
+  }
+  const boosted = rms(block);
+  assert.ok(boosted > 0.07 && boosted < 0.14, `quiet speech rms: ${boosted}`);
+
+  // Sudden loud transient is capped below clipping.
+  const loud = new Float32Array(128).fill(0.8);
+  agc(loud);
+  assert.ok(Math.max(...loud) <= 0.9501, `peak clipped: ${Math.max(...loud)}`);
 });
