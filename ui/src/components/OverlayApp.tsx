@@ -492,7 +492,6 @@ function Expanded({
   const [files, setFiles] = useState<AttachedFile[]>([]);
   const [draggingFile, setDraggingFile] = useState(false);
   const dragDepth = useRef(0);
-  const [reactionTick, setReactionTick] = useState(0);
   const pressed = useRef<{ x: number; y: number } | null>(null);
   const mood = useStableMood(state, levels);
   const { dragging, beginDrag } = useWindowDrag();
@@ -626,16 +625,18 @@ function Expanded({
       <div className="flex min-h-0 flex-1 items-center gap-3 px-3">
         <div
           role="button"
-          tabIndex={-1}
-          aria-label="캐릭터 톡 누르기"
+          tabIndex={0}
+          aria-label="캐릭터 눌러서 미니 창 접기"
+          onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && onCollapse()}
           onPointerDown={(e) => (pressed.current = { x: e.clientX, y: e.clientY })}
           onPointerMove={(e) => (e.currentTarget.style.cursor = (hit.current?.(e.clientX, e.clientY) ?? true) ? "pointer" : "default")}
           onClick={(e) => {
             const p = pressed.current;
             pressed.current = null;
-            if (p && Math.hypot(e.clientX - p.x, e.clientY - p.y) > DRAG_PX) return;
+            // No press here means the click began on the pill that just expanded.
+            if (!p || Math.hypot(e.clientX - p.x, e.clientY - p.y) > DRAG_PX) return;
             if (!(hit.current?.(e.clientX, e.clientY) ?? true)) return;
-            setReactionTick((n) => n + 1);
+            onCollapse();
           }}
           className="shrink-0"
         >
@@ -646,7 +647,6 @@ function Expanded({
             size={full ? Math.round(136 * scale) : Math.round(72 * scale)}
             height={full ? Math.round(210 * scale) : undefined}
             framing={full ? "full" : "bust"}
-            reactionTick={reactionTick}
             expression={state.expression}
             dragging={dragging}
             avatar={state.avatar}
