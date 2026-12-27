@@ -2,7 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import { baseModel, modelEntries } from "../modelList";
 import { OS_NAMES, hasGui, type AiProfile, type Node, type VoiceSettings, type VoiceSettingsChange } from "../types";
+import { POINTER_SHAPES, setPreferences, usePreferences, type PointerShape } from "../preferences";
 import { Card, Empty, FIELD, Guide, Row, Segmented, Switch } from "./SettingsParts";
+
+const SHAPE_LABELS: Record<PointerShape, string> = { arrow: "화살표", clover: "클로버", dot: "점" };
 
 const DIRECT_AI = "gemini_flash_direct";
 const DIRECT_LABEL = "Gemini Flash 직접 실행 (초고속 · API)";
@@ -23,6 +26,7 @@ interface Props {
 }
 
 export function ComputerUseSettings({ nodes, profiles, online, active, onComputerUse }: Props) {
+  const { pointerEnabled, pointerShape } = usePreferences();
   const [pending, setPending] = useState<ReadonlySet<string>>(new Set());
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [config, setConfig] = useState<VoiceSettings | null>(null);
@@ -198,7 +202,7 @@ export function ComputerUseSettings({ nodes, profiles, online, active, onCompute
   }, [config, profiles]);
 
   const modelHint = direct
-    ? "저장된 Gemini API 키를 사용합니다. 기본 모델은 gemini-2.5-flash입니다."
+    ? "저장된 Gemini API 키를 사용합니다. 기본 모델은 gemini-3.5-flash-lite입니다."
     : modelsFailed
     ? "CLI에서 모델 목록을 불러오지 못했습니다. 새로고침을 눌러 다시 시도하세요."
     : selectedProfile
@@ -209,6 +213,20 @@ export function ComputerUseSettings({ nodes, profiles, online, active, onCompute
 
   return (
     <>
+      <Card title="AI 커서" hint="AI가 이 컴퓨터를 조작할 때 가상 커서와 키 입력을 화면에 보여 줍니다." keywords="포인터 마우스 키보드 cursor pointer 클로버">
+        <Row title="AI 커서 표시">
+          <Switch label="AI 커서 표시" checked={pointerEnabled} onChange={(pointerEnabled) => setPreferences({ pointerEnabled })} />
+        </Row>
+        <Row title="커서 모양">
+          <Segmented
+            label="커서 모양"
+            value={pointerShape}
+            disabled={!pointerEnabled}
+            options={POINTER_SHAPES.map((shape) => [shape, SHAPE_LABELS[shape]] as const)}
+            onChange={(pointerShape) => setPreferences({ pointerShape })}
+          />
+        </Row>
+      </Card>
       <Card
         title="허용할 컴퓨터"
         keywords="gui 화면 마우스 키보드 computer use"

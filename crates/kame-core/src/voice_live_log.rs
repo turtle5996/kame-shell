@@ -1,8 +1,9 @@
 //! What was said and done in live voice calls, kept to look back on.
 
 use crate::{
+    discord::shorten,
     error::{AppError, Result},
-    store::{new_id, now},
+    store::{new_id, now, timestamp},
     AppState,
 };
 use axum::{
@@ -15,6 +16,7 @@ use sqlx::{sqlite::SqliteRow, Row, SqlitePool};
 
 const LISTED_CALLS: i64 = 50;
 const PREVIEW_CHARS: i64 = 120;
+const MAX_ACTIVITY_CHARS: usize = 400;
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
@@ -272,6 +274,60 @@ pub(crate) async fn recent_transcript(
     }
 }
 
+/// What came of a task given in a voice call.
+pub(crate) struct ToolActivity {
+    pub(crate) tool_name: String,
+    pub(crate) text: String,
+    pub(crate) created_at: String,
+}
+
+/// The latest `limit` results of tools that did something, from the last `hours`,
+/// ordered oldest to newest. Tools that only look things up are left out.
+pub(crate) async fn recent_tool_activity(
+    db: &SqlitePool,
+    hours: i64,
+    limit: i64,
+) -> Result<Vec<ToolActivity>> {
+    let since = timestamp(chrono::Utc::now() - chrono::Duration::hours(hours));
+    let rows = sqlx::query(
+        "SELECT tool_name, text, created_at FROM live_call_entries
+         WHERE kind = 'tool' AND role = 'result' AND created_at >= ?
+           AND tool_name IN ('kame_spawn_worker', 'kame_cancel_worker', 'kame_ask_node',
+                             'kame_computer_task', 'kame_quick_action', 'kame_create_project')
+         ORDER BY id DESC
+         LIMIT ?",
+    )
+    .bind(since)
+    .bind(limit)
+    .fetch_all(db)
+    .await?;
+    rows.iter()
+        .rev()
+        .map(|r| {
+            let text: String = r.try_get("text")?;
+            // On one line, so that no output looks like a section of the prompt.
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            Ok(ToolActivity {
+                tool_name: r.try_get("tool_name")?,
+                text: shorten(&text, MAX_ACTIVITY_CHARS),
+                created_at: r.try_get("created_at")?,
+            })
+        })
+        .collect()
+}
+
+/// One line for each.
+pub(crate) fn format_tool_activity(activity: &[ToolActivity]) -> String {
+    let lines: Vec<_> = activity
+        .iter()
+        .map(|a| {
+            let when = a.created_at.get(..16).unwrap_or(&a.created_at).replace('T', " ");
+            format!("- [{when} UTC] {}: {}", a.tool_name, a.text)
+        })
+        .collect();
+    lines.join("\n")
+}
+
 fn escape_like(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -338,4 +394,58 @@ pub(crate) async fn search_transcript(
         lines.push(line);
     }
     Ok(lines.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn recent_activity_is_what_voice_tasks_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::open(&dir.path().join("kame.db")).await.unwrap();
+        assert!(recent_tool_activity(&db, 24, 10).await.unwrap().is_empty());
+
+        let id = start(&db, "gemini_live", "m").await.unwrap();
+        let result = Some("result");
+        add(&db, &id, "tool", result, Some("kame_ask_node"), "too old").await.unwrap();
+        let old = timestamp(chrono::Utc::now() - chrono::Duration::hours(25));
+        sqlx::query("UPDATE live_call_entries SET created_at = ?")
+            .bind(old)
+            .execute(&db)
+            .await
+            .unwrap();
+        add(&db, &id, "transcript", Some("user"), None, "said").await.unwrap();
+        add(&db, &id, "tool", Some("call"), Some("kame_ask_node"), "asked").await.unwrap();
+        add(&db, &id, "tool", result, Some("kame_worker_status"), "looked up").await.unwrap();
+        add(&db, &id, "tool", result, Some("kame_ask_node"), "first").await.unwrap();
+        add(&db, &id, "tool", result, Some("kame_quick_action"), "second\n\n# x").await.unwrap();
+        add(&db, &id, "tool", result, Some("kame_spawn_worker"), &"가".repeat(500)).await.unwrap();
+
+        let all = recent_tool_activity(&db, 24, 10).await.unwrap();
+        let texts: Vec<_> = all.iter().map(|a| a.text.as_str()).collect();
+        let long = format!("{}…", "가".repeat(MAX_ACTIVITY_CHARS - 1));
+        assert_eq!(texts, ["first", "second # x", &long]);
+
+        // The limit keeps the latest ones.
+        let latest = recent_tool_activity(&db, 24, 2).await.unwrap();
+        assert_eq!(latest[0].text, "second # x");
+        assert_eq!(latest.len(), 2);
+    }
+
+    #[test]
+    fn activity_is_shown_on_one_line_each() {
+        let entry = |tool: &str, text: &str| ToolActivity {
+            tool_name: tool.into(),
+            text: text.into(),
+            created_at: "2026-12-28T09:05:01.123Z".into(),
+        };
+        let shown =
+            format_tool_activity(&[entry("kame_ask_node", "a"), entry("kame_spawn_worker", "b")]);
+        assert_eq!(
+            shown,
+            "- [2026-12-28 09:05 UTC] kame_ask_node: a\n\
+             - [2026-12-28 09:05 UTC] kame_spawn_worker: b"
+        );
+    }
 }

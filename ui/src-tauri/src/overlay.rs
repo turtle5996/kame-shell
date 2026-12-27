@@ -1,4 +1,4 @@
-//! Floating voice overlay window + global shortcut.
+//! Floating voice overlay window + global shortcuts.
 
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf, sync::Mutex};
@@ -18,9 +18,14 @@ const MIN_SCALE: f64 = 0.5;
 const MAX_SCALE: f64 = 10.0;
 pub const DEFAULT_SHORTCUT: &str = "Alt+.";
 const EVENT: &str = "kame://overlay-visibility";
+const CMD_EVENT: &str = "kame://overlay-cmd";
 
 #[derive(Default)]
 struct ShortcutState_(Mutex<Option<String>>);
+
+/// The shortcut that mutes the microphone, while a call is on.
+#[derive(Default)]
+struct MicShortcutState(Mutex<Option<String>>);
 
 struct LayoutState {
     expanded: bool,
@@ -172,7 +177,22 @@ fn toggle(app: &AppHandle) -> Result<bool, String> {
     Ok(next)
 }
 
-fn register(app: &AppHandle, spec: &str) -> Result<(), String> {
+/// Building a WebView2 window synchronously on the main/event-loop thread deadlocks on Windows.
+fn toggle_in_background(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(e) = toggle(&app) {
+            eprintln!("overlay: {e}");
+        }
+    });
+}
+
+/// The main window holds the call; it obeys this like the overlay's mute button.
+fn toggle_mic(app: &AppHandle) {
+    let _ = app.emit(CMD_EVENT, serde_json::json!({ "type": "toggle_mute" }));
+}
+
+fn register(app: &AppHandle, spec: &str, on_press: fn(&AppHandle)) -> Result<(), String> {
     let sc: Shortcut = spec
         .parse()
         .map_err(|e| format!("잘못된 단축키 / Invalid shortcut '{spec}': {e}"))?;
@@ -180,15 +200,9 @@ fn register(app: &AppHandle, spec: &str) -> Result<(), String> {
     if gs.is_registered(sc) {
         return Err(format!("이미 사용 중인 단축키 / Shortcut already in use: {spec}"));
     }
-    gs.on_shortcut(sc, |app, _, ev| {
+    gs.on_shortcut(sc, move |app, _, ev| {
         if ev.state == ShortcutState::Pressed {
-            // Building a WebView2 window synchronously on the main/event-loop thread deadlocks on Windows.
-            let app = app.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                if let Err(e) = toggle(&app) {
-                    eprintln!("overlay: {e}");
-                }
-            });
+            on_press(app);
         }
     })
     .map_err(|e| format!("단축키 등록 실패 / Failed to register '{spec}': {e}"))
@@ -197,9 +211,10 @@ fn register(app: &AppHandle, spec: &str) -> Result<(), String> {
 /// Called from `run()` setup: registers the default shortcut; the overlay window is created on first show.
 pub fn setup(app: &AppHandle) {
     app.manage(ShortcutState_::default());
+    app.manage(MicShortcutState::default());
     app.manage(LayoutState_::default());
     app.manage(LifecycleLock::default());
-    match register(app, DEFAULT_SHORTCUT) {
+    match register(app, DEFAULT_SHORTCUT, toggle_in_background) {
         Ok(()) => *app.state::<ShortcutState_>().0.lock().unwrap() = Some(DEFAULT_SHORTCUT.into()),
         Err(e) => eprintln!("overlay: {e}"),
     }
@@ -308,8 +323,22 @@ pub fn overlay_set_layout(
 
 #[tauri::command]
 pub fn overlay_set_shortcut(app: AppHandle, shortcut: String, enabled: bool) -> Result<(), String> {
-    let state = app.state::<ShortcutState_>();
-    let mut cur = state.0.lock().map_err(|e| e.to_string())?;
+    replace_shortcut(&app, &app.state::<ShortcutState_>().0, &shortcut, enabled, toggle_in_background)
+}
+
+#[tauri::command]
+pub fn mic_set_shortcut(app: AppHandle, shortcut: String, enabled: bool) -> Result<(), String> {
+    replace_shortcut(&app, &app.state::<MicShortcutState>().0, &shortcut, enabled, toggle_mic)
+}
+
+fn replace_shortcut(
+    app: &AppHandle,
+    current: &Mutex<Option<String>>,
+    shortcut: &str,
+    enabled: bool,
+    on_press: fn(&AppHandle),
+) -> Result<(), String> {
+    let mut cur = current.lock().map_err(|e| e.to_string())?;
     let prev = cur.take();
     if let Some(p) = &prev {
         if let Ok(sc) = p.parse::<Shortcut>() {
@@ -320,7 +349,7 @@ pub fn overlay_set_shortcut(app: AppHandle, shortcut: String, enabled: bool) -> 
     if !enabled || s.is_empty() {
         return Ok(());
     }
-    match register(&app, s) {
+    match register(app, s, on_press) {
         Ok(()) => {
             *cur = Some(s.to_string());
             Ok(())
@@ -328,7 +357,7 @@ pub fn overlay_set_shortcut(app: AppHandle, shortcut: String, enabled: bool) -> 
         Err(e) => {
             // Restore the previous shortcut so the user isn't left without one.
             if let Some(p) = prev {
-                if register(&app, &p).is_ok() {
+                if register(app, &p, on_press).is_ok() {
                     *cur = Some(p);
                 }
             }
@@ -359,6 +388,8 @@ mod tests {
     #[test]
     fn default_shortcut_parses() {
         assert!(DEFAULT_SHORTCUT.parse::<Shortcut>().is_ok());
+        // DEFAULT_MIC_SHORTCUT of overlayProtocol.ts.
+        assert!("Alt+M".parse::<Shortcut>().is_ok());
         assert!("Bogus+".parse::<Shortcut>().is_err());
     }
 

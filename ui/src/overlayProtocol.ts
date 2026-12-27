@@ -2,6 +2,8 @@ import type { TranscriptLine } from "./liveAudio";
 import type { LiveStatus } from "./useLiveVoice";
 
 export const DEFAULT_OVERLAY_SHORTCUT = "Alt+.";
+/** Mutes and unmutes the microphone during a live call. */
+export const DEFAULT_MIC_SHORTCUT = "Alt+M";
 
 export const OVERLAY_STATE_EVENT = "kame://overlay-state";
 export const OVERLAY_LEVELS_EVENT = "kame://overlay-levels";

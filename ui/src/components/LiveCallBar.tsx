@@ -1,6 +1,7 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { LIVE_NAMES } from "../liveAudio";
+import { formatShortcut } from "../overlayProtocol";
 import { MAX_AUDIO_GAIN, setPreferences, usePreferences } from "../preferences";
 import type { LiveVoice } from "../useLiveVoice";
 import { MicIcon, MicOffIcon, PhoneIcon } from "./Icons";
@@ -250,7 +251,7 @@ function VolumeIcon({ muted }: { muted?: boolean }) {
 /** Floats above everything, the settings too, for as long as a live call goes on. */
 export function LiveCallBar({ live }: { live: LiveVoice }) {
   const { status, backend, muted, transcript, log, toolStatus, error } = live;
-  const { micVolume, liveVoiceVolume } = usePreferences();
+  const { micVolume, liveVoiceVolume, micShortcut } = usePreferences();
   const micPercent = Math.round(micVolume * 100);
   const voicePercent = Math.round(liveVoiceVolume * 100);
   const [showLog, setShowLog] = useState(false);
@@ -401,7 +402,7 @@ export function LiveCallBar({ live }: { live: LiveVoice }) {
             type="button"
             aria-label="음소거"
             aria-pressed={muted}
-            title={muted ? "음소거 해제" : "음소거"}
+            title={`${muted ? "음소거 해제" : "음소거"} (${formatShortcut(micShortcut)})`}
             onClick={live.toggleMute}
             className={`grid size-7 place-items-center rounded-full border ${
               muted ? "border-danger/50 bg-danger/10 text-danger" : "border-line hover:bg-line"
@@ -548,7 +549,7 @@ export function LiveCallBar({ live }: { live: LiveVoice }) {
               type="button"
               aria-label="음소거"
               aria-pressed={muted}
-              title={muted ? "음소거 해제" : "음소거"}
+              title={`${muted ? "음소거 해제" : "음소거"} (${formatShortcut(micShortcut)})`}
               onClick={live.toggleMute}
               className={`grid size-8 place-items-center rounded-full border ${
                 muted ? "border-danger/50 bg-danger/10 text-danger" : "border-line hover:bg-line"

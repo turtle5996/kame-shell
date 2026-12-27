@@ -139,3 +139,11 @@ test("an error ends the speech once", async () => {
   assert.deepEqual(ends, [error]);
   assert.ok(prepared.get("b")!.signal.aborted);
 });
+
+test("bracketed actions are not said", () => {
+  for (const size of [1, 3, 100]) {
+    assert.deepEqual(split("[캐릭터 상호작용] 안녕하세요! [웃는다. 손을 흔든다.] 반가워[끄덕]", size), ["안녕하세요!", "반가워"]);
+    assert.deepEqual(split("[캐릭터 상호작용]", size), []);
+    assert.deepEqual(split("a[0], a[i], [1], `[dependencies]`", size), ["a[0], a[i], [1], dependencies"]);
+  }
+});

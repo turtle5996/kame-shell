@@ -10,11 +10,11 @@ mod speaker;
 mod tests;
 
 use crate::{
-    chat,
+    browse, chat,
     discord::shorten,
     error::{AppError, Result as CoreResult},
     overview::{self, Names, OverviewFilter},
-    persona, quota, remote,
+    persona, project_copy, quota, remote,
     store::is_synced,
     voice,
     voice_live_log::{self, CallLog},
@@ -34,7 +34,11 @@ use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use speaker::Speaker;
-use std::time::Duration;
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
     net::TcpStream,
     sync::mpsc,
@@ -93,6 +97,7 @@ const LIVE_STREAM: &str = "kame_live_stream";
 const CLI_QUOTA: &str = "kame_cli_quota";
 const PROJECT_STATUS: &str = "kame_project_status";
 const CANCEL_WORKER: &str = "kame_cancel_worker";
+const CREATE_PROJECT: &str = "kame_create_project";
 /// Screen sharing that was forgotten about stops by itself.
 const SCREEN_STREAM_MAX_DURATION: Duration =
     if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(600) };
@@ -110,6 +115,10 @@ const EXPRESSIONS: [&str; 9] =
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LiveContext {
     pub active_node_id: Option<String>,
+    /// The node of the machine the user is on, as far as the client knows it.
+    pub device_node_id: Option<String>,
+    /// Workers this call started, whose end is reported back into the call.
+    pub started_workers: Arc<Mutex<HashSet<String>>>,
     pub active_project_id: Option<String>,
     pub avatar_expressions: Vec<String>,
     pub avatar_kind: Option<String>,
@@ -121,6 +130,8 @@ pub(crate) struct LiveContext {
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct LiveQuery {
     pub node_id: Option<String>,
+    /// The node of the device the client runs on.
+    pub device_node_id: Option<String>,
     pub project_id: Option<String>,
     /// `1` if the client can play `speech` messages, so TTS may be used.
     pub speech: Option<String>,
@@ -234,7 +245,7 @@ struct Tool {
     parameters: &'static [(&'static str, &'static str, bool)],
 }
 
-const TOOLS: [Tool; 13] = [
+const TOOLS: [Tool; 14] = [
     Tool {
         name: ASK_NODE,
         description: "클러스터의 다른 서버(노드)에 있는 AI에게 메시지나 명령을 보내고 답을 받는다. \
@@ -242,7 +253,7 @@ const TOOLS: [Tool; 13] = [
                       기획·설계·기능 구현처럼 여러 번에 걸쳐 설명하는 작업은 사용자가 설명을 마치고 \
                       진행을 확인하기 전에는 먼저 호출하지 않는다.",
         parameters: &[
-            ("node", "노드의 이름 또는 ID", true),
+            ("node", "노드의 이름 또는 ID. 생략하면 사용자가 지금 쓰는 기기의 노드", false),
             ("message", "그 노드의 AI에게 전할 내용. 맥락 없이도 이해되도록 완전하게 쓴다.", true),
             (
                 "project",
@@ -278,7 +289,7 @@ const TOOLS: [Tool; 13] = [
             ("project", "작업할 프로젝트의 이름 또는 ID. 프로젝트 작업이면 반드시 지정한다.", false),
             (
                 "node",
-                "일할 노드의 이름 또는 ID. 생략하면 프로젝트가 있는 노드, 프로젝트도 없으면 메인 호스트",
+                "일할 노드의 이름 또는 ID. 생략하면 프로젝트가 있는 노드, 프로젝트도 없으면 사용자가 지금 쓰는 기기의 노드",
                 false,
             ),
             ("model", "사용자가 특정 모델(예: sonnet, opus)을 말했을 때만 지정한다.", false),
@@ -310,14 +321,15 @@ const TOOLS: [Tool; 13] = [
     Tool {
         name: COMPUTER_TASK,
         description:
-            "여러 단계이거나 화면을 확인하며 해야 하는 복잡한 컴퓨터 작업(CLI/셸, 웹 브라우저, 화면 확인, GUI 앱 조작)을 별도 실행 세션에 맡겨 처리하고 짧은 결과 요약만 받는다. \
+            "여러 단계이거나 화면을 확인하며 해야 하는 복잡한 컴퓨터 작업(CLI/셸, 웹 브라우저, 화면 확인, GUI 앱 조작)을 실행하고 짧은 결과 요약만 받는다. \
+             네가 직접 화면을 보고 조작하는 것처럼 1인칭으로 말한다(예: \"확인해 볼게요\"). \
              앱·URL 열기, 단축키, 클릭, 입력처럼 한 번에 끝나는 일은 kame_quick_action을 쓴다. \
              스크린샷은 통화에 포함되지 않아 토큰을 아낄 수 있다. 사용자가 노드를 따로 말하지 않으면 묻지 말고 현재 사용 중인 노드에서 바로 실행한다.",
         parameters: &[
             ("goal", "수행할 작업 내용. 맥락 없이도 이해되도록 구체적으로 쓴다.", true),
             (
                 "node",
-                "작업할 노드의 이름 또는 ID. 생략하면 현재 사용 중인 노드(없으면 메인 호스트)를 쓴다.",
+                "작업할 노드의 이름 또는 ID. 생략하면 사용자가 지금 쓰는 기기의 노드(없으면 현재 사용 중인 노드, 메인 호스트)를 쓴다.",
                 false,
             ),
             (
@@ -337,7 +349,7 @@ const TOOLS: [Tool; 13] = [
     Tool {
         name: QUICK_ACTION,
         description:
-            "한 번에 끝나는 조작을 노드에서 AI 에이전트 없이 즉시 실행한다: 앱·URL 열기, 단축키(예: 탭 닫기 cmd+w), \
+            "네가 직접 하는 조작으로 1인칭으로 말한다(예: \"지금 열어볼게요\"). 한 번에 끝나는 조작을 즉시 실행한다: 앱·URL 열기, 단축키(예: 탭 닫기 cmd+w), \
              클릭, 글자 입력, 창 목록. 여러 단계이거나 결과 화면을 보고 판단해야 하면 kame_computer_task를 쓴다.",
         parameters: &[
             ("action", "open, hotkey, click, type, list_windows 중 하나", true),
@@ -412,6 +424,22 @@ const TOOLS: [Tool; 13] = [
             "어느 노드에서든 실행 중인 워커를 취소한다. 사용자가 분명히 취소를 요청했을 때만 호출한다. \
              ID를 모르면 먼저 kame_worker_status로 찾고, 어느 워커인지 분명하지 않으면 되묻는다.",
         parameters: &[("id", "취소할 워커의 ID", true)],
+    },
+    Tool {
+        name: CREATE_PROJECT,
+        description:
+            "새 프로젝트를 만든다: 노드에 폴더를 만들고 kame-shell에 등록하며 git을 초기화한다. \
+             사용자가 분명히 만들어 달라고 했을 때만 호출한다.",
+        parameters: &[
+            ("name", "프로젝트이자 폴더 이름. 경로 구분자 없이 쓴다.", true),
+            ("node", "노드의 이름 또는 ID. 생략하면 사용자가 지금 쓰는 기기의 노드", false),
+            (
+                "path",
+                "프로젝트 폴더의 절대 경로 또는 ~/ 경로. 사용자가 말했을 때만 지정한다. 생략하면 ~/pj(없으면 ~/projects) 아래",
+                false,
+            ),
+            ("init_git", "git을 초기화하지 않으려면 \"false\". 생략하면 초기화한다", false),
+        ],
     },
 ];
 
@@ -538,6 +566,7 @@ pub(crate) async fn connect(
     let clean = |v: Option<String>| v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
     let ctx = LiveContext {
         active_node_id: clean(query.node_id),
+        device_node_id: clean(query.device_node_id),
         active_project_id: clean(query.project_id),
         avatar_expressions: parse_expressions(query.expressions),
         avatar_kind: clean(query.avatar_kind),
@@ -608,7 +637,8 @@ fn avatar_section(kind: Option<&str>, appearance: Option<&str>) -> String {
          - 사용자의 화면 위에 떠 있는 캐릭터가 바로 너다. 네가 말하면 캐릭터의 입이 움직이고, \
          {SET_EXPRESSION} 도구로 표정을 바꿀 수 있다.{looks}\n\
          - {INTERACTION_TAG}로 시작하는 메시지는 사용자가 한 말이 아니라 화면 위의 너를 잡아 옮기거나 \
-         톡 눌렀다는 알림이다. 캐릭터답게 짧고 자연스럽게 반응하되 과장하거나 길게 말하지 않는다."
+         톡 눌렀다는 알림이다. 캐릭터답게 짧고 자연스럽게 반응하되 과장하거나 길게 말하지 않는다. \
+         이 표시나 대괄호로 묶은 행동 묘사는 절대 소리 내어 말하지 않는다."
     )
 }
 
@@ -689,6 +719,13 @@ async fn instructions(
     } else {
         format!("\n프로젝트: {}", project_names.join(", "))
     };
+    let device_node = ctx
+        .device_node_id
+        .as_deref()
+        .and_then(|id| nodes.iter().find(|n| n.id == id));
+    let device_line = device_node.map_or_else(String::new, |node| {
+        format!("\n사용자는 지금 {} 노드의 기기를 쓰고 있다. 사용자가 노드를 말하지 않아도 이 노드로 처리한다.", node.name)
+    });
     let active_line = match (active_node, active_project) {
         (Some(node), Some(project)) => {
             format!("\n현재 사용 중인 노드: {}\n현재 열려 있는 프로젝트: {}", node.name, project.name)
@@ -731,8 +768,10 @@ async fn instructions(
          다른 서버에 묻거나 시킬 일은 {ASK_NODE}, 앱·URL 열기, 탭 닫기(cmd+w, Windows는 ctrl+w) 같은 \
          단축키, 클릭, 글자 입력, 창 목록처럼 한 번에 끝나는 조작은 바로 {QUICK_ACTION}, 여러 단계이거나 \
          화면을 확인하며 해야 하는 컴퓨터 작업은 {COMPUTER_TASK}, 오래 걸리는 코딩 작업은 {SPAWN_WORKER}, 워커의 진행 상황은 {WORKER_STATUS} \
-         도구를 쓴다. 여러 노드·프로젝트의 전체 현황은 {PROJECT_STATUS}, 워커 취소는 {CANCEL_WORKER}를 쓴다. 노드 선택 우선순위: 1) 사용자가 말한 노드 → 2) 현재 사용 중인 노드 → 3) 메인 \
-         호스트. 별도 언급이 없으면 어느 노드인지 묻지 말고 현재 사용 중인 노드에서 바로 진행한다. \
+         도구를 쓴다. {SPAWN_WORKER}로 시킨 워커가 끝나면 결과가 자동으로 전달되니, 시작할 때 \
+         \"끝나면 알려드릴게요\"라고만 말하고 {WORKER_STATUS}로 계속 확인하지 않는다(사용자가 진행 상황을 \
+         물을 때만 쓴다). 여러 노드·프로젝트의 전체 현황은 {PROJECT_STATUS}, 워커 취소는 {CANCEL_WORKER}를 쓴다. 노드 선택 우선순위: 1) 사용자가 말한 노드 → 2) 사용자가 지금 쓰는 기기의 노드 → 3) 현재 사용 중인 노드 → 4) 메인 \
+         호스트(`node`를 생략하면 자동으로 이렇게 정해진다). 별도 언급이 없으면 어느 노드인지 묻지 말고 현재 사용 중인 노드에서 바로 진행한다. \
          실행 타이밍 구분: {QUICK_ACTION}, {COMPUTER_TASK}, {WEB_SEARCH}, {WORKER_STATUS}, {PROJECT_STATUS}, {SEARCH_CALLS}, {CLI_QUOTA} \
          같은 즉각적인 컴퓨터 조작·조회 작업은 지체 없이 바로 실행한다(단, 삭제·결제·전송 같은 위험한 \
          조작만 먼저 확인). AI CLI 남은 사용량이나 한도를 물으면 {CLI_QUOTA} 도구로 확인한다. 반대로 기능 구현·기획·설계·리팩터링처럼 내용이 길거나 여러 문장에 걸쳐 \
@@ -744,6 +783,11 @@ async fn instructions(
          {ASK_NODE}나 {SPAWN_WORKER} 호출 시 `project`에 맞는 프로젝트 이름을 반드시 지정한다(그래야 \
          메인 노드가 아니라 그 프로젝트 채팅에 기록된다). 최신 정보나 실시간 사실 확인이 필요하면 웹 \
          검색을 사용한다. 사용자가 분명히 요청했을 때만 실행하고, 실행 전에 무엇을 하는지 한마디로 알린다. \
+         {QUICK_ACTION}과 {COMPUTER_TASK}는 다른 노드에서 실행되더라도 네가 직접 화면을 보고 조작하는 \
+         것처럼 1인칭으로 말한다(\"지금 열어볼게요\", \"화면 보고 눌러볼게요\", \"확인해 볼게요\"). \
+         \"노드에 요청했습니다\", \"다른 AI에 맡겼습니다\", \"별도 실행 세션에 보냈습니다\"처럼 말하는 것은 \
+         금지다. 노드·기기 이름은 사용자가 묻거나, 오류 때문에 어느 기기가 실패했는지 설명해야 할 때만 말한다. \
+         새 프로젝트를 만들어 달라고 하면 {CREATE_PROJECT}를 쓴다. \
          {WEB_SEARCH}, {ASK_NODE}, {COMPUTER_TASK}처럼 시간이 걸리는 도구는 말없이 호출하지 말고, \
          먼저 \"잠시만요, 찾아볼게요\"처럼 상황에 맞는 짧은 말을 한 뒤 바로 호출한다. 결과를 기다리는 \
          동안 사용자가 말을 걸면 자연스럽게 대화를 이어 가되, 결과를 추측하거나 끝난 척하지 말고 같은 \
@@ -765,7 +809,7 @@ async fn instructions(
          1~2문장으로 간결하게 요약해 전한다. \
          결과는 핵심만 전하고, 도구가 실패하면 지어내지 말고 실패했다고 말한다.{character_block}{avatar_section}\n\
          노드와 각 노드의 AI(도구에는 여기 적힌 이름이나 ID를 그대로 쓴다. offline 노드에는 일을 시킬 수 없다):\n\
-         {node_lines}{active_line}{projects_line}{shared}{persona_section}{recent_calls}"
+         {node_lines}{device_line}{active_line}{projects_line}{shared}{persona_section}{recent_calls}"
     ))
 }
 
@@ -828,6 +872,7 @@ async fn converse(
     let mut screen_stream_until: Option<Instant> = None;
     let mut last_interaction: Option<Instant> = None;
     let (finished, mut results) = mpsc::unbounded_channel::<(ToolCall, ToolResult)>();
+    let mut events = core.events.subscribe();
     loop {
         let hang_up = hang_up_at.map(|at| speaker.done_by(at, at + HANG_UP_WAIT));
         tokio::select! {
@@ -1035,6 +1080,31 @@ async fn converse(
                     }
                 }
             }
+            Ok(ClientEvent::WorkerUpdated(worker)) = events.recv(), if ready => {
+                // Only the ones this call started, and only once they are over.
+                if worker.status == "running"
+                    || !ctx.started_workers.lock().unwrap().remove(&worker.id)
+                {
+                    continue;
+                }
+                last_activity = Instant::now();
+                let result = worker_report(core, &worker).await;
+                let text = result.as_ref().map_or_else(|e| e.clone(), Clone::clone);
+                log.add("tool", Some("result"), Some(SPAWN_WORKER), &text).await;
+                let done = LiveServerMsg::ToolStatus {
+                    name: SPAWN_WORKER.into(),
+                    status: "done".into(),
+                    summary: Some(shorten(&text, MAX_SUMMARY_CHARS)),
+                };
+                if tell(client, done).await.is_err() { break }
+                let note = background_result_note(SPAWN_WORKER, &result);
+                match dialect.on_client(LiveClientMsg::Text { text: note }) {
+                    Ok(events) => for event in events {
+                        send(&mut upstream, service, event).await?;
+                    },
+                    Err(error) => tracing::warn!(%error, "could not send worker result to live session"),
+                }
+            }
             Some(said) = speaker.next(), if speaker.busy() => {
                 last_activity = Instant::now();
                 let Some(message) = said else { continue };
@@ -1206,8 +1276,9 @@ async fn run_tool(core: &AppState, call: &ToolCall, ctx: &LiveContext) -> CoreRe
     match call.name.as_str() {
         ASK_NODE => {
             let choice = AiChoice::of(&optional);
-            ask_node(core, &argument("node")?, optional("project"), argument("message")?, choice)
-                .await
+            let nodes = core.store.nodes().await?;
+            let node = computer_node(&nodes, ctx, optional("node").as_deref())?.name.clone();
+            ask_node(core, &node, optional("project"), argument("message")?, choice).await
         }
         SPAWN_WORKER => {
             let AiChoice { ai, model, effort } = AiChoice::of(&optional);
@@ -1221,19 +1292,27 @@ async fn run_tool(core: &AppState, call: &ToolCall, ctx: &LiveContext) -> CoreRe
                 base_branch: optional("base_branch"),
                 ..Default::default()
             };
+            let nodes = core.store.nodes().await?;
+            let wanted_project = optional("project");
             if let Some(wanted) = optional("node") {
-                let nodes = core.store.nodes().await?;
                 new.node_id = Some(find_node(&nodes, &wanted)?.id.clone());
+            } else if wanted_project.is_none() {
+                new.node_id = default_node(&nodes, ctx).map(|n| n.id.clone());
             }
-            if let Some(wanted) = optional("project") {
+            if let Some(wanted) = wanted_project {
                 let projects = core.store.projects().await?;
                 let project = find_project(&projects, new.node_id.as_deref(), &wanted)?;
                 new.project_id = Some(project.id.clone());
                 new.node_id.get_or_insert_with(|| project.node_id.clone());
             }
             let worker = workers::spawn(core, new).await?;
+            ctx.started_workers.lock().unwrap().insert(worker.id.clone());
             let names = Names::load(core).await?;
-            Ok(format!("워커를 시작했습니다: {}", describe_worker(&worker, &names, false)))
+            Ok(format!(
+                "워커를 시작했습니다: {} (끝나면 결과가 자동으로 전달되니 {WORKER_STATUS}로 \
+                 확인하지 않아도 됩니다)",
+                describe_worker(&worker, &names, false)
+            ))
         }
         WORKER_STATUS => {
             if let Some(id) = optional("id") {
@@ -1303,6 +1382,12 @@ async fn run_tool(core: &AppState, call: &ToolCall, ctx: &LiveContext) -> CoreRe
             )
             .await
         }
+        CREATE_PROJECT => {
+            let name = argument("name")?;
+            let init_git = !optional("init_git").is_some_and(|v| v.eq_ignore_ascii_case("false"))
+                && call.arguments["init_git"] != false;
+            create_project(core, ctx, name, optional("node"), optional("path"), init_git).await
+        }
         SEARCH_CALLS => {
             let query = argument("query")?;
             let found = voice_live_log::search_transcript(
@@ -1331,6 +1416,55 @@ async fn run_tool(core: &AppState, call: &ToolCall, ctx: &LiveContext) -> CoreRe
         }
         other => Err(AppError::bad_request(format!("there is no tool `{other}`"))),
     }
+}
+
+async fn create_project(
+    core: &AppState,
+    ctx: &LiveContext,
+    name: String,
+    node_name: Option<String>,
+    path: Option<String>,
+    init_git: bool,
+) -> CoreResult<String> {
+    // The name becomes a folder of its own.
+    if name.contains(['/', '\\']) || name.contains("..") || name == "." {
+        return Err(AppError::bad_request(format!("`{name}` cannot be a project name")));
+    }
+    let nodes = core.store.nodes().await?;
+    let node = computer_node(&nodes, ctx, node_name.as_deref())?;
+    let root_path = match path {
+        Some(path) => path,
+        None => match remote::of(core, &node.id).await? {
+            // Only that machine knows which of these it has.
+            Some(remote) => {
+                let mut parent = "~/projects";
+                for dir in ["~/pj", "~/projects", "~/Projects"] {
+                    if remote.browse(dir).await.is_ok() {
+                        parent = dir;
+                        break;
+                    }
+                }
+                format!("{parent}/{name}")
+            }
+            None => project_copy::projects_dir()?.join(&name).to_string_lossy().into_owned(),
+        },
+    };
+    let new = CreateProject {
+        name,
+        root_path,
+        node_id: Some(node.id.clone()),
+        kind: None,
+        default_branch: None,
+        default_ai_profile_id: None,
+        create_dir: true,
+        init_git,
+    };
+    let project = browse::create_project(core, new).await?;
+    core.emit(ClientEvent::ProjectsUpdated {});
+    Ok(format!(
+        "{} 프로젝트를 만들었습니다 (노드 {}, 경로 {}).",
+        project.name, node.name, project.root_path
+    ))
 }
 
 /// Which AI is to do something and how, as far as the user said so.
@@ -1524,6 +1658,17 @@ async fn ask_node(
     Ok(kame_ai::truncate_middle(answer, MAX_ANSWER_BYTES))
 }
 
+/// What a worker started by this call ended with: its result, or the error if it failed.
+async fn worker_report(core: &Core, worker: &WorkerInfo) -> ToolResult {
+    let names = Names::load(core).await.map_err(|e| e.message)?;
+    let text = describe_worker(worker, &names, true);
+    let text = kame_ai::truncate_middle(text, MAX_ANSWER_BYTES);
+    match worker.status.as_str() {
+        "done" => Ok(text),
+        _ => Err(text),
+    }
+}
+
 /// Formats an async tool result as JSON so untrusted screen/tool text cannot
 /// break out of its boundary or masquerade as user instructions.
 fn background_result_note(tool: &str, result: &ToolResult) -> String {
@@ -1629,11 +1774,10 @@ async fn computer_task(
     let Ok(reply) = timeout(COMPUTER_TASK_TIMEOUT, reply).await else {
         let where_text = match &project {
             Some(project) => format!("{} 프로젝트의 채팅", project.name),
-            None => "그 노드의 채팅".into(),
+            None => "컴퓨터 작업 채팅".into(),
         };
         return Ok(format!(
-            "{}에서 아직 컴퓨터 작업을 진행 중입니다. 결과는 나중에 {where_text}에서 볼 수 있습니다.",
-            node.name
+            "아직 작업을 진행 중입니다. 결과는 나중에 {where_text}에서 볼 수 있습니다."
         ));
     };
     let answer = reply?.assistant_message.content;
@@ -1643,7 +1787,8 @@ async fn computer_task(
     Ok(kame_ai::truncate_middle(answer, MAX_ANSWER_BYTES))
 }
 
-/// The node a computer action is for: the one named -> the one in use -> the main host.
+/// The node an action is for: the one named -> the device the user is on -> the one open in
+/// the UI -> the main host.
 fn computer_node<'a>(
     nodes: &'a [Node],
     ctx: &LiveContext,
@@ -1652,12 +1797,19 @@ fn computer_node<'a>(
     if let Some(name) = name {
         return find_node(nodes, name);
     }
-    ctx.active_node_id
-        .as_deref()
-        .and_then(|id| nodes.iter().find(|n| n.id == id))
+    default_node(nodes, ctx)
+        .ok_or_else(|| AppError::bad_request("no node is available for computer tasks"))
+}
+
+/// Where a request goes when no node was named.
+fn default_node<'a>(nodes: &'a [Node], ctx: &LiveContext) -> Option<&'a Node> {
+    let known = |id: &Option<String>| {
+        id.as_deref().and_then(|id| nodes.iter().find(|n| n.id == id))
+    };
+    known(&ctx.device_node_id)
+        .or_else(|| known(&ctx.active_node_id))
         .or_else(|| nodes.iter().find(|n| n.is_main_host))
         .or_else(|| nodes.first())
-        .ok_or_else(|| AppError::bad_request("no node is available for computer tasks"))
 }
 
 fn resolve_computer_use_ai(

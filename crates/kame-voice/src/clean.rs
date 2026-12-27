@@ -100,7 +100,7 @@ fn clean_line(line: &str) -> String {
         cells = filled.collect::<Vec<_>>().join(", ");
         line = &cells;
     }
-    let text = strip_emphasis(&strip_urls(&strip_links(line)));
+    let text = strip_emphasis(&strip_urls(&strip_actions(&strip_links(line))));
     let text = text.replace("<>", "").replace("()", "").replace("[]", "");
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -126,6 +126,29 @@ fn strip_links(line: &str) -> String {
         let inner = text.strip_prefix("![").and_then(|alt| alt.split(']').next());
         out.push_str(inner.unwrap_or(text));
         rest = after;
+    }
+    out + rest
+}
+
+/// Drops what is done rather than said, as in `[웃으며] 안녕`, but keeps `a[i]`,
+/// `[1]` and the words of `` `[section]` ``.
+fn strip_actions(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(open) = rest.find('[') {
+        let (before, group) = rest.split_at(open);
+        out.push_str(before);
+        let index = out.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        let end = closing(group, b'[', b']').filter(|_| !index);
+        let Some(end) = end.filter(|&end| group[..end].contains(char::is_alphabetic)) else {
+            out.push('[');
+            rest = &group[1..];
+            continue;
+        };
+        if out.ends_with('`') {
+            out.push_str(&group[1..end]);
+        }
+        rest = &group[end + 1..];
     }
     out + rest
 }
@@ -270,8 +293,16 @@ mod tests {
         check("[![빌드](b.svg)](https://ci) 통과", "빌드 통과");
         check("https://example.com/a?b=1에서 확인하세요.", "에서 확인하세요.");
         check("주소는 <https://a.b>(http://c.d/e). http 서버", "주소는 . http 서버");
-        check("배열 a[0] 과 [메모]", "배열 a[0] 과 [메모]");
         check("[https://a.b](https://a.b) 끝", "끝");
+    }
+
+    #[test]
+    fn actions_are_not_said() {
+        check("[캐릭터 상호작용] 안녕하세요!", "안녕하세요!");
+        check("안녕[웃음][손을 [크게] 흔든다] 반가워 **[끄덕]**", "안녕 반가워");
+        check("[캐릭터 상호작용]", "");
+        check("배열 a[0], a[i] 과 [1], `[dependencies]`", "배열 a[0], a[i] 과 [1], dependencies");
+        check("[닫히지 않음", "[닫히지 않음");
     }
 
     #[test]

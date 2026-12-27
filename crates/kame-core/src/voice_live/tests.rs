@@ -46,7 +46,7 @@ fn gemini_setup() {
     assert_eq!(parameters["type"], "OBJECT");
     assert_eq!(parameters["properties"]["node"]["type"], "STRING");
     assert_eq!(parameters["properties"]["project"]["type"], "STRING");
-    assert_eq!(parameters["required"], json!(["node", "message"]));
+    assert_eq!(parameters["required"], json!(["message"]));
     assert_eq!(tools[1]["parameters"]["properties"]["project"]["type"], "STRING");
     assert_eq!(tools[1]["parameters"]["required"], json!(["prompt"]));
     assert_eq!(tools[2]["name"], WORKER_STATUS);
@@ -551,6 +551,29 @@ fn nodes_are_found_by_what_was_heard() {
     for name in ["gpu box", "?", "mac"] {
         assert!(find(name).unwrap_err().message.contains("Home NAS"), "{name}");
     }
+}
+
+#[test]
+fn unnamed_nodes_default_to_the_device_then_the_ui_then_the_main_host() {
+    let node = |id: &str, main: bool| -> Node {
+        serde_json::from_value(json!({
+            "id": id, "name": id, "os": "linux", "is_main_host": main, "mode": "connected",
+            "accent_color": "#fff", "address": null, "last_seen_at": null,
+            "primary_ai_profile_id": null,
+        }))
+        .unwrap()
+    };
+    let nodes = [node("host", true), node("mac", false), node("nas", false)];
+    let ctx = |device: Option<&str>, active: Option<&str>| LiveContext {
+        device_node_id: device.map(Into::into),
+        active_node_id: active.map(Into::into),
+        ..Default::default()
+    };
+    let pick = |ctx: &LiveContext, name: Option<&str>| computer_node(&nodes, ctx, name).unwrap().id.clone();
+    assert_eq!(pick(&ctx(Some("mac"), Some("nas")), None), "mac");
+    assert_eq!(pick(&ctx(None, Some("nas")), None), "nas");
+    assert_eq!(pick(&ctx(Some("gone"), None), None), "host");
+    assert_eq!(pick(&ctx(Some("mac"), None), Some("nas")), "nas");
 }
 
 // ---- the whole way, with stand-ins for the backends ----
@@ -1714,7 +1737,7 @@ async fn gemini_flash_runs_computer_tasks_directly() {
     let asked = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
     let requests = asked.clone();
     let app = Router::new().route(
-        "/v1beta/models/gemini-2.5-flash:generateContent",
+        "/v1beta/models/gemini-3.5-flash-lite:generateContent",
         any(move |axum::Json(body): axum::Json<Value>| async move {
             let turn = {
                 let mut requests = requests.lock().unwrap();
@@ -1943,4 +1966,29 @@ async fn leaked_tool_code_expression_resolves_and_strips_transcript() {
     assert_eq!(client.next().await.unwrap()["type"], "ready");
     client.expect(json!({"type": "expression", "expression": "Smile"})).await;
     client.expect(json!({"type": "transcript", "role": "assistant", "text": "반가워요!"})).await;
+}
+
+#[tokio::test]
+async fn projects_are_created_by_voice() {
+    let (core, _dir) = with_desktop(&Desktop::default()).await;
+    let ctx = LiveContext::default();
+    let run = async |arguments| run_tool(&core, &call("1", CREATE_PROJECT, arguments), &ctx).await;
+    for name in ["", " ", ".", "..", "a/b", "a\\b", "a..b"] {
+        assert!(run(json!({"name": name})).await.is_err(), "{name}");
+    }
+    assert!(run(json!({"name": "x", "path": "relative/x"})).await.is_err());
+    assert!(core.store.projects().await.unwrap().is_empty());
+
+    // Directories are only created in the home directory, so these exist already.
+    let git = tempfile::tempdir().unwrap();
+    let plain = tempfile::tempdir().unwrap();
+    run(json!({"name": "git", "path": git.path().to_str()})).await.unwrap();
+    run(json!({"name": "plain", "path": plain.path().to_str(), "init_git": "false"})).await.unwrap();
+    assert!(git.path().join(".git").is_dir());
+    assert!(!plain.path().join(".git").exists());
+    let mut names: Vec<_> =
+        core.store.projects().await.unwrap().into_iter().map(|p| (p.name, p.node_id)).collect();
+    names.sort();
+    let node = core.local_node_id.clone();
+    assert_eq!(names, [("git".into(), node.clone()), ("plain".into(), node)]);
 }

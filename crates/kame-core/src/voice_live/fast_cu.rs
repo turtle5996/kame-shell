@@ -13,7 +13,7 @@ use std::time::Duration;
 
 /// The value of `live_computer_use_ai` that selects [`run_task`].
 pub(super) const DIRECT_AI: &str = "gemini_flash_direct";
-const DEFAULT_MODEL: &str = "gemini-2.5-flash";
+const DEFAULT_MODEL: &str = "gemini-3.5-flash-lite";
 const MAX_TURNS: usize = 10;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Time for the screen to react to an input before the model acts again.
@@ -190,7 +190,7 @@ pub(super) async fn run_task(
         "systemInstruction": {"parts": [{"text": SYSTEM}]},
         "tools": [{"functionDeclarations": declarations}],
     });
-    if model.starts_with(DEFAULT_MODEL) {
+    if model.starts_with("gemini-2.5-flash") {
         body["generationConfig"] = json!({"thinkingConfig": {"thinkingBudget": 0}});
     }
     let mut contents = vec![json!({"role": "user", "parts": [{"text": goal}]})];

@@ -4,7 +4,8 @@
   "description": "The main window calls the app's own commands, and updates the app",
   "windows": [
     "main",
-    "overlay"
+    "overlay",
+    "pointer"
   ],
   "permissions": [
     "core:default",

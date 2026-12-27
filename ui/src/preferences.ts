@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { type AvatarKind, DEFAULT_OVERLAY_SHORTCUT, isAvatarUrl, type OverlayFraming } from "./overlayProtocol";
+import { type AvatarKind, DEFAULT_MIC_SHORTCUT, DEFAULT_OVERLAY_SHORTCUT, isAvatarUrl, type OverlayFraming } from "./overlayProtocol";
 import { isSoundId, type SoundId } from "./sound";
 import { applyFontScale, clampFontScale, DEFAULT_FONT_SCALE } from "./useFontScale";
 
@@ -37,6 +37,8 @@ export interface Preferences {
   liveVoiceVolume: number;
   /** Enable browser/OS echo cancellation (Voice Processing / call mode). Turning off prevents speaker ducking. */
   micEchoCancellation: boolean;
+  /** Global shortcut that mutes and unmutes the microphone; taken only during a live call. */
+  micShortcut: string;
   quotaDisplayMode: QuotaDisplayMode;
   /** The macOS permissions were offered once; they stay in the settings. */
   permissionsOnboardingDismissed: boolean;
@@ -58,7 +60,13 @@ export interface Preferences {
   /** Size multiplier of the floating overlay. */
   overlayScale: number;
   overlayFraming: OverlayFraming;
+  /** Draw the AI's virtual cursor on this computer while it uses it. */
+  pointerEnabled: boolean;
+  pointerShape: PointerShape;
 }
+
+export type PointerShape = "arrow" | "clover" | "dot";
+export const POINTER_SHAPES: readonly PointerShape[] = ["arrow", "clover", "dot"];
 
 export const MIN_VOLUME = 0.1;
 export const MAX_AUDIO_GAIN = 2;
@@ -105,6 +113,7 @@ const DEFAULTS: Preferences = {
   micVolume: 1,
   liveVoiceVolume: 1,
   micEchoCancellation: true,
+  micShortcut: DEFAULT_MIC_SHORTCUT,
   quotaDisplayMode: "remaining",
   permissionsOnboardingDismissed: false,
   pinnedProjects: [],
@@ -117,6 +126,8 @@ const DEFAULTS: Preferences = {
   overlayOpacity: DEFAULT_OVERLAY_OPACITY,
   overlayScale: DEFAULT_OVERLAY_SCALE,
   overlayFraming: "full",
+  pointerEnabled: true,
+  pointerShape: "arrow",
 };
 
 /** Older versions stored a switch, whose "on" did not overrule the system. */
@@ -159,6 +170,8 @@ function load(): Preferences {
       micVolume: clampAudioGain(stored.micVolume),
       liveVoiceVolume: clampAudioGain(stored.liveVoiceVolume),
       micEchoCancellation: stored.micEchoCancellation !== false,
+      micShortcut:
+        typeof stored.micShortcut === "string" && stored.micShortcut ? stored.micShortcut : DEFAULT_MIC_SHORTCUT,
       quotaDisplayMode: stored.quotaDisplayMode === "used" ? "used" : "remaining",
       permissionsOnboardingDismissed: stored.permissionsOnboardingDismissed === true,
       pinnedProjects: Array.isArray(stored.pinnedProjects)
@@ -174,6 +187,8 @@ function load(): Preferences {
       overlayOpacity: clampOverlayOpacity(stored.overlayOpacity),
       overlayScale: clampOverlayScale(stored.overlayScale),
       overlayFraming: stored.overlayFraming === "bust" ? "bust" : "full",
+      pointerEnabled: stored.pointerEnabled !== false,
+      pointerShape: POINTER_SHAPES.find((s) => s === stored.pointerShape) ?? "arrow",
     };
   } catch {
     return DEFAULTS;

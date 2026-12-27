@@ -8,10 +8,18 @@ const MAX_SPOKEN = 1_500;
 const MAX_SENTENCE = 120;
 const MIN_CUT = 40;
 
+/** Drops actions such as `[웃으며]`, but keeps `a[i]`, `[1]` and the words of `` `[section]` ``. */
+function stripActions(text: string): string {
+  return text.replace(/\[([^[\]\n]*)\]/g, (group: string, inner: string, at: number) => {
+    const before = text[at - 1] ?? "";
+    if (!/\p{L}/u.test(inner) || /\w/.test(before)) return group;
+    return before === "`" ? inner : "";
+  });
+}
+
 /** The same rules as the server's: code stays on the screen, only prose is read out. */
 export function cleanForSpeech(markdown: string): string {
-  return markdown
-    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+  return stripActions(markdown.replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1"))
     .replace(/https?:\/\/[^\s)>\]]+/g, "")
     .replace(/^[ \t]*(?:#{1,6}|>|[-*+])[ \t]+/gm, "")
     .replace(/^[ \t]*[-*_]{3,}[ \t]*$/gm, "")

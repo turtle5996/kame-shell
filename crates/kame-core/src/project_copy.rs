@@ -194,7 +194,7 @@ async fn unpack(core: &Core, new: ReceiveProject, bytes: Bytes) -> Result<Projec
 }
 
 /// Where this user keeps projects, by the same names that are searched for them.
-fn projects_dir() -> Result<PathBuf> {
+pub(crate) fn projects_dir() -> Result<PathBuf> {
     let home = home_dir().ok_or_else(|| AppError::internal("there is no home directory"))?;
     let used = ["pj", "projects", "Projects"].map(|name| home.join(name));
     Ok(used.iter().find(|dir| dir.is_dir()).unwrap_or(&used[1]).clone())

@@ -328,10 +328,33 @@ pub(crate) async fn computer_action(
     // Refused actions never reach the node, so they are not activity either.
     computer_use::authorize(&node)?;
     let _activity = Activity::begin(core, &node.id, "computer_use").await?;
+    // Shown before the input lands, so the cursor is there when it happens.
+    if let Some(event) = pointer_event(&node.id, action) {
+        core.emit(event);
+    }
     Ok(match remote {
         // The user's consent given on that machine is checked there as well.
         Some(remote) => remote.decode(remote.use_computer(action).await?)?,
         None => computer_use::execute(core.computer.as_ref(), &node, action.clone()).await?,
+    })
+}
+
+/// What the virtual cursor shows for an action; none for those without input.
+fn pointer_event(node_id: &str, action: &ComputerUseAction) -> Option<ClientEvent> {
+    let (action, x, y, text) = match action {
+        ComputerUseAction::Click { x, y } => ("click", Some(*x), Some(*y), None),
+        ComputerUseAction::TypeText { text } => {
+            ("type", None, None, Some(text.chars().take(40).collect::<String>()))
+        }
+        ComputerUseAction::Hotkey { keys } => ("hotkey", None, None, Some(keys.join("+"))),
+        _ => return None,
+    };
+    Some(ClientEvent::ComputerPointer {
+        node_id: node_id.to_string(),
+        action: action.into(),
+        x,
+        y,
+        text_preview: text,
     })
 }
 
@@ -850,4 +873,21 @@ async fn push_events(core: AppState, mut socket: WebSocket) {
 async fn send_event(socket: &mut WebSocket, event: &ClientEvent) -> Result<(), axum::Error> {
     let json = serde_json::to_string(event).map_err(axum::Error::new)?;
     socket.send(Frame::text(json)).await
+}
+
+#[cfg(test)]
+mod pointer_tests {
+    use super::*;
+
+    #[test]
+    fn only_input_actions_move_the_pointer() {
+        assert!(pointer_event("n", &ComputerUseAction::Screenshot).is_none());
+        let click = pointer_event("n", &ComputerUseAction::Click { x: 3, y: 4 }).unwrap();
+        let json = serde_json::to_value(click).unwrap();
+        assert_eq!(json["type"], "computer.pointer");
+        assert_eq!(json["data"]["x"], 3);
+        let keys = ComputerUseAction::Hotkey { keys: vec!["cmd".into(), "t".into()] };
+        let json = serde_json::to_value(pointer_event("n", &keys).unwrap()).unwrap();
+        assert_eq!(json["data"]["text_preview"], "cmd+t");
+    }
 }

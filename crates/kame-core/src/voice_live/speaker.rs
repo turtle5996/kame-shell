@@ -44,6 +44,8 @@ impl Splitter {
     fn end(&self) -> Option<usize> {
         let mut chars = self.buffer.char_indices().peekable();
         let (mut count, mut pause) = (0, None);
+        // `[웃는다. 손을 흔든다.]` can only be left out as a whole.
+        let mut in_brackets = false;
         while let Some((at, c)) = chars.next() {
             let after = at + c.len_utf8();
             count += 1;
@@ -51,7 +53,11 @@ impl Splitter {
                 return Some(pause.unwrap_or(at));
             }
             match c {
-                '\n' | '。' | '！' | '？' | '…' => return Some(after),
+                '[' => in_brackets = true,
+                ']' => in_brackets = false,
+                '\n' => return Some(after),
+                _ if in_brackets => {}
+                '。' | '！' | '？' | '…' => return Some(after),
                 // Not in `3.5`, `...` or an address, as far as one can tell yet.
                 '.' | '!' | '?' if chars.peek().is_some_and(|(_, next)| next.is_whitespace()) => {
                     return Some(after)
@@ -199,6 +205,15 @@ mod tests {
         assert_eq!(split(&["값은 3", ".", "5, v0.", "2입니다"]), ["값은 3.5, v0.2입니다"]);
         assert_eq!(split(&["음.", ".", ". 좋아"]), ["음...", "좋아"]);
         assert_eq!(split(&["https://a.", "b/c?d=1 를 보세요"]), ["https://a.b/c?d=1 를 보세요"]);
+    }
+
+    #[test]
+    fn bracketed_actions_stay_whole() {
+        assert_eq!(
+            split(&["[웃는다. 손을", " 흔든다…] 안녕! 네"]),
+            ["[웃는다. 손을 흔든다…] 안녕!", "네"]
+        );
+        assert_eq!(split(&["[닫히지 않음. 네\n다음"]), ["[닫히지 않음. 네", "다음"]);
     }
 
     #[test]

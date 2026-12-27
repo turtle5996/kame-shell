@@ -7,6 +7,7 @@ import {
   OVERLAY_LEVELS_EVENT,
   OVERLAY_STATE_EVENT,
   OVERLAY_VISIBILITY_EVENT,
+  eventToShortcut,
   type OverlayCmd,
   type OverlayState,
 } from "./overlayProtocol";
@@ -24,7 +25,7 @@ interface Options {
 
 /** Keeps the floating mini window in step with the call, and obeys its buttons. */
 export function useOverlayBridge({ live, activeNodeName, defaultBackend }: Options) {
-  const { overlayShortcut, overlayEnabled, overlayAutoCall, overlayAvatar, overlayAvatarKind, overlayOpacity, overlayScale, overlayFraming } = usePreferences();
+  const { micShortcut, overlayShortcut, overlayEnabled, overlayAutoCall, overlayAvatar, overlayAvatarKind, overlayOpacity, overlayScale, overlayFraming } = usePreferences();
   const coreVersion = useSyncExternalStore(subscribeCubismCore, getCubismCoreVersion);
   const [visible, setVisible] = useState(false);
   const visibleRef = useRef(visible);
@@ -62,6 +63,22 @@ export function useOverlayBridge({ live, activeNodeName, defaultBackend }: Optio
     if (!isTauri()) return;
     invoke("overlay_set_shortcut", { shortcut: overlayShortcut, enabled: overlayEnabled }).catch(() => {});
   }, [overlayShortcut, overlayEnabled]);
+
+  // Only during a call, so that other apps keep the keys the rest of the time.
+  useEffect(() => {
+    if (isTauri()) {
+      invoke("mic_set_shortcut", { shortcut: micShortcut, enabled: live.active }).catch((e) => console.warn(e));
+      return;
+    }
+    if (!live.active) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.repeat || eventToShortcut(e) !== micShortcut) return;
+      e.preventDefault();
+      liveRef.current.toggleMute();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [micShortcut, live.active]);
 
   useEffect(() => {
     if (!isTauri()) return;

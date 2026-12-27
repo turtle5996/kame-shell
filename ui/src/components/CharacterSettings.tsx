@@ -13,10 +13,11 @@ import {
   removeCubismCore,
   setCubismCore,
 } from "../characterStore";
-import { type AvatarKind, DEFAULT_OVERLAY_SHORTCUT, eventToShortcut, formatShortcut } from "../overlayProtocol";
+import { type AvatarKind, DEFAULT_OVERLAY_SHORTCUT } from "../overlayProtocol";
 import { MAX_OVERLAY_SCALE, MIN_OVERLAY_SCALE, setPreferences, usePreferences } from "../preferences";
 import type { VoiceSettings } from "../types";
 import { Block, BUTTON, Card, FIELD, type Outcome, OutcomeText, PRIMARY, Row, Switch, useJob } from "./SettingsParts";
+import { ShortcutRow } from "./ShortcutRow";
 
 const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
 const IMAGE_TYPES = ["image/png", "image/gif", "image/webp"];
@@ -533,42 +534,14 @@ function CharacterLibraryRows({ onPick }: { onPick: (picked: PickedAvatar) => vo
   );
 }
 
+const setOverlayShortcut = (overlayShortcut: string) => setPreferences({ overlayShortcut });
+
 /** The floating mini window and its Live2D / image character. */
 function OverlayCard({ onPick }: { onPick: (picked: PickedAvatar) => void }) {
-  const { overlayEnabled, overlayAutoCall, overlayShortcut, overlayAvatar, overlayOpacity, overlayScale, overlayFraming } = usePreferences();
-  const [recording, setRecording] = useState(false);
+  const { overlayEnabled, overlayAutoCall, overlayShortcut, micShortcut, overlayAvatar, overlayOpacity, overlayScale, overlayFraming } = usePreferences();
   const [error, setError] = useState("");
   const [avatarError, setAvatarError] = useState("");
   const tauri = isTauri();
-  useEffect(() => {
-    if (!recording) return;
-    const onKey = (e: KeyboardEvent) => {
-      e.preventDefault();
-      e.stopPropagation();
-      if (e.key === "Escape") return setRecording(false);
-      const next = eventToShortcut(e);
-      if (!next) return;
-      setRecording(false);
-      setError("");
-      if (!tauri) return setPreferences({ overlayShortcut: next });
-      invoke("overlay_set_shortcut", { shortcut: next, enabled: overlayEnabled }).then(
-        () => setPreferences({ overlayShortcut: next }),
-        (err: unknown) => setError(String(err)),
-      );
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [recording, overlayEnabled, tauri]);
-
-  const reset = () => {
-    setError("");
-    setPreferences({ overlayShortcut: DEFAULT_OVERLAY_SHORTCUT });
-    if (tauri) {
-      invoke("overlay_set_shortcut", { shortcut: DEFAULT_OVERLAY_SHORTCUT, enabled: overlayEnabled }).catch((err: unknown) =>
-        setError(String(err)),
-      );
-    }
-  };
 
   const pickAvatar = (file: File | undefined) => {
     setAvatarError("");
@@ -602,22 +575,22 @@ function OverlayCard({ onPick }: { onPick: (picked: PickedAvatar) => void }) {
         />
       </Row>
       {tauri && (
-        <Row title="미니 창" hint="지금 바로 열거나 숨깁니다.">
+        <Row title="미니 창" hint={error ? <span className="text-danger">{error}</span> : "지금 바로 열거나 숨깁니다."}>
           <button type="button" className={BUTTON} onClick={() => void invoke("overlay_toggle").catch((e) => setError(String(e)))}>
             미니 창 열기 / 숨기기
           </button>
         </Row>
       )}
-      <Row title="호출 단축키" hint={error ? <span className="text-danger">{error}</span> : "누른 뒤 원하는 키 조합을 입력하세요. Esc로 취소합니다."}>
-        <div className="flex items-center gap-2">
-          <button type="button" className={BUTTON} onClick={() => setRecording((r) => !r)} aria-pressed={recording}>
-            {recording ? "키를 누르세요…" : formatShortcut(overlayShortcut)}
-          </button>
-          <button type="button" className={BUTTON} disabled={overlayShortcut === DEFAULT_OVERLAY_SHORTCUT} onClick={reset}>
-            기본값
-          </button>
-        </div>
-      </Row>
+      <ShortcutRow
+        title="호출 단축키"
+        hint="누른 뒤 원하는 키 조합을 입력하세요. Esc로 취소합니다."
+        value={overlayShortcut}
+        fallback={DEFAULT_OVERLAY_SHORTCUT}
+        taken={micShortcut}
+        command="overlay_set_shortcut"
+        enabled={overlayEnabled}
+        onChange={setOverlayShortcut}
+      />
       <Row title="배경 투명도" hint="미니 창 배경의 불투명도를 조절합니다. 낮추면 캐릭터만 남길 수 있습니다.">
         <div className="flex w-52 shrink-0 items-center gap-3">
           <input

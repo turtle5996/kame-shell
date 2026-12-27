@@ -317,7 +317,7 @@ pub async fn merge_worktree_branch(
     }
 
     if current.as_ref() == Some(&target) {
-        return root.merge(&branch, target).await;
+        return root.merge(&branch, target, false).await;
     }
     if let Some(path) = root.checkout_of(&target).await? {
         return Err(NodeError::Conflict(format!(
@@ -331,11 +331,57 @@ pub async fn merge_worktree_branch(
     let head = root.read_git(&["rev-parse", "HEAD"]).await?;
     let back = if current.is_none() { [&back[..], &[head.trim()]].concat() } else { back };
     root.run_git(&["switch", "--quiet", "--no-guess", &target]).await?;
-    let merged = root.merge(&branch, target).await;
+    let merged = root.merge(&branch, target, false).await;
     let returned = root.run_git(&back).await;
     let merged = merged?;
     returned?;
     Ok(merged)
+}
+
+/// What became of the work of a worker in a worktree of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FinishedWork {
+    /// The branch is now part of `target`.
+    Merged { target: String },
+    /// Nothing was merged, for this reason.
+    Kept { reason: String },
+}
+
+/// Commits what is left in a worktree with `message`, then merges its branch into
+/// `base` if the repository's own folder is on `base` and has nothing uncommitted.
+/// Fast-forwards where it can. A merge with conflicts is undone.
+pub async fn merge_finished_worktree(
+    repo_root: &Path,
+    wt_path: &Path,
+    branch: &str,
+    base: &str,
+    message: &str,
+) -> Result<FinishedWork> {
+    let root = open_repository(repo_root)?;
+    let (branch, base) = (validate_branch_name(branch)?, validate_branch_name(base)?);
+    let checkout = ProjectRoot::open(utf8(wt_path)?)?;
+    if checkout.count_changes().await? > 0 {
+        let mut args = checkout.ident_args().await?;
+        let message = if message.trim().is_empty() { "kame-worker" } else { message.trim() };
+        checkout.run_git(&["add", "--all"]).await?;
+        args.extend(["commit", "--quiet", "--no-verify", "-m", message]);
+        checkout.run_git(&args).await?;
+    }
+    let kept = |reason: String| Ok(FinishedWork::Kept { reason });
+    if branch == base || !root.has_branch(&base).await? {
+        return kept(format!("기준 브랜치 `{base}`을(를) 찾을 수 없습니다"));
+    }
+    if root.current_branch().await.as_deref() != Some(base.as_str()) {
+        return kept(format!("프로젝트 폴더가 `{base}` 브랜치에 있지 않습니다"));
+    }
+    if root.is_merging().await? || root.count_changes().await? > 0 {
+        return kept(format!("프로젝트 폴더에 커밋되지 않은 변경 사항이 있습니다"));
+    }
+    match root.merge(&branch, base.clone(), true).await {
+        Ok(_) => Ok(FinishedWork::Merged { target: base }),
+        Err(NodeError::Conflict(_)) => kept(format!("`{base}`와(과) 충돌합니다")),
+        Err(error) => Err(error),
+    }
 }
 
 /// Deletes a worktree with everything in it that was not committed. Its branch is
@@ -444,16 +490,18 @@ impl ProjectRoot {
     }
 
     /// Merges into the branch that is checked out, or leaves everything as it was.
-    async fn merge(&self, branch: &str, target_branch: String) -> Result<MergeWorktreeResult> {
+    async fn merge(
+        &self,
+        branch: &str,
+        target_branch: String,
+        fast_forward: bool,
+    ) -> Result<MergeWorktreeResult> {
         let before = self.read_git(&["rev-parse", "HEAD"]).await?;
-        let mut args = Vec::new();
-        // A server may never have been told who commits there.
-        if !self.succeeds(&["var", "GIT_COMMITTER_IDENT"]).await? {
-            args.extend(["-c", "user.name=kame-shell", "-c", "user.email=kame-shell@localhost"]);
-        }
+        let mut args = self.ident_args().await?;
         let reference = format!("refs/heads/{branch}");
         let message = format!("Merge branch '{branch}'");
-        args.extend(["merge", "--quiet", "--no-ff", "-m", &message, &reference]);
+        let ff = if fast_forward { "--ff" } else { "--no-ff" };
+        args.extend(["merge", "--quiet", ff, "-m", &message, &reference]);
         if let Err(error) = self.run_git(&args).await {
             let unmerged = ["diff", "--name-only", "--diff-filter=U", "-z"];
             let files = self.read_git(&unmerged).await.unwrap_or_default();
@@ -480,6 +528,14 @@ impl ProjectRoot {
             format!("`{branch}` 브랜치를 `{target_branch}`에 병합했습니다.")
         };
         Ok(MergeWorktreeResult { merged: true, branch: branch.to_owned(), target_branch, message })
+    }
+
+    /// Who commits, for a server that was never told.
+    async fn ident_args(&self) -> Result<Vec<&'static str>> {
+        if self.succeeds(&["var", "GIT_COMMITTER_IDENT"]).await? {
+            return Ok(Vec::new());
+        }
+        Ok(vec!["-c", "user.name=kame-shell", "-c", "user.email=kame-shell@localhost"])
     }
 
     pub fn is_git(&self) -> bool {
@@ -985,5 +1041,48 @@ mod tests {
         assert_eq!(root.count_changes().await.unwrap(), 0);
         assert!(!root.is_merging().await.unwrap());
         assert_eq!(root.read("a.txt").await.unwrap().content, "ours\n");
+    }
+
+    #[tokio::test]
+    async fn finished_work_is_committed_and_merged_only_if_clean() {
+        let (_dir, root) = repository().await;
+        let repo = root.path().as_std_path();
+        let (path, branch) = root.add_worktree("job", None).await.unwrap();
+        let wt = path.as_std_path();
+        let finish = |message: &'static str| {
+            let (branch, wt) = (branch.clone(), wt.to_owned());
+            async move { merge_finished_worktree(repo, &wt, &branch, "main", message).await }
+        };
+
+        // Uncommitted files are committed, then fast-forwarded.
+        std::fs::write(wt.join("new.txt"), "n\n").unwrap();
+        let done = finish("add new").await.unwrap();
+        assert_eq!(done, FinishedWork::Merged { target: "main".into() });
+        assert_eq!(root.read_git(&["log", "-1", "--format=%s"]).await.unwrap().trim(), "add new");
+        assert!(repo.join("new.txt").exists());
+        remove_worktree(repo, wt, Some(&branch), true).await.unwrap();
+        assert!(!root.has_branch(&branch).await.unwrap());
+
+        // A dirty project folder, or another branch, keeps the branch.
+        let (path, branch) = root.add_worktree("job", None).await.unwrap();
+        let wt = path.as_std_path();
+        std::fs::write(wt.join("two.txt"), "2\n").unwrap();
+        root.write("dirty", "x".into()).await.unwrap();
+        let kept = merge_finished_worktree(repo, wt, &branch, "main", "two").await.unwrap();
+        assert!(matches!(kept, FinishedWork::Kept { .. }), "{kept:?}");
+        std::fs::remove_file(repo.join("dirty")).unwrap();
+        root.run_git(&["switch", "-q", "-c", "other"]).await.unwrap();
+        let kept = merge_finished_worktree(repo, wt, &branch, "main", "two").await.unwrap();
+        assert!(matches!(kept, FinishedWork::Kept { .. }), "{kept:?}");
+        root.run_git(&["switch", "-q", "main"]).await.unwrap();
+
+        // Conflicts are undone.
+        commit(&root, "two.txt", "ours\n").await;
+        let head = root.read_git(&["rev-parse", "HEAD"]).await.unwrap();
+        let kept = merge_finished_worktree(repo, wt, &branch, "main", "two").await.unwrap();
+        assert!(matches!(kept, FinishedWork::Kept { .. }), "{kept:?}");
+        assert_eq!(root.read_git(&["rev-parse", "HEAD"]).await.unwrap(), head);
+        assert!(!root.is_merging().await.unwrap());
+        assert!(root.has_branch(&branch).await.unwrap());
     }
 }

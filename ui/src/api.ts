@@ -766,6 +766,8 @@ export const api = {
 
 export interface LiveVoiceContextParams {
   nodeId?: string | null;
+  /** The node of the machine this UI runs on, if the server knows it. */
+  deviceNodeId?: string | null;
   projectId?: string | null;
   expressions?: string[];
   /** The character the user sees; left out for the orb. */
@@ -778,6 +780,7 @@ export async function liveVoiceUrl(context?: LiveVoiceContextParams): Promise<st
   // `speech`: this client can play what TTS says, not only the model's PCM.
   const query = new URLSearchParams({ token, speech: "1" });
   if (context?.nodeId) query.set("node_id", context.nodeId);
+  if (context?.deviceNodeId) query.set("device_node_id", context.deviceNodeId);
   if (context?.projectId) query.set("project_id", context.projectId);
   if (context?.expressions && context.expressions.length > 0) {
     query.set("expressions", JSON.stringify(context.expressions));

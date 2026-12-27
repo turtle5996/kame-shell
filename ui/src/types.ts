@@ -765,6 +765,15 @@ export interface PermissionRequest {
   decided_at?: string | null;
 }
 
+/** The AI's input on a node's screen, in screen points; keys have no position. */
+export interface ComputerPointer {
+  node_id: string;
+  action: "click" | "type" | "hotkey";
+  x: number | null;
+  y: number | null;
+  text_preview: string | null;
+}
+
 export type ClientEvent =
   | { type: "worker.updated"; data: WorkerInfo }
   | { type: "permission.requested"; data: PermissionRequest }
@@ -778,6 +787,7 @@ export type ClientEvent =
   | { type: "automation.triggered"; data: { automation_id: string; run_id: string; status: string } }
   | { type: "browser.updated"; data: BrowserState }
   | { type: "node.activity"; data: NodeActivity }
+  | { type: "computer.pointer"; data: ComputerPointer }
   | { type: "task.status"; data: TaskStatus }
   /** Sent by this window only, around each message it posts. */
   | { type: "local.turn"; data: { session_id: string; active: boolean } }

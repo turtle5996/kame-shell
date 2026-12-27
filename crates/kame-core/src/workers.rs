@@ -16,7 +16,7 @@ use axum::{
     Json, Router,
 };
 use futures::future::join_all;
-use kame_node::ProjectRoot;
+use kame_node::{FinishedWork, ProjectRoot};
 use kame_protocol::*;
 use reqwest::Method;
 use sqlx::{sqlite::SqliteRow, Row};
@@ -226,9 +226,17 @@ async fn existing_worktree(core: &Core, project: Option<&Project>, id: &str) -> 
 /// Removes the worktree that a worker made once it has ended, so that only the
 /// branch is left with what it committed. The branch goes too if it holds nothing
 /// new. Kept while it has uncommitted changes or somebody else works in it.
-async fn clean_up(core: &Core, worker_id: &str, worktree: &Worktree) -> Result<bool> {
+///
+/// With `merge` (the base branch and the commit message) the work is committed and
+/// merged into the base first, if that is safe. Returns what to tell about it.
+async fn clean_up(
+    core: &Core,
+    worker_id: &str,
+    worktree: &Worktree,
+    merge: Option<(&str, &str)>,
+) -> Result<Option<String>> {
     if !worktree.branch.starts_with(WORKER_BRANCH) {
-        return Ok(false);
+        return Ok(None);
     }
     let project = core.store.project(&worktree.project_id).await?;
     let _changing = core.workers.worktrees.lock().await;
@@ -241,20 +249,39 @@ async fn clean_up(core: &Core, worker_id: &str, worktree: &Worktree) -> Result<b
     .await?;
     let sessions = core.store.worktree_session_ids(&worktree.id).await?;
     if others > 0 || chat::any_busy(core, &sessions) {
-        return Ok(false);
+        return Ok(None);
+    }
+    let (root, path) = (project.root_path.as_ref(), worktree.path.as_ref());
+    let branch = &worktree.branch;
+    let mut note = format!(
+        "(Its worktree was removed. What it committed is on branch `{branch}`, \
+         unless that held nothing new.)"
+    );
+    if let Some((base, title)) = merge {
+        match kame_node::merge_finished_worktree(root, path, branch, base, title).await {
+            Ok(FinishedWork::Merged { target }) => {
+                note = format!("(Its changes were merged into `{target}`; its worktree and branch `{branch}` were removed.)");
+            }
+            Ok(FinishedWork::Kept { reason }) => {
+                note = format!("(Kept branch `{branch}` for a manual merge into `{base}`: {reason}.)");
+            }
+            Err(error) => {
+                tracing::warn!(%error, worker_id, "cannot merge the work of a worker");
+                note = format!("(Kept branch `{branch}` for a manual merge into `{base}`: {error}.)");
+            }
+        }
     }
     let changes = match ProjectRoot::open(&worktree.path) {
         Ok(checkout) => checkout.count_changes().await.unwrap_or(1),
         Err(_) => 0,
     };
     if changes > 0 {
-        return Ok(false);
+        return Ok(None);
     }
-    let (root, path) = (project.root_path.as_ref(), worktree.path.as_ref());
-    kame_node::remove_worktree(root, path, Some(&worktree.branch), true).await?;
+    kame_node::remove_worktree(root, path, Some(branch), true).await?;
     core.store.delete_worktree(&worktree.id).await?;
     worktrees::announce(core, &project.id);
-    Ok(true)
+    Ok(Some(note))
 }
 
 // ---- handlers ----
@@ -493,7 +520,16 @@ pub(crate) async fn spawn(core: &AppState, new: SpawnWorkerRequest) -> Result<Wo
         (None, Some(id)) => (Some(existing_worktree(core, project.as_ref(), &id).await?), false),
         (None, None) => (None, false),
     };
-    let made = worktree.clone().filter(|_| own);
+    // What its work is merged into: where the project is now, unless told otherwise.
+    let base = match (&worktree, own, base) {
+        (Some(_), true, Some(base)) => Some(base),
+        (Some(_), true, None) => match project.as_ref().map(|p| ProjectRoot::open(&p.root_path)) {
+            Some(Ok(root)) => root.current_branch().await,
+            _ => None,
+        },
+        _ => None,
+    };
+    let made = worktree.clone().filter(|_| own).map(|w| (w, base));
 
     let same_node_project = project.as_ref().filter(|p| p.node_id == node.id);
     let session = CreateSession {
@@ -544,13 +580,20 @@ pub(crate) async fn spawn(core: &AppState, new: SpawnWorkerRequest) -> Result<Wo
     // Announced first, as it may end at once.
     core.emit(ClientEvent::TaskStatus(task));
     core.emit(ClientEvent::WorkerUpdated(worker.clone()));
-    start(core, &worker.id, session.id, new.prompt, made);
+    start(core, &worker.id, session.id, new.prompt, worker.title.clone(), made);
     Ok(worker)
 }
 
 /// Leaves the worker to itself, with a handle to cancel it. The worktree it made
 /// for itself is removed when it ends.
-fn start(core: &AppState, id: &str, session_id: String, prompt: String, made: Option<Worktree>) {
+fn start(
+    core: &AppState,
+    id: &str,
+    session_id: String,
+    prompt: String,
+    title: String,
+    made: Option<(Worktree, Option<String>)>,
+) {
     let (cancel, canceled) = oneshot::channel();
     let (finished, done) = watch::channel(());
     let handle = Handle { cancel: Some(cancel), done };
@@ -561,20 +604,18 @@ fn start(core: &AppState, id: &str, session_id: String, prompt: String, made: Op
         if let Err(error) = crate::permissions::close(&core, &session_id).await {
             tracing::warn!(%error, id, "cannot close the permission requests of a worker");
         }
+        let succeeded = matches!(outcome, Outcome::Done(_));
         match finish(&core.store, &id, outcome).await {
             Ok(Some(task)) => core.emit(ClientEvent::TaskStatus(task)),
             Ok(None) => {}
             Err(error) => tracing::error!(%error, id, "cannot record the end of a worker"),
         }
         // Once it has ended, so that of two in one worktree the last one cleans up.
-        if let Some(worktree) = made {
-            match clean_up(&core, &id, &worktree).await {
-                Ok(true) => {
-                    let note = format!(
-                        "\n\n(Its worktree was removed. What it committed is on branch `{}`, \
-                         unless that held nothing new.)",
-                        worktree.branch
-                    );
+        if let Some((worktree, base)) = made {
+            let merge = base.as_deref().filter(|_| succeeded).map(|base| (base, title.as_str()));
+            match clean_up(&core, &id, &worktree, merge).await {
+                Ok(Some(note)) => {
+                    let note = format!("\n\n{note}");
                     let query = "UPDATE workers SET output = output || ? WHERE id = ? AND output IS NOT NULL";
                     if let Err(error) =
                         sqlx::query(query).bind(note).bind(&id).execute(&core.store.db).await
@@ -582,7 +623,7 @@ fn start(core: &AppState, id: &str, session_id: String, prompt: String, made: Op
                         tracing::warn!(%error, id, "cannot note the removal of a worktree");
                     }
                 }
-                Ok(false) => {}
+                Ok(None) => {}
                 Err(error) => tracing::warn!(%error, id, "cannot remove the worktree of a worker"),
             }
         }

@@ -821,6 +821,8 @@ async fn computer_use_is_opt_in_and_announced() {
     let (status, _) = server.post(path, json!({"type": "click", "x": 1, "y": 1})).await;
     assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
     assert_eq!(next_event(&mut ws).await, activity("computer_use", true));
+    // The virtual cursor is shown before the input lands.
+    assert!(matches!(next_event(&mut ws).await, ClientEvent::ComputerPointer { .. }));
     assert_eq!(next_event(&mut ws).await, activity("computer_use", false));
 
     assert_eq!(set(false).await.1["computer_use_enabled"], false);
@@ -1861,7 +1863,8 @@ async fn chats_know_the_cluster_and_their_persona() {
     for part in [
         "kame-shell agent: Claude (Infra lead) on Hub.\n",
         "Nodes: Hub(hub), myserver(offline)\n",
-        "Runtime: kame-shell (NOT Orca; do not call orca CLI). Parallel workers: `kame worker spawn \
+        "Runtime: kame-shell (NOT Orca; do not call orca CLI). Live status",
+        "Parallel workers: `kame worker spawn \
          --ai <name> \"<prompt>\"`, `kame worker list`, `kame worker wait <id>`.\n",
         "run `kame ask <node> \"<msg>\"`",
         "New project/branch (shows in UI; reuse the same --name for the same git repo on another \

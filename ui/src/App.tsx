@@ -21,6 +21,7 @@ import { hasAi, isOffered, toSystems, withMainHost } from "./systems";
 import type { Project, Worktree } from "./types";
 import { useCore } from "./useCore";
 import { useOverlayBridge } from "./overlayBridge";
+import { usePointerBridge } from "./pointerBridge";
 import { LiveVoiceContext, useLiveVoice } from "./useLiveVoice";
 import { columnOf, useTasks } from "./useTasks";
 import { useVoice, VoiceContext } from "./useVoice";
@@ -77,8 +78,13 @@ export function App() {
     nodeId?: string;
     profileId?: string;
   } | null>(null);
-  const liveContextRef = useRef<{ nodeId: string | null; projectId: string | null }>({
+  const liveContextRef = useRef<{
+    nodeId: string | null;
+    deviceNodeId: string | null;
+    projectId: string | null;
+  }>({
     nodeId: null,
+    deviceNodeId: null,
     projectId: null,
   });
   const live = useLiveVoice(liveContextRef.current);
@@ -124,6 +130,7 @@ export function App() {
   const remoteShowing = serverId !== null && serverId === remote?.node.id;
   liveContextRef.current.nodeId =
     target?.project?.node_id ?? current?.node.id ?? mainHost?.id ?? null;
+  liveContextRef.current.deviceNodeId = core.machineNodeId;
   liveContextRef.current.projectId = target?.project?.id ?? null;
   const [defaultLiveBackend, setDefaultLiveBackend] = useState<string | null>(null);
   useEffect(() => {
@@ -133,6 +140,7 @@ export function App() {
       () => {},
     );
   }, [core.link]);
+  usePointerBridge(core.machineNodeId);
   useOverlayBridge({
     live,
     activeNodeName: nodes.find((n) => n.id === liveContextRef.current.nodeId)?.name ?? "",

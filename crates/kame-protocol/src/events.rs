@@ -95,6 +95,19 @@ pub enum ClientEvent {
     /// An update of the server itself started, finished or failed.
     #[serde(rename = "update.status")]
     UpdateStatus(NodeUpdateStatus),
+    /// The AI clicked, typed or pressed keys on a node's screen; the desktop app on
+    /// that machine draws a virtual cursor from it.
+    #[serde(rename = "computer.pointer")]
+    ComputerPointer {
+        node_id: String,
+        /// `click`, `type` or `hotkey`.
+        action: String,
+        /// Screen points of a click; none for keys, which leave the cursor where it is.
+        x: Option<i32>,
+        y: Option<i32>,
+        /// The typed text (cut short) or the keys joined by `+`.
+        text_preview: Option<String>,
+    },
 }
 
 #[cfg(test)]

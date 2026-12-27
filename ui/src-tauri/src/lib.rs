@@ -5,6 +5,7 @@ mod characters;
 mod finder;
 mod macos;
 mod overlay;
+mod pointer;
 
 use anyhow::{Context, Result};
 use kame_core::RemoteMainHost;
@@ -269,6 +270,7 @@ pub fn run() {
             characters::handle_scheme(ctx.app_handle(), &req)
         })
         .manage(Core::default())
+        .manage(pointer::PointerState::default())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_opener::init())
@@ -301,8 +303,11 @@ pub fn run() {
             overlay::overlay_set_expanded,
             overlay::overlay_set_layout,
             overlay::overlay_set_shortcut,
+            overlay::mic_set_shortcut,
             overlay::overlay_show_main,
-            overlay::overlay_is_visible
+            overlay::overlay_is_visible,
+            pointer::pointer_show,
+            pointer::pointer_take
         ])
         .run(tauri::generate_context!())
         .expect("failed to start the desktop app");

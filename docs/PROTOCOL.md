@@ -402,6 +402,7 @@ AI에게 작업을 맡겨 백그라운드에서 여러 개를 동시에 실행�
 | `projects.updated`, `automations.updated` | `{}` |
 | `worktrees.updated` | `{"project_id"}` |
 | `node.activity` | 아래 참조 |
+| `computer.pointer` | `{"node_id", "action", "x", "y", "text_preview"}` |
 | `message.delta` | `{"session_id", "message_id", "text"}` |
 | `message.done` | 전체 내용이 담긴 `Message` |
 | `message.failed` | `{"session_id", "message_id", "error"}` |
@@ -418,6 +419,7 @@ AI에게 작업을 맡겨 백그라운드에서 여러 개를 동시에 실행�
 
 - **`profiles.updated`**: `{"node_id": "nas"}`. 해당 노드의 AI 프로필이 추가 · 변경 · 삭제되었으므로 `GET /profiles`로 다시 불러옵니다.
 - **`projects.updated` · `worktrees.updated` · `automations.updated`**: 프로젝트, 해당 프로젝트의 워크트리, 자동화가 생성 · 변경 · 병합 · 삭제되었으므로 목록을 다시 불러옵니다. UI, `kame` CLI, HTTP API 중 어디서 바꿔도 발행합니다.
+- **`computer.pointer`**: Computer Use의 `click` · `type_text` · `hotkey`를 실행하기 직전에 발행합니다. `action`은 `click` | `type` | `hotkey`, `x`·`y`는 클릭 좌표(화면 포인트, 키 입력이면 `null`), `text_preview`는 입력한 글자(40자까지) 또는 `cmd+t`처럼 `+`로 이은 키입니다. 해당 컴퓨터의 데스크톱 앱이 가상 커서로 그립니다.
 - **`node.activity` (노드 간 통신 펄스)**: 채팅 턴이나 Computer Use 동작이 노드에서 시작될 때 `active: true`, 성공 · 실패와 관계없이 끝날 때 `active: false`로 발행합니다. 거부된 요청에는 발행하지 않습니다.
   ```json
   {"type": "node.activity", "data": {"from_node_id": "mac-studio", "to_node_id": "gpu-box", "kind": "chat", "active": true}}
