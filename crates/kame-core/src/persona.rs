@@ -299,6 +299,8 @@ pub(crate) async fn build_system_prompt(
         let _ = writeln!(
             prompt,
             "Runtime: kame-shell (NOT Orca; do not call orca CLI). \
+             Live status (always re-run instead of trusting old chat history): \
+             `kame status [--node <node>] [--project <name>]`.\n\
              Parallel workers: `kame worker spawn --ai <name> \"<prompt>\"`, \
              `kame worker list`, `kame worker wait <id>`.\n\
              Cross-node: run `kame ask <node> \"<msg>\"`.\n\

@@ -164,6 +164,12 @@ pub(crate) fn busy_info(core: &Core, session_id: &str) -> Option<String> {
     core.busy.lock().unwrap().get(session_id).map(|turn| turn.started_at.clone())
 }
 
+/// The sessions with a reply in progress, with when it was started.
+pub(crate) fn busy_sessions(core: &Core) -> Vec<(String, String)> {
+    let busy = core.busy.lock().unwrap();
+    busy.iter().map(|(id, turn)| (id.clone(), turn.started_at.clone())).collect()
+}
+
 /// Whether a reply is in progress in any of the sessions.
 pub(crate) fn any_busy(core: &Core, session_ids: &[String]) -> bool {
     let busy = core.busy.lock().unwrap();
@@ -417,7 +423,7 @@ async fn run(
         _ => None,
     };
     let shared = store.shared_memory().await?;
-    let system = persona::build_system_prompt(
+    let mut system = persona::build_system_prompt(
         core,
         &profile,
         &node,
@@ -426,6 +432,20 @@ async fn run(
         &shared,
     )
     .await?;
+    // Discord threads stay open for a long time, so inject the live overview
+    // into the system prompt on each turn (never persisted in chat history).
+    if session.source == "discord" {
+        let filter = crate::overview::OverviewFilter { limit: Some(10), ..Default::default() };
+        if let Ok(snap) = crate::overview::snapshot(core, &filter).await {
+            let summary = crate::overview::format_korean_summary(&snap, 10);
+            system.push_str(
+                "\n\n# Live kame-shell status (right now)\n\
+                 Always trust this snapshot over older messages in the chat history when answering \
+                 status questions. Run `kame status` if you need more detail or filtering.\n",
+            );
+            system.push_str(&summary);
+        }
+    }
     if profile.backend_type == BackendType::Cli {
         // Lets the agent run `kame` and keep its memory.
         saved.child_env = core.cli_env();

@@ -3,6 +3,7 @@ mod browser;
 mod client;
 mod computer;
 mod project;
+mod status;
 mod transfer;
 mod worker;
 mod worktree;
@@ -36,6 +37,8 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Show what is running and waiting across all servers and projects.
+    Status(status::Status),
     /// List and register servers.
     Nodes {
         #[command(subcommand)]
@@ -237,6 +240,7 @@ async fn main() -> Result<()> {
     let client = Client::new(&server, token);
     let json = args.json;
     match args.command {
+        Command::Status(wanted) => status::run(&client, wanted, json).await,
         Command::Nodes { command } => nodes(&client, command.unwrap_or(Nodes::List), json).await,
         Command::Projects { command } => {
             projects(&client, command.unwrap_or(Projects::List), json).await
@@ -647,6 +651,17 @@ mod tests {
         assert!(parse("kame worker wait").is_err());
         // The project is the one of the current directory.
         assert!(parse("kame worker spawn --worktree a x").is_ok());
+    }
+
+    #[test]
+    fn status_options_parse() {
+        let parse = |args: &str| Args::try_parse_from(args.split(' '));
+        let args = parse("kame status --node nas --project app --status review --limit 5 --json");
+        let Ok(Args { command: Command::Status(wanted), json: true, .. }) = args else { panic!() };
+        assert_eq!((wanted.node.as_deref(), wanted.project.as_deref()), (Some("nas"), Some("app")));
+        assert_eq!((wanted.status.as_deref(), wanted.limit), (Some("review"), Some(5)));
+        assert!(parse("kame status").is_ok());
+        assert!(parse("kame status --status nope").is_err());
     }
 
     #[test]

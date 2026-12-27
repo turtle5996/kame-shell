@@ -15,6 +15,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use futures::future::join_all;
 use kame_node::ProjectRoot;
 use kame_protocol::*;
 use reqwest::Method;
@@ -24,16 +25,13 @@ use std::{
     sync::Mutex,
     time::Duration,
 };
-use tokio::{
-    sync::{oneshot, watch},
-    task::JoinSet,
-};
+use tokio::sync::{oneshot, watch};
 
 const MAX_TITLE_CHARS: usize = 80;
 /// Marks a request already forwarded from another server, preventing recursion.
-const FORWARDED: &str = "x-kame-forwarded";
+pub(crate) const FORWARDED: &str = "x-kame-forwarded";
 /// Keeps an unreachable peer from stalling the worker list.
-const REMOTE_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const REMOTE_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -95,15 +93,6 @@ pub(crate) async fn find(store: &Store, id: &str) -> Result<WorkerInfo> {
         .fetch_optional(&store.db)
         .await?
         .ok_or_else(|| AppError::not_found("worker", id))
-}
-
-/// Running ones first, then the newest.
-pub(crate) async fn recent(store: &Store, limit: u32) -> Result<Vec<WorkerInfo>> {
-    let query = sqlx::query(
-        "SELECT * FROM workers
-         ORDER BY status = 'running' DESC, started_at DESC, rowid DESC LIMIT ?",
-    );
-    Ok(query.bind(limit).try_map(worker).fetch_all(&store.db).await?)
 }
 
 async fn insert(store: &Store, new: &WorkerInfo) -> Result<()> {
@@ -271,7 +260,7 @@ async fn clean_up(core: &Core, worker_id: &str, worktree: &Worktree) -> Result<b
 // ---- handlers ----
 
 /// Remote peers whose workers may be shown or canceled from this server.
-async fn reachable_peers(core: &Core) -> Result<Vec<Node>> {
+pub(crate) async fn reachable_peers(core: &Core) -> Result<Vec<Node>> {
     Ok(core
         .store
         .nodes()
@@ -282,7 +271,7 @@ async fn reachable_peers(core: &Core) -> Result<Vec<Node>> {
 }
 
 /// Maps a remote node's project ids to this server's ids for the same `(node_id, root_path)`.
-fn project_map(local: &[Project], node_id: &str, remote: &[Project]) -> HashMap<String, String> {
+pub(crate) fn project_map(local: &[Project], node_id: &str, remote: &[Project]) -> HashMap<String, String> {
     let by_path: HashMap<&str, &str> = local
         .iter()
         .filter(|p| p.node_id == node_id)
@@ -294,12 +283,17 @@ fn project_map(local: &[Project], node_id: &str, remote: &[Project]) -> HashMap<
         .collect()
 }
 
-/// Rewrites a worker reported by `node_id` so its project and AI profile match this server.
+/// Rewrites a worker reported by `node_id` so its node, project and AI profile match
+/// this server. `own_id` is what the node calls itself.
 fn map_remote_worker(
     mut worker: WorkerInfo,
     node_id: &str,
+    own_id: Option<&str>,
     projects: &HashMap<String, String>,
 ) -> WorkerInfo {
+    if own_id == Some(worker.node_id.as_str()) {
+        worker.node_id = node_id.to_owned();
+    }
     if let Some(id) = worker.project_id.as_deref().and_then(|id| projects.get(id)) {
         worker.project_id = Some(id.clone());
     }
@@ -314,14 +308,17 @@ async fn fetch_remote_workers(core: &Core, node: &Node, local_projects: &[Projec
     let get = |path: &str| {
         remote.send(remote.request(Method::GET, path).header(FORWARDED, "1").timeout(REMOTE_TIMEOUT))
     };
-    let (workers, projects) = tokio::join!(get("/workers"), get("/projects"));
+    let (workers, projects, own) =
+        tokio::join!(get("/workers"), get("/projects"), get("/node"));
     let Ok(workers): Result<Vec<WorkerInfo>> = workers.and_then(|v| remote.decode(v)) else {
         return Vec::new();
     };
     let remote_projects: Vec<Project> =
         projects.and_then(|v| remote.decode(v)).unwrap_or_default();
     let projects = project_map(local_projects, &node.id, &remote_projects);
-    workers.into_iter().map(|w| map_remote_worker(w, &node.id, &projects)).collect()
+    let own: Option<Node> = own.and_then(|v| remote.decode(v)).ok();
+    let own_id = own.as_ref().map(|n| n.id.as_str());
+    workers.into_iter().map(|w| map_remote_worker(w, &node.id, own_id, &projects)).collect()
 }
 
 /// Finds or cancels a worker on one of the connected peers.
@@ -347,7 +344,13 @@ async fn remote_worker_request(
             .and_then(|v| remote.decode(v))
             .unwrap_or_default();
         let projects = project_map(&local_projects, &node.id, &remote_projects);
-        return Some(map_remote_worker(worker, &node.id, &projects));
+        let own: Option<Node> = remote
+            .send(remote.request(Method::GET, "/node").header(FORWARDED, "1").timeout(REMOTE_TIMEOUT))
+            .await
+            .and_then(|v| remote.decode(v))
+            .ok();
+        let own_id = own.as_ref().map(|n| n.id.as_str());
+        return Some(map_remote_worker(worker, &node.id, own_id, &projects));
     }
     None
 }
@@ -365,33 +368,71 @@ fn merge_workers(local: Vec<WorkerInfo>, remote: Vec<WorkerInfo>) -> Vec<WorkerI
     all
 }
 
+/// Those started by this server, newest first.
+pub(crate) async fn list_local(store: &Store) -> Result<Vec<WorkerInfo>> {
+    let query = sqlx::query("SELECT * FROM workers ORDER BY started_at DESC, rowid DESC");
+    Ok(query.try_map(worker).fetch_all(&store.db).await?)
+}
+
+/// Newest first, including workers started directly on connected peers.
+pub(crate) async fn list_all(core: &Core) -> Result<Vec<WorkerInfo>> {
+    let local = list_local(&core.store).await?;
+    let peers = reachable_peers(core).await.unwrap_or_default();
+    if peers.is_empty() {
+        return Ok(local);
+    }
+    let projects = core.store.projects().await.unwrap_or_default();
+    let fetches = peers.iter().map(|node| fetch_remote_workers(core, node, &projects));
+    let remote = join_all(fetches).await.into_iter().flatten().collect();
+    Ok(merge_workers(local, remote))
+}
+
+/// The worker on this server, or else on a connected peer.
+pub(crate) async fn find_any(core: &Core, id: &str) -> Result<WorkerInfo> {
+    match find(&core.store, id).await {
+        Err(err) if err.status == StatusCode::NOT_FOUND => {
+            remote_worker_request(core, id, Method::GET, &format!("/workers/{id}")).await.ok_or(err)
+        }
+        found => found,
+    }
+}
+
+/// Stops a worker of this server and returns it once it has stopped. One that
+/// has ended stays as it is.
+async fn cancel_local(core: &Core, id: &str) -> Result<WorkerInfo> {
+    let handle = core.workers.running.lock().unwrap().get_mut(id).map(|handle| {
+        if let Some(cancel) = handle.cancel.take() {
+            // Fails if the worker is just about to end by itself.
+            let _ = cancel.send(());
+        }
+        handle.done.clone()
+    });
+    if let Some(mut done) = handle {
+        let _ = done.changed().await;
+    }
+    find(&core.store, id).await
+}
+
+/// Like [`cancel_local`], also for a worker on a connected peer.
+pub(crate) async fn cancel_any(core: &Core, id: &str) -> Result<WorkerInfo> {
+    match cancel_local(core, id).await {
+        Err(err) if err.status == StatusCode::NOT_FOUND => {
+            let path = format!("/workers/{id}/cancel");
+            remote_worker_request(core, id, Method::POST, &path).await.ok_or(err)
+        }
+        canceled => canceled,
+    }
+}
+
 /// Newest first. When not forwarded, also gathers workers started directly on connected peers.
 async fn list_workers(
     State(core): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<WorkerInfo>>> {
-    let query = sqlx::query("SELECT * FROM workers ORDER BY started_at DESC, rowid DESC");
-    let local = query.try_map(worker).fetch_all(&core.store.db).await?;
     if headers.contains_key(FORWARDED) {
-        return Ok(Json(local));
+        return Ok(Json(list_local(&core.store).await?));
     }
-    let peers = reachable_peers(&core).await.unwrap_or_default();
-    if peers.is_empty() {
-        return Ok(Json(local));
-    }
-    let local_projects = core.store.projects().await.unwrap_or_default();
-    let mut tasks = JoinSet::new();
-    for node in peers {
-        let (core, projects) = (core.clone(), local_projects.clone());
-        tasks.spawn(async move { fetch_remote_workers(&core, &node, &projects).await });
-    }
-    let mut remote = Vec::new();
-    while let Some(res) = tasks.join_next().await {
-        if let Ok(rows) = res {
-            remote.extend(rows);
-        }
-    }
-    Ok(Json(merge_workers(local, remote)))
+    Ok(Json(list_all(&core).await?))
 }
 
 async fn get_worker(
@@ -399,16 +440,10 @@ async fn get_worker(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<WorkerInfo>> {
-    match find(&core.store, &id).await {
-        Ok(worker) => Ok(Json(worker)),
-        Err(err) if err.status == StatusCode::NOT_FOUND && !headers.contains_key(FORWARDED) => {
-            remote_worker_request(&core, &id, Method::GET, &format!("/workers/{id}"))
-                .await
-                .map(Json)
-                .ok_or(err)
-        }
-        Err(err) => Err(err),
+    if headers.contains_key(FORWARDED) {
+        return Ok(Json(find(&core.store, &id).await?));
     }
+    Ok(Json(find_any(&core, &id).await?))
 }
 
 async fn spawn_worker(
@@ -593,26 +628,10 @@ async fn cancel_worker(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<WorkerInfo>> {
-    let handle = core.workers.running.lock().unwrap().get_mut(&id).map(|handle| {
-        if let Some(cancel) = handle.cancel.take() {
-            // Fails if the worker is just about to end by itself.
-            let _ = cancel.send(());
-        }
-        handle.done.clone()
-    });
-    if let Some(mut done) = handle {
-        let _ = done.changed().await;
+    if headers.contains_key(FORWARDED) {
+        return Ok(Json(cancel_local(&core, &id).await?));
     }
-    match find(&core.store, &id).await {
-        Ok(worker) => Ok(Json(worker)),
-        Err(err) if err.status == StatusCode::NOT_FOUND && !headers.contains_key(FORWARDED) => {
-            remote_worker_request(&core, &id, Method::POST, &format!("/workers/{id}/cancel"))
-                .await
-                .map(Json)
-                .ok_or(err)
-        }
-        Err(err) => Err(err),
-    }
+    Ok(Json(cancel_any(&core, &id).await?))
 }
 
 #[cfg(test)]
@@ -695,6 +714,7 @@ mod tests {
         let mapped = map_remote_worker(
             worker("w1", "claude", Some("spoke-proj"), "2026-01-01T00:00:02Z"),
             "mac",
+            Some("local-mac"),
             &map,
         );
         assert_eq!(mapped.project_id.as_deref(), Some("hub-proj"));
@@ -703,6 +723,7 @@ mod tests {
         let already_prefixed = map_remote_worker(
             worker("w2", "mac:antigravity", Some("unknown"), "2026-01-01T00:00:03Z"),
             "mac",
+            None,
             &map,
         );
         assert_eq!(already_prefixed.ai_profile_id, "mac:antigravity");

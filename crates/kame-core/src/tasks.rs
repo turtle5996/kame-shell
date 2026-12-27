@@ -118,12 +118,16 @@ fn set_status(task: &mut TaskItem, status: TaskStatus) {
     }
 }
 
+/// Newest first.
+pub(crate) async fn list(store: &Store) -> Result<Vec<TaskItem>> {
+    let query = sqlx::query("SELECT * FROM tasks ORDER BY created_at DESC, rowid DESC");
+    Ok(query.try_map(task).fetch_all(&store.db).await?)
+}
+
 // ---- handlers ----
 
-/// Newest first.
 async fn list_tasks(State(core): State<AppState>) -> Result<Json<Vec<TaskItem>>> {
-    let query = sqlx::query("SELECT * FROM tasks ORDER BY created_at DESC, rowid DESC");
-    Ok(Json(query.try_map(task).fetch_all(&core.store.db).await?))
+    Ok(Json(list(&core.store).await?))
 }
 
 async fn create_task(

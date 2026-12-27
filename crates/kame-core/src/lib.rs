@@ -21,6 +21,7 @@ mod discovery;
 mod error;
 mod failover;
 mod mesh;
+mod overview;
 mod pair;
 mod permissions;
 mod persona;

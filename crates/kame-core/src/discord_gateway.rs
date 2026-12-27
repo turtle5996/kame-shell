@@ -366,6 +366,8 @@ enum VoiceCommand {
     /// To the voice channel with this ID, or the one the author is in.
     Join(Option<String>),
     Leave,
+    /// Live status across all nodes and projects, optionally filtered by name.
+    Status(Option<String>),
 }
 
 fn voice_command(text: &str) -> Option<VoiceCommand> {
@@ -376,6 +378,7 @@ fn voice_command(text: &str) -> Option<VoiceCommand> {
             channel.map(|id| id.trim_start_matches("<#").trim_end_matches('>').to_owned()),
         ),
         ("!leave" | "/leave", None) => VoiceCommand::Leave,
+        ("!status" | "/status", filter) => VoiceCommand::Status(filter.map(str::to_owned)),
         _ => return None,
     };
     // Anything longer is a sentence.
@@ -680,13 +683,14 @@ async fn respond(core: &AppState, bot: &Bot, question: Question) -> Result<(), S
     for (i, part) in split(&reply, MAX_REPLY_CHARS).into_iter().enumerate() {
         let mut body = json!({
             "content": part,
-            // What an AI writes must not be able to ping anybody.
+            // What an AI writes must not be able to ping anybody; only the reply ping fires.
             "allowed_mentions": {"parse": []},
         });
         if i == 0 {
             // The question may have been deleted meanwhile.
             body["message_reference"] =
                 json!({"message_id": question.message_id, "fail_if_not_exists": false});
+            body["allowed_mentions"] = json!({"parse": [], "replied_user": true});
         }
         core.discord.call(&bot.token, Method::POST, &format!("{channel}/messages"), &body).await?;
     }
@@ -711,6 +715,15 @@ async fn answer(core: &AppState, bot: &Bot, question: &Question) -> Result<Strin
             true => "👋 Left the voice channel.".into(),
             false => "I am not in a voice channel.".into(),
         }),
+        Some(VoiceCommand::Status(project)) => {
+            let filter = crate::overview::OverviewFilter {
+                project,
+                limit: Some(10),
+                ..Default::default()
+            };
+            let snap = crate::overview::snapshot(core, &filter).await?;
+            Ok(crate::overview::format_korean_summary(&snap, 10))
+        }
         None => ask(core, bot, question).await,
     }
 }
@@ -942,7 +955,12 @@ mod tests {
         assert_eq!(voice_command("!join  123"), join(Some("123")));
         assert_eq!(voice_command("/join <#123>"), join(Some("123")));
         assert_eq!(voice_command("!leave"), Some(VoiceCommand::Leave));
-        for other in ["", "join", "!joined", "!join us for dinner", "!leave it", "a !join"] {
+        assert_eq!(voice_command("!status"), Some(VoiceCommand::Status(None)));
+        assert_eq!(
+            voice_command("/status kame-shell"),
+            Some(VoiceCommand::Status(Some("kame-shell".into())))
+        );
+        for other in ["", "join", "!joined", "!join us for dinner", "!leave it", "a !join", "!status a b"] {
             assert_eq!(voice_command(other), None, "{other}");
         }
     }

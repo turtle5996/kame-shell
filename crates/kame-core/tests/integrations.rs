@@ -493,7 +493,7 @@ async fn discord_bots_are_online_and_answer() {
     assert_eq!(sent[1].1, format!("Bot {BOT}"));
     assert_eq!(sent[1].2["content"], "echo:gd");
     assert_eq!(sent[1].2["message_reference"]["message_id"], "3");
-    assert_eq!(sent[1].2["allowed_mentions"], json!({"parse": []}));
+    assert_eq!(sent[1].2["allowed_mentions"], json!({"parse": [], "replied_user": true}));
 
     // Elsewhere, it answers when it is mentioned. Long replies come in parts.
     gateway.message("4", "7", "<@900> long", json!({})).await;
@@ -502,6 +502,8 @@ async fn discord_bots_are_online_and_answer() {
         sent[1..].iter().map(|s| s.2["content"].as_str().unwrap().len()).collect();
     assert_eq!(lengths, [1950, 1950, 100]);
     assert!(sent[1].2["message_reference"].is_object() && sent[2].2["message_reference"].is_null());
+    assert_eq!(sent[1].2["allowed_mentions"], json!({"parse": [], "replied_user": true}));
+    assert_eq!(sent[2].2["allowed_mentions"], json!({"parse": []}));
 
     // A channel is one chat, and attached files are part of it.
     let files = json!({"attachments": [

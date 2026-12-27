@@ -48,7 +48,7 @@ fn gemini_setup() {
     assert_eq!(parameters["properties"]["project"]["type"], "STRING");
     assert_eq!(parameters["required"], json!(["node", "message"]));
     assert_eq!(tools[1]["parameters"]["properties"]["project"]["type"], "STRING");
-    assert_eq!(tools[1]["parameters"]["required"], json!(["ai", "prompt"]));
+    assert_eq!(tools[1]["parameters"]["required"], json!(["prompt"]));
     assert_eq!(tools[2]["name"], WORKER_STATUS);
     assert_eq!(tools[2]["parameters"]["properties"]["id"]["type"], "STRING");
     assert_eq!(tools[2]["parameters"]["required"], json!([]));
@@ -926,18 +926,104 @@ async fn workers_are_described() {
         .await
         .unwrap();
     }
+    sqlx::query("UPDATE workers SET finished_at = '2026-01-01T00:05:00Z', worktree_path = '/a/fix' WHERE id = 'w1'")
+        .execute(&server.core.store.db)
+        .await
+        .unwrap();
+    let ai = server.core.store.profile("claude").await.unwrap().name;
     let list = status(json!({"id": " "})).await.unwrap();
     let lines: Vec<_> = list.lines().collect();
+    assert!(lines[0].starts_with(&format!("long task [running] (n, {ai}, ")), "{list}");
+    assert!(lines[0].ends_with(" 경과, ID w3)"), "{list}");
+    assert_eq!(lines[1], format!("new build [done] (n, {ai}, ID w2)"));
     assert_eq!(
-        lines,
-        [
-            "long task [running] (ID w3)",
-            "new build [done] (ID w2)",
-            "old fix [done] (ID w1): fixed the bug"
-        ]
+        lines[2],
+        format!("old fix [done] (n, {ai}, worktree fix, 5분 걸림, ID w1): fixed the bug")
     );
+    assert_eq!(lines.len(), 3);
     assert_eq!(status(json!({"id": "w1"})).await.unwrap(), lines[2]);
     assert!(status(json!({"id": "nope"})).await.is_err());
+
+    let run = |name: &str, arguments| {
+        let (core, call) = (server.core.clone(), call("1", name, arguments));
+        async move { run_tool(&core, &call, &LiveContext::default()).await }
+    };
+    // One that has ended stays as it is.
+    let ended = run(CANCEL_WORKER, json!({"id": "w1"})).await.unwrap();
+    assert!(ended.starts_with("워커가 이미 끝나 있어") && ended.contains("ID w1"), "{ended}");
+    assert!(run(CANCEL_WORKER, json!({"id": "nope"})).await.is_err());
+    assert!(run(CANCEL_WORKER, json!({})).await.is_err());
+
+    let running = run(PROJECT_STATUS, json!({})).await.unwrap();
+    assert!(running.starts_with("[실행 중 워커 1건]\n- long task (n, "), "{running}");
+    assert!(!running.contains("w1"), "{running}");
+    // The count is of all of them, however few are listed.
+    for limit in [json!("1"), json!(1)] {
+        let done = run(PROJECT_STATUS, json!({"status": "done", "limit": limit})).await.unwrap();
+        assert!(done.starts_with("[끝난 워커 2건]\n- [완료] new build"), "{done}");
+        assert!(done.ends_with("- 외 1건"), "{done}");
+    }
+    assert!(run(PROJECT_STATUS, json!({"status": "nope"})).await.is_err());
+    assert!(run(PROJECT_STATUS, json!({"node": "nope"})).await.is_err());
+}
+
+#[tokio::test]
+async fn tools_take_an_ai_model_and_effort() {
+    let server = Server::start().await;
+    let node = server.core.store.node(&server.core.local_node_id).await.unwrap();
+    let main = node.primary_ai_profile_id.clone().unwrap();
+    let profiles = server.core.store.profiles().await.unwrap();
+    let other = profiles.iter().find(|p| p.id != main).unwrap();
+    // The saved model is one of the main AI.
+    let ctx = LiveContext { computer_use_model: Some("saved".into()), ..Default::default() };
+    let run = |name: &str, arguments| {
+        let (core, call, ctx) = (server.core.clone(), call("1", name, arguments), ctx.clone());
+        async move { run_tool(&core, &call, &ctx).await }
+    };
+
+    let text = instructions(&server.core, &ctx, None, None, None).await.unwrap();
+    let line = format!("- {}(ID {}, {}, 메인 호스트): ", node.name, node.id, node.mode);
+    let line = text.lines().find(|l| l.starts_with(&line)).expect(&text);
+    assert!(line.contains(&format!("{}(ID {}, 기본 모델 ", other.name, other.id)), "{line}");
+    assert_eq!(line.matches("메인 AI").count(), 1, "{line}");
+
+    run(ASK_NODE, json!({"node": node.name, "message": "hi", "ai": other.id, "model": "m", "effort": "High"}))
+        .await
+        .unwrap();
+    run(COMPUTER_TASK, json!({"goal": "hi", "ai": other.id, "effort": "low"})).await.unwrap();
+    run(COMPUTER_TASK, json!({"goal": "hi"})).await.unwrap();
+    let started = run(
+        SPAWN_WORKER,
+        json!({"prompt": "fix it", "title": "T", "node": node.name, "ai": other.id, "model": "w", "effort": "max"}),
+    )
+    .await
+    .unwrap();
+    assert!(started.contains(&format!("({}, {}, ", node.name, other.name)), "{started}");
+    assert!(started.starts_with("워커를 시작했습니다: T [running]"), "{started}");
+
+    let sessions = server.core.store.sessions(None, None).await.unwrap();
+    let mut used: Vec<_> = sessions
+        .iter()
+        .map(|s| (s.ai_profile_id.as_str(), s.model.as_deref(), s.effort.as_deref()))
+        .collect();
+    used.sort_by_key(|(_, model, _)| *model);
+    let other = other.id.as_str();
+    assert_eq!(
+        used,
+        [
+            (other, None, Some("low")),
+            (other, Some("m"), Some("high")),
+            (main.as_str(), Some("saved"), None),
+            (other, Some("w"), Some("max")),
+        ]
+    );
+
+    for (tool, text) in [(ASK_NODE, "message"), (COMPUTER_TASK, "goal"), (SPAWN_WORKER, "prompt")] {
+        let error = run(tool, json!({"node": node.name, text: "hi", "ai": "nope"})).await;
+        assert!(error.unwrap_err().message.contains("has no AI `nope`"), "{tool}");
+    }
+    // A worktree needs a project.
+    assert!(run(SPAWN_WORKER, json!({"prompt": "x", "worktree": "a"})).await.is_err());
 }
 
 #[tokio::test]
