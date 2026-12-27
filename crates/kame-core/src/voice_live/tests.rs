@@ -1167,6 +1167,39 @@ fn background_result_note_escapes_untrusted_text() {
     assert_eq!(parsed["data"], "timeout");
 }
 
+#[test]
+fn background_result_message_prompts_announcement_and_keeps_json_boundary() {
+    let message = background_result_message(SPAWN_WORKER, &Ok("빌드 성공".into()));
+    let (header, json_part) = message.split_once('\n').unwrap();
+    assert!(header.contains("백그라운드 작업 완료 알림"));
+    let parsed: Value = serde_json::from_str(json_part).unwrap();
+    assert_eq!(parsed["tool"], SPAWN_WORKER);
+    assert_eq!(parsed["status"], "ok");
+    assert_eq!(parsed["data"], "빌드 성공");
+}
+
+#[tokio::test]
+async fn collect_finished_workers_recovers_missed_worker_updates() {
+    let server = Server::start().await;
+    sqlx::query(
+        "INSERT INTO workers (id, title, status, node_id, ai_profile_id, output, started_at)
+         VALUES ('w-done', 'done job', 'done', ?, 'ai', 'ok', '2026-01-01T00:00:00Z'),
+                ('w-run', 'run job', 'running', ?, 'ai', NULL, '2026-01-01T00:00:00Z')",
+    )
+    .bind(&server.core.local_node_id)
+    .bind(&server.core.local_node_id)
+    .execute(&server.core.store.db)
+    .await
+    .unwrap();
+    let started: Arc<Mutex<HashSet<String>>> =
+        Arc::new(Mutex::new(["w-done".into(), "w-run".into(), "w-missing".into()].into()));
+    let found = collect_finished_workers(&server.core, &started).await;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, "w-done");
+    let remaining: HashSet<String> = started.lock().unwrap().clone();
+    assert_eq!(remaining, HashSet::from(["w-run".to_owned()]));
+}
+
 #[tokio::test]
 async fn instructions_include_main_ai_persona_and_recent_calls() {
     use crate::voice_live_log::{add, start};

@@ -514,7 +514,7 @@ export function useVoice(online: boolean, covered: boolean) {
 
   const listen = useCallback(
     (target: VoiceTarget) => {
-      if (capture.current) return;
+      if (capture.current || covered) return;
       // Barge-in: the user has the word.
       hush();
       setInterim("");
@@ -576,7 +576,7 @@ export function useVoice(online: boolean, covered: boolean) {
           }),
       );
     },
-    [hush, endLoop, finishReply],
+    [covered, hush, endLoop, finishReply],
   );
 
   useEffect(() => {
@@ -596,7 +596,7 @@ export function useVoice(online: boolean, covered: boolean) {
   /** Started by the user. In the hands-free mode it begins a conversation that goes on until `endLoop`. */
   const startListening = useCallback(
     (target: VoiceTarget) => {
-      if (capture.current) return;
+      if (capture.current || covered) return;
       setError("");
       if (latest.current.voice_mode === "hands_free_vad" && loop.current?.target !== target) {
         endLoop();
@@ -605,7 +605,7 @@ export function useVoice(online: boolean, covered: boolean) {
       }
       listen(target);
     },
-    [listen, endLoop],
+    [covered, listen, endLoop],
   );
 
   const register = useCallback(

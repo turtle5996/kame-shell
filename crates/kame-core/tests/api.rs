@@ -828,12 +828,12 @@ async fn computer_use_is_opt_in_and_announced() {
     assert_eq!(set(false).await.1["computer_use_enabled"], false);
     assert_eq!(server.post(path, windows.clone()).await.0, StatusCode::FORBIDDEN);
 
-    // Other machines can only be controlled through their own server.
+    // Other machines must be connected so consent propagates to their own server.
     let remote = json!({"id": "mini", "name": "Mini", "os": "macos", "has_gui": true});
     server.post("/nodes", remote).await;
     let path = "/nodes/mini/computer-use";
     let (status, _) = server.call(Method::PATCH, path, json!({"computer_use_enabled": true})).await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(server.post(path, windows.clone()).await.0, StatusCode::BAD_REQUEST);
     let unknown = server.post("/nodes/nope/computer-use", windows).await;
     assert_eq!(unknown.0, StatusCode::NOT_FOUND);
@@ -1760,17 +1760,23 @@ async fn remote_files_and_desktops_are_proxied() {
     assert_eq!(a.say(&chat, "hi").await.0, StatusCode::OK);
     assert_eq!(b.get("/sessions").await.1[0]["project_id"], projects[0]["id"]);
 
-    // Computer Use needs consent on both machines.
+    // Toggling Computer Use on the hub propagates consent to the remote machine.
     let desktop = "/nodes/myserver/computer-use";
     let windows = json!({"type": "list_windows"});
-    for server in [&a, &b] {
-        assert_eq!(a.post(desktop, windows.clone()).await.0, StatusCode::FORBIDDEN);
-        server.call(Method::PATCH, desktop, json!({"computer_use_enabled": true})).await;
-    }
-    let (status, result) = a.post(desktop, windows).await;
+    assert_eq!(a.post(desktop, windows.clone()).await.0, StatusCode::FORBIDDEN);
+    let (status, updated) = a.call(Method::PATCH, desktop, json!({"computer_use_enabled": true})).await;
+    assert_eq!((status, &updated["computer_use_enabled"]), (StatusCode::OK, &json!(true)));
+    assert_eq!(b.get("/node").await.1["computer_use_enabled"], json!(true));
+    let (status, result) = a.post(desktop, windows.clone()).await;
     assert_eq!((status, &result["windows"][0]["app"]), (StatusCode::OK, &json!("Editor")));
     let click = json!({"type": "click", "x": 1, "y": 1});
     assert_eq!(a.post(desktop, click).await.0, StatusCode::NOT_IMPLEMENTED);
+
+    // Turning it off on the hub also revokes it on the remote machine.
+    let (status, updated) = a.call(Method::PATCH, desktop, json!({"computer_use_enabled": false})).await;
+    assert_eq!((status, &updated["computer_use_enabled"]), (StatusCode::OK, &json!(false)));
+    assert_eq!(b.get("/node").await.1["computer_use_enabled"], json!(false));
+    assert_eq!(a.post(desktop, windows).await.0, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]

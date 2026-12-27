@@ -14,8 +14,8 @@ use axum::http::StatusCode;
 use futures::{SinkExt, StreamExt};
 use kame_protocol::{
     Attachment, CancelResponse, ClientEvent, ComputerUseAction, CreateProject, CreateSession, Node,
-    PermissionRequest, PostMessage, PostMessageResponse, Project, Role, Session, SwitchModel,
-    Worktree,
+    PermissionRequest, PostMessage, PostMessageResponse, Project, Role, Session, SetComputerUse,
+    SwitchModel, Worktree,
 };
 use reqwest::{Method, RequestBuilder};
 use serde::{de::DeserializeOwned, Serialize};
@@ -226,6 +226,12 @@ impl Remote {
             Ok(Err(error)) => tracing::warn!(%error, "cannot cancel the remote chat"),
             Err(_) => tracing::warn!("canceling the remote chat timed out"),
         }
+    }
+
+    pub async fn set_computer_use(&self, enabled: bool) -> Result<Node> {
+        let path = format!("/nodes/{}/computer-use", self.own_id().await?);
+        let body = SetComputerUse { computer_use_enabled: enabled };
+        self.decode(self.execute(Method::PATCH, &path, &body, ACTION_TIMEOUT).await?)
     }
 
     pub async fn use_computer(&self, action: &ComputerUseAction) -> Result<Value> {

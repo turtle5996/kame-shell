@@ -918,9 +918,12 @@ export function LoopPill({ onEnd }: { onEnd: () => void }) {
  */
 function MicButton({ target }: { target: VoiceTarget }) {
   const voice = useVoiceContext();
+  const live = useLiveVoiceContext();
   const { phase, speaking, handsFreeLoop } = voice;
+  const blocked = live.active;
   const pressedAt = useRef<number | null>(null);
   const toggle = () => {
+    if (blocked) return;
     if (handsFreeLoop && phase !== "listening" && !speaking) voice.endLoop();
     else if (phase === "idle") voice.startListening(target);
     else if (phase === "listening") voice.stopListening();
@@ -931,21 +934,24 @@ function MicButton({ target }: { target: VoiceTarget }) {
     pressedAt.current = null;
     if (held) voice.stopListening();
   };
-  const label = handsFreeLoop
-    ? phase === "listening"
-      ? "말 마치고 보내기"
-      : speaking
-        ? "답변을 끊고 말하기"
-        : "연속 대화 종료"
-    : phase === "listening" ? "듣기 마치기" : phase === "transcribing" ? "음성 변환 취소" : "음성으로 입력";
+  const label = blocked
+    ? "라이브 통화 중에는 음성 입력을 사용할 수 없습니다"
+    : handsFreeLoop
+      ? phase === "listening"
+        ? "말 마치고 보내기"
+        : speaking
+          ? "답변을 끊고 말하기"
+          : "연속 대화 종료"
+      : phase === "listening" ? "듣기 마치기" : phase === "transcribing" ? "음성 변환 취소" : "음성으로 입력";
   return (
     <button
       type="button"
+      disabled={blocked}
       aria-label={label}
-      aria-pressed={phase === "listening"}
-      title={phase === "idle" && !handsFreeLoop ? `${label} (클릭하거나 누른 채 말하기)` : label}
+      aria-pressed={!blocked && phase === "listening"}
+      title={!blocked && phase === "idle" && !handsFreeLoop ? `${label} (클릭하거나 누른 채 말하기)` : label}
       onPointerDown={(e) => {
-        if (e.button !== 0) return;
+        if (blocked || e.button !== 0) return;
         e.currentTarget.setPointerCapture(e.pointerId);
         if (phase === "idle") pressedAt.current = performance.now();
         toggle();
@@ -956,11 +962,11 @@ function MicButton({ target }: { target: VoiceTarget }) {
         // From the keyboard; the pointer was handled when it went down.
         if (e.detail === 0) toggle();
       }}
-      className={`absolute bottom-1 left-9 grid size-7 touch-none place-items-center rounded-md hover:bg-raised ${
-        phase === "listening" ? "bg-danger/15 text-danger" : handsFreeLoop ? "text-shell" : "text-muted hover:text-text"
+      className={`absolute bottom-1 left-9 grid size-7 touch-none place-items-center rounded-md hover:bg-raised disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent ${
+        !blocked && phase === "listening" ? "bg-danger/15 text-danger" : !blocked && handsFreeLoop ? "text-shell" : "text-muted hover:text-text"
       }`}
     >
-      {phase !== "idle" && (
+      {!blocked && phase !== "idle" && (
         <span
           aria-hidden
           className={`pointer-events-none absolute inset-0 animate-pulse rounded-md ring-2 ${

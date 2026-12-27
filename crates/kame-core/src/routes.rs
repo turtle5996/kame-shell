@@ -304,7 +304,18 @@ async fn set_computer_use(
     Path(id): Path<String>,
     Json(body): Json<SetComputerUse>,
 ) -> Result<Json<Node>> {
-    let node = core.store.set_computer_use(&id, body.computer_use_enabled).await?;
+    if !core.store.node(&id).await?.has_gui {
+        return Err(kame_node::NodeError::NoGui(id).into());
+    }
+    let enabled = match remote::of(&core, &id).await? {
+        Some(remote) => match remote.set_computer_use(body.computer_use_enabled).await {
+            Ok(updated) => updated.computer_use_enabled,
+            Err(_) if !body.computer_use_enabled => false,
+            Err(error) => return Err(error),
+        },
+        None => body.computer_use_enabled,
+    };
+    let node = core.store.set_computer_use(&id, enabled).await?;
     core.emit(ClientEvent::NodeStatus(node.clone()));
     Ok(Json(node))
 }
