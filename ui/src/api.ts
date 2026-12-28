@@ -198,7 +198,7 @@ export async function call<T>(method: string, path: string, body?: unknown, sign
   return call(method, path, body, signal);
 }
 
-async function request<T>(
+export async function request<T>(
   { url, token }: Pick<ConnectionInfo, "url" | "token">,
   method: string,
   path: string,

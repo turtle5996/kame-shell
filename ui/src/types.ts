@@ -789,10 +789,23 @@ export interface PermissionRequest {
   decided_at?: string | null;
 }
 
+/** Where a computer task stands; shown on the screen it runs on. */
+export interface ComputerStatus {
+  node_id: string;
+  state: "running" | "confirming" | "aborted" | "idle";
+  status_text: string | null;
+  /** Screen points of what is about to be clicked or scrolled. */
+  highlight_x: number | null;
+  highlight_y: number | null;
+  highlight_label: string | null;
+  /** What the user is asked to approve while `confirming`. */
+  confirm_prompt: string | null;
+}
+
 /** The AI's input on a node's screen, in screen points; keys have no position. */
 export interface ComputerPointer {
   node_id: string;
-  action: "click" | "type" | "hotkey" | "open";
+  action: "click" | "double_click" | "right_click" | "scroll" | "type" | "hotkey" | "open";
   x: number | null;
   y: number | null;
   text_preview: string | null;
@@ -812,6 +825,7 @@ export type ClientEvent =
   | { type: "browser.updated"; data: BrowserState }
   | { type: "node.activity"; data: NodeActivity }
   | { type: "computer.pointer"; data: ComputerPointer }
+  | { type: "computer.status"; data: ComputerStatus }
   | { type: "task.status"; data: TaskStatus }
   /** Sent by this window only, around each message it posts. */
   | { type: "local.turn"; data: { session_id: string; active: boolean } }

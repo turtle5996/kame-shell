@@ -100,13 +100,28 @@ pub enum ClientEvent {
     #[serde(rename = "computer.pointer")]
     ComputerPointer {
         node_id: String,
-        /// `click`, `type`, `hotkey` or `open`.
+        /// `click`, `double_click`, `right_click`, `scroll`, `type`, `hotkey` or `open`.
         action: String,
-        /// Screen points of a click; none for keys, which leave the cursor where it is.
+        /// Screen points of a click or scroll; none for keys, which leave the cursor where it is.
         x: Option<i32>,
         y: Option<i32>,
         /// The typed text (cut short) or the keys joined by `+`.
         text_preview: Option<String>,
+    },
+    /// Where a computer task that this server runs stands; the desktop app on
+    /// that machine shows it on screen and lets the user stop it with `Esc` twice.
+    #[serde(rename = "computer.status")]
+    ComputerStatus {
+        node_id: String,
+        /// `running`, `confirming`, `aborted` or `idle`.
+        state: String,
+        status_text: Option<String>,
+        /// Screen points of what is about to be clicked or scrolled.
+        highlight_x: Option<i32>,
+        highlight_y: Option<i32>,
+        highlight_label: Option<String>,
+        /// What the user is asked to approve while `confirming`.
+        confirm_prompt: Option<String>,
     },
 }
 

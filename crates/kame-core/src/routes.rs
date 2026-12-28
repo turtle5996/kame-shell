@@ -61,6 +61,7 @@ pub fn router(core: AppState) -> Router {
         .route("/nodes/{id}/set-main", post(set_main))
         .route("/nodes/{id}/heartbeat", post(heartbeat))
         .route("/nodes/{id}/computer-use", patch(set_computer_use).post(use_computer))
+        .route("/nodes/{id}/computer/control", post(control_computer))
         .route("/nodes/{id}/primary-ai", patch(set_primary_ai))
         .route("/nodes/{id}/files", delete(delete_file))
         .route("/nodes/{id}/files/tree", get(file_tree))
@@ -330,6 +331,16 @@ async fn use_computer(
     computer_action(&core, &id, &action).await.map(Json)
 }
 
+/// Stops, redirects or answers the computer task this server runs on a node.
+async fn control_computer(
+    State(core): State<AppState>,
+    Path(id): Path<String>,
+    Json(control): Json<ComputerControl>,
+) -> Result<StatusCode> {
+    core.computer_sessions.control(&core, &id, control)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Runs a Computer Use action on a node, here or on its own server.
 pub(crate) async fn computer_action(
     core: &AppState,
@@ -358,9 +369,12 @@ fn pointer_event(node_id: &str, action: &ComputerUseAction) -> Option<ClientEven
     let (action, x, y, text) = match action {
         ComputerUseAction::Open { target } => ("open", None, None, preview(target)),
         ComputerUseAction::Click { x, y } => ("click", Some(*x), Some(*y), None),
+        ComputerUseAction::DoubleClick { x, y } => ("double_click", Some(*x), Some(*y), None),
+        ComputerUseAction::RightClick { x, y } => ("right_click", Some(*x), Some(*y), None),
+        ComputerUseAction::Scroll { x, y, .. } => ("scroll", Some(*x), Some(*y), None),
         ComputerUseAction::TypeText { text } => ("type", None, None, preview(text)),
         ComputerUseAction::Hotkey { keys } => ("hotkey", None, None, Some(keys.join("+"))),
-        _ => return None,
+        ComputerUseAction::Screenshot | ComputerUseAction::ListWindows => return None,
     };
     Some(ClientEvent::ComputerPointer {
         node_id: node_id.to_string(),
@@ -925,6 +939,15 @@ mod pointer_tests {
         let json = serde_json::to_value(click).unwrap();
         assert_eq!(json["type"], "computer.pointer");
         assert_eq!(json["data"]["x"], 3);
+        for (action, name) in [
+            (ComputerUseAction::DoubleClick { x: 3, y: 4 }, "double_click"),
+            (ComputerUseAction::RightClick { x: 3, y: 4 }, "right_click"),
+            (ComputerUseAction::Scroll { x: 3, y: 4, delta_x: 0, delta_y: -5 }, "scroll"),
+        ] {
+            let json = serde_json::to_value(pointer_event("n", &action).unwrap()).unwrap();
+            assert_eq!(json["data"]["action"], name);
+            assert_eq!((&json["data"]["x"], &json["data"]["y"]), (&3.into(), &4.into()));
+        }
         let keys = ComputerUseAction::Hotkey { keys: vec!["cmd".into(), "t".into()] };
         let json = serde_json::to_value(pointer_event("n", &keys).unwrap()).unwrap();
         assert_eq!(json["data"]["text_preview"], "cmd+t");

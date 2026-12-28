@@ -307,7 +307,9 @@ pub fn run() {
             overlay::overlay_show_main,
             overlay::overlay_is_visible,
             pointer::pointer_show,
-            pointer::pointer_take
+            pointer::pointer_take,
+            pointer::pointer_status,
+            pointer::pointer_status_take
         ])
         .run(tauri::generate_context!())
         .expect("failed to start the desktop app");

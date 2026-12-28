@@ -13,6 +13,7 @@ mod browser;
 mod chat;
 mod checkpoints;
 mod compact;
+mod computer_session;
 mod db;
 mod discord;
 mod discord_gateway;
@@ -107,6 +108,7 @@ pub struct Core {
     pub(crate) ai_updates: ai_update::AiUpdates,
     pub(crate) releases: release::Releases,
     pub(crate) repo_ids: worktrees::RepoIds,
+    pub(crate) computer_sessions: computer_session::ComputerSessions,
 }
 
 pub type AppState = Arc<Core>;
@@ -171,6 +173,7 @@ impl Core {
             ai_updates: Default::default(),
             releases: Default::default(),
             repo_ids: Default::default(),
+            computer_sessions: Default::default(),
         }))
     }
 

@@ -30,6 +30,16 @@ pub trait ComputerUseDriver: Send + Sync {
     async fn click(&self, _x: i32, _y: i32) -> Result<()> {
         unsupported("click")
     }
+    async fn double_click(&self, _x: i32, _y: i32) -> Result<()> {
+        unsupported("double_click")
+    }
+    async fn right_click(&self, _x: i32, _y: i32) -> Result<()> {
+        unsupported("right_click")
+    }
+    /// Positive deltas are up and right.
+    async fn scroll(&self, _x: i32, _y: i32, _delta_x: i32, _delta_y: i32) -> Result<()> {
+        unsupported("scroll")
+    }
     async fn type_text(&self, _text: &str) -> Result<()> {
         unsupported("type_text")
     }
@@ -123,6 +133,11 @@ pub async fn execute(
             driver.open(&target).await?;
         }
         ComputerUseAction::Click { x, y } => driver.click(x, y).await?,
+        ComputerUseAction::DoubleClick { x, y } => driver.double_click(x, y).await?,
+        ComputerUseAction::RightClick { x, y } => driver.right_click(x, y).await?,
+        ComputerUseAction::Scroll { x, y, delta_x, delta_y } => {
+            driver.scroll(x, y, delta_x, delta_y).await?;
+        }
         ComputerUseAction::TypeText { text } => {
             if text.is_empty() || text.chars().count() > MAX_TEXT_CHARS {
                 return Err(NodeError::Invalid(format!(
@@ -208,5 +223,13 @@ mod tests {
         let error =
             execute(&UnsupportedDriver, &node(true, true), ComputerUseAction::Screenshot).await;
         assert!(matches!(error, Err(NodeError::Unsupported(m)) if m.contains("screenshot")));
+        for (action, name) in [
+            (ComputerUseAction::DoubleClick { x: 1, y: 2 }, "double_click"),
+            (ComputerUseAction::RightClick { x: 1, y: 2 }, "right_click"),
+            (ComputerUseAction::Scroll { x: 1, y: 2, delta_x: 0, delta_y: 3 }, "scroll"),
+        ] {
+            let error = execute(&UnsupportedDriver, &node(true, true), action).await;
+            assert!(matches!(error, Err(NodeError::Unsupported(m)) if m.contains(name)), "{name}");
+        }
     }
 }

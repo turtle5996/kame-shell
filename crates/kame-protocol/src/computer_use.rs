@@ -15,6 +15,22 @@ pub enum ComputerUseAction {
         x: i32,
         y: i32,
     },
+    DoubleClick {
+        x: i32,
+        y: i32,
+    },
+    RightClick {
+        x: i32,
+        y: i32,
+    },
+    /// Turns the wheel over a position, by about a line of text per step.
+    /// Positive is up and right, negative down and left.
+    Scroll {
+        x: i32,
+        y: i32,
+        delta_x: i32,
+        delta_y: i32,
+    },
     TypeText {
         text: String,
     },
@@ -65,6 +81,17 @@ pub struct SetComputerUse {
     pub computer_use_enabled: bool,
 }
 
+/// What the user says about a computer task that is running.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ComputerControl {
+    Abort,
+    /// Changes its direction.
+    Steer { instruction: String },
+    Approve,
+    Reject,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,6 +107,18 @@ mod tests {
                 ComputerUseAction::Open { target: "Safari".into() },
             ),
             (json!({"type": "click", "x": -5, "y": 7}), ComputerUseAction::Click { x: -5, y: 7 }),
+            (
+                json!({"type": "double_click", "x": 1, "y": 2}),
+                ComputerUseAction::DoubleClick { x: 1, y: 2 },
+            ),
+            (
+                json!({"type": "right_click", "x": 3, "y": 4}),
+                ComputerUseAction::RightClick { x: 3, y: 4 },
+            ),
+            (
+                json!({"type": "scroll", "x": 5, "y": 6, "delta_x": 0, "delta_y": -3}),
+                ComputerUseAction::Scroll { x: 5, y: 6, delta_x: 0, delta_y: -3 },
+            ),
             (
                 json!({"type": "type_text", "text": "hi"}),
                 ComputerUseAction::TypeText { text: "hi".into() },

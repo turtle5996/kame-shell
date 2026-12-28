@@ -1,5 +1,7 @@
-//! Uses the system's own `osascript` and `screencapture`. macOS asks the user to
-//! allow Accessibility, Automation and Screen Recording for the host program.
+//! Uses the system's own `osascript` and `screencapture`, and CoreGraphics for
+//! the mouse (see [`mouse`]). macOS asks the user to allow Accessibility, Automation and Screen Recording for the host program.
+
+mod mouse;
 
 use super::ComputerUseDriver;
 use crate::{NodeError, Result};
@@ -112,7 +114,19 @@ impl ComputerUseDriver for MacDriver {
     }
 
     async fn click(&self, x: i32, y: i32) -> Result<()> {
-        input(&format!("click at {{{x}, {y}}}")).await
+        mouse::click(x, y, mouse::Button::Left, 1).await
+    }
+
+    async fn double_click(&self, x: i32, y: i32) -> Result<()> {
+        mouse::click(x, y, mouse::Button::Left, 2).await
+    }
+
+    async fn right_click(&self, x: i32, y: i32) -> Result<()> {
+        mouse::click(x, y, mouse::Button::Right, 1).await
+    }
+
+    async fn scroll(&self, x: i32, y: i32, delta_x: i32, delta_y: i32) -> Result<()> {
+        mouse::scroll(x, y, delta_x, delta_y).await
     }
 
     async fn type_text(&self, text: &str) -> Result<()> {

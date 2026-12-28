@@ -18,6 +18,7 @@
 | **Nodes** | `POST /api/v1/nodes/:id/heartbeat` | 생존 신호. 10초간 없으면 `address`로 다시 확인하고, 응답이 없으면 `offline`으로 전환 후 `node.status` 발행 |
 | **Computer Use** | `PATCH /api/v1/nodes/:id/computer-use` | `{"computer_use_enabled": true}`로 켜고 끄기. 변경된 노드를 반환하고 `node.status` 발행. `has_gui`가 `false`면 `400` |
 | **Computer Use** | `POST /api/v1/nodes/:id/computer-use` | 동작 1개 실행 (아래 1.1 참조) |
+| **Computer Use** | `POST /api/v1/nodes/:id/computer/control` | 이 서버가 그 노드에서 실행 중인 직접 실행(Gemini Flash) 작업에 개입. `{"action": "abort" \| "approve" \| "reject"}` 또는 `{"action": "steer", "instruction": "..."}`. 성공하면 `204`, 진행 중인 작업(또는 대기 중인 확인)이 없으면 `409` |
 | **Browser** | `GET /api/v1/browser/state`, `GET .../console`, `POST .../open` · `screenshot` · `click` · `click-at` · `scroll` · `key` · `type` · `eval` · `close` | 웹앱 테스트용 헤드리스 브라우저 (아래 1.8 참조) |
 | **Primary AI (Sun)** | `PATCH /api/v1/nodes/:id/primary-ai` | `{"ai_profile_id": "gemini"}`로 노드의 메인 AI 지정. 변경된 노드를 반환하고 `node.status` 발행. 없는 노드/프로필이면 `404` |
 | **Projects** | `GET/POST /api/v1/projects`, `DELETE /api/v1/projects/:id` | 프로젝트 등록/조회/삭제 (`node_id` 미지정 시 Main Host 기본 할당, `default_ai_profile_id`로 기본 AI 연결. 없는 프로필이면 `404`). `create_dir` · `init_git`으로 폴더 생성과 `git init`까지 수행 (아래 1.15 참조) |
@@ -66,7 +67,8 @@
 |---|---|
 | `{"type": "screenshot"}` | `{"type": "screenshot", "mime_type", "data_base64", "width", "height", "scale"}` (주 디스플레이) |
 | `{"type": "list_windows"}` | `{"type": "windows", "windows": [{"app", "title", "x", "y", "width", "height"}]}` |
-| `{"type": "click", "x": 10, "y": 20}` | `{"type": "done"}` |
+| `{"type": "click", "x": 10, "y": 20}` | `{"type": "done"}` (`double_click` · `right_click`도 같은 형식) |
+| `{"type": "scroll", "x": 10, "y": 20, "delta_x": 0, "delta_y": -5}` | `{"type": "done"}` (약 한 줄 단위, 양수는 위 · 오른쪽) |
 | `{"type": "type_text", "text": "hello"}` | `{"type": "done"}` (최대 4096자, 한글 등 유니코드 지원, 줄바꿈 · 제어 문자는 `400`) |
 | `{"type": "hotkey", "keys": ["cmd", "shift", "t"]}` | `{"type": "done"}` (수식 키 + 일반 키 1개) |
 
@@ -403,6 +405,7 @@ AI에게 작업을 맡겨 백그라운드에서 여러 개를 동시에 실행�
 | `worktrees.updated` | `{"project_id"}` |
 | `node.activity` | 아래 참조 |
 | `computer.pointer` | `{"node_id", "action", "x", "y", "text_preview"}` |
+| `computer.status` | `{"node_id", "state", "status_text", "highlight_x", "highlight_y", "highlight_label", "confirm_prompt"}` |
 | `message.delta` | `{"session_id", "message_id", "text"}` |
 | `message.done` | 전체 내용이 담긴 `Message` |
 | `message.failed` | `{"session_id", "message_id", "error"}` |
@@ -419,7 +422,8 @@ AI에게 작업을 맡겨 백그라운드에서 여러 개를 동시에 실행�
 
 - **`profiles.updated`**: `{"node_id": "nas"}`. 해당 노드의 AI 프로필이 추가 · 변경 · 삭제되었으므로 `GET /profiles`로 다시 불러옵니다.
 - **`projects.updated` · `worktrees.updated` · `automations.updated`**: 프로젝트, 해당 프로젝트의 워크트리, 자동화가 생성 · 변경 · 병합 · 삭제되었으므로 목록을 다시 불러옵니다. UI, `kame` CLI, HTTP API 중 어디서 바꿔도 발행합니다.
-- **`computer.pointer`**: Computer Use의 `click` · `type_text` · `hotkey`를 실행하기 직전에 발행합니다. `action`은 `click` | `type` | `hotkey`, `x`·`y`는 클릭 좌표(화면 포인트, 키 입력이면 `null`), `text_preview`는 입력한 글자(40자까지) 또는 `cmd+t`처럼 `+`로 이은 키입니다. 해당 컴퓨터의 데스크톱 앱이 가상 커서로 그립니다.
+- **`computer.pointer`**: Computer Use의 `click` · `double_click` · `right_click` · `scroll` · `type_text` · `hotkey`를 실행하기 직전에 발행합니다. `action`은 `click` | `double_click` | `right_click` | `scroll` | `type` | `hotkey`, `x`·`y`는 클릭 · 스크롤 좌표(화면 포인트, 키 입력이면 `null`), `text_preview`는 입력한 글자(40자까지) 또는 `cmd+t`처럼 `+`로 이은 키입니다. 해당 컴퓨터의 데스크톱 앱이 가상 커서로 그립니다.
+- **`computer.status`**: 직접 실행 컴퓨터 작업의 상태입니다. `state`는 `running` | `confirming` | `aborted` | `idle`이며, 나머지 필드는 해당 없으면 `null`입니다. `highlight_x`·`highlight_y`(화면 포인트)와 `highlight_label`은 클릭 · 스크롤 직전의 대상, `confirm_prompt`는 `confirming`일 때 승인을 기다리는 동작입니다(60초 안에 `approve`가 없으면 실행하지 않음). 해당 컴퓨터의 데스크톱 앱이 화면에 표시하며, 작업 중 `Esc`를 두 번 누르면 `abort`를 보냅니다(키를 가로채지 않음).
 - **`node.activity` (노드 간 통신 펄스)**: 채팅 턴이나 Computer Use 동작이 노드에서 시작될 때 `active: true`, 성공 · 실패와 관계없이 끝날 때 `active: false`로 발행합니다. 거부된 요청에는 발행하지 않습니다.
   ```json
   {"type": "node.activity", "data": {"from_node_id": "mac-studio", "to_node_id": "gpu-box", "kind": "chat", "active": true}}

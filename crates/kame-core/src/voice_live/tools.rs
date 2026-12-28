@@ -129,6 +129,28 @@ pub(super) async fn run_tool(core: &AppState, call: &ToolCall, ctx: &LiveContext
             let node = computer_node(&nodes, ctx, optional("node").as_deref())?;
             fast_cu::quick_action(core, &node.id, &call.arguments).await
         }
+        COMPUTER_CONTROL => {
+            let control = match argument("action")?.as_str() {
+                "steer" => ComputerControl::Steer { instruction: argument("instruction")? },
+                "abort" => ComputerControl::Abort,
+                "approve" => ComputerControl::Approve,
+                "reject" => ComputerControl::Reject,
+                _ => {
+                    return Err(AppError::bad_request(
+                        "action must be one of: steer, abort, approve, reject",
+                    ))
+                }
+            };
+            let nodes = core.store.nodes().await?;
+            let mut node = computer_node(&nodes, ctx, optional("node").as_deref())?.id.clone();
+            // With one task running, that is the one meant.
+            if optional("node").is_none() && !core.computer_sessions.is_active(&node) {
+                if let [only] = core.computer_sessions.nodes().as_slice() {
+                    node.clone_from(only);
+                }
+            }
+            core.computer_sessions.control(core, &node, control).map(str::to_owned)
+        }
         COMPUTER_TASK => {
             computer_task(
                 core,
@@ -620,6 +642,10 @@ pub(super) async fn computer_task(
             m.contains("gemini") || m.contains("flash")
         })
     {
+        // A second loop would fight the first one for the mouse.
+        if core.computer_sessions.steer(&node.id, &goal) {
+            return Ok("진행 중인 작업에 새 지시를 바로 반영했습니다.".into());
+        }
         let saved = setting(&ctx.computer_use_model)
             .filter(|_| saved_ai.as_deref() == Some(fast_cu::DIRECT_AI));
         let model = model_override.or(saved.as_deref());

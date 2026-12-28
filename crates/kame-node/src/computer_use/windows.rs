@@ -62,6 +62,8 @@ const HOVER_DELAY: Duration = Duration::from_millis(20);
 /// Programs lose text that arrives faster than they read it.
 const TYPING_DELAY: Duration = Duration::from_millis(5);
 const CHARS_AT_ONCE: usize = 16;
+/// A notch of the wheel is 120, which scrolls three lines by default.
+const WHEEL_LINE: i32 = 40;
 
 pub struct WindowsDriver;
 
@@ -95,7 +97,19 @@ impl ComputerUseDriver for WindowsDriver {
     }
 
     async fn click(&self, x: i32, y: i32) -> Result<()> {
-        on_desktop(move || click(x, y)).await
+        on_desktop(move || click(x, y, false, 1)).await
+    }
+
+    async fn double_click(&self, x: i32, y: i32) -> Result<()> {
+        on_desktop(move || click(x, y, false, 2)).await
+    }
+
+    async fn right_click(&self, x: i32, y: i32) -> Result<()> {
+        on_desktop(move || click(x, y, true, 1)).await
+    }
+
+    async fn scroll(&self, x: i32, y: i32, delta_x: i32, delta_y: i32) -> Result<()> {
+        on_desktop(move || scroll(x, y, delta_x, delta_y)).await
     }
 
     async fn type_text(&self, text: &str) -> Result<()> {
@@ -369,25 +383,51 @@ fn refuse_elevated(window: HWND) -> Result<()> {
 
 // ---- input ----
 
-fn click(x: i32, y: i32) -> Result<()> {
+/// Puts the pointer over what is to be clicked or scrolled.
+fn hover(x: i32, y: i32) -> Result<()> {
     refuse_elevated(unsafe { WindowFromPoint(POINT { x, y }) })?;
     if unsafe { SetCursorPos(x, y) } == 0 {
         return Err(failed("moving the pointer"));
     }
     std::thread::sleep(HOVER_DELAY);
+    Ok(())
+}
+
+fn mouse(flags: MOUSE_EVENT_FLAGS, data: i32) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: data as u32,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn click(x: i32, y: i32, right: bool, times: usize) -> Result<()> {
+    hover(x, y)?;
     // Left-handed users swap the buttons, which applies to this input, too.
-    let (down, up) = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 {
+    let (down, up) = if right != (unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0) {
         (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
     } else {
         (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
     };
-    let button = |flags| INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 },
-        },
-    };
-    send(&[button(down), button(up)])
+    send(&[mouse(down, 0), mouse(up, 0)].repeat(times))
+}
+
+fn scroll(x: i32, y: i32, delta_x: i32, delta_y: i32) -> Result<()> {
+    hover(x, y)?;
+    for (flags, delta) in [(MOUSEEVENTF_WHEEL, delta_y), (MOUSEEVENTF_HWHEEL, delta_x)] {
+        if delta != 0 {
+            send(&[mouse(flags, delta.saturating_mul(WHEEL_LINE))])?;
+        }
+    }
+    Ok(())
 }
 
 /// As characters rather than keys, so neither the keyboard layout nor the Korean

@@ -1683,14 +1683,18 @@ async fn the_character_reacts_when_touched_but_not_too_often() {
 
 /// A desktop that records what is done to it.
 #[derive(Clone, Default)]
-struct Desktop(Arc<std::sync::Mutex<Vec<String>>>);
+struct Desktop {
+    log: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Screenshots fail.
+    blind: bool,
+}
 
 impl Desktop {
     fn done(&self) -> Vec<String> {
-        self.0.lock().unwrap().clone()
+        self.log.lock().unwrap().clone()
     }
     fn record(&self, what: String) -> kame_node::Result<()> {
-        self.0.lock().unwrap().push(what);
+        self.log.lock().unwrap().push(what);
         Ok(())
     }
 }
@@ -1698,6 +1702,9 @@ impl Desktop {
 #[async_trait]
 impl kame_node::ComputerUseDriver for Desktop {
     async fn screenshot(&self) -> kame_node::Result<Screenshot> {
+        if self.blind {
+            return Err(kame_node::NodeError::ComputerUse("no screen".into()));
+        }
         self.record("screenshot".into())?;
         Ok(Screenshot {
             mime_type: "image/png".into(),
@@ -1712,6 +1719,15 @@ impl kame_node::ComputerUseDriver for Desktop {
     }
     async fn click(&self, x: i32, y: i32) -> kame_node::Result<()> {
         self.record(format!("click {x} {y}"))
+    }
+    async fn double_click(&self, x: i32, y: i32) -> kame_node::Result<()> {
+        self.record(format!("double_click {x} {y}"))
+    }
+    async fn right_click(&self, x: i32, y: i32) -> kame_node::Result<()> {
+        self.record(format!("right_click {x} {y}"))
+    }
+    async fn scroll(&self, x: i32, y: i32, dx: i32, dy: i32) -> kame_node::Result<()> {
+        self.record(format!("scroll {x} {y} by {dx} {dy}"))
     }
     async fn hotkey(&self, keys: &[String]) -> kame_node::Result<()> {
         self.record(format!("hotkey {}", keys.join("+")))
@@ -1765,6 +1781,171 @@ async fn quick_actions_go_straight_to_the_desktop() {
     assert_eq!(desktop.done().len(), 4);
 }
 
+/// A core whose direct computer tasks ask `app` in place of the Gemini API.
+async fn flash_core(
+    app: Router,
+    desktop: &Desktop,
+    model: Option<&str>,
+) -> (AppState, LiveContext, tempfile::TempDir) {
+    let (core, dir) = with_desktop(desktop).await;
+    let saved = ProviderSettings {
+        api_key: Some("secret-key".into()),
+        base_url: Some(format!("http://{}", serve(app).await)),
+        ..Default::default()
+    };
+    core.store.save_provider_settings(Provider::Google, &saved).await.unwrap();
+    let ctx = LiveContext {
+        computer_use_ai: Some("gemini_flash_direct".into()),
+        computer_use_model: model.map(Into::into),
+        ..Default::default()
+    };
+    (core, ctx, dir)
+}
+
+async fn flash_task(core: &AppState, ctx: &LiveContext) -> std::result::Result<String, String> {
+    let task = call("1", COMPUTER_TASK, json!({"goal": "버튼 눌러"}));
+    run_tool(core, &task, ctx).await.map_err(|e| e.to_string())
+}
+
+/// Runs a computer task with `app` in place of the Gemini API.
+async fn run_flash_task(
+    app: Router,
+    desktop: &Desktop,
+    model: Option<&str>,
+) -> (std::result::Result<String, String>, AppState, tempfile::TempDir) {
+    let (core, ctx, dir) = flash_core(app, desktop, model).await;
+    (flash_task(&core, &ctx).await, core, dir)
+}
+
+type Asked = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
+
+/// A Gemini API that gives these replies in order, and what it was asked: the
+/// model and the body of each request.
+fn scripted_gemini(replies: Vec<(u16, Value)>) -> (Router, Asked) {
+    let asked = Asked::default();
+    let requests = asked.clone();
+    let replies = Arc::new(std::sync::Mutex::new(replies.into_iter()));
+    let app = Router::new().route(
+        "/v1beta/models/{call}",
+        any(move |axum::extract::Path(call): axum::extract::Path<String>, axum::Json(body): axum::Json<Value>| async move {
+            let model = call.trim_end_matches(":generateContent").to_owned();
+            requests.lock().unwrap().push((model, body));
+            let (status, parts) = replies.lock().unwrap().next().expect("one request too many");
+            let status = axum::http::StatusCode::from_u16(status).unwrap();
+            let content = json!({"role": "model", "parts": parts});
+            (status, axum::Json(json!({"candidates": [{"content": content}]})))
+        }),
+    );
+    (app, asked)
+}
+
+fn flash_call(name: &str, args: Value) -> Value {
+    json!({"functionCall": {"name": name, "args": args}, "thoughtSignature": "s"})
+}
+
+#[tokio::test]
+async fn flash_actions_are_followed_by_one_screenshot() {
+    let (app, asked) = scripted_gemini(vec![
+        (
+            200,
+            json!([
+                flash_call("double_click", json!({"x": "500", "y": "500"})),
+                flash_call("right_click", json!({"x": 0, "y": 1000})),
+                flash_call("scroll", json!({"x": "500", "y": "500", "delta_y": "-5"})),
+                flash_call("scroll", json!({"x": 500, "y": 500, "delta_y": 999, "delta_x": 2})),
+            ]),
+        ),
+        // Its own screenshot is enough, and one is not taken after a failure.
+        (200, json!([flash_call("hotkey", json!({"keys": "enter"})), flash_call("screenshot", json!({}))])),
+        (200, json!([flash_call("scroll", json!({"x": "1", "y": "1"}))])),
+        (200, json!([{"text": "끝"}])),
+    ]);
+    let desktop = Desktop::default();
+    let (answer, _core, _dir) = run_flash_task(app, &desktop, None).await;
+    assert_eq!(answer.unwrap(), "끝");
+    assert_eq!(
+        desktop.done(),
+        [
+            "screenshot", // to know the size of the screen
+            "double_click 500 250",
+            "right_click 0 500",
+            "scroll 500 250 by 0 -5",
+            "scroll 500 250 by 2 100",
+            "screenshot",
+            "hotkey enter",
+            "screenshot",
+        ]
+    );
+    let asked = asked.lock().unwrap();
+    let parts = asked[1].1["contents"][2]["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 5);
+    assert_eq!(parts[4]["inlineData"]["data"], "AAA=");
+    for (_, body) in &asked[1..] {
+        assert_eq!(body.to_string().matches("inlineData").count(), 1);
+    }
+    let refused = &asked[3].1["contents"][6]["parts"][0]["functionResponse"]["response"];
+    assert!(refused["error"].as_str().unwrap().contains("delta_y"), "{refused}");
+}
+
+#[tokio::test]
+async fn a_failed_auto_screenshot_does_not_end_the_task() {
+    let (app, asked) = scripted_gemini(vec![
+        (200, json!([flash_call("hotkey", json!({"keys": "enter"}))])),
+        (200, json!([{"text": "끝"}])),
+    ]);
+    let desktop = Desktop { blind: true, ..Default::default() };
+    let (answer, _core, _dir) = run_flash_task(app, &desktop, None).await;
+    assert_eq!(answer.unwrap(), "끝");
+    assert_eq!(desktop.done(), ["hotkey enter"]);
+    assert!(!asked.lock().unwrap()[1].1.to_string().contains("inlineData"));
+}
+
+#[tokio::test]
+async fn flash_retries_and_then_falls_back_to_another_model() {
+    let models = |asked: &Asked| -> Vec<String> {
+        asked.lock().unwrap().iter().map(|(model, _)| model.clone()).collect()
+    };
+    let done = || (200, json!([{"text": "끝"}]));
+    let (main, fallback) = ("gemini-3.5-flash-lite", "gemini-2.5-flash-lite");
+
+    // Once is retried with the same model.
+    let (app, asked) = scripted_gemini(vec![(503, json!([])), done()]);
+    let (answer, ..) = run_flash_task(app, &Desktop::default(), None).await;
+    assert_eq!(answer.unwrap(), "끝");
+    assert_eq!(models(&asked), [main, main]);
+
+    // Twice changes the model for the rest of the task.
+    let (app, asked) = scripted_gemini(vec![
+        (200, json!([flash_call("screenshot", json!({}))])),
+        (503, json!([])),
+        (429, json!([])),
+        (200, json!([flash_call("screenshot", json!({}))])),
+        done(),
+    ]);
+    let (answer, ..) = run_flash_task(app, &Desktop::default(), None).await;
+    assert_eq!(answer.unwrap(), "끝");
+    assert_eq!(models(&asked), [main, main, main, fallback, fallback]);
+    {
+        let asked = asked.lock().unwrap();
+        assert!(asked[2].1.get("generationConfig").is_none());
+        assert!(asked[2].1.to_string().contains("thoughtSignature"));
+        assert_eq!(asked[3].1["generationConfig"]["thinkingConfig"]["thinkingBudget"], 0);
+        assert!(!asked[3].1.to_string().contains("thoughtSignature"));
+    }
+
+    // There is nothing after the fallback model.
+    let (app, asked) = scripted_gemini(vec![(503, json!([])), (503, json!([]))]);
+    let (answer, ..) = run_flash_task(app, &Desktop::default(), Some(fallback)).await;
+    assert!(answer.unwrap_err().contains("503"));
+    assert_eq!(models(&asked), [fallback, fallback]);
+
+    // Other errors are final.
+    let (app, asked) = scripted_gemini(vec![(400, json!([]))]);
+    let (answer, ..) = run_flash_task(app, &Desktop::default(), None).await;
+    assert!(answer.unwrap_err().contains("400"));
+    assert_eq!(models(&asked), [main]);
+}
+
 #[tokio::test]
 async fn gemini_flash_runs_computer_tasks_directly() {
     let asked = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
@@ -1789,28 +1970,154 @@ async fn gemini_flash_runs_computer_tasks_directly() {
         }),
     );
     let desktop = Desktop::default();
-    let (core, _dir) = with_desktop(&desktop).await;
-    let saved = ProviderSettings {
-        api_key: Some("secret-key".into()),
-        base_url: Some(format!("http://{}", serve(app).await)),
-        ..Default::default()
-    };
-    core.store.save_provider_settings(Provider::Google, &saved).await.unwrap();
-    let ctx =
-        LiveContext { computer_use_ai: Some("gemini_flash_direct".into()), ..Default::default() };
-    let task = call("1", COMPUTER_TASK, json!({"goal": "버튼 눌러"}));
-
-    assert_eq!(run_tool(&core, &task, &ctx).await.unwrap(), "끝났어요");
-    assert_eq!(desktop.done(), ["screenshot", "screenshot", "click 1000 500"]);
+    let (answer, core, _dir) = run_flash_task(app, &desktop, None).await;
+    assert_eq!(answer.unwrap(), "끝났어요");
+    assert_eq!(desktop.done(), ["screenshot", "screenshot", "click 1000 500", "screenshot"]);
     let asked = asked.lock().unwrap().clone();
     assert_eq!(asked.len(), 4);
     assert_eq!(asked[0]["contents"][0]["parts"][0]["text"], "버튼 눌러");
     assert_eq!(asked[1]["contents"][1]["parts"][0]["thoughtSignature"], "s");
     assert_eq!(asked[1]["contents"][2]["parts"][1]["inlineData"]["data"], "AAA=");
     // Only the newest screen is sent again.
+    let after_click = &asked[3]["contents"][6]["parts"];
+    assert_eq!(after_click[0]["functionResponse"]["name"], "click");
+    assert_eq!(after_click[1]["inlineData"]["data"], "AAA=");
     let last = asked[3].to_string();
     assert_eq!(last.matches("inlineData").count(), 1, "{last}");
     assert!(core.store.sessions(None, None).await.unwrap().is_empty());
+}
+
+// ---- the user stepping in ----
+
+/// A request to Gemini that waits for the test to answer it, if it does.
+type Held = (Value, tokio::sync::oneshot::Sender<Value>);
+
+struct Running {
+    core: AppState,
+    ctx: LiveContext,
+    requests: mpsc::UnboundedReceiver<Held>,
+    events: tokio::sync::broadcast::Receiver<ClientEvent>,
+    task: tokio::task::JoinHandle<std::result::Result<String, String>>,
+    _dir: tempfile::TempDir,
+}
+
+impl Running {
+    async fn start(desktop: &Desktop) -> Self {
+        let (held, requests) = mpsc::unbounded_channel::<Held>();
+        let app = Router::new().route(
+            "/v1beta/models/{call}",
+            any(move |axum::Json(body): axum::Json<Value>| async move {
+                let (reply, answer) = tokio::sync::oneshot::channel();
+                held.send((body, reply)).unwrap();
+                let parts = answer.await.unwrap_or_default();
+                axum::Json(json!({"candidates": [{"content": {"role": "model", "parts": parts}}]}))
+            }),
+        );
+        let (core, ctx, _dir) = flash_core(app, desktop, None).await;
+        let events = core.events.subscribe();
+        let task = tokio::spawn({
+            let (core, ctx) = (core.clone(), ctx.clone());
+            async move { flash_task(&core, &ctx).await }
+        });
+        Self { core, ctx, requests, events, task, _dir }
+    }
+
+    async fn request(&mut self) -> Held {
+        timeout(Duration::from_secs(10), self.requests.recv()).await.unwrap().unwrap()
+    }
+
+    async fn control(&self, arguments: Value) -> std::result::Result<String, String> {
+        let control = call("2", COMPUTER_CONTROL, arguments);
+        run_tool(&self.core, &control, &self.ctx).await.map_err(|e| e.to_string())
+    }
+
+    async fn confirmation(&mut self) -> String {
+        loop {
+            let event = timeout(Duration::from_secs(10), self.events.recv()).await.unwrap();
+            if let ClientEvent::ComputerStatus { confirm_prompt: Some(prompt), .. } = event.unwrap() {
+                return prompt;
+            }
+        }
+    }
+
+    async fn answer(self) -> String {
+        timeout(Duration::from_secs(10), self.task).await.unwrap().unwrap().unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_running_task_is_steered() {
+    let desktop = Desktop::default();
+    let mut running = Running::start(&desktop).await;
+    // Both requests are still unanswered when the user speaks up.
+    let _first = running.request().await;
+    running.control(json!({"action": "steer", "instruction": "그 밑에 거"})).await.unwrap();
+    let (body, _second) = running.request().await;
+    let parts = body["contents"][0]["parts"].to_string();
+    assert!(parts.contains("[사용자 중간 개입]") && parts.contains("그 밑에 거"), "{parts}");
+    assert!(parts.contains("inlineData"), "{parts}");
+
+    // Another task for the same node becomes an instruction for this one.
+    let again = flash_task(&running.core, &running.ctx).await.unwrap();
+    assert!(again.contains("반영"), "{again}");
+    let (body, reply) = running.request().await;
+    assert!(body["contents"][0]["parts"].to_string().contains("버튼 눌러\"}"));
+    assert_eq!(body.to_string().matches("중간 개입").count(), 2);
+    assert_eq!(body.to_string().matches("inlineData").count(), 1);
+    reply.send(json!([{"text": "끝"}])).unwrap();
+    assert_eq!(running.answer().await, "끝");
+}
+
+#[tokio::test]
+async fn a_running_task_is_aborted() {
+    let desktop = Desktop::default();
+    let mut running = Running::start(&desktop).await;
+    let _held = running.request().await;
+    running.control(json!({"action": "abort"})).await.unwrap();
+    let core = running.core.clone();
+    assert!(running.control(json!({"action": "abort"})).await.is_err());
+    assert!(running.control(json!({"action": "dance"})).await.is_err());
+    assert_eq!(running.answer().await, "사용자가 작업을 중단했습니다.");
+    assert!(!core.computer_sessions.is_active(&core.local_node_id));
+    assert!(desktop.done().is_empty());
+}
+
+#[tokio::test]
+async fn risky_actions_wait_for_the_user() {
+    for (action, clicked) in [("approve", true), ("reject", false)] {
+        let desktop = Desktop::default();
+        let mut running = Running::start(&desktop).await;
+        let (_, reply) = running.request().await;
+        reply
+            .send(json!([
+                flash_call("request_confirmation", json!({"summary": "메일을 보냅니다"})),
+                flash_call("click", json!({"x": 500, "y": 500})),
+            ]))
+            .unwrap();
+        assert_eq!(running.confirmation().await, "메일을 보냅니다");
+        assert!(desktop.done().is_empty());
+        running.control(json!({"action": action})).await.unwrap();
+        let (_, reply) = running.request().await;
+        reply.send(json!([{"text": "끝"}])).unwrap();
+        assert_eq!(running.answer().await, "끝");
+        assert_eq!(desktop.done().iter().any(|a| a.starts_with("click")), clicked, "{action}");
+    }
+}
+
+#[tokio::test]
+async fn quitting_an_app_is_always_confirmed() {
+    for (action, done) in [("approve", true), ("reject", false)] {
+        let desktop = Desktop::default();
+        let mut running = Running::start(&desktop).await;
+        let (_, reply) = running.request().await;
+        reply.send(json!([flash_call("hotkey", json!({"keys": "Cmd + Q"}))])).unwrap();
+        assert!(running.confirmation().await.contains("Cmd + Q"));
+        running.control(json!({"action": action})).await.unwrap();
+        let (_, reply) = running.request().await;
+        reply.send(json!([{"text": "끝"}])).unwrap();
+        running.answer().await;
+        assert_eq!(desktop.done().contains(&"hotkey Cmd+Q".to_owned()), done, "{action}");
+    }
 }
 
 /// Tells how many messages it was given.
