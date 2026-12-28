@@ -106,6 +106,15 @@ const ICONS: Record<FileKind, { color: string; art: ReactNode }> = {
       </>
     ),
   },
+  video: {
+    color: "#f472b6",
+    art: (
+      <>
+        <rect x="1.8" y="2.8" width="12.4" height="10.4" rx="1.6" />
+        <path d="M6.6 5.7 10.6 8l-4 2.3V5.7Z" fill="currentColor" fillOpacity="0.25" />
+      </>
+    ),
+  },
   shell: {
     color: "#4ade80",
     art: (

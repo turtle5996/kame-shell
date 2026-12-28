@@ -647,6 +647,27 @@ export const api = {
     call<{ entries: FileEntry[] }>("GET", fileUrl(project, "files/tree", path, worktreeId)),
   readFile: (project: Project, path: string, worktreeId?: string | null) =>
     call<{ content: string }>("GET", fileUrl(project, "files/content", path, worktreeId)),
+  readFileBlob: async (
+    project: Project,
+    path: string,
+    mimeType: string,
+    worktreeId?: string | null,
+    signal?: AbortSignal,
+  ): Promise<Blob> => {
+    const { url, token } = await connect();
+    const response = await fetch(`${url}/api/v1${fileUrl(project, "files/download", path, worktreeId)}`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}` },
+      signal,
+    });
+    if (!response.ok) {
+      const detail = await response.json().catch(() => null);
+      const error = new Error(detail?.error ?? `HTTP ${response.status}`) as Error & { status?: number };
+      error.status = response.status;
+      throw error;
+    }
+    return new Blob([await response.arrayBuffer()], { type: mimeType });
+  },
   writeFile: (project: Project, path: string, content: string, worktreeId?: string | null) =>
     call<unknown>("PUT", fileUrl(project, "files/content", path, worktreeId), { content }),
   /** Like the two below, answers with the path of what it made. */

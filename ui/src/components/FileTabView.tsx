@@ -1,6 +1,7 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { api } from "../api";
 import { diffGutters, diffRuns, type DiffKind } from "../diff";
+import { mediaPreview, type MediaPreviewKind } from "../fileKind";
 import { FILE_MANAGER, joinProjectPath, revealInFinder } from "../finder";
 import type { OpenTab } from "../openTabs";
 import type { Project } from "../types";
@@ -27,17 +28,50 @@ interface Props {
 export const FileTabView = memo(function FileTabView(props: Props) {
   const { project, worktreeId, tab, active, revision, finderRoot } = props;
   const { kind, path } = tab;
+  const preview = kind === "file" ? mediaPreview(path) : null;
   /** A new object for every read, also when the text is the same. */
   const [loaded, setLoaded] = useState<{ text: string }>();
+  const [media, setMedia] = useState<{ kind: MediaPreviewKind; url: string; bytes: number }>();
   const [error, setError] = useState("");
   const [finderError, setFinderError] = useState("");
   /** Counts reads, so only the last one is shown. */
   const reads = useRef(0);
+  const mediaUrlRef = useRef<string | null>(null);
+
+  const replaceMedia = useCallback((next: { kind: MediaPreviewKind; url: string; bytes: number } | undefined) => {
+    if (mediaUrlRef.current) URL.revokeObjectURL(mediaUrlRef.current);
+    mediaUrlRef.current = next?.url ?? null;
+    setMedia(next);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (mediaUrlRef.current) {
+        URL.revokeObjectURL(mediaUrlRef.current);
+        mediaUrlRef.current = null;
+      }
+    };
+  }, []);
 
   // Every time the tab comes into view: an AI may have changed the file meanwhile.
   useEffect(() => {
     if (!active) return;
     const read = ++reads.current;
+    if (preview) {
+      const controller = new AbortController();
+      api.readFileBlob(project, path, preview.mime, worktreeId, controller.signal).then(
+        (blob) => {
+          if (read !== reads.current) return;
+          replaceMedia({ kind: preview.kind, url: URL.createObjectURL(blob), bytes: blob.size });
+          setLoaded(undefined);
+          setError("");
+        },
+        (e: Error) => {
+          if (read === reads.current && e.name !== "AbortError") setError(e.message);
+        },
+      );
+      return () => controller.abort();
+    }
     const load =
       kind === "file"
         ? api.readFile(project, path, worktreeId).then((f) => f.content)
@@ -45,6 +79,7 @@ export const FileTabView = memo(function FileTabView(props: Props) {
     load.then(
       (text) => {
         if (read !== reads.current) return;
+        replaceMedia(undefined);
         setLoaded({ text });
         setError("");
       },
@@ -52,7 +87,7 @@ export const FileTabView = memo(function FileTabView(props: Props) {
         if (read === reads.current) setError(e.message);
       },
     );
-  }, [project, worktreeId, kind, path, active, revision]);
+  }, [project, worktreeId, kind, path, preview?.kind, preview?.mime, active, revision, replaceMedia]);
   /** What is still being read may be older than what was just saved. */
   const onSaved = useCallback(() => void reads.current++, []);
 
@@ -89,7 +124,13 @@ export const FileTabView = memo(function FileTabView(props: Props) {
           {error}
         </p>
       )}
-      {!loaded && !error && <p className="px-5 py-3 text-muted">불러오는 중…</p>}
+      {!loaded && !media && !error && <p className="px-5 py-3 text-muted">불러오는 중…</p>}
+      {media && media.kind === "image" && kind === "file" && (
+        <ImagePreview url={media.url} bytes={media.bytes} path={path} />
+      )}
+      {media && media.kind === "video" && kind === "file" && (
+        <VideoPreview url={media.url} bytes={media.bytes} active={active} />
+      )}
       {loaded && kind === "file" && (
         <Editor project={project} worktreeId={worktreeId} path={path} loaded={loaded} onSaved={onSaved} />
       )}
@@ -105,6 +146,112 @@ export const FileTabView = memo(function FileTabView(props: Props) {
     </section>
   );
 });
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function ImagePreview({ url, bytes, path }: { url: string; bytes: number; path: string }) {
+  const [actualSize, setActualSize] = useState(false);
+  const [size, setSize] = useState<{ w: number; h: number } | null>(null);
+
+  useEffect(() => {
+    setSize(null);
+  }, [url]);
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex min-h-0 flex-1 overflow-auto bg-[radial-gradient(circle,rgba(255,255,255,0.06)_1px,transparent_1px)] bg-[length:16px_16px] p-4">
+        <img
+          src={url}
+          alt={path}
+          onLoad={(e) => setSize({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })}
+          onClick={() => setActualSize((prev) => !prev)}
+          title={actualSize ? "클릭하여 화면에 맞추기" : "클릭하여 원본 크기로 보기"}
+          className={
+            actualSize
+              ? "m-auto max-w-none cursor-zoom-out rounded border border-line/60 shadow-sm"
+              : "m-auto max-h-full max-w-full cursor-zoom-in rounded border border-line/60 object-contain shadow-sm"
+          }
+        />
+      </div>
+      <div className="flex items-center gap-2 border-t border-line px-4 py-1.5 text-xs text-muted">
+        <span className="min-w-0 flex-1 truncate">
+          {size ? `${size.w} × ${size.h}` : "이미지"} · {formatBytes(bytes)}
+        </span>
+        <button
+          type="button"
+          onClick={() => setActualSize((prev) => !prev)}
+          className="shrink-0 rounded-md border border-line px-2 py-0.5 text-text hover:bg-raised"
+        >
+          {actualSize ? "화면 맞춤" : "원본 크기"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function formatDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return "";
+  const total = Math.floor(seconds);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+}
+
+function VideoPreview({ url, bytes, active }: { url: string; bytes: number; active: boolean }) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [meta, setMeta] = useState<{ w: number; h: number; duration: number } | null>(null);
+  const [unsupported, setUnsupported] = useState(false);
+
+  useEffect(() => {
+    setMeta(null);
+    setUnsupported(false);
+  }, [url]);
+
+  useEffect(() => {
+    if (!active && videoRef.current && !videoRef.current.paused) {
+      videoRef.current.pause();
+    }
+  }, [active]);
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto bg-black/40 p-4">
+        {unsupported ? (
+          <p role="alert" className="px-4 text-center text-sm text-muted">
+            이 앱에서 재생할 수 없는 영상 형식 또는 코덱입니다.
+          </p>
+        ) : (
+          <video
+            ref={videoRef}
+            src={url}
+            controls
+            playsInline
+            preload="metadata"
+            onLoadedMetadata={(e) => {
+              const v = e.currentTarget;
+              setMeta({ w: v.videoWidth, h: v.videoHeight, duration: v.duration });
+            }}
+            onError={() => setUnsupported(true)}
+            className="max-h-full max-w-full rounded border border-line/60 bg-black shadow-sm"
+          />
+        )}
+      </div>
+      <div className="flex items-center gap-2 border-t border-line px-4 py-1.5 text-xs text-muted">
+        <span className="min-w-0 flex-1 truncate">
+          {meta && meta.w > 0 && meta.h > 0 ? `${meta.w} × ${meta.h}` : "영상"}
+          {meta && formatDuration(meta.duration) ? ` · ${formatDuration(meta.duration)}` : ""}
+          {` · ${formatBytes(bytes)}`}
+        </span>
+      </div>
+    </div>
+  );
+}
 
 const DIFF_STYLES: Record<DiffKind, string> = {
   meta: "text-muted",

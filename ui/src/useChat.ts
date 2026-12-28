@@ -365,7 +365,7 @@ export function useChat(
       const sessions = await api.sessions(known?.ai_profile_id ?? profileId, projectId);
       // Not one that `kame ask` or a voice call started: those go on apart from what is typed here.
       const here = known ? [] : sessions.filter((s) => inWorkspace(s, projectId, worktreeId));
-      const found = known ? sessions.find((s) => s.id === known.id) : (here.find((s) => s.source === "ui") ?? here[0]);
+      const found = known ? sessions.find((s) => s.id === known.id) : here.find((s) => s.source === "ui");
       const latest = known ?? found;
       let history: Message[] = [];
       if (latest) {

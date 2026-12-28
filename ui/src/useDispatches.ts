@@ -35,7 +35,7 @@ export function toDispatches(session: Session, messages: Message[]): Dispatch[] 
       source: session.source as Dispatch["source"],
       prompt: m.content,
       reply,
-      busy: reply === undefined && !!session.busy,
+      busy: next === undefined && !!session.busy,
     });
   });
   return found.reverse();

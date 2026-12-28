@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { diffGutters, diffRuns } from "../src/diff.ts";
-import { fileKind } from "../src/fileKind.ts";
+import { fileKind, mediaPreview } from "../src/fileKind.ts";
 import { insertMention } from "../src/mention.ts";
 import { BROWSER_TAB, closeTab, NO_TABS, openTab, TERMINAL_TAB } from "../src/openTabs.ts";
 
@@ -38,8 +38,19 @@ test("whole names win over extensions", () => {
     "docker-compose.yml": "docker", Dockerfile: "docker", ".dockerignore": "docker",
     ".env.local": "env", ".gitignore": "git", "App.TSX": "typescript", "a.mjs": "javascript",
     "ci.yaml": "config", LICENSE: "document", "x.constructor": "document",
+    "shot.PNG": "image", "clip.mp4": "video", "screen.mov": "video", "demo.webm": "video",
   };
   for (const [name, kind] of Object.entries(kinds)) assert.equal(fileKind(name), kind, name);
+});
+
+test("mediaPreview detects images and videos while leaving text and svg to the editor", () => {
+  assert.deepEqual(mediaPreview("shot.PNG"), { kind: "image", mime: "image/png" });
+  assert.deepEqual(mediaPreview("clip.mp4"), { kind: "video", mime: "video/mp4" });
+  assert.deepEqual(mediaPreview("screen.mov"), { kind: "video", mime: "video/quicktime" });
+  assert.deepEqual(mediaPreview("demo.webm"), { kind: "video", mime: "video/webm" });
+  assert.deepEqual(mediaPreview("movie.mkv"), { kind: "video", mime: "video/x-matroska" });
+  assert.equal(mediaPreview("icon.svg"), null);
+  assert.equal(mediaPreview("README.md"), null);
 });
 
 test("diff lines are numbered as in the old and the new file", () => {
