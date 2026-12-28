@@ -1,26 +1,60 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import type { UsageSummary, AiProfile, Project } from "../types";
 import type { Automations } from "../useAutomations";
 import type { Browser } from "../useBrowser";
 import type { Transfers } from "../useTransfers";
-import { AutomationsSettings } from "./AutomationsSettings";
-import { BrowserSettings } from "./BrowserSettings";
-import { CharacterSettings } from "./CharacterSettings";
-import { ComputerUseSettings } from "./ComputerUseSettings";
-import { DiscordSettings } from "./DiscordSettings";
-import { SlackSettings } from "./SlackSettings";
-import { TelegramSettings } from "./TelegramSettings";
-import { GeneralSettings } from "./GeneralSettings";
-import { NotificationSettings } from "./NotificationSettings";
-import { PersonaSettings } from "./PersonaSettings";
-import { ProviderSettings } from "./ProviderSettings";
-import { ServerSettings, type ServerSettingsProps } from "./ServerSettings";
+import type { ServerSettingsProps } from "./ServerSettings";
 import { Highlight, SearchContext } from "./SettingsParts";
-import { SharedMemorySettings } from "./SharedMemorySettings";
-import { TransferSettings } from "./TransferSettings";
 import { UpdateSettings, outdatedCount, type ClusterUpdate } from "./UpdateSettings";
-import { UsageSettings } from "./UsageSettings";
-import { VoiceSettings } from "./VoiceSettings";
+
+const AutomationsSettings = lazy(() =>
+  import("./AutomationsSettings").then((m) => ({ default: m.AutomationsSettings })),
+);
+const BrowserSettings = lazy(() =>
+  import("./BrowserSettings").then((m) => ({ default: m.BrowserSettings })),
+);
+const CharacterSettings = lazy(() =>
+  import("./CharacterSettings").then((m) => ({ default: m.CharacterSettings })),
+);
+const ComputerUseSettings = lazy(() =>
+  import("./ComputerUseSettings").then((m) => ({ default: m.ComputerUseSettings })),
+);
+const DiscordSettings = lazy(() =>
+  import("./DiscordSettings").then((m) => ({ default: m.DiscordSettings })),
+);
+const SlackSettings = lazy(() =>
+  import("./SlackSettings").then((m) => ({ default: m.SlackSettings })),
+);
+const TelegramSettings = lazy(() =>
+  import("./TelegramSettings").then((m) => ({ default: m.TelegramSettings })),
+);
+const GeneralSettings = lazy(() =>
+  import("./GeneralSettings").then((m) => ({ default: m.GeneralSettings })),
+);
+const NotificationSettings = lazy(() =>
+  import("./NotificationSettings").then((m) => ({ default: m.NotificationSettings })),
+);
+const PersonaSettings = lazy(() =>
+  import("./PersonaSettings").then((m) => ({ default: m.PersonaSettings })),
+);
+const ProviderSettings = lazy(() =>
+  import("./ProviderSettings").then((m) => ({ default: m.ProviderSettings })),
+);
+const ServerSettings = lazy(() =>
+  import("./ServerSettings").then((m) => ({ default: m.ServerSettings })),
+);
+const SharedMemorySettings = lazy(() =>
+  import("./SharedMemorySettings").then((m) => ({ default: m.SharedMemorySettings })),
+);
+const TransferSettings = lazy(() =>
+  import("./TransferSettings").then((m) => ({ default: m.TransferSettings })),
+);
+const UsageSettings = lazy(() =>
+  import("./UsageSettings").then((m) => ({ default: m.UsageSettings })),
+);
+const VoiceSettings = lazy(() =>
+  import("./VoiceSettings").then((m) => ({ default: m.VoiceSettings })),
+);
 
 interface Section {
   id: string;
@@ -430,7 +464,11 @@ export function SettingsView(props: Props) {
                   <Highlight text={s.label} />
                 </h1>
                 <p className="mt-1 mb-6 text-muted">{s.hint}</p>
-                <div className="space-y-7">{contents[s.id](s.id === shown.id)}</div>
+                <div className="space-y-7">
+                  <Suspense fallback={<p className="text-sm text-muted">불러오는 중…</p>}>
+                    {contents[s.id](s.id === shown.id)}
+                  </Suspense>
+                </div>
               </section>
             ))}
           </div>

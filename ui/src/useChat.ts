@@ -66,6 +66,7 @@ export function resumeTurn(
 }
 
 /** By session id. Workspaces are unmounted when another one is opened, but their replies go on. */
+const MAX_TURNS = 100;
 const turns = new Map<string, Turn>();
 let lastSeq = 0;
 // Added before any chat, so a chat finds its turn up to date when it hears of an event.
@@ -78,7 +79,16 @@ onEvent((event) => {
   ) {
     const id = event.data.session_id;
     const turn = nextTurn(turns.get(id), event, ++lastSeq);
-    if (turn) turns.set(id, turn);
+    if (turn) {
+      turns.delete(id);
+      turns.set(id, turn);
+      if (turns.size > MAX_TURNS) {
+        for (const [key, entry] of turns) {
+          if (turns.size <= MAX_TURNS) break;
+          if (!entry.running) turns.delete(key);
+        }
+      }
+    }
   }
 });
 

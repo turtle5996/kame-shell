@@ -117,6 +117,7 @@ function adopt(next: ConnectionInfo): boolean {
     generation++;
     browserOfNodes = true;
     knownSessions.clear();
+    missingSessions.clear();
     lookups.clear();
     const unanswered = reads;
     reads = new AbortController();
@@ -305,9 +306,19 @@ function fileUrl(project: Project, operation: string, path: string, worktreeId?:
 }
 
 /** Sessions seen so far: stream events name only the session, not its AI. */
+const MAX_KNOWN_SESSIONS = 500;
+const MAX_MISSING_SESSIONS = 200;
 const knownSessions = new Map<string, Session>();
+/** Session IDs looked up and not found in the recent list, to avoid repeated list fetches. */
+const missingSessions = new Set<string>();
 
 function remember(session: Session): Session {
+  missingSessions.delete(session.id);
+  knownSessions.delete(session.id);
+  if (knownSessions.size >= MAX_KNOWN_SESSIONS) {
+    const oldest = knownSessions.keys().next().value;
+    if (oldest !== undefined) knownSessions.delete(oldest);
+  }
   knownSessions.set(session.id, session);
   return session;
 }
@@ -324,12 +335,27 @@ const lookups = new Map<string, Promise<Session | undefined>>();
 export async function findSession(id: string): Promise<Session | undefined> {
   const known = knownSessions.get(id);
   if (known) return known;
+  if (missingSessions.has(id)) return undefined;
   let lookup = lookups.get(id);
   if (!lookup) {
-    lookup = listSessions("").then(
-      () => knownSessions.get(id),
-      () => void lookups.delete(id),
-    );
+    lookup = listSessions("")
+      .then(
+        () => {
+          const found = knownSessions.get(id);
+          if (!found) {
+            if (missingSessions.size >= MAX_MISSING_SESSIONS) {
+              const oldest = missingSessions.values().next().value;
+              if (oldest !== undefined) missingSessions.delete(oldest);
+            }
+            missingSessions.add(id);
+          }
+          return found;
+        },
+        () => undefined,
+      )
+      .finally(() => {
+        lookups.delete(id);
+      });
     lookups.set(id, lookup);
   }
   return lookup;

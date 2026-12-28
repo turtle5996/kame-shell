@@ -153,6 +153,7 @@ interface WriteOptions {
  * would not get right is done on the draft and written into the input.
  */
 /** Unsent drafts by chat, for as long as the app runs. */
+const MAX_KEPT_DRAFTS = 500;
 const keptDrafts = new Map<string, string>();
 
 export function useDraft(
@@ -172,8 +173,14 @@ export function useDraft(
   useEffect(() => {
     if (!keepAs) return;
     const text = withoutPills(draft);
-    if (text.trim()) keptDrafts.set(keepAs, text);
-    else keptDrafts.delete(keepAs);
+    if (text.trim()) {
+      keptDrafts.delete(keepAs);
+      if (keptDrafts.size >= MAX_KEPT_DRAFTS) {
+        const oldest = keptDrafts.keys().next().value;
+        if (oldest !== undefined) keptDrafts.delete(oldest);
+      }
+      keptDrafts.set(keepAs, text);
+    } else keptDrafts.delete(keepAs);
   }, [keepAs, draft]);
   const numbers = useMemo(() => numberImages(files), [files]);
   const mentioned = useMemo(() => mentionedKeys(draft), [draft]);

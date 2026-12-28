@@ -87,10 +87,15 @@ const mix = (a: Rgb, b: Rgb, k: number) => a.map((v, i) => v + (b[i]! - v) * k) 
 const rgba = (c: Rgb, alpha = 1) => `rgba(${c.map(Math.round).join(", ")}, ${alpha})`;
 
 /** Its own colour, a lighter one and a nearly white one. */
+const MAX_TINTS = 64;
 const tintsOf = new Map<string, string[]>();
 function tints(color: string): string[] {
   let found = tintsOf.get(color);
   if (!found) {
+    if (tintsOf.size >= MAX_TINTS) {
+      const oldest = tintsOf.keys().next().value;
+      if (oldest !== undefined) tintsOf.delete(oldest);
+    }
     const rgb = parse(color);
     found = [0, 0.4, 0.8].map((k) => rgba(mix(rgb, WHITE, k)));
     tintsOf.set(color, found);
@@ -100,12 +105,17 @@ function tints(color: string): string[] {
 
 // ----------------------------------------------------------------- sprites
 
+const MAX_SPRITES = 256;
 const sprites = new Map<string, HTMLCanvasElement>();
 /** A radial gradient; `stops` are [offset, whiteness, alpha]. */
 function radial(kind: string, color: string, size: number, stops: [number, number, number][]) {
   const key = `${kind} ${color}`;
   const cached = sprites.get(key);
   if (cached) return cached;
+  if (sprites.size >= MAX_SPRITES) {
+    const oldest = sprites.keys().next().value;
+    if (oldest !== undefined) sprites.delete(oldest);
+  }
   const canvas = document.createElement("canvas");
   canvas.width = canvas.height = size;
   const ctx = canvas.getContext("2d")!;
@@ -201,11 +211,18 @@ function makeCloud(count: number, shell: number, halo: number): Mote[] {
     };
   }).sort((a, b) => a.tint - b.tint);
 }
+const MAX_CLOUDS = 32;
 const clouds = new Map<string, Mote[]>();
 function cloud(count: number, shell: number, halo: number): Mote[] {
   const key = `${count} ${shell} ${halo}`;
   let found = clouds.get(key);
-  if (!found) clouds.set(key, (found = makeCloud(count, shell, halo)));
+  if (!found) {
+    if (clouds.size >= MAX_CLOUDS) {
+      const oldest = clouds.keys().next().value;
+      if (oldest !== undefined) clouds.delete(oldest);
+    }
+    clouds.set(key, (found = makeCloud(count, shell, halo)));
+  }
   return found;
 }
 

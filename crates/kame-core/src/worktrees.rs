@@ -265,6 +265,11 @@ impl RepoIds {
         all.insert(project_id.to_owned(), repo_id.clone()).as_ref() != Some(&repo_id)
     }
 
+    /// Drops entries for projects that no longer exist.
+    pub(crate) fn prune(&self, keep: &std::collections::HashSet<&str>) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).retain(|id, _| keep.contains(id.as_str()));
+    }
+
     /// Fills in what is known.
     pub fn fill(&self, mut projects: Vec<Project>) -> Vec<Project> {
         for project in &mut projects {
@@ -293,6 +298,9 @@ pub(crate) fn spawn_watch(core: AppState) -> tokio::task::JoinSet<()> {
 
 async fn watch_once(core: &Core, with_remote: bool) -> Result<()> {
     let projects = core.store.projects().await?;
+    let project_ids: std::collections::HashSet<&str> =
+        projects.iter().map(|p| p.id.as_str()).collect();
+    core.repo_ids.prune(&project_ids);
     let mut nodes = std::collections::HashMap::new();
     for node in core.store.nodes().await? {
         nodes.insert(node.id.clone(), node);

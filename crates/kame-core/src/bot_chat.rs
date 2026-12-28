@@ -18,6 +18,7 @@ use tokio::{
 
 /// Unanswered messages per chat; more than that are ignored.
 const MAX_QUEUE: usize = 16;
+const QUEUE_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 pub(crate) const FIRST_WAIT: Duration = Duration::from_secs(2);
 pub(crate) const MAX_WAIT: Duration = Duration::from_secs(30);
 pub(crate) const MAX_ERROR_CHARS: usize = 300;
@@ -97,21 +98,40 @@ impl<Q: Send + 'static> Desk<Q> {
     pub fn take<F: Future<Output = ()> + Send + 'static>(
         &mut self,
         chat: &str,
-        question: Q,
+        mut question: Q,
         respond: impl Fn(Q) -> F + Send + 'static,
     ) {
-        let queue = self.queues.entry(chat.to_owned()).or_insert_with(|| {
-            let (tx, mut rx) = mpsc::channel(MAX_QUEUE);
-            self.workers.spawn(async move {
-                while let Some(question) = rx.recv().await {
-                    respond(question).await;
+        while self.workers.try_join_next().is_some() {}
+        self.queues.retain(|_, tx| !tx.is_closed());
+        if let Some(queue) = self.queues.get(chat) {
+            match queue.try_send(question) {
+                Ok(()) => return,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    tracing::warn!(chat, "too many questions in a chat");
+                    return;
                 }
-            });
-            tx
+                Err(mpsc::error::TrySendError::Closed(q)) => {
+                    self.queues.remove(chat);
+                    question = q;
+                }
+            }
+        }
+        let (tx, mut rx) = mpsc::channel(MAX_QUEUE);
+        self.workers.spawn(async move {
+            while let Ok(Some(question)) =
+                tokio::time::timeout(QUEUE_IDLE_TIMEOUT, rx.recv()).await
+            {
+                respond(question).await;
+            }
+            rx.close();
+            while let Some(question) = rx.recv().await {
+                respond(question).await;
+            }
         });
-        if queue.try_send(question).is_err() {
+        if tx.try_send(question).is_err() {
             tracing::warn!(chat, "too many questions in a chat");
         }
+        self.queues.insert(chat.to_owned(), tx);
     }
 }
 

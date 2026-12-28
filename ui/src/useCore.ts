@@ -136,6 +136,7 @@ export function useCore() {
 
     const stopUnlock = unlockSoundOnInput();
     /** When each task was finished: editing a finished task announces it again. */
+    const MAX_FINISHED_TASKS = 200;
     const finished = new Map<string, string>();
     const stopEvents = onEvent((event) => {
       if (event.type === "node.status") {
@@ -166,6 +167,10 @@ export function useCore() {
         if (status !== "done" && status !== "completed") return;
         if (id && finished_at) {
           if (finished.get(id) === finished_at) return;
+          if (!finished.has(id) && finished.size >= MAX_FINISHED_TASKS) {
+            const oldest = finished.keys().next().value;
+            if (oldest !== undefined) finished.delete(oldest);
+          }
           finished.set(id, finished_at);
         }
         notify("soundOnTask");

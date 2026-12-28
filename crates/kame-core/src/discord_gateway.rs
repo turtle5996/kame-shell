@@ -50,6 +50,7 @@ const MAX_REPLY_CHARS: usize = 1950;
 const MAX_ERROR_CHARS: usize = 300;
 /// Unanswered messages per channel; more than that are ignored.
 const MAX_QUEUE: usize = 16;
+const QUEUE_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// What Discord sets for messages recorded in its apps: `IS_VOICE_MESSAGE`.
 const VOICE_MESSAGE: u64 = 1 << 13;
 /// Tells the AI, and whoever reads the chat, why the text may have odd words.
@@ -638,21 +639,42 @@ impl Desk {
             });
             return;
         }
-        let queue = self.queues.entry(question.channel_id.clone()).or_insert_with(|| {
-            let (tx, mut rx) = mpsc::channel(MAX_QUEUE);
-            let (core, bot) = (self.core.clone(), self.bot.clone());
-            self.workers.spawn(async move {
-                while let Some(question) = rx.recv().await {
-                    if let Err(error) = respond(&core, &bot, question).await {
-                        tracing::warn!(node_id = bot.node_id, error, "cannot answer on Discord");
-                    }
+        while self.workers.try_join_next().is_some() {}
+        self.queues.retain(|_, tx| !tx.is_closed());
+        let mut question = question;
+        if let Some(queue) = self.queues.get(&question.channel_id) {
+            match queue.try_send(question) {
+                Ok(()) => return,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    tracing::warn!(node_id = self.bot.node_id, "too many questions on Discord");
+                    return;
                 }
-            });
-            tx
+                Err(mpsc::error::TrySendError::Closed(q)) => {
+                    self.queues.remove(&q.channel_id);
+                    question = q;
+                }
+            }
+        }
+        let channel_id = question.channel_id.clone();
+        let (tx, mut rx) = mpsc::channel(MAX_QUEUE);
+        let (core, bot) = (self.core.clone(), self.bot.clone());
+        self.workers.spawn(async move {
+            while let Ok(Some(question)) = timeout(QUEUE_IDLE_TIMEOUT, rx.recv()).await {
+                if let Err(error) = respond(&core, &bot, question).await {
+                    tracing::warn!(node_id = bot.node_id, error, "cannot answer on Discord");
+                }
+            }
+            rx.close();
+            while let Some(question) = rx.recv().await {
+                if let Err(error) = respond(&core, &bot, question).await {
+                    tracing::warn!(node_id = bot.node_id, error, "cannot answer on Discord");
+                }
+            }
         });
-        if queue.try_send(question).is_err() {
+        if tx.try_send(question).is_err() {
             tracing::warn!(node_id = self.bot.node_id, "too many questions on Discord");
         }
+        self.queues.insert(channel_id, tx);
     }
 }
 

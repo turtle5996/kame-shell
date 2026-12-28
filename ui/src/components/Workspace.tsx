@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { FILE_MANAGER, joinProjectPath, revealInFinder } from "../finder";
 import { BROWSER_TAB, TERMINAL_TAB, type ProjectTabs, type TabTarget } from "../openTabs";
@@ -8,7 +8,6 @@ import { clearWorkspaceStatus, useChat, useWorkspaceStatus } from "../useChat";
 import { workspaceKey } from "../useWorktrees";
 import { isOffered } from "../systems";
 import { AiSwitcher } from "./AiSwitcher";
-import { BrowserPanel } from "./BrowserPanel";
 import { RoleBadge } from "./Badge";
 import { CompactButton, Composer, MessageLog } from "./Chat";
 import { FileTabView } from "./FileTabView";
@@ -17,7 +16,13 @@ import { BranchIcon } from "./Sidebar";
 import { ModelSwitcher } from "./ModelSwitcher";
 import { copyText } from "./PairCode";
 import { TabBar } from "./TabBar";
-import { TerminalView } from "./TerminalView";
+
+const TerminalView = lazy(() =>
+  import("./TerminalView").then((m) => ({ default: m.TerminalView })),
+);
+const BrowserPanel = lazy(() =>
+  import("./BrowserPanel").then((m) => ({ default: m.BrowserPanel })),
+);
 
 /** How long the note about a finished merge stays. A failure stays until it is closed. */
 const MERGE_NOTE_MS = 6000;
@@ -302,18 +307,21 @@ export function Workspace(props: Props) {
       {files.tabs.map((tab) =>
         tab.kind === "browser" ? (
           <div key={tab.id} className={`min-h-0 flex-1 flex-col ${browserShown ? "flex" : "hidden"}`}>
-            <BrowserPanel browser={browser} visible={active && browserShown} />
+            <Suspense fallback={null}>
+              <BrowserPanel browser={browser} visible={active && browserShown} />
+            </Suspense>
           </div>
         ) : !project ? null : tab.kind === "terminal" ? (
-          <TerminalView
-            key={tab.id}
-            nodeId={project.node_id}
-            nodeName={terminalNode?.name ?? project.node_id}
-            projectId={project.id}
-            worktreeId={activeWorktree?.id}
-            active={active && terminalShown}
-            focusRequest={terminalCalls}
-          />
+          <Suspense key={tab.id} fallback={null}>
+            <TerminalView
+              nodeId={project.node_id}
+              nodeName={terminalNode?.name ?? project.node_id}
+              projectId={project.id}
+              worktreeId={activeWorktree?.id}
+              active={active && terminalShown}
+              focusRequest={terminalCalls}
+            />
+          </Suspense>
         ) : (
           <FileTabView
             key={tab.id}

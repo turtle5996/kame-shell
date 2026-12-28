@@ -458,9 +458,13 @@ impl Dialect for Gemini {
                 arguments: call["args"].clone(),
             })
         }));
-        let canceled = event["toolCallCancellation"]["ids"].as_array();
-        self.canceled
-            .extend(canceled.into_iter().flatten().filter_map(|id| id.as_str()).map(Into::into));
+        if let Some(canceled) = event["toolCallCancellation"]["ids"].as_array() {
+            if self.canceled.len() + canceled.len() > 256 {
+                self.canceled.clear();
+            }
+            self.canceled
+                .extend(canceled.iter().filter_map(|id| id.as_str()).map(Into::into));
+        }
         actions
     }
 

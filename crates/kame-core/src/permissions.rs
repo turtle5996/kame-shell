@@ -34,6 +34,9 @@ pub fn routes() -> Router<AppState> {
         .route("/permissions/{id}/decide", post(decide))
 }
 
+const GRANT_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+const MAX_GRANTS: usize = 200;
+
 /// Tools allowed for one prompt only, by session. They are kept until the prompt
 /// was answered without a refusal, as it may need several tools. After a restart
 /// the user is simply asked again.
@@ -43,6 +46,7 @@ pub(crate) struct Grants(Mutex<HashMap<String, Grant>>);
 struct Grant {
     prompt: String,
     tools: Vec<String>,
+    created: std::time::Instant,
 }
 
 impl Grants {
@@ -51,20 +55,39 @@ impl Grants {
     }
 
     fn add(&self, request: &PermissionRequest) {
+        let now = std::time::Instant::now();
         let mut grants = self.lock();
+        grants.retain(|_, g| now.duration_since(g.created) < GRANT_TTL);
+        if !grants.contains_key(&request.session_id) && grants.len() >= MAX_GRANTS {
+            if let Some(oldest_key) = grants
+                .iter()
+                .min_by_key(|(_, g)| g.created)
+                .map(|(k, _)| k.clone())
+            {
+                grants.remove(&oldest_key);
+            }
+        }
         let grant = grants
             .entry(request.session_id.clone())
-            .or_insert_with(|| Grant { prompt: request.prompt.clone(), tools: Vec::new() });
+            .or_insert_with(|| Grant {
+                prompt: request.prompt.clone(),
+                tools: Vec::new(),
+                created: now,
+            });
         if grant.prompt != request.prompt {
-            *grant = Grant { prompt: request.prompt.clone(), tools: Vec::new() };
+            *grant = Grant { prompt: request.prompt.clone(), tools: Vec::new(), created: now };
         }
         grant.tools.push(request.tool_name.clone());
     }
 
     /// Another prompt than the one they were meant for ends them.
     fn tools(&self, session_id: &str, prompt: &str) -> Vec<String> {
+        let now = std::time::Instant::now();
         match self.lock().entry(session_id.to_owned()) {
-            Entry::Occupied(grant) if grant.get().prompt.trim() == prompt.trim() => {
+            Entry::Occupied(grant)
+                if now.duration_since(grant.get().created) < GRANT_TTL
+                    && grant.get().prompt.trim() == prompt.trim() =>
+            {
                 grant.get().tools.clone()
             }
             Entry::Occupied(grant) => {

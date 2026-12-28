@@ -1,6 +1,6 @@
 import { api } from "./api";
 import { inWorkspace } from "./useWorktrees";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { HostChat } from "./components/HostChat";
 import { Hub } from "./components/Hub";
 import { LiveCallBar } from "./components/LiveCallBar";
@@ -10,10 +10,15 @@ import { RightPanel } from "./components/RightPanel";
 import { SettingsView, type SectionId } from "./components/SettingsView";
 import { Sidebar } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
-import { TasksView } from "./components/TasksView";
-import { TerminalView } from "./components/TerminalView";
 import { outdatedCount, useClusterUpdate } from "./components/UpdateSettings";
 import { Workspace } from "./components/Workspace";
+
+const TasksView = lazy(() =>
+  import("./components/TasksView").then((m) => ({ default: m.TasksView })),
+);
+const TerminalView = lazy(() =>
+  import("./components/TerminalView").then((m) => ({ default: m.TerminalView })),
+);
 import { isDesktopFinderAvailable, isLocalProject } from "./finder";
 import { BROWSER_TAB, TERMINAL_TAB, useOpenTabs, type TabTarget } from "./openTabs";
 import { getPreferences, setPreferences, usePreferences } from "./preferences";
@@ -429,14 +434,16 @@ export function App() {
             </div>
             {terminalNode && (
               <div className={`absolute inset-0 flex-col ${terminalShowing ? "flex" : "hidden"}`}>
-                <TerminalView
-                  key={`${core.generation}:${terminalNode.id}`}
-                  nodeId={terminalNode.id}
-                  nodeName={terminalNode.name}
-                  active={terminalShowing}
-                  onClose={() => setTerminalId(null)}
-                  closeLabel="← 허브로"
-                />
+                <Suspense fallback={null}>
+                  <TerminalView
+                    key={`${core.generation}:${terminalNode.id}`}
+                    nodeId={terminalNode.id}
+                    nodeName={terminalNode.name}
+                    active={terminalShowing}
+                    onClose={() => setTerminalId(null)}
+                    closeLabel="← 허브로"
+                  />
+                </Suspense>
               </div>
             )}
             <div className="layer workspace-layer" data-hidden={!target}>
@@ -463,13 +470,15 @@ export function App() {
               )}
             </div>
             {tasksOpen && (
-              <TasksView
-                tasks={tasks}
-                systems={systems}
-                projects={core.projects}
-                online={core.link === "online"}
-                onBack={closeTasks}
-              />
+              <Suspense fallback={null}>
+                <TasksView
+                  tasks={tasks}
+                  systems={systems}
+                  projects={core.projects}
+                  online={core.link === "online"}
+                  onBack={closeTasks}
+                />
+              </Suspense>
             )}
           </main>
           {target?.project && (

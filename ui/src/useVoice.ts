@@ -466,6 +466,10 @@ export function useVoice(online: boolean, covered: boolean) {
         // Never over the user, who may be talking already.
         // A spoken conversation is answered aloud, whatever the setting for other replies.
         if (!(auto_speak_reply || loop.current) || voice_mode === "off" || hidden.current || capture.current) return;
+        if (readOut.current.size >= 200) {
+          const oldest = readOut.current.values().next().value;
+          if (oldest !== undefined) readOut.current.delete(oldest);
+        }
         readOut.current.add(id);
         reply.speech = openSpeech();
       }
