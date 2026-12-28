@@ -618,6 +618,30 @@ export interface VoiceSettings {
   live_character_appearance?: string | null;
 }
 
+/** What a server has of its hub for live calls. */
+export interface LiveSyncStatus {
+  /** False on the hub itself. */
+  follows_hub: boolean;
+  /** Whether the latest attempt worked; null before the first one. */
+  hub_reachable: boolean | null;
+  error: string | null;
+  synced_at: string | null;
+  /** Whether there are settings to use while the hub is away. */
+  cached: boolean;
+  settings: Pick<
+    VoiceSettings,
+    | "live_backend"
+    | "live_model"
+    | "live_voice"
+    | "live_output"
+    | "live_idle_minutes"
+    | "live_character_name"
+    | "live_character_persona"
+  > | null;
+  calls_synced_at: string | null;
+  calls_error: string | null;
+}
+
 /** Fields left out are unchanged; an empty key clears it. */
 export type VoiceSettingsChange = Partial<VoiceSettings> & {
   live_google_api_key?: string;

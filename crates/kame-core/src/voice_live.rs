@@ -10,7 +10,7 @@ mod speaker;
 mod tests;
 
 use crate::{
-    browse, chat,
+    automations, browse, chat,
     discord::shorten,
     error::{AppError, Result as CoreResult},
     overview::{self, Names, OverviewFilter},
@@ -101,6 +101,7 @@ const CLI_QUOTA: &str = "kame_cli_quota";
 const PROJECT_STATUS: &str = "kame_project_status";
 const CANCEL_WORKER: &str = "kame_cancel_worker";
 const CREATE_PROJECT: &str = "kame_create_project";
+const CREATE_AUTOMATION: &str = "kame_create_automation";
 /// Screen sharing that was forgotten about stops by itself.
 const SCREEN_STREAM_MAX_DURATION: Duration =
     if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(600) };
@@ -248,7 +249,7 @@ struct Tool {
     parameters: &'static [(&'static str, &'static str, bool)],
 }
 
-const TOOLS: [Tool; 14] = [
+const TOOLS: [Tool; 15] = [
     Tool {
         name: ASK_NODE,
         description: "클러스터의 다른 서버(노드)에 있는 AI에게 메시지나 명령을 보내고 답을 받는다. \
@@ -444,6 +445,38 @@ const TOOLS: [Tool; 14] = [
                 false,
             ),
             ("init_git", "git을 초기화하지 않으려면 \"false\". 생략하면 초기화한다", false),
+        ],
+    },
+    Tool {
+        name: CREATE_AUTOMATION,
+        description:
+            "kame-shell 내장 자동화를 등록한다. 지정한 일정(반복 cron 또는 일회성 시각)마다 AI가 프롬프트를 \
+             자동 실행하고 필요 시 디스코드로 결과를 전송한다. 사용자가 반복 검색·정기 점검·예약 알림·자동화를 \
+             요청하면 외부 스크립트나 crontab을 제안하지 말고 이 도구로 등록한다.",
+        parameters: &[
+            ("name", "자동화 목록에 보일 짧은 제목", true),
+            ("prompt", "매 실행마다 AI에게 전달할 작업 지시. 맥락 없이도 이해되도록 완전하게 쓴다.", true),
+            (
+                "cron",
+                "반복 실행 cron 식(5필드, 예: \"0 13 * * 1,3,5\", \"@daily\", \"@every 30m\"). once와 둘 중 하나만 지정한다.",
+                false,
+            ),
+            (
+                "once",
+                "일회성 실행 시각(RFC 3339 또는 YYYY-MM-DDTHH:MM, 예: \"2026-12-30T13:00:00+09:00\"). cron과 둘 중 하나만 지정한다.",
+                false,
+            ),
+            (
+                "node",
+                "실행할 노드의 이름 또는 ID. 생략하면 메인 호스트(항상 켜져 있는 허브)를 쓴다.",
+                false,
+            ),
+            ("ai", "실행할 AI의 이름 또는 ID. 생략하면 그 노드의 메인 AI", false),
+            (
+                "discord",
+                "결과를 디스코드로 전송할지 여부(\"true\" 또는 \"false\"). 생략하면 \"false\"",
+                false,
+            ),
         ],
     },
 ];
@@ -793,6 +826,10 @@ async fn instructions(
          \"노드에 요청했습니다\", \"다른 AI에 맡겼습니다\", \"별도 실행 세션에 보냈습니다\"처럼 말하는 것은 \
          금지다. 노드·기기 이름은 사용자가 묻거나, 오류 때문에 어느 기기가 실패했는지 설명해야 할 때만 말한다. \
          새 프로젝트를 만들어 달라고 하면 {CREATE_PROJECT}를 쓴다. \
+         kame-shell에는 지정한 시각이나 주기(cron·일회성)마다 AI가 스스로 실행하고 결과를 디스코드로 \
+         보낼 수 있는 내장 자동화 기능이 있다. 사용자가 반복 검색·정기 점검·예약 알림·자동화를 \
+         요청하면 \"스케줄러 기능이 없다\"거나 별도 스크립트·crontab을 쓰라고 하지 말고, 바로 \
+         {CREATE_AUTOMATION} 도구로 등록한다(반복 작업은 항상 켜져 있는 메인 호스트를 기본으로 한다). \
          컴퓨터를 함께 다룰 때: 여러 단계인 목표는 잘게 나누지 말고 전체를 {COMPUTER_TASK} 한 번에 맡긴다. \
          간단한 단계마다 \"완료했어요\", \"완료되었습니다\"를 반복하지 말고 동료처럼 짧고 자연스럽게 이어 간다. \
          전체 목표가 끝났을 때, 방향을 바꿀 때, 막혔거나 사용자의 입력이 필요할 때만 짧게 알린다. \
@@ -1411,6 +1448,21 @@ async fn run_tool(core: &AppState, call: &ToolCall, ctx: &LiveContext) -> CoreRe
                 && call.arguments["init_git"] != false;
             create_project(core, ctx, name, optional("node"), optional("path"), init_git).await
         }
+        CREATE_AUTOMATION => {
+            create_automation(
+                core,
+                argument("name")?,
+                argument("prompt")?,
+                optional("cron"),
+                optional("once"),
+                optional("node"),
+                optional("ai"),
+                optional("discord").is_some_and(|v| {
+                    matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+                }) || call.arguments["discord"] == true,
+            )
+            .await
+        }
         SEARCH_CALLS => {
             let query = argument("query")?;
             let found = voice_live_log::search_transcript(
@@ -1487,6 +1539,69 @@ async fn create_project(
     Ok(format!(
         "{} 프로젝트를 만들었습니다 (노드 {}, 경로 {}).",
         project.name, node.name, project.root_path
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn create_automation(
+    core: &AppState,
+    name: String,
+    prompt: String,
+    cron: Option<String>,
+    once: Option<String>,
+    node_name: Option<String>,
+    ai_name: Option<String>,
+    notify_discord: bool,
+) -> CoreResult<String> {
+    let (trigger_type, schedule) = match (cron, once) {
+        (Some(expr), None) => (AutomationTrigger::Cron, Some(expr)),
+        (None, Some(at)) => (AutomationTrigger::Once, Some(at)),
+        (Some(_), Some(_)) => {
+            return Err(AppError::bad_request("specify either `cron` or `once`, not both"));
+        }
+        (None, None) => {
+            return Err(AppError::bad_request("either `cron` or `once` is required"));
+        }
+    };
+    let nodes = core.store.nodes().await?;
+    let node = match node_name.as_deref() {
+        Some(wanted) => Some(find_node(&nodes, wanted)?),
+        None => nodes.iter().find(|n| n.is_main_host).or_else(|| nodes.iter().find(|n| n.id == core.local_node_id)),
+    };
+    let node_id = node.map(|n| n.id.clone());
+    let ai_profile_id = match (ai_name.as_deref(), node) {
+        (Some(wanted), Some(node)) => {
+            Some(workers::pick_ai(node, &core.store.profiles().await?, Some(wanted))?.id.clone())
+        }
+        (Some(_), None) => return Err(AppError::bad_request("no node found for the automation")),
+        (None, _) => None,
+    };
+    let created = automations::create(
+        core,
+        CreateAutomation {
+            name,
+            node_id,
+            ai_profile_id,
+            enabled: Some(true),
+            trigger_type,
+            schedule,
+            prompt,
+            notify_discord,
+            timezone: None,
+        },
+    )
+    .await?;
+    core.emit(ClientEvent::AutomationsUpdated {});
+    let node_label = nodes
+        .iter()
+        .find(|n| n.id == created.node_id)
+        .map_or(created.node_id.as_str(), |n| n.name.as_str());
+    let discord = if created.notify_discord { ", 디스코드 알림 켜짐" } else { "" };
+    let next = created.next_run_at.as_deref().unwrap_or("-");
+    Ok(format!(
+        "{} 자동화를 등록했습니다 (노드 {node_label}, 일정 {}, 다음 실행 {next}{discord}).",
+        created.name,
+        created.schedule.as_deref().unwrap_or("-")
     ))
 }
 
@@ -1934,6 +2049,11 @@ fn resolve_computer_use_ai(
         if let Some(found) =
             profiles.iter().filter(on_node).find(matches).or_else(|| profiles.iter().find(matches))
         {
+            return Some(found.id.clone());
+        }
+        // Chosen on another server, where the id has the node in front or not.
+        let bare = |id: &str| id.rsplit(':').next() == wanted.rsplit(':').next();
+        if let Some(found) = profiles.iter().filter(on_node).find(|p| bare(&p.id)) {
             return Some(found.id.clone());
         }
     }

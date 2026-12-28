@@ -374,11 +374,14 @@ function openCall({ context, onEvent, onScreenShare, onEnd, onFail }: Handlers):
       track.onended = () => fail("마이크 연결이 끊어져 통화를 마쳤습니다.");
     });
 
-    const url = await liveVoiceUrl({
-      ...context,
-      ...(expressions.length > 0 && { expressions }),
-      ...(overlayAvatar && { avatarKind: overlayAvatarKind || "image" }),
-    });
+    const url = await liveVoiceUrl(
+      {
+        ...context,
+        ...(expressions.length > 0 && { expressions }),
+        ...(overlayAvatar && { avatarKind: overlayAvatarKind || "image" }),
+      },
+      getPreferences().liveCallServer,
+    );
     if (ended) return;
     const ws = new WebSocket(url);
     socket = ws;

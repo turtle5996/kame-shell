@@ -3,7 +3,7 @@ use crate::{
     ai_update, attachments, automations, browse, browser, chat, checkpoints, compact, discord, discord_voice,
     discovery,
     error::{AppError, Result},
-    failover, mesh, overview, pair, permissions, persona, ping, preview, quota, remote,
+    failover, live_sync, mesh, overview, pair, permissions, persona, ping, preview, quota, remote,
     remote_exec::RemoteFile,
     settings, shared_memory, slack,
     store::non_empty,
@@ -107,6 +107,7 @@ pub fn router(core: AppState) -> Router {
         .merge(crate::project_copy::routes())
         .merge(voice::routes())
         .merge(voice_live_log::routes())
+        .merge(live_sync::routes())
         .route("/sessions", get(list_sessions).post(create_session))
         .route("/sessions/{id}", get(get_session).delete(delete_session))
         .route("/sessions/{id}/messages", get(list_messages).post(post_message))

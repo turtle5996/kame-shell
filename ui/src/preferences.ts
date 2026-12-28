@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import type { LiveCallServer } from "./connection";
 import { type AvatarKind, DEFAULT_MIC_SHORTCUT, DEFAULT_OVERLAY_SHORTCUT, isAvatarUrl, type OverlayFraming } from "./overlayProtocol";
 import { isSoundId, type SoundId } from "./sound";
 import { applyFontScale, clampFontScale, DEFAULT_FONT_SCALE } from "./useFontScale";
@@ -35,6 +36,8 @@ export interface Preferences {
   micVolume: number;
   /** Output gain for live voice (Gemini Live / OpenAI Realtime) playback (0 to MAX_AUDIO_GAIN). */
   liveVoiceVolume: number;
+  /** Where live calls run. */
+  liveCallServer: LiveCallServer;
   /** Enable browser/OS echo cancellation (Voice Processing / call mode). Turning off prevents speaker ducking. */
   micEchoCancellation: boolean;
   /** Global shortcut that mutes and unmutes the microphone; taken only during a live call. */
@@ -112,6 +115,7 @@ const DEFAULTS: Preferences = {
   speakerDeviceId: "",
   micVolume: 1,
   liveVoiceVolume: 1,
+  liveCallServer: "auto",
   micEchoCancellation: true,
   micShortcut: DEFAULT_MIC_SHORTCUT,
   quotaDisplayMode: "remaining",
@@ -169,6 +173,8 @@ function load(): Preferences {
       speakerDeviceId: typeof stored.speakerDeviceId === "string" ? stored.speakerDeviceId : "",
       micVolume: clampAudioGain(stored.micVolume),
       liveVoiceVolume: clampAudioGain(stored.liveVoiceVolume),
+      liveCallServer:
+        stored.liveCallServer === "hub" || stored.liveCallServer === "local" ? stored.liveCallServer : "auto",
       micEchoCancellation: stored.micEchoCancellation !== false,
       micShortcut:
         typeof stored.micShortcut === "string" && stored.micShortcut ? stored.micShortcut : DEFAULT_MIC_SHORTCUT,

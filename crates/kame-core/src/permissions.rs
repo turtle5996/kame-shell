@@ -376,9 +376,24 @@ async fn decide(
             if error.status == StatusCode::CONFLICT {
                 if let Err(error) = adopt_decision(&core, remote, &request).await {
                     tracing::warn!(%error, id = request.id, "cannot get a decision");
+                } else if decision == PermissionDecision::Deny {
+                    let current = find(&core.store, &id).await?;
+                    if current.status != "pending" {
+                        return Ok(Json(DecidePermissionResponse {
+                            id: current.id,
+                            status: current.status,
+                            tool_name: current.tool_name,
+                            retry_prompt: None,
+                        }));
+                    }
                 }
             }
-            return Err(error);
+            if decision != PermissionDecision::Deny {
+                return Err(error);
+            }
+            // Dismissing/denying must still clear stale rows on the hub when the
+            // remote copy is already gone, already decided, or unreachable.
+            tracing::warn!(%error, id = request.id, "cannot deny permission on remote; closing locally");
         }
     }
 

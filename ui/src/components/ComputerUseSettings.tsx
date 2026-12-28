@@ -12,7 +12,7 @@ const SHAPE_LABELS: Record<PointerShape, string> = { arrow: "화살표", clover:
 const DIRECT_AI = "gemini_flash_direct";
 const DIRECT_LABEL = "Gemini Flash 직접 실행 (초고속 · API)";
 const DIRECT_DEFAULT_MODEL = "gemini-3.5-flash-lite";
-const DIRECT_MODELS = [DIRECT_DEFAULT_MODEL, "gemini-2.5-flash", "gemini-2.5-flash-lite"];
+const DIRECT_MODELS = [DIRECT_DEFAULT_MODEL, "gemini-2.5-flash"];
 const EFFORT_OPTIONS: [string, string][] = [
   ["", "기본"],
   ["low", "낮음"],
@@ -52,7 +52,6 @@ export function ComputerUseSettings({ nodes, profiles, online, active, onCompute
   const selected = others.find((n) => n.id === nodeId);
   const nodeConfig = selected ? nodeConfigs[selected.id] : undefined;
   const activeConfig = selected ? nodeConfig : config;
-  const inherits = Boolean(selected && nodeConfig && nodeConfig.live_override !== true);
 
   useEffect(() => {
     if (!active || !online) return;
@@ -216,18 +215,6 @@ export function ComputerUseSettings({ nodes, profiles, online, active, onCompute
   const aiKnown = !savedAi || direct || profiles.some((p) => p.id === savedAi);
   const disabled = !online || !activeConfig || saving;
 
-  const hubSummary = useMemo(() => {
-    const aiName = config?.live_computer_use_ai === DIRECT_AI
-      ? DIRECT_LABEL
-      : config?.live_computer_use_ai
-      ? (profiles.find((p) => p.id === config.live_computer_use_ai)?.name ?? config.live_computer_use_ai)
-      : "노드 기본 AI";
-    const modelName = config?.live_computer_use_model || "기본 모델";
-    const effortLabel =
-      EFFORT_OPTIONS.find(([v]) => v === (config?.live_computer_use_effort ?? ""))?.[1] ?? "기본";
-    return `허브: ${aiName} · ${modelName} · 추론 ${effortLabel}`;
-  }, [config, profiles]);
-
   const modelHint = direct
     ? "설정 → 음성에 저장한 Gemini API 키로 직접 호출합니다."
     : modelsFailed
@@ -314,7 +301,7 @@ export function ComputerUseSettings({ nodes, profiles, online, active, onCompute
 
       <Card
         title="실행 AI 및 모델"
-        keywords="ai 모델 추론 강도 effort model cli 음성 라이브 서버 노드 허브 기본값"
+        keywords="ai 모델 추론 강도 effort model cli 음성 라이브 서버 노드 허브"
         hint="라이브 통화에서 컴퓨터 작업(CLI·브라우저·GUI)을 맡길 기본 AI, 모델, 추론 강도입니다. 별도 노드를 말하지 않으면 현재 사용 중인 노드에서 실행합니다."
       >
         {(selected ? nodeError : cfgError) && (
@@ -323,18 +310,17 @@ export function ComputerUseSettings({ nodes, profiles, online, active, onCompute
           </p>
         )}
         {others.length > 0 && (
-          <Row title="서버" hint="허브 설정이 다른 서버의 기본값입니다.">
+          <Row title="서버" hint="서버마다 따로 저장하며, 통화를 실행하는 서버의 설정이 적용됩니다.">
             <select
               aria-label="컴퓨터 유즈 설정 서버"
               value={selected?.id ?? ""}
               onChange={(e) => setNodeId(e.target.value)}
               className={`${FIELD} max-w-60`}
             >
-              <option value="">허브 (기본값)</option>
+              <option value="">허브</option>
               {others.map((n) => (
                 <option key={n.id} value={n.id}>
                   {n.name}
-                  {nodeConfigs[n.id]?.live_override && " (별도 설정)"}
                 </option>
               ))}
             </select>
@@ -344,95 +330,78 @@ export function ComputerUseSettings({ nodes, profiles, online, active, onCompute
           <Empty>{online ? "불러오는 중…" : "서버에 연결되면 표시됩니다."}</Empty>
         ) : (
           <>
-            {selected && nodeConfig && (
-              <Row
-                title="허브 기본값 사용"
-                hint={inherits ? hubSummary : "이 서버만의 라이브 통화·컴퓨터 유즈 설정을 사용합니다."}
+            <Row title="실행 AI" hint="비워 두면 작업할 노드의 기본 AI를 사용합니다.">
+              <select
+                aria-label="컴퓨터 유즈 실행 AI"
+                value={savedAi}
+                disabled={disabled}
+                onChange={(e) =>
+                  void update({ live_computer_use_ai: e.target.value, live_computer_use_model: "" })
+                }
+                className={`${FIELD} max-w-64`}
               >
-                <Switch
-                  label="허브 기본값 사용"
-                  checked={inherits}
-                  disabled={disabled}
-                  onChange={(use) => void update({ live_override: !use })}
-                />
-              </Row>
-            )}
-            {!inherits && (
-              <>
-                <Row title="실행 AI" hint="비워 두면 작업할 노드의 기본 AI를 사용합니다.">
-                  <select
-                    aria-label="컴퓨터 유즈 실행 AI"
-                    value={savedAi}
-                    disabled={disabled}
-                    onChange={(e) =>
-                      void update({ live_computer_use_ai: e.target.value, live_computer_use_model: "" })
-                    }
-                    className={`${FIELD} max-w-64`}
-                  >
-                    <option value="">현재 노드의 기본 AI</option>
-                    <option value={DIRECT_AI}>{DIRECT_LABEL}</option>
-                    {profiles.map((profile) => (
-                      <option key={profile.id} value={profile.id}>
-                        {profile.name} ({profile.provider})
-                      </option>
-                    ))}
-                    {!aiKnown && <option value={savedAi}>{savedAi}</option>}
-                  </select>
-                </Row>
+                <option value="">현재 노드의 기본 AI</option>
+                <option value={DIRECT_AI}>{DIRECT_LABEL}</option>
+                {profiles.map((profile) => (
+                  <option key={profile.id} value={profile.id}>
+                    {profile.name} ({profile.provider})
+                  </option>
+                ))}
+                {!aiKnown && <option value={savedAi}>{savedAi}</option>}
+              </select>
+            </Row>
 
-                <Row title="모델" hint={modelHint}>
-                  <div className="flex items-center gap-1.5">
-                    <select
-                      aria-label="컴퓨터 유즈 모델"
-                      value={currentModel}
-                      disabled={disabled || (!direct && !selectedProfile && !currentModel)}
-                      onChange={(e) => void update({ live_computer_use_model: e.target.value })}
-                      className={`${FIELD} max-w-64`}
-                    >
-                      <option value="">{direct ? `기본 모델 (${DIRECT_DEFAULT_MODEL})` : "기본 모델"}</option>
-                      {newer.map((e) => (
+            <Row title="모델" hint={modelHint}>
+              <div className="flex items-center gap-1.5">
+                <select
+                  aria-label="컴퓨터 유즈 모델"
+                  value={currentModel}
+                  disabled={disabled || (!direct && !selectedProfile && !currentModel)}
+                  onChange={(e) => void update({ live_computer_use_model: e.target.value })}
+                  className={`${FIELD} max-w-64`}
+                >
+                  <option value="">{direct ? `기본 모델 (${DIRECT_DEFAULT_MODEL})` : "기본 모델"}</option>
+                  {newer.map((e) => (
+                    <option key={e.id} value={e.id}>
+                      {e.label}
+                      {e.hint ? ` — ${e.hint}` : ""}
+                    </option>
+                  ))}
+                  {older.length > 0 && (
+                    <optgroup label="이전 모델">
+                      {older.map((e) => (
                         <option key={e.id} value={e.id}>
                           {e.label}
-                          {e.hint ? ` — ${e.hint}` : ""}
                         </option>
                       ))}
-                      {older.length > 0 && (
-                        <optgroup label="이전 모델">
-                          {older.map((e) => (
-                            <option key={e.id} value={e.id}>
-                              {e.label}
-                            </option>
-                          ))}
-                        </optgroup>
-                      )}
-                      {!modelKnown && <option value={currentModel}>{currentModel}</option>}
-                    </select>
-                    {!direct && <button
-                      type="button"
-                      onClick={() => void loadModels()}
-                      disabled={loadingModels || !online || !selectedProfile}
-                      aria-label="모델 목록 새로고침"
-                      title="모델 목록 새로고침"
-                      className="grid size-8 shrink-0 place-items-center rounded-md border border-line text-muted hover:bg-raised hover:text-text disabled:opacity-50"
-                    >
-                      <span aria-hidden className={loadingModels ? "animate-spin" : ""}>
-                        ↻
-                      </span>
-                    </button>}
-                  </div>
-                </Row>
+                    </optgroup>
+                  )}
+                  {!modelKnown && <option value={currentModel}>{currentModel}</option>}
+                </select>
+                {!direct && <button
+                  type="button"
+                  onClick={() => void loadModels()}
+                  disabled={loadingModels || !online || !selectedProfile}
+                  aria-label="모델 목록 새로고침"
+                  title="모델 목록 새로고침"
+                  className="grid size-8 shrink-0 place-items-center rounded-md border border-line text-muted hover:bg-raised hover:text-text disabled:opacity-50"
+                >
+                  <span aria-hidden className={loadingModels ? "animate-spin" : ""}>
+                    ↻
+                  </span>
+                </button>}
+              </div>
+            </Row>
 
-                <Row title="추론 강도" hint={direct ? "Gemini 직접 실행에는 적용되지 않습니다." : "빠른 화면·CLI 작업에는 낮음(low)을 권장합니다."}>
-                  <Segmented
-                    label="컴퓨터 유즈 추론 강도"
-                    value={activeConfig?.live_computer_use_effort ?? ""}
-                    options={EFFORT_OPTIONS}
-                    disabled={disabled || direct}
-                    onChange={(effort) => void update({ live_computer_use_effort: effort })}
-                  />
-                </Row>
-              </>
-            )}
+            <Row title="추론 강도" hint={direct ? "Gemini 직접 실행에는 적용되지 않습니다." : "빠른 화면·CLI 작업에는 낮음(low)을 권장합니다."}>
+              <Segmented
+                label="컴퓨터 유즈 추론 강도"
+                value={activeConfig?.live_computer_use_effort ?? ""}
+                options={EFFORT_OPTIONS}
+                disabled={disabled || direct}
+                onChange={(effort) => void update({ live_computer_use_effort: effort })}
+              />
+            </Row>
           </>
         )}
       </Card>

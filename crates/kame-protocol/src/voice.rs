@@ -71,6 +71,59 @@ pub struct VoiceSettings {
     pub live_character_appearance: Option<String>,
 }
 
+/// The live settings that every server takes from the Main Host. API keys, the
+/// looks of the character and computer use stay with each server.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SharedLiveSettings {
+    #[serde(default = "default_live_backend")]
+    pub live_backend: String,
+    #[serde(default)]
+    pub live_model: Option<String>,
+    #[serde(default)]
+    pub live_voice: Option<String>,
+    #[serde(default = "default_live_output")]
+    pub live_output: String,
+    #[serde(default = "default_live_idle_minutes")]
+    pub live_idle_minutes: u32,
+    #[serde(default)]
+    pub live_character_name: Option<String>,
+    #[serde(default)]
+    pub live_character_persona: Option<String>,
+}
+
+impl From<VoiceSettings> for SharedLiveSettings {
+    fn from(settings: VoiceSettings) -> Self {
+        Self {
+            live_backend: settings.live_backend,
+            live_model: settings.live_model,
+            live_voice: settings.live_voice,
+            live_output: settings.live_output,
+            live_idle_minutes: settings.live_idle_minutes,
+            live_character_name: settings.live_character_name,
+            live_character_persona: settings.live_character_persona,
+        }
+    }
+}
+
+/// What a server has of its Main Host for live calls.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LiveSyncStatus {
+    /// `false` on the Main Host itself, which has nothing to take.
+    pub follows_hub: bool,
+    /// Whether the latest attempt worked; `None` before the first one.
+    pub hub_reachable: Option<bool>,
+    /// Why it did not.
+    pub error: Option<String>,
+    /// When the settings were last taken, in RFC 3339.
+    pub synced_at: Option<String>,
+    /// Whether there are settings to use while the Main Host is away.
+    pub cached: bool,
+    pub settings: Option<SharedLiveSettings>,
+    /// When the latest calls were last exchanged.
+    pub calls_synced_at: Option<String>,
+    pub calls_error: Option<String>,
+}
+
 /// The longest wait that can be set before an idle live call is ended.
 pub const MAX_LIVE_IDLE_MINUTES: u32 = 120;
 

@@ -20,6 +20,7 @@ mod discord_voice;
 mod discovery;
 mod error;
 mod failover;
+mod live_sync;
 mod mesh;
 mod overview;
 mod pair;
@@ -96,6 +97,7 @@ pub struct Core {
     /// Sessions with a reply in progress.
     busy: Mutex<HashMap<String, chat::ActiveTurn>>,
     pub(crate) failover: failover::Failover,
+    pub(crate) live_sync: live_sync::LiveSync,
     /// Held while looking up and adding servers, so that none is added twice.
     pub(crate) registering: tokio::sync::Mutex<()>,
     pub(crate) workers: workers::Workers,
@@ -160,6 +162,7 @@ impl Core {
             bound: OnceLock::new(),
             busy: Mutex::default(),
             failover: Default::default(),
+            live_sync: Default::default(),
             registering: Default::default(),
             workers: Default::default(),
             quotas: Default::default(),
@@ -291,6 +294,7 @@ pub async fn serve_also(
     let app = router(core.clone());
     let _monitor = failover::spawn_failover_monitor(core.clone());
     let _shared_memory = shared_memory::spawn_sync(core.clone());
+    let _live_sync = live_sync::spawn_sync(core.clone());
     let _releases = release::spawn_check(core.clone());
     let _ai_updates = ai_update::spawn_check(core.clone());
     let _worktrees = worktrees::spawn_watch(core.clone());

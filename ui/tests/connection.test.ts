@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { beforeEach, test } from "node:test";
-import type { ConnectionInfo } from "../src/connection.ts";
+import type { ConnectionInfo, LiveCallServer } from "../src/connection.ts";
 import type { Node } from "../src/types.ts";
 
 // The sources leave out the extension of what they import, as Vite allows.
@@ -160,4 +160,42 @@ test("the Main Host is given up after several failures in a row", async () => {
   });
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.deepEqual([probes, asked], [9, 2]);
+});
+
+test("a live call goes to the chosen server, with the ids that one knows", async () => {
+  resolved = { ...HUB, local_node_id: "mac-here", local_node_name: "Mac" };
+  await switches.recheckConnection();
+  const context = { nodeId: "nas", deviceNodeId: "mac-there", projectId: "p" };
+  const open = async (choice?: LiveCallServer) => {
+    const { host, searchParams: query } = new URL(await switches.liveVoiceUrl(context, choice));
+    return [host, query.get("token"), query.get("node_id"), query.get("device_node_id"), query.get("project_id")];
+  };
+  const onHub = ["hub:7878", "hub-token", "nas", "mac-there", "p"];
+  const here = ["127.0.0.1:7878", "local-token", "mac-here", "mac-here", null];
+  assert.deepEqual(await open(), onHub);
+  assert.deepEqual(await open("hub"), onHub);
+  assert.deepEqual(await open("local"), here);
+
+  respond = (url) => {
+    if (url.startsWith("http://hub")) throw new Error("away");
+    return [];
+  };
+  assert.deepEqual(await open("auto"), here);
+  assert.deepEqual(await open("hub"), onHub);
+
+  // Chosen explicitly, the hub is asked for its own id of this machine.
+  switches.switchToLocalFallback();
+  respond = () => [node("mac-there", "Mac")];
+  assert.deepEqual(await open("hub"), ["hub:7878", "hub-token", "mac-there", "mac-there", null]);
+});
+
+test("the looks of the character are also saved on this machine", async () => {
+  await api.saveVoiceSettings({ live_character_name: "n" });
+  assert.equal(requests.length, 1);
+  requests.length = 0;
+  await api.saveVoiceSettings({ live_character_appearance: "a" });
+  assert.deepEqual(requests, [
+    "PUT http://hub:7878/api/v1/voice/settings Bearer hub-token",
+    "PUT http://127.0.0.1:7878/api/v1/voice/settings Bearer local-token",
+  ]);
 });

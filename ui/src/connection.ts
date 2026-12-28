@@ -85,6 +85,20 @@ export async function isReachable(url: string, token?: string): Promise<boolean>
   }
 }
 
+/** Which server runs live calls; `auto` is the hub, or this machine while that is away. */
+export type LiveCallServer = "auto" | "hub" | "local";
+
+/** The connection for a live call, which may be to another server than the one in use. */
+export async function liveCallConnection(info: ConnectionInfo, choice: LiveCallServer): Promise<ConnectionInfo> {
+  const local = toLocalFallback(info);
+  if (choice === "local") return local;
+  if (choice === "hub") {
+    const { remote_url, remote_token, hub_name } = info;
+    return remote_url ? toRemoteHub(info, remote_url, remote_token ?? "", hub_name ?? "") : info;
+  }
+  return sameTarget(info, local) || (await isReachable(info.url, info.token)) ? info : local;
+}
+
 interface Watch {
   probe: () => Promise<boolean>;
   /** Gives false when there is nothing to fall back to; the watch then goes on. */

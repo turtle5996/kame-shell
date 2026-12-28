@@ -15,6 +15,8 @@ use kame_protocol::*;
 use sqlx::{sqlite::SqliteRow, Row, SqlitePool};
 
 const LISTED_CALLS: i64 = 50;
+/// How many calls the servers pass on to each other.
+const SHARED_CALLS: i64 = 3;
 const PREVIEW_CHARS: i64 = 120;
 const MAX_ACTIVITY_CHARS: usize = 400;
 
@@ -183,10 +185,74 @@ pub(crate) async fn detail(db: &SqlitePool, id: &str) -> Result<LiveCallDetail> 
 }
 
 pub(crate) async fn delete(db: &SqlitePool, id: &str) -> Result<()> {
-    let done = sqlx::query("DELETE FROM live_calls WHERE id = ?").bind(id).execute(db).await?;
+    let mut tx = db.begin().await?;
+    let done =
+        sqlx::query("DELETE FROM live_calls WHERE id = ?").bind(id).execute(&mut *tx).await?;
     if done.rows_affected() == 0 {
         return Err(AppError::not_found("live call", id));
     }
+    sqlx::query("INSERT OR IGNORE INTO deleted_live_calls (id, deleted_at) VALUES (?, ?)")
+        .bind(id)
+        .bind(now())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// The latest calls for other servers, with what was said but not what tools did.
+/// Calls still going on are left out, as each is only taken once.
+pub(crate) async fn latest(db: &SqlitePool) -> Result<Vec<LiveCallDetail>> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM live_calls WHERE ended_at IS NOT NULL ORDER BY started_at DESC LIMIT ?",
+    )
+    .bind(SHARED_CALLS)
+    .fetch_all(db)
+    .await?;
+    let mut calls = Vec::new();
+    for id in ids {
+        let mut call = detail(db, &id).await?;
+        call.entries.retain(|e| e.kind == "transcript");
+        calls.push(call);
+    }
+    Ok(calls)
+}
+
+/// Adds the calls of another server that are neither known nor deleted here.
+pub(crate) async fn merge(db: &SqlitePool, calls: Vec<LiveCallDetail>) -> Result<()> {
+    let mut tx = db.begin().await?;
+    for LiveCallDetail { call, entries } in calls.into_iter().take(SHARED_CALLS as usize) {
+        let added = sqlx::query(
+            "INSERT OR IGNORE INTO live_calls (id, backend, model, started_at, ended_at, end_reason)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6
+             WHERE ?5 IS NOT NULL AND NOT EXISTS (SELECT 1 FROM deleted_live_calls WHERE id = ?1)",
+        )
+        .bind(&call.id)
+        .bind(&call.backend)
+        .bind(&call.model)
+        .bind(&call.started_at)
+        .bind(&call.ended_at)
+        .bind(&call.end_reason)
+        .execute(&mut *tx)
+        .await?;
+        if added.rows_affected() == 0 {
+            continue;
+        }
+        for entry in entries.iter().filter(|e| e.kind == "transcript") {
+            sqlx::query(
+                "INSERT INTO live_call_entries (call_id, kind, role, text, created_at)
+                 VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(&call.id)
+            .bind(&entry.kind)
+            .bind(&entry.role)
+            .bind(&entry.text)
+            .bind(&entry.created_at)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -354,7 +420,7 @@ pub(crate) async fn search_transcript(
     let rows = sqlx::query(
         "SELECT role, text, created_at FROM live_call_entries
          WHERE kind = 'transcript' AND text LIKE ? ESCAPE '\\'
-         ORDER BY id DESC
+         ORDER BY created_at DESC, id DESC
          LIMIT ?",
     )
     .bind(pattern)

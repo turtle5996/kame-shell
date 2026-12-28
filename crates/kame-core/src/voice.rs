@@ -3,7 +3,7 @@
 
 use crate::{
     error::{AppError, Result},
-    failover, remote,
+    live_sync, remote,
     voice_live::{gemini, LIVE_BACKENDS, LIVE_OUTPUTS},
     AppState, Core,
 };
@@ -78,79 +78,35 @@ async fn put_node_settings(
 
 /// What a node without its own live settings takes from the Main Host.
 #[derive(Serialize, Deserialize)]
-struct LiveDefaults {
-    settings: VoiceSettings,
-    google: LiveAccess,
-    openai: LiveAccess,
+pub(crate) struct LiveDefaults {
+    pub(crate) settings: SharedLiveSettings,
 }
 
-#[derive(Serialize, Deserialize)]
-struct LiveAccess {
-    key: Option<String>,
-    base_url: Option<String>,
-}
-
-impl From<ApiAccess> for LiveAccess {
-    fn from(access: ApiAccess) -> Self {
-        Self { key: access.key, base_url: access.base_url }
-    }
-}
-
-impl From<LiveAccess> for ApiAccess {
-    fn from(access: LiveAccess) -> Self {
-        Self { key: access.key, base_url: access.base_url }
-    }
-}
-
-/// For other nodes only: carries this node's live API keys.
+/// For other nodes, which use their own API keys.
 async fn live_defaults(State(core): State<AppState>) -> Result<Json<LiveDefaults>> {
-    let keys = live_api_keys(&core).await?;
-    Ok(Json(LiveDefaults {
-        settings: load(&core).await?,
-        google: keys.google.into(),
-        openai: keys.openai.into(),
-    }))
+    Ok(Json(LiveDefaults { settings: load(&core).await?.into() }))
 }
 
 /// The live settings and keys in use here: this node's own if it overrides
-/// them, else those of the Main Host it follows.
+/// them, else with what all share taken from the Main Host it follows. The keys
+/// are always this node's own.
 pub(crate) async fn effective_live(core: &Core) -> Result<(VoiceSettings, ApiKeys)> {
-    let local = load(core).await?;
-    if !local.live_override {
-        if let Some(hub) = failover::followed(core).await? {
-            let fetched = async {
-                let reply = hub.send(hub.request(Method::GET, "/voice/live-defaults")).await?;
-                hub.decode::<LiveDefaults>(reply)
+    let mut settings = load(core).await?;
+    if !settings.live_override {
+        if let Some(hub) = live_sync::shared_settings(core).await? {
+            settings = VoiceSettings {
+                live_backend: hub.live_backend,
+                live_model: hub.live_model,
+                live_voice: hub.live_voice,
+                live_output: hub.live_output,
+                live_idle_minutes: hub.live_idle_minutes,
+                live_character_name: hub.live_character_name,
+                live_character_persona: hub.live_character_persona,
+                ..settings
             };
-            match fetched.await {
-                Ok(hub) => {
-                    let settings = VoiceSettings {
-                        live_backend: hub.settings.live_backend,
-                        live_model: hub.settings.live_model,
-                        live_voice: hub.settings.live_voice,
-                        live_output: hub.settings.live_output,
-                        live_idle_minutes: hub.settings.live_idle_minutes,
-                        live_google_key_set: hub.settings.live_google_key_set,
-                        live_openai_key_set: hub.settings.live_openai_key_set,
-                        live_computer_use_ai: hub.settings.live_computer_use_ai,
-                        live_computer_use_model: hub.settings.live_computer_use_model,
-                        live_computer_use_effort: hub.settings.live_computer_use_effort,
-                        live_character_name: hub.settings.live_character_name,
-                        live_character_persona: hub.settings.live_character_persona,
-                        live_character_appearance: hub.settings.live_character_appearance,
-                        ..local
-                    };
-                    let keys = ApiKeys { google: hub.google.into(), openai: hub.openai.into() };
-                    return Ok((settings, keys));
-                }
-                Err(error) => tracing::warn!(
-                    "cannot get the live voice settings of the Main Host, using our own: {}",
-                    error.message
-                ),
-            }
         }
     }
-    Ok((local, live_api_keys(core).await?))
+    Ok((settings, live_api_keys(core).await?))
 }
 
 async fn get_settings(State(core): State<AppState>) -> Result<Json<VoiceSettings>> {
@@ -293,7 +249,7 @@ async fn voices(State(core): State<AppState>) -> Result<Json<VoiceList>> {
 
 /// The Korean and Japanese voices Gemini Live offers beyond its basic ones.
 async fn live_voices(State(core): State<AppState>) -> Result<Json<Vec<gemini::LibraryVoice>>> {
-    let (_, keys) = effective_live(&core).await?;
+    let keys = live_api_keys(&core).await?;
     let key = keys.google.key.ok_or_else(|| {
         AppError::new(
             StatusCode::NOT_IMPLEMENTED,
@@ -316,7 +272,7 @@ async fn describe_avatar(
     if data.is_empty() || STANDARD.decode(data).is_err() {
         return Err(AppError::bad_request("data is not valid Base64"));
     }
-    let (_, keys) = effective_live(&core).await?;
+    let keys = live_api_keys(&core).await?;
     let key = keys.google.key.ok_or_else(|| {
         AppError::bad_request(
             "캐릭터 외형을 분석하려면 Gemini API 키가 필요합니다. 설정 → 음성에서 키를 저장하세요.",
@@ -655,7 +611,7 @@ mod tests {
         );
         assert_eq!(keys.openai.key.as_deref(), Some("o-live"));
         let (_, defaults) = api.call("GET", "/voice/live-defaults", json!({})).await;
-        assert_eq!(defaults["openai"]["key"], "o-live");
+        assert!(!defaults.to_string().contains("o-live"), "{defaults}");
         assert_eq!(defaults["settings"]["live_backend"], "openai_realtime");
 
         let (_, saved) = api.call("PUT", &path, json!({"live_override": false})).await;
@@ -663,6 +619,39 @@ mod tests {
         // Without a Main Host to follow, this node's own settings are used.
         let (settings, _) = effective_live(&api.1).await.unwrap();
         assert_eq!(settings.live_backend, "openai_realtime");
+    }
+
+    #[tokio::test]
+    async fn the_main_host_shares_only_common_live_settings() {
+        let (hub, api) = (Api::start().await, Api::start().await);
+        let of_hub = json!({"live_backend": "gemini_live", "live_character_name": "카메",
+            "live_character_appearance": "hub", "live_google_api_key": "hub",
+            "live_computer_use_ai": "hub", "live_computer_use_effort": "max"});
+        hub.call("PUT", "/voice/settings", of_hub).await;
+        let own = json!({"live_character_name": "own", "live_character_appearance": "own",
+            "live_google_api_key": "own", "live_computer_use_ai": "own"});
+        api.call("PUT", "/voice/settings", own).await;
+        let follow = async |url: &str| {
+            let config = json!({"main_host_url": url, "main_host_token": "t"});
+            assert_eq!(api.call("PUT", "/failover/config", config).await.0, 200);
+        };
+        // Away before anything was taken: its own settings.
+        follow("http://127.0.0.1:1").await;
+        let (settings, _) = effective_live(&api.1).await.unwrap();
+        assert_eq!(settings.live_character_name.as_deref(), Some("own"));
+
+        follow(&hub.0).await;
+        let online = effective_live(&api.1).await.unwrap();
+        follow("http://127.0.0.1:1").await;
+        let cached = effective_live(&api.1).await.unwrap();
+        for (settings, keys) in [online, cached] {
+            assert_eq!(settings.live_backend, "gemini_live");
+            assert_eq!(settings.live_character_name.as_deref(), Some("카메"));
+            assert_eq!(settings.live_character_appearance.as_deref(), Some("own"));
+            assert_eq!(settings.live_computer_use_ai.as_deref(), Some("own"));
+            assert_eq!(settings.live_computer_use_effort, None);
+            assert_eq!(keys.google.key.as_deref(), Some("own"));
+        }
     }
 
     #[tokio::test]

@@ -2025,3 +2025,37 @@ async fn projects_are_created_by_voice() {
     let node = core.local_node_id.clone();
     assert_eq!(names, [("git".into(), node.clone()), ("plain".into(), node)]);
 }
+
+#[tokio::test]
+async fn automations_are_created_by_voice() {
+    let (core, _dir) = with_desktop(&Desktop::default()).await;
+    let ctx = LiveContext::default();
+    let run =
+        async |arguments| run_tool(&core, &call("1", CREATE_AUTOMATION, arguments), &ctx).await;
+
+    assert!(TOOLS.iter().any(|t| t.name == CREATE_AUTOMATION));
+    let prompt = instructions(&core, &ctx, None, None, None).await.unwrap();
+    assert!(prompt.contains(CREATE_AUTOMATION));
+
+    // Must specify either cron or once, not both or neither.
+    assert!(run(json!({"name": "a", "prompt": "p"})).await.is_err());
+    assert!(run(json!({"name": "a", "prompt": "p", "cron": "@daily", "once": "2099-01-01T00:00:00Z"})).await.is_err());
+
+    let reply = run(json!({
+        "name": "시험 일정 확인",
+        "prompt": "일정 검색",
+        "cron": "0 13 * * 1,3,5",
+        "discord": "true"
+    }))
+    .await
+    .unwrap();
+    assert!(reply.contains("시험 일정 확인"));
+    assert!(reply.contains("디스코드 알림 켜짐"));
+
+    let rows: Vec<(String, String, bool)> =
+        sqlx::query_as("SELECT name, schedule, notify_discord FROM automations")
+            .fetch_all(&core.store.db)
+            .await
+            .unwrap();
+    assert_eq!(rows, [("시험 일정 확인".into(), "0 13 * * 1,3,5".into(), true)]);
+}

@@ -1098,3 +1098,65 @@ async fn a_project_added_again_after_its_deletion_is_kept() {
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert!(a.core.store.deleted_projects("b").await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn live_settings_and_calls_are_shared_but_not_keys() {
+    let mut a = Instance::start("a", "main").await;
+    let b = Instance::start("b", "laptop").await;
+    let hub = json!({"live_backend": "gemini_live", "live_voice": "Kore", "live_idle_minutes": 7,
+        "live_character_name": "카메", "live_character_persona": "유쾌하다",
+        "live_character_appearance": "허브의 외형", "live_google_api_key": "hub-secret",
+        "live_computer_use_ai": "hub-ai"});
+    assert_eq!(a.call(Method::PUT, "/voice/settings", hub).await.0, StatusCode::OK);
+    let defaults = a.call(Method::GET, "/voice/live-defaults", Value::Null).await.1.to_string();
+    for private in ["hub-secret", "허브의 외형", "hub-ai"] {
+        assert!(!defaults.contains(private), "{defaults}");
+    }
+
+    let status = b.call(Method::GET, "/voice/live/sync-status", Value::Null).await.1;
+    assert_eq!((&status["follows_hub"], &status["cached"]), (&json!(false), &json!(false)));
+    b.follow(&a, 1).await;
+
+    let call = |id: &str, day: u32| {
+        let at = format!("2026-12-{day:02}T00:00:00.000Z");
+        let entry = |kind: &str, text: &str| {
+            json!({"id": 1, "kind": kind, "role": "user", "tool_name": null, "text": text,
+                "created_at": at})
+        };
+        json!({"call": {"id": id, "backend": "gemini_live", "model": "m", "started_at": at,
+                "ended_at": at, "end_reason": null, "entry_count": 2, "preview": null},
+            "entries": [entry("transcript", id), entry("tool", "private")]})
+    };
+    let calls = "/voice/live/calls/sync";
+    let on_a = json!([call("a2", 2), call("a1", 1)]);
+    assert_eq!(a.call(Method::POST, calls, on_a).await.0, StatusCode::OK);
+    let on_b = json!([call("b4", 4), call("b3", 3)]);
+    assert_eq!(b.call(Method::POST, calls, on_b).await.0, StatusCode::OK);
+
+    for _ in 0..2 {
+        let (code, status) = b.call(Method::POST, "/voice/live/sync", Value::Null).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(status["hub_reachable"], true, "{status}");
+        assert!(status["synced_at"].is_string() && status["calls_synced_at"].is_string());
+        assert_eq!(status["settings"]["live_character_name"], "카메");
+    }
+    let ids = async |of: &Instance| -> Vec<String> {
+        let list = of.call(Method::GET, "/voice/live/calls", Value::Null).await.1;
+        let list = list.as_array().unwrap().iter();
+        // Each with its one transcript entry, however often it was synced.
+        list.map(|c| format!("{}:{}", c["id"].as_str().unwrap(), c["entry_count"])).collect()
+    };
+    assert_eq!(ids(&a).await, ["b4:1", "b3:1", "a2:1", "a1:1"]);
+    assert_eq!(ids(&b).await, ["b4:1", "b3:1", "a2:1"]);
+
+    // What was deleted stays deleted.
+    b.call(Method::DELETE, "/voice/live/calls/b4", Value::Null).await;
+    b.call(Method::POST, "/voice/live/sync", Value::Null).await;
+    assert_eq!(ids(&b).await, ["b3:1", "a2:1"]);
+
+    a.stop().await;
+    let status = b.call(Method::POST, "/voice/live/sync", Value::Null).await.1;
+    assert_eq!((&status["hub_reachable"], &status["cached"]), (&json!(false), &json!(true)));
+    assert!(status["error"].is_string());
+    assert_eq!(status["settings"]["live_character_persona"], "유쾌하다");
+}

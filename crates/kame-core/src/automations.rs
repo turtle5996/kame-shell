@@ -293,7 +293,7 @@ async fn check(store: &Store, automation: &Automation) -> Result<()> {
     Ok(())
 }
 
-async fn create(core: &Core, new: CreateAutomation) -> Result<Automation> {
+pub(crate) async fn create(core: &Core, new: CreateAutomation) -> Result<Automation> {
     let store = &core.store;
     let node_id = trimmed(new.node_id.as_deref());
     let profile = match trimmed(new.ai_profile_id.as_deref()) {

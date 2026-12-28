@@ -1,11 +1,14 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import {
+  findLocalNodeId,
   findSameNode,
+  liveCallConnection,
   localConnection,
   sameTarget,
   toLocalFallback,
   toRemoteHub,
   type ConnectionInfo,
+  type LiveCallServer,
 } from "./connection";
 import type {
   AiProfile,
@@ -65,6 +68,7 @@ import type {
   VoiceTestResult,
   LiveCallDetail,
   LiveCallSummary,
+  LiveSyncStatus,
   WorkerInfo,
   Worktree,
   WolResult,
@@ -169,6 +173,12 @@ export async function syncMainHostToLocal(chosen: Node): Promise<boolean> {
   if (!node) return false;
   await request<Node>(local, "POST", `/nodes/${encodeURIComponent(node.id)}/set-main`);
   return true;
+}
+
+/** Asks the server of this machine, whichever one is in use. */
+async function callLocal<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const { local_url: url, local_token: token } = await connect();
+  return request<T>({ url, token }, method, path, body);
 }
 
 /** For endpoints that `api` does not cover. */
@@ -701,8 +711,15 @@ export const api = {
     call<unknown>("POST", `${discordVoiceUrl(nodeId)}/leave`),
   voiceSettings: () => call<VoiceSettings>("GET", "/voice/settings"),
   /** Omitted fields keep their value. */
-  saveVoiceSettings: (update: VoiceSettingsChange) =>
-    call<VoiceSettings>("PUT", "/voice/settings", update),
+  saveVoiceSettings: async (update: VoiceSettingsChange) => {
+    const saved = await call<VoiceSettings>("PUT", "/voice/settings", update);
+    const { live_character_appearance } = update;
+    // Servers do not pass it on, and calls may also run on this machine.
+    if (live_character_appearance !== undefined && connected && connected.url !== connected.local_url) {
+      await callLocal("PUT", "/voice/settings", { live_character_appearance }).catch(() => {});
+    }
+    return saved;
+  },
   /** A node's own voice settings, through the hub. */
   nodeVoiceSettings: (nodeId: string) =>
     call<VoiceSettings>("GET", `/nodes/${encodeURIComponent(nodeId)}/voice/settings`),
@@ -734,6 +751,9 @@ export const api = {
   liveCalls: () => call<LiveCallSummary[]>("GET", "/voice/live/calls"),
   liveCall: (id: string) => call<LiveCallDetail>("GET", `/voice/live/calls/${encodeURIComponent(id)}`),
   deleteLiveCall: (id: string) => call<void>("DELETE", `/voice/live/calls/${encodeURIComponent(id)}`),
+  /** What this machine has of the hub for live calls. */
+  liveSyncStatus: () => callLocal<LiveSyncStatus>("GET", "/voice/live/sync-status"),
+  syncLive: () => callLocal<LiveSyncStatus>("POST", "/voice/live/sync"),
   /** The language of the voice settings applies when omitted. */
   transcribeAudio: (audio_base64: string, mime_type: string, language?: string) =>
     call<TranscribeResponse>("POST", "/voice/transcribe", { audio_base64, mime_type, language }),
@@ -784,8 +804,22 @@ export interface LiveVoiceContextParams {
 }
 
 /** Where a live call sends what it hears and gets the answers from. */
-export async function liveVoiceUrl(context?: LiveVoiceContextParams): Promise<string> {
-  const { url, token } = await connect();
+export async function liveVoiceUrl(
+  context?: LiveVoiceContextParams,
+  choice: LiveCallServer = "auto",
+): Promise<string> {
+  const inUse = await connect();
+  const server = await liveCallConnection(inUse, choice);
+  const { url, token } = server;
+  if (!sameTarget(server, inUse)) {
+    // The ids of the server in use mean nothing to another one.
+    const nodes =
+      url === server.local_url
+        ? []
+        : await request<Node[]>(server, "GET", "/nodes", undefined, AbortSignal.timeout(3_000)).catch(() => []);
+    const deviceNodeId = findLocalNodeId(server, nodes);
+    context = { ...context, nodeId: deviceNodeId, deviceNodeId, projectId: null };
+  }
   // `speech`: this client can play what TTS says, not only the model's PCM.
   const query = new URLSearchParams({ token, speech: "1" });
   if (context?.nodeId) query.set("node_id", context.nodeId);

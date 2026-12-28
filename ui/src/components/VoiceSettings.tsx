@@ -1,6 +1,10 @@
+import { isTauri } from "@tauri-apps/api/core";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, call } from "../api";
+import type { LiveCallServer } from "../connection";
+import { setPreferences, usePreferences } from "../preferences";
 import type {
+  LiveSyncStatus,
   LiveVoice,
   Node,
   VoiceInfo,
@@ -558,7 +562,6 @@ function liveSummary(hub: VoiceConfig): string {
     hub.live_model || "기본 모델",
     hub.live_voice || "기본 목소리",
     idle ? `${idle}분 후 종료` : "자동 종료 끄기",
-    hub[LIVE_KEYS[backend].saved] ? "전용 키 저장됨" : "전용 키 없음",
   ].join(" · ");
 }
 
@@ -675,12 +678,118 @@ function LiveCard({ config, nodes, online, busy, onChange }: LiveCardProps) {
               onChange={(use) => changeNode({ live_override: !use })}
             />
           </Row>
-          {!inherits && <LiveFields config={nodeConfig} disabled={nodeBusy} onChange={changeNode} />}
+          {!inherits ? (
+            <LiveFields config={nodeConfig} disabled={nodeBusy} onChange={changeNode} />
+          ) : (
+            // Keys are never taken from the hub.
+            backend !== "off" && (
+              <LiveKeyRow backend={backend} config={nodeConfig} disabled={nodeBusy} onChange={changeNode} />
+            )
+          )}
         </>
       )}
       {saving.outcome && (
         <Block>
           <OutcomeText outcome={saving.outcome} />
+        </Block>
+      )}
+    </Card>
+  );
+}
+
+const CALL_SERVERS = [
+  ["auto", "자동"],
+  ["hub", "허브"],
+  ["local", "이 기기"],
+] as const satisfies readonly (readonly [LiveCallServer, string])[];
+
+const CALL_SERVER_HINTS: Record<LiveCallServer, string> = {
+  auto: "허브에서 실행하고, 허브에 연결할 수 없으면 이 기기에서 실행합니다.",
+  hub: "항상 허브에서 실행합니다.",
+  local: "항상 이 기기에서 실행합니다. 이 기기에 저장된 API 키와 컴퓨터 유즈 설정을 사용합니다.",
+};
+
+function syncSummary(status: LiveSyncStatus): string {
+  if (!status.follows_hub) return "이 서버는 따르는 허브가 없어 자체 설정을 사용합니다.";
+  const { settings } = status;
+  const backend = isLiveBackend(settings?.live_backend) ? settings.live_backend : "off";
+  return [
+    status.synced_at ? `마지막 동기화 ${new Date(status.synced_at).toLocaleString()}` : "아직 동기화하지 않음",
+    status.hub_reachable === false && (status.cached ? "허브 연결 안 됨, 저장된 설정 사용 중" : "허브 연결 안 됨"),
+    status.hub_reachable !== false && status.cached && "오프라인용 설정 저장됨",
+    settings?.live_character_name,
+    settings && LIVE.find(([id]) => id === backend)?.[1],
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+/** Which server runs live calls, and what this machine has for running them. */
+function CallServerCard({ active }: { active: boolean }) {
+  const { liveCallServer } = usePreferences();
+  const [status, setStatus] = useState<LiveSyncStatus>();
+  const [error, setError] = useState("");
+  const syncing = useJob<"sync">();
+  // A browser only knows the server it is connected to.
+  const desktop = isTauri();
+
+  useEffect(() => {
+    if (!active) return;
+    api.liveSyncStatus().then(
+      (found) => {
+        setStatus(found);
+        setError("");
+      },
+      (e: Error) => setError(e.message),
+    );
+  }, [active]);
+
+  const sync = () =>
+    void syncing.run("sync", async () => {
+      setStatus(await api.syncLive());
+      setError("");
+    });
+  const problem = error || status?.error || status?.calls_error;
+
+  return (
+    <Card title="통화 실행 서버" keywords="라이브 통화 허브 로컬 이 기기 자동 동기화 오프라인 sync">
+      <Row
+        title="통화 실행 서버"
+        hint={desktop ? CALL_SERVER_HINTS[liveCallServer] : "브라우저에서는 연결된 서버에서 실행합니다."}
+      >
+        <Segmented<LiveCallServer>
+          label="통화 실행 서버"
+          value={desktop ? liveCallServer : "auto"}
+          options={CALL_SERVERS}
+          disabled={!desktop}
+          onChange={(liveCallServer) => setPreferences({ liveCallServer })}
+        />
+      </Row>
+      <Row
+        title="허브 설정 동기화"
+        hint={
+          <>
+            {status ? syncSummary(status) : !error && "불러오는 중…"}
+            {problem && (
+              <span role="alert" className="selectable block text-danger">
+                {problem}
+              </span>
+            )}
+          </>
+        }
+      >
+        <button
+          type="button"
+          disabled={syncing.working !== undefined || status?.follows_hub === false}
+          onClick={sync}
+          className={BUTTON}
+        >
+          {syncing.working ? "동기화 중…" : "지금 동기화"}
+        </button>
+      </Row>
+      {syncing.outcome && (
+        <Block>
+          <OutcomeText outcome={syncing.outcome} />
         </Block>
       )}
     </Card>
@@ -777,6 +886,7 @@ export function VoiceSettings({ nodes, online, active }: Props) {
   return (
     <>
       <LiveCard config={config} nodes={nodes} online={online} busy={busy} onChange={change} />
+      <CallServerCard active={active} />
       <LiveCallHistory />
       <Card title="음성 대화" keywords="음성 모드 push to talk option space 핸즈프리 vad 언어 한국어 영어">
         <Row title="음성 모드" hint={MODE_HINTS[config.voice_mode]}>
