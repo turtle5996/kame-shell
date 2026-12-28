@@ -14,7 +14,7 @@ use std::time::Duration;
 /// The value of `live_computer_use_ai` that selects [`run_task`].
 pub(super) const DIRECT_AI: &str = "gemini_flash_direct";
 const DEFAULT_MODEL: &str = "gemini-3.5-flash-lite";
-const MAX_TURNS: usize = 10;
+const MAX_TURNS: usize = 20;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Time for the screen to react to an input before the model acts again.
 const SETTLE: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 500 });
@@ -147,6 +147,21 @@ pub(super) async fn quick_action(
     Ok(describe(&perform(core, node_id, name, arguments, &mut None).await?))
 }
 
+/// The API's id for a model that may have been spoken ("Gemini 2.5 Flash"); the
+/// default for a name without a version.
+fn model_id(named: Option<&str>) -> String {
+    let named = named.unwrap_or_default().trim();
+    let named = named.strip_prefix("models/").unwrap_or(named).to_lowercase();
+    let id = named.split_whitespace().collect::<Vec<_>>().join("-");
+    if !id.contains(|c: char| c.is_ascii_digit()) {
+        DEFAULT_MODEL.into()
+    } else if id.starts_with("gemini-") {
+        id
+    } else {
+        format!("gemini-{id}")
+    }
+}
+
 /// Lets a Gemini model work toward `goal` on a node, a few actions at most.
 pub(super) async fn run_task(
     core: &AppState,
@@ -160,8 +175,7 @@ pub(super) async fn run_task(
             "Gemini Flash 직접 실행에는 Gemini API 키가 필요합니다. 설정 → 음성에서 키를 저장하세요.",
         )
     })?;
-    let model = model.unwrap_or(DEFAULT_MODEL);
-    let model = model.strip_prefix("models/").unwrap_or(model);
+    let model = model_id(model);
     let url = format!(
         "{}/v1beta/models/{model}:generateContent",
         keys.google.base_url.as_deref().unwrap_or(gemini::SERVER).trim_end_matches('/')

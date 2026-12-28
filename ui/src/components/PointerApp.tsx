@@ -65,7 +65,7 @@ export function PointerApp() {
     };
     const off = listen<Payload>("kame://pointer", (e) => show(e.payload));
     // The window was made for an action that came before this page was listening.
-    invoke<Payload | null>("pointer_take").then((p) => p && show(p), () => {});
+    invoke<Payload | null>("pointer_take").then((p) => p && show(p), (e) => console.error("pointer_take failed", e));
     return () => void off.then((f) => f());
   }, []);
 

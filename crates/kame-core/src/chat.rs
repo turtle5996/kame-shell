@@ -471,6 +471,9 @@ async fn run(
         saved.computer_use = node.computer_use_enabled;
         saved.permission_mode = store.permission_mode(&profile.id).await?;
         saved.allowed_tools = permissions::allowed_tools(core, session, content).await?;
+        if let Err(error) = permissions::close_stale(core, &session.id, content).await {
+            tracing::warn!(%error, session_id = session.id, "cannot close stale permissions");
+        }
     }
     let user_message =
         store.add_message_with(&new_id(), &session.id, Role::User, content, attachments).await?;
@@ -559,6 +562,9 @@ async fn run(
     if denied.is_empty() {
         if result.is_ok() {
             core.grants.finish(&session.id);
+            if let Err(error) = permissions::close(core, &session.id).await {
+                tracing::warn!(%error, session_id = session.id, "cannot close resolved permissions");
+            }
         }
     } else {
         permissions::request(core, session, content, denied).await;

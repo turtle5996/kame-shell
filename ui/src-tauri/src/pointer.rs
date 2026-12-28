@@ -43,13 +43,23 @@ fn build(app: &AppHandle) -> Result<WebviewWindow, String> {
         .resizable(false)
         .shadow(false)
         .focused(false)
+        // Showing it must not take the keyboard from the app the AI types into.
+        .focusable(false)
         .disable_drag_drop_handler()
         .visible(false)
         .build()
         .map_err(|e| e.to_string())?;
-    let _ = win.set_size(LogicalSize::new(size.width, size.height));
-    let _ = win.set_position(LogicalPosition::new(pos.x, pos.y));
-    let _ = win.set_ignore_cursor_events(true);
+    if let Err(e) = win.set_size(LogicalSize::new(size.width, size.height)) {
+        eprintln!("pointer: set_size: {e}");
+    }
+    if let Err(e) = win.set_position(LogicalPosition::new(pos.x, pos.y)) {
+        eprintln!("pointer: set_position: {e}");
+    }
+    // A full-screen window that takes clicks would lock the user out.
+    if let Err(e) = win.set_ignore_cursor_events(true) {
+        let _ = win.destroy();
+        return Err(format!("set_ignore_cursor_events: {e}"));
+    }
     Ok(win)
 }
 
@@ -62,14 +72,16 @@ fn show(app: &AppHandle, payload: Value) -> Result<(), String> {
         None => build(app)?,
     };
     win.show().map_err(|e| e.to_string())?;
-    let _ = app.emit_to(LABEL, EVENT, payload);
+    app.emit_to(LABEL, EVENT, payload).map_err(|e| e.to_string())?;
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(IDLE).await;
         let state = app.state::<PointerState>();
         if state.generation.load(Ordering::SeqCst) == generation {
             if let Some(w) = app.get_webview_window(LABEL) {
-                let _ = w.hide();
+                if let Err(e) = w.hide() {
+                    eprintln!("pointer: hide: {e}");
+                }
             }
         }
     });
@@ -83,6 +95,7 @@ pub async fn pointer_show(app: AppHandle, payload: Value) -> Result<(), String> 
     tauri::async_runtime::spawn_blocking(move || show(&app, payload))
         .await
         .map_err(|e| e.to_string())?
+        .inspect_err(|e| eprintln!("pointer: {e}"))
 }
 
 /// The action the window was opened for, which it may have missed while loading.

@@ -14,7 +14,7 @@ import {
 } from "./api";
 import { findLocalNodeId, isReachable, watchHub, type ConnectionMode } from "./connection";
 import { getPreferences, setPreferences } from "./preferences";
-import { playNotificationSound, unlockSoundOnInput } from "./sound";
+import { isLiveCallActive, playNotificationSound, unlockSoundOnInput } from "./sound";
 import type {
   AiProfile,
   CreateNodeRequest,
@@ -58,6 +58,7 @@ let lastSound = 0;
 function notify(kind: "soundOnReply" | "soundOnTask", urgent = false) {
   const preferences = getPreferences();
   if (!preferences[kind]) return;
+  if (!urgent && isLiveCallActive()) return;
   if (!urgent && preferences.soundOnlyBackground && !document.hidden && document.hasFocus()) return;
   const now = Date.now();
   if (now - lastSound < SOUND_GAP_MS) return;

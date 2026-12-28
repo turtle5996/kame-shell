@@ -536,6 +536,15 @@ export const api = {
   compactSession: (sessionId: string) =>
     call<unknown>("POST", `/sessions/${sessionId}/compact`),
   messages: (sessionId: string) => call<Message[]>("GET", `/sessions/${sessionId}/messages`),
+  deleteSession: (sessionId: string) =>
+    call<void>("DELETE", `/sessions/${encodeURIComponent(sessionId)}`).then(() => {
+      knownSessions.delete(sessionId);
+    }),
+  deleteMessage: (sessionId: string, messageId: string) =>
+    call<void>(
+      "DELETE",
+      `/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}`,
+    ),
   uploadAttachment: async (file: File) => {
     if (file.size > MAX_ATTACHMENT_BYTES) {
       throw new Error(`'${file.name}' 파일이 너무 큽니다. 15MB 이하의 파일만 첨부할 수 있습니다.`);

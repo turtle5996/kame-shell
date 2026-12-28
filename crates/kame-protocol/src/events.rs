@@ -100,7 +100,7 @@ pub enum ClientEvent {
     #[serde(rename = "computer.pointer")]
     ComputerPointer {
         node_id: String,
-        /// `click`, `type` or `hotkey`.
+        /// `click`, `type`, `hotkey` or `open`.
         action: String,
         /// Screen points of a click; none for keys, which leave the cursor where it is.
         x: Option<i32>,

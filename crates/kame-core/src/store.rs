@@ -1631,6 +1631,27 @@ impl Store {
         Ok(())
     }
 
+    pub async fn delete_session(&self, id: &str) -> Result<()> {
+        let deleted =
+            sqlx::query("DELETE FROM sessions WHERE id = ?").bind(id).execute(&self.db).await?;
+        if deleted.rows_affected() == 0 {
+            return Err(AppError::not_found("session", id));
+        }
+        Ok(())
+    }
+
+    pub async fn delete_session_message(&self, session_id: &str, id: &str) -> Result<()> {
+        let deleted = sqlx::query("DELETE FROM messages WHERE session_id = ? AND id = ?")
+            .bind(session_id)
+            .bind(id)
+            .execute(&self.db)
+            .await?;
+        if deleted.rows_affected() == 0 {
+            return Err(AppError::not_found("message", id));
+        }
+        Ok(())
+    }
+
     // ---- usage ----
 
     pub async fn record_usage(&self, session: &Session, usage: &TokenUsageRecord) -> Result<()> {

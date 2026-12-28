@@ -10,7 +10,13 @@ import {
 import { api } from "../api";
 import { FILE_MANAGER, revealInFinder } from "../finder";
 import type { AiProfile, Node, Project, Worktree } from "../types";
-import { clearWorkspaceStatus, useWorkspaceStatus, type WorkspaceStatus } from "../useChat";
+import {
+  clearWorkspaceStatus,
+  dismissPermissions,
+  useWorkspaceStatus,
+  type PendingToolRef,
+  type WorkspaceStatus,
+} from "../useChat";
 import { childWorktrees, mainWorktree, workspaceKey } from "../useWorktrees";
 import { BranchModal } from "./BranchModal";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
@@ -230,7 +236,7 @@ export function Sidebar(props: Props) {
               worktrees: childWorktrees(project, worktrees[project.id]),
               activeWorktreeId: project.id === selectedId ? activeWorktreeId : null,
               mainSelected: project.id === selectedId && activeWorktreeId === null,
-              statusOf: (worktree) => statuses[workspaceKey(project.id, worktree?.id)]?.status,
+              statusOf: (worktree) => statuses[workspaceKey(project.id, worktree?.id)],
               onSelect: (worktree) => {
                 clearWorkspaceStatus(project.id, worktree?.id);
                 onSelect(project, worktree);
@@ -346,15 +352,42 @@ const STATUS_LABEL = {
   permission: "권한 허용 필요",
 };
 
+function permissionTitle(permissions?: readonly PendingToolRef[]) {
+  if (!permissions?.length) return STATUS_LABEL.permission;
+  const tools = [...new Set(permissions.map((p) => p.toolName))];
+  const shown = tools.slice(0, 3).join(", ");
+  const more = tools.length > 3 ? ` 외 ${tools.length - 3}건` : "";
+  return `${STATUS_LABEL.permission}: ${shown}${more} (우클릭 → 권한 경고 지우기)`;
+}
+
+function dismissPermissionItems(info?: WorkspaceStatus): ContextMenuItem[] {
+  const ids = info?.status === "permission" ? info.permissions?.map((p) => p.id) ?? [] : [];
+  if (ids.length === 0) return [];
+  return [
+    {
+      label: "권한 경고 지우기",
+      icon: <CheckIcon size={14} />,
+      onClick: () => void dismissPermissions(ids),
+    },
+  ];
+}
+
 /** Whether an AI is at work in a workspace, waits for a permission, or how that ended. */
-export function StatusMark({ status }: { status?: WorkspaceStatus["status"] }) {
+export function StatusMark({
+  status,
+  permissions,
+}: {
+  status?: WorkspaceStatus["status"];
+  permissions?: readonly PendingToolRef[];
+}) {
   if (!status) return null;
   if (status === "permission") {
+    const title = permissionTitle(permissions);
     return (
       <span
         role="img"
-        aria-label={STATUS_LABEL.permission}
-        title={STATUS_LABEL.permission}
+        aria-label={title}
+        title={title}
         data-status={status}
         className="permission-pulse shrink-0 text-amber-400"
       >
@@ -540,7 +573,7 @@ interface Place {
   worktrees: Worktree[];
   activeWorktreeId: string | null;
   mainSelected: boolean;
-  statusOf: (worktree?: Worktree) => WorkspaceStatus["status"] | undefined;
+  statusOf: (worktree?: Worktree) => WorkspaceStatus | undefined;
   onSelect: (worktree?: Worktree) => void;
   onTerminal: (worktree?: Worktree) => void;
   onDeleteWorktree: (worktree: Worktree) => Promise<void>;
@@ -566,9 +599,25 @@ function NodeTag({ node }: { node: Node }) {
 function PlaceRows({ place }: { place: Place }) {
   const { project, node, worktrees, activeWorktreeId, mainSelected, statusOf, onSelect, onTerminal } = place;
   const terminalReady = node !== undefined && node.mode !== "offline";
+  const mainStatus = statusOf();
+  const branchLabel = place.mainBranch || project.default_branch || "폴더";
+  const row = useRowMenu(`${branchLabel} 메뉴`, () => {
+    const dismiss = dismissPermissionItems(mainStatus);
+    return [
+      ...dismiss,
+      ...(dismiss.length > 0 ? [{ type: "separator" as const }] : []),
+      {
+        label: "터미널 열기",
+        icon: <TerminalIcon size={14} />,
+        disabled: !terminalReady,
+        onClick: () => onTerminal(),
+      },
+      ...folderItems(project.root_path, place.inFinder, row.setNote),
+    ];
+  });
   return (
     <>
-      <li>
+      <li onContextMenu={row.open}>
         <button
           type="button"
           aria-current={mainSelected || undefined}
@@ -579,10 +628,12 @@ function PlaceRows({ place }: { place: Place }) {
           }`}
         >
           <BranchIcon size={13} />
-          <span className="truncate">{place.mainBranch || project.default_branch || "폴더"}</span>
+          <span className="truncate">{branchLabel}</span>
           {node && <NodeTag node={node} />}
-          <StatusMark status={statusOf()} />
+          <StatusMark status={mainStatus?.status} permissions={mainStatus?.permissions} />
         </button>
+        {row.menu}
+        {row.note}
       </li>
       {worktrees.map((worktree) => (
         <WorktreeRow
@@ -625,7 +676,7 @@ interface RowProps {
   worktrees: Worktree[];
   activeWorktreeId: string | null;
   /** Without a worktree, that of the main checkout. */
-  statusOf: (worktree?: Worktree) => WorkspaceStatus["status"] | undefined;
+  statusOf: (worktree?: Worktree) => WorkspaceStatus | undefined;
   onSelect: (worktree?: Worktree) => void;
   /** Asks for a new branch workspace; from a worktree, starting at its branch. */
   onBranchFrom: (worktree?: Worktree) => void;
@@ -647,7 +698,9 @@ function ProjectRow(props: RowProps) {
 
   // A shell runs on the server of the project.
   const terminalReady = node !== undefined && node.mode !== "offline";
+  const mainStatus = statusOf();
   const row = useRowMenu(`${project.name} 메뉴`, () => [
+    ...dismissPermissionItems(mainStatus),
     ...(isGit
       ? [
           {
@@ -730,7 +783,7 @@ function ProjectRow(props: RowProps) {
               />
             )}
             <span className="truncate font-medium">{project.name}</span>
-            <StatusMark status={statusOf()} />
+            <StatusMark status={mainStatus?.status} permissions={mainStatus?.permissions} />
             {pinned && (
               <span role="img" aria-label="고정됨" title="상단에 고정됨" className="shrink-0 text-muted">
                 <PinIcon size={11} />
@@ -806,7 +859,7 @@ interface WorktreeRowProps {
   node?: Node;
   /** On screen. */
   open: boolean;
-  status?: WorkspaceStatus["status"];
+  status?: WorkspaceStatus;
   terminalReady: boolean;
   inFinder: boolean;
   onSelect: () => void;
@@ -847,6 +900,7 @@ function WorktreeRow(props: WorktreeRowProps) {
           },
         ]),
     { type: "separator" as const },
+    ...dismissPermissionItems(status),
     {
       label: "여기서 새 브랜치…",
       icon: <BranchIcon size={14} />,
@@ -951,7 +1005,7 @@ function WorktreeRow(props: WorktreeRowProps) {
           )}
           <span className="min-w-0 truncate">{worktree.branch}</span>
           {props.node && <NodeTag node={props.node} />}
-          <StatusMark status={status} />
+          <StatusMark status={status?.status} permissions={status?.permissions} />
         </button>
         <button
           type="button"

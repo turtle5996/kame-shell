@@ -108,8 +108,9 @@ pub fn router(core: AppState) -> Router {
         .merge(voice::routes())
         .merge(voice_live_log::routes())
         .route("/sessions", get(list_sessions).post(create_session))
-        .route("/sessions/{id}", get(get_session))
+        .route("/sessions/{id}", get(get_session).delete(delete_session))
         .route("/sessions/{id}/messages", get(list_messages).post(post_message))
+        .route("/sessions/{id}/messages/{message_id}", delete(delete_message))
         .route("/sessions/{id}/cancel", post(cancel_reply))
         .route("/sessions/{id}/compact", post(compact_session))
         .route("/sessions/{id}/model", patch(switch_model))
@@ -352,11 +353,11 @@ pub(crate) async fn computer_action(
 
 /// What the virtual cursor shows for an action; none for those without input.
 fn pointer_event(node_id: &str, action: &ComputerUseAction) -> Option<ClientEvent> {
+    let preview = |text: &str| Some(text.chars().take(40).collect::<String>());
     let (action, x, y, text) = match action {
+        ComputerUseAction::Open { target } => ("open", None, None, preview(target)),
         ComputerUseAction::Click { x, y } => ("click", Some(*x), Some(*y), None),
-        ComputerUseAction::TypeText { text } => {
-            ("type", None, None, Some(text.chars().take(40).collect::<String>()))
-        }
+        ComputerUseAction::TypeText { text } => ("type", None, None, preview(text)),
         ComputerUseAction::Hotkey { keys } => ("hotkey", None, None, Some(keys.join("+"))),
         _ => return None,
     };
@@ -685,6 +686,28 @@ async fn compact_session(
     Ok(Json(compact::run(&core, &id).await?))
 }
 
+async fn delete_session(
+    State(core): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode> {
+    if chat::busy_info(&core, &id).is_some() {
+        return Err(AppError::conflict("session is running"));
+    }
+    core.store.delete_session(&id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_message(
+    State(core): State<AppState>,
+    Path((session_id, message_id)): Path<(String, String)>,
+) -> Result<StatusCode> {
+    if chat::busy_info(&core, &session_id).is_some() {
+        return Err(AppError::conflict("session is running"));
+    }
+    core.store.delete_session_message(&session_id, &message_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 // ---- provider settings ----
 
 async fn list_providers(State(core): State<AppState>) -> Result<Json<Vec<ProviderStatus>>> {
@@ -893,6 +916,10 @@ mod pointer_tests {
     #[test]
     fn only_input_actions_move_the_pointer() {
         assert!(pointer_event("n", &ComputerUseAction::Screenshot).is_none());
+        let open = ComputerUseAction::Open { target: "Safari".into() };
+        let json = serde_json::to_value(pointer_event("n", &open).unwrap()).unwrap();
+        assert_eq!(json["data"]["action"], "open");
+        assert_eq!(json["data"]["text_preview"], "Safari");
         let click = pointer_event("n", &ComputerUseAction::Click { x: 3, y: 4 }).unwrap();
         let json = serde_json::to_value(click).unwrap();
         assert_eq!(json["type"], "computer.pointer");

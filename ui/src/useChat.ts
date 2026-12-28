@@ -82,10 +82,17 @@ onEvent((event) => {
   }
 });
 
+export interface PendingToolRef {
+  id: string;
+  toolName: string;
+}
+
 export interface WorkspaceStatus {
   /** `permission`: an AI waits for the user to allow a tool, which matters most. */
   status: "running" | "done" | "error" | "permission";
   startedAt?: string;
+  /** Open permission requests behind `status === "permission"`. */
+  permissions?: readonly PendingToolRef[];
 }
 /** By `workspaceKey`; a workspace with nothing to tell is left out. */
 export type WorkspaceStatuses = Readonly<Record<string, WorkspaceStatus>>;
@@ -98,6 +105,8 @@ export interface TurnBook {
   ended: Readonly<Record<string, "done" | "error">>;
   /** By `workspaceKey`, those with a permission request that was not answered yet. */
   asking?: readonly string[];
+  /** Details of open permission requests by `workspaceKey`. */
+  askingDetails?: Readonly<Record<string, readonly PendingToolRef[]>>;
 }
 export const NO_TURNS: TurnBook = { running: {}, ended: {} };
 
@@ -146,23 +155,64 @@ export function withVisit(book: TurnBook, key: string): TurnBook {
   return ended === book.ended ? book : { ...book, ended };
 }
 
-export function statusesOf({ running, ended, asking = [] }: TurnBook): WorkspaceStatuses {
+export function statusesOf({ running, ended, asking = [], askingDetails = {} }: TurnBook): WorkspaceStatuses {
   const all: Record<string, WorkspaceStatus> = {};
   for (const [key, status] of Object.entries(ended)) all[key] = { status };
   for (const { key, startedAt } of Object.values(running)) all[key] = { status: "running", startedAt };
-  for (const key of asking) all[key] = { ...all[key], status: "permission" };
+  for (const key of asking) {
+    const permissions = askingDetails[key];
+    all[key] = permissions?.length
+      ? { ...all[key], status: "permission", permissions }
+      : { ...all[key], status: "permission" };
+  }
   return all;
 }
 
 /** The workspaces of the open permission requests; those outside of projects have none. */
 export function withAsking(
   book: TurnBook,
-  pending: readonly { project_id?: string | null; worktree_id?: string | null }[],
+  pending: readonly {
+    id?: string;
+    tool_name?: string;
+    project_id?: string | null;
+    worktree_id?: string | null;
+  }[],
 ): TurnBook {
-  const keys = pending.flatMap((r) => (r.project_id ? [workspaceKey(r.project_id, r.worktree_id)] : []));
-  const asking = [...new Set(keys)].sort();
-  const same = asking.length === (book.asking ?? []).length && asking.every((k, i) => book.asking?.[i] === k);
-  return same ? book : { ...book, asking };
+  const details: Record<string, PendingToolRef[]> = {};
+  for (const r of pending) {
+    if (!r.project_id) continue;
+    const key = workspaceKey(r.project_id, r.worktree_id);
+    const list = (details[key] ??= []);
+    if (r.id && r.tool_name) list.push({ id: r.id, toolName: r.tool_name });
+  }
+  const asking = Object.keys(details).sort();
+  const prevDetails = book.askingDetails ?? {};
+  const same =
+    asking.length === (book.asking ?? []).length &&
+    asking.every((k, i) => {
+      if (book.asking?.[i] !== k) return false;
+      const a = details[k] ?? [];
+      const b = prevDetails[k] ?? [];
+      return a.length === b.length && a.every((item, j) => item.id === b[j]?.id && item.toolName === b[j]?.toolName);
+    });
+  return same ? book : { ...book, asking, askingDetails: details };
+}
+
+/** Dismisses open permission requests for a workspace by denying them. */
+export async function dismissPermissions(ids: readonly string[]) {
+  if (ids.length === 0) return;
+  const results = await Promise.allSettled(ids.map((id) => api.decidePermission(id, "deny")));
+  const dismissed = new Set(ids.filter((_, i) => results[i]?.status === "fulfilled"));
+  if (dismissed.size === 0) return;
+  updateTurnBook((book) => {
+    const nextDetails: Record<string, PendingToolRef[]> = {};
+    for (const [key, list] of Object.entries(book.askingDetails ?? {})) {
+      const kept = list.filter((item) => !dismissed.has(item.id));
+      if (kept.length > 0) nextDetails[key] = kept;
+    }
+    const asking = Object.keys(nextDetails).sort();
+    return { ...book, asking, askingDetails: nextDetails };
+  });
 }
 
 // Kept outside of the hook, so the sidebar and the workspaces reach it without passing it around.

@@ -57,6 +57,11 @@ const FADE = 0.03;
 /** A sound that could not start by then no longer belongs to what it announces. */
 const LATE_MS = 1_000;
 
+let liveCall = false;
+/** While a live call speaks the results itself, chimes would only talk over it. */
+export const setLiveCallActive = (active: boolean) => void (liveCall = active);
+export const isLiveCallActive = () => liveCall;
+
 let context: AudioContext | undefined;
 let playing: GainNode | undefined;
 let idle: ReturnType<typeof setTimeout> | undefined;

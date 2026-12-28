@@ -768,7 +768,7 @@ export interface PermissionRequest {
 /** The AI's input on a node's screen, in screen points; keys have no position. */
 export interface ComputerPointer {
   node_id: string;
-  action: "click" | "type" | "hotkey";
+  action: "click" | "type" | "hotkey" | "open";
   x: number | null;
   y: number | null;
   text_preview: string | null;

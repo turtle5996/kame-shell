@@ -25,6 +25,7 @@ import {
 import { getPreferences, usePreferences } from "./preferences";
 import { loadLive2DExpressions } from "./characterStore";
 import { shareScreen } from "./screenShare";
+import { setLiveCallActive } from "./sound";
 import type { AvatarInteraction, OverlayAttachment } from "./overlayProtocol";
 
 export type LiveStatus = "idle" | "connecting" | "live" | "error";
@@ -611,6 +612,10 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
   );
 
   const active = status === "connecting" || status === "live";
+  useEffect(() => {
+    setLiveCallActive(active);
+    return () => setLiveCallActive(false);
+  }, [active]);
   return useMemo(
     () => ({ status, active, muted, backend, transcript, log, toolStatus, error, expression, level, levels, start, stop, toggleMute, sendText, sendInteraction, screenSharing, stopScreenShare }),
     [status, active, muted, backend, transcript, log, toolStatus, error, expression, level, levels, start, stop, toggleMute, sendText, sendInteraction, screenSharing, stopScreenShare],

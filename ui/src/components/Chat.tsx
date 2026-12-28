@@ -243,7 +243,11 @@ export function MessageLog(props: LogProps) {
   if (chat.session && chat.session.project_id !== sessionProject) setSessionProject(chat.session.project_id);
   const workersOf = projectId === undefined ? sessionProject : projectId;
   useWorkerChecks(busy && workersOf !== undefined);
-  const dispatches = useDispatches(workersOf ?? null, nodeId ?? chat.session?.node_id, visible);
+  const { dispatches, remove: removeDispatch, clearAll: clearDispatches } = useDispatches(
+    workersOf ?? null,
+    nodeId ?? chat.session?.node_id,
+    visible,
+  );
 
   /** The oldest message shown; those before it wait for the reader to ask. */
   const [firstId, setFirstId] = useState<string>();
@@ -359,7 +363,11 @@ export function MessageLog(props: LogProps) {
               {error}
             </p>
           )}
-          <DispatchCard dispatches={dispatches} />
+          <DispatchCard
+            dispatches={dispatches}
+            onDelete={(d) => void removeDispatch(d)}
+            onClearAll={() => void clearDispatches()}
+          />
           {workersOf !== undefined && <WorkerProgressCard projectId={workersOf} />}
           {permissions.pending.map((request) => (
             <PermissionCard

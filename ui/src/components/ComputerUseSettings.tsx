@@ -1,6 +1,8 @@
+import { isTauri } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import { baseModel, modelEntries } from "../modelList";
+import { showPointer } from "../pointerBridge";
 import { OS_NAMES, hasGui, type AiProfile, type Node, type VoiceSettings, type VoiceSettingsChange } from "../types";
 import { POINTER_SHAPES, setPreferences, usePreferences, type PointerShape } from "../preferences";
 import { Card, Empty, FIELD, Guide, Row, Segmented, Switch } from "./SettingsParts";
@@ -9,6 +11,8 @@ const SHAPE_LABELS: Record<PointerShape, string> = { arrow: "화살표", clover:
 
 const DIRECT_AI = "gemini_flash_direct";
 const DIRECT_LABEL = "Gemini Flash 직접 실행 (초고속 · API)";
+const DIRECT_DEFAULT_MODEL = "gemini-3.5-flash-lite";
+const DIRECT_MODELS = [DIRECT_DEFAULT_MODEL, "gemini-2.5-flash", "gemini-2.5-flash-lite"];
 const EFFORT_OPTIONS: [string, string][] = [
   ["", "기본"],
   ["low", "낮음"],
@@ -32,6 +36,7 @@ export function ComputerUseSettings({ nodes, profiles, online, active, onCompute
   const [config, setConfig] = useState<VoiceSettings | null>(null);
   const [cfgError, setCfgError] = useState("");
   const [saving, setSaving] = useState(false);
+  const [testError, setTestError] = useState("");
 
   const [models, setModels] = useState<string[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
@@ -99,6 +104,20 @@ export function ComputerUseSettings({ nodes, profiles, online, active, onCompute
       else setCfgError(message);
     } finally {
       setSaving(false);
+    }
+  };
+
+  /** A click in the middle of the screen, then some keys, drawn without any real input. */
+  const testPointer = async () => {
+    setTestError("");
+    const x = Math.round(window.screen.width / 2);
+    const y = Math.round(window.screen.height / 2);
+    try {
+      await showPointer({ node_id: "", action: "click", x, y, text_preview: null });
+      await new Promise((done) => setTimeout(done, 800));
+      await showPointer({ node_id: "", action: "type", x: null, y: null, text_preview: "테스트 커서" });
+    } catch (e) {
+      setTestError(String(e));
     }
   };
 
@@ -177,15 +196,23 @@ export function ComputerUseSettings({ nodes, profiles, online, active, onCompute
   const provider = selectedProfile?.provider ?? "";
   const savedModel = activeConfig?.live_computer_use_model ?? "";
   const currentModel = savedModel && provider ? baseModel(provider, savedModel) : savedModel;
+  const direct = savedAi === DIRECT_AI;
   const entries = useMemo(() => {
+    if (direct) {
+      return [...new Set([...DIRECT_MODELS, ...(currentModel ? [currentModel] : [])])].map((id) => ({
+        id,
+        label: id,
+        hint: "",
+        older: false,
+      }));
+    }
     const list = [...(currentModel ? [currentModel] : []), ...models];
     return provider ? modelEntries(provider, list) : [];
-  }, [provider, currentModel, models]);
+  }, [direct, provider, currentModel, models]);
   const newer = entries.filter((e) => !e.older);
   const older = entries.filter((e) => e.older);
   const modelKnown = !currentModel || entries.some((e) => e.id === currentModel);
 
-  const direct = savedAi === DIRECT_AI;
   const aiKnown = !savedAi || direct || profiles.some((p) => p.id === savedAi);
   const disabled = !online || !activeConfig || saving;
 
@@ -202,7 +229,7 @@ export function ComputerUseSettings({ nodes, profiles, online, active, onCompute
   }, [config, profiles]);
 
   const modelHint = direct
-    ? "저장된 Gemini API 키를 사용합니다. 기본 모델은 gemini-3.5-flash-lite입니다."
+    ? "설정 → 음성에 저장한 Gemini API 키로 직접 호출합니다."
     : modelsFailed
     ? "CLI에서 모델 목록을 불러오지 못했습니다. 새로고침을 눌러 다시 시도하세요."
     : selectedProfile
@@ -226,6 +253,28 @@ export function ComputerUseSettings({ nodes, profiles, online, active, onCompute
             onChange={(pointerShape) => setPreferences({ pointerShape })}
           />
         </Row>
+        {isTauri() && (
+          <Row
+            title="커서 확인"
+            hint={
+              testError ? (
+                <span role="alert" className="selectable text-danger">
+                  {testError}
+                </span>
+              ) : (
+                "이 컴퓨터 화면 가운데에 커서를 잠깐 표시합니다."
+              )
+            }
+          >
+            <button
+              type="button"
+              onClick={() => void testPointer()}
+              className="rounded-md border border-line px-3 py-1.5 text-xs text-muted hover:bg-raised hover:text-text"
+            >
+              테스트 커서 보기
+            </button>
+          </Row>
+        )}
       </Card>
       <Card
         title="허용할 컴퓨터"
@@ -336,11 +385,11 @@ export function ComputerUseSettings({ nodes, profiles, online, active, onCompute
                     <select
                       aria-label="컴퓨터 유즈 모델"
                       value={currentModel}
-                      disabled={disabled || (!selectedProfile && !currentModel)}
+                      disabled={disabled || (!direct && !selectedProfile && !currentModel)}
                       onChange={(e) => void update({ live_computer_use_model: e.target.value })}
                       className={`${FIELD} max-w-64`}
                     >
-                      <option value="">기본 모델</option>
+                      <option value="">{direct ? `기본 모델 (${DIRECT_DEFAULT_MODEL})` : "기본 모델"}</option>
                       {newer.map((e) => (
                         <option key={e.id} value={e.id}>
                           {e.label}
@@ -358,7 +407,7 @@ export function ComputerUseSettings({ nodes, profiles, online, active, onCompute
                       )}
                       {!modelKnown && <option value={currentModel}>{currentModel}</option>}
                     </select>
-                    <button
+                    {!direct && <button
                       type="button"
                       onClick={() => void loadModels()}
                       disabled={loadingModels || !online || !selectedProfile}
@@ -369,16 +418,16 @@ export function ComputerUseSettings({ nodes, profiles, online, active, onCompute
                       <span aria-hidden className={loadingModels ? "animate-spin" : ""}>
                         ↻
                       </span>
-                    </button>
+                    </button>}
                   </div>
                 </Row>
 
-                <Row title="추론 강도" hint="빠른 화면·CLI 작업에는 낮음(low)을 권장합니다.">
+                <Row title="추론 강도" hint={direct ? "Gemini 직접 실행에는 적용되지 않습니다." : "빠른 화면·CLI 작업에는 낮음(low)을 권장합니다."}>
                   <Segmented
                     label="컴퓨터 유즈 추론 강도"
                     value={activeConfig?.live_computer_use_effort ?? ""}
                     options={EFFORT_OPTIONS}
-                    disabled={disabled}
+                    disabled={disabled || direct}
                     onChange={(effort) => void update({ live_computer_use_effort: effort })}
                   />
                 </Row>

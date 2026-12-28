@@ -214,19 +214,8 @@ pub(crate) async fn adopt(core: &Core, session: &Session, request: PermissionReq
     }
 }
 
-/// Refuses what a session still asks for. For workers that have ended: nobody
-/// looks at their chat, so their requests would wait forever.
-pub(crate) async fn close(core: &Core, session_id: &str) -> Result<()> {
-    let open: Vec<PermissionRequest> = sqlx::query(
-        "UPDATE permission_requests SET status = ?, decided_at = ?
-         WHERE session_id = ? AND status = 'pending' RETURNING *",
-    )
-    .bind(PermissionDecision::Deny.status())
-    .bind(now())
-    .bind(session_id)
-    .try_map(request_row)
-    .fetch_all(&core.store.db)
-    .await?;
+/// Closes open requests on the core and its remote machine, emitting decided events.
+async fn close_rows(core: &Core, open: Vec<PermissionRequest>) {
     for request in open {
         // The machine that ran the AI has a copy, which would stay open there.
         match remote::of(core, &request.node_id).await {
@@ -249,6 +238,40 @@ pub(crate) async fn close(core: &Core, session_id: &str) -> Result<()> {
             decision: PermissionDecision::Deny,
         });
     }
+}
+
+/// Refuses what a session still asks for. For workers that have ended or turns
+/// that succeeded with no refusals left.
+pub(crate) async fn close(core: &Core, session_id: &str) -> Result<()> {
+    let open: Vec<PermissionRequest> = sqlx::query(
+        "UPDATE permission_requests SET status = ?, decided_at = ?
+         WHERE session_id = ? AND status = 'pending' RETURNING *",
+    )
+    .bind(PermissionDecision::Deny.status())
+    .bind(now())
+    .bind(session_id)
+    .try_map(request_row)
+    .fetch_all(&core.store.db)
+    .await?;
+    close_rows(core, open).await;
+    Ok(())
+}
+
+/// Closes open requests for earlier prompts when the user moves on to a new prompt.
+/// Requests for the same prompt stay open in case the user is retrying after allowing one tool.
+pub(crate) async fn close_stale(core: &Core, session_id: &str, prompt: &str) -> Result<()> {
+    let open: Vec<PermissionRequest> = sqlx::query(
+        "UPDATE permission_requests SET status = ?, decided_at = ?
+         WHERE session_id = ? AND status = 'pending' AND TRIM(prompt) != TRIM(?) RETURNING *",
+    )
+    .bind(PermissionDecision::Deny.status())
+    .bind(now())
+    .bind(session_id)
+    .bind(prompt)
+    .try_map(request_row)
+    .fetch_all(&core.store.db)
+    .await?;
+    close_rows(core, open).await;
     Ok(())
 }
 
