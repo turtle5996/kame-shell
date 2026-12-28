@@ -7,6 +7,7 @@ import type { OpenTab } from "../openTabs";
 import type { Project } from "../types";
 import { workspaceKey } from "../useWorktrees";
 import { ExternalFolderIcon } from "./Icons";
+import { ZoomableImage } from "./ImageViewer";
 
 /** CodeMirror is only loaded once a file is opened. */
 const CodeEditor = lazy(() => import("./CodeEditor"));
@@ -154,43 +155,7 @@ function formatBytes(bytes: number): string {
 }
 
 function ImagePreview({ url, bytes, path }: { url: string; bytes: number; path: string }) {
-  const [actualSize, setActualSize] = useState(false);
-  const [size, setSize] = useState<{ w: number; h: number } | null>(null);
-
-  useEffect(() => {
-    setSize(null);
-  }, [url]);
-
-  return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex min-h-0 flex-1 overflow-auto bg-[radial-gradient(circle,rgba(255,255,255,0.06)_1px,transparent_1px)] bg-[length:16px_16px] p-4">
-        <img
-          src={url}
-          alt={path}
-          onLoad={(e) => setSize({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })}
-          onClick={() => setActualSize((prev) => !prev)}
-          title={actualSize ? "클릭하여 화면에 맞추기" : "클릭하여 원본 크기로 보기"}
-          className={
-            actualSize
-              ? "m-auto max-w-none cursor-zoom-out rounded border border-line/60 shadow-sm"
-              : "m-auto max-h-full max-w-full cursor-zoom-in rounded border border-line/60 object-contain shadow-sm"
-          }
-        />
-      </div>
-      <div className="flex items-center gap-2 border-t border-line px-4 py-1.5 text-xs text-muted">
-        <span className="min-w-0 flex-1 truncate">
-          {size ? `${size.w} × ${size.h}` : "이미지"} · {formatBytes(bytes)}
-        </span>
-        <button
-          type="button"
-          onClick={() => setActualSize((prev) => !prev)}
-          className="shrink-0 rounded-md border border-line px-2 py-0.5 text-text hover:bg-raised"
-        >
-          {actualSize ? "화면 맞춤" : "원본 크기"}
-        </button>
-      </div>
-    </div>
-  );
+  return <ZoomableImage src={url} alt={path} metaSuffix={formatBytes(bytes)} padding={24} variant="pane" />;
 }
 
 function formatDuration(seconds: number): string {

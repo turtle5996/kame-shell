@@ -7,6 +7,7 @@ import { parseMarkdown, type Block, type Inline } from "../markdown";
 import { baseName } from "../paths";
 import { Lightbox } from "./Attachments";
 import { DownloadIcon } from "./Icons";
+import { ImageLightboxModal } from "./ImageViewer";
 
 /** Opens a link outside the app: in the default browser, or the mail app for an address. */
 export function openExternal(href: string) {
@@ -294,9 +295,7 @@ function LocalImage({ path, alt }: { path: string; alt: string }) {
         </button>
       </span>
       {open && (
-        <Lightbox label={alt} downloadUrl={dlUrl} downloadName={filename} onClose={() => setOpen(false)}>
-          <img src={src} alt={alt} decoding="async" />
-        </Lightbox>
+        <ImageLightboxModal src={src} label={alt || filename} downloadUrl={dlUrl} downloadName={filename} onClose={() => setOpen(false)} />
       )}
     </>
   );

@@ -4,6 +4,7 @@ import { downloadFile } from "../finder";
 import type { Attachment } from "../types";
 import { isImage, type PendingFile } from "../useAttachments";
 import { DownloadIcon } from "./Icons";
+import { ImageLightboxModal } from "./ImageViewer";
 import { formatSize } from "./SettingsParts";
 
 /** Type of a thumbnail that is dragged to another place among its own. */
@@ -180,14 +181,10 @@ export function MessageFiles({ files, numbered, onOpen }: MessageFilesProps) {
   );
 }
 
-/** An attached image at full size. */
+/** An attached image opened in the zoomable lightbox viewer. */
 export function ImageLightbox({ image, onClose }: { image: Attachment; onClose: () => void }) {
   const url = api.attachmentUrl(image.id);
-  return (
-    <Lightbox label={image.name} downloadUrl={url} downloadName={image.name} onClose={onClose}>
-      <img src={url} alt={image.name} decoding="async" />
-    </Lightbox>
-  );
+  return <ImageLightboxModal src={url} label={image.name} downloadUrl={url} downloadName={image.name} onClose={onClose} />;
 }
 
 /** Shown in the window itself: the desktop WebView opens no new ones. */
