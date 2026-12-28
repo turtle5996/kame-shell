@@ -23,6 +23,9 @@ pub struct SpawnWorkerRequest {
     pub worktree_id: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// The chat to tell when the worker has ended, unless it is busy then.
+    #[serde(default)]
+    pub notify_session_id: Option<String>,
 }
 
 /// A worker has the same id as its card on the task board.

@@ -71,6 +71,12 @@ pub enum StreamEvent {
     },
 }
 
+/// A notice to add to a chat, such as that background work has ended.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct NotifySessionRequest {
+    pub content: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CancelResponse {
     /// `false` when there was no reply in progress to stop.

@@ -6,11 +6,13 @@ use crate::{
     store::{new_id, now},
     transfer,
     voice_live::{COMPUTER_TASK_TAG, COMPUTER_THREAD_PREFIX},
-    voice_live_log, worktrees, AppState, Core,
+    voice_live_log, workers, worktrees, AppState, Core,
 };
 use axum::http::StatusCode;
 use kame_ai::AiProvider;
+use futures::future::join_all;
 use kame_protocol::*;
+use reqwest::Method;
 use std::{collections::hash_map::Entry, future::Future};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -215,6 +217,63 @@ pub(crate) async fn command_reply(
         estimated_cost_usd: 0.0,
     };
     Ok(PostMessageResponse { user_message, assistant_message, usage })
+}
+
+/// Adds a notice to a chat as a reply of the AI, such as that background work has
+/// ended. Unless `forwarded`, it also reaches the servers that have the same chat.
+pub(crate) async fn notify_session(
+    core: &Core,
+    session_id: &str,
+    content: &str,
+    forwarded: bool,
+) -> Result<Message> {
+    if content.trim().is_empty() {
+        return Err(AppError::bad_request("content is required"));
+    }
+    let local = match core.store.find_by_id_or_remote(session_id).await? {
+        Some(session) => {
+            // An agent CLI does not have this message in its own session.
+            core.store.set_cli_session_id(&session, None).await?;
+            let message =
+                core.store.add_message(&new_id(), &session.id, Role::Assistant, content).await?;
+            core.emit(ClientEvent::MessageDone(message.clone()));
+            if busy_info(core, &session.id).is_none() {
+                core.emit(ClientEvent::TurnState {
+                    session_id: session.id,
+                    project_id: session.project_id,
+                    worktree_id: session.worktree_id,
+                    status: "done".into(),
+                    started_at: None,
+                    error: None,
+                });
+            }
+            Some(message)
+        }
+        None => None,
+    };
+    let remote = match forwarded {
+        true => None,
+        false => notify_peers(core, session_id, content).await,
+    };
+    local.or(remote).ok_or_else(|| AppError::not_found("session", session_id))
+}
+
+/// Returns the message saved by one of the peers that have the session.
+async fn notify_peers(core: &Core, session_id: &str, content: &str) -> Option<Message> {
+    let peers = workers::reachable_peers(core).await.ok()?;
+    let body = NotifySessionRequest { content: content.to_owned() };
+    let path = format!("/sessions/{session_id}/notify");
+    let sent = peers.iter().map(|node| async {
+        let remote = remote::Remote::open(core, node).await.ok()?;
+        let request = remote
+            .request(Method::POST, &path)
+            .header(workers::FORWARDED, "1")
+            .timeout(workers::REMOTE_TIMEOUT)
+            .json(&body);
+        let value = remote.send(request).await.ok()?;
+        remote.decode(value).ok()
+    });
+    join_all(sent).await.into_iter().flatten().next()
 }
 
 /// Stores the user message, runs the AI and stores its reply. The turn runs to
@@ -467,6 +526,7 @@ async fn run(
         if let Some(id) = &session.project_id {
             saved.child_env.push(("KAME_PROJECT_ID".into(), id.clone()));
         }
+        saved.child_env.push(("KAME_SESSION_ID".into(), session.id.clone()));
         saved.memory_file = Some(persona::memory_file(core, &profile.id).await?);
         saved.computer_use = node.computer_use_enabled;
         saved.permission_mode = store.permission_mode(&profile.id).await?;

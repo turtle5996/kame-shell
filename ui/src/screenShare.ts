@@ -1,7 +1,7 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 
 const INTERVAL_MS = 1000;
-const MAX_HEIGHT = 480;
+const MAX_HEIGHT = 720;
 const JPEG_QUALITY = 0.65;
 
 export interface Frame {

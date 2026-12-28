@@ -75,6 +75,14 @@ enum Command {
         /// The message; read from stdin when omitted.
         message: Vec<String>,
     },
+    /// Post a notice to a chat, such as that a background command has ended.
+    Notify {
+        /// The chat to tell. Defaults to KAME_SESSION_ID, the one an AI works in.
+        #[arg(short, long)]
+        session: Option<String>,
+        /// The message; read from stdin when omitted.
+        message: Vec<String>,
+    },
     /// Ask the AI of another server and print its answer.
     Ask {
         /// Name or id of the server (see `kame nodes`).
@@ -259,6 +267,17 @@ async fn main() -> Result<()> {
         Command::Chat { profile, project, session, message } => {
             let message = if message.is_empty() { read_stdin()? } else { message.join(" ") };
             chat(&client, profile, project, session, message, json).await
+        }
+        Command::Notify { session, message } => {
+            let session = notify_target(session, std::env::var("KAME_SESSION_ID").ok())?;
+            let content = if message.is_empty() { read_stdin()? } else { message.join(" ") };
+            let path = format!("/sessions/{session}/notify");
+            let body = NotifySessionRequest { content };
+            let saved: Message = send(client.request(Method::POST, &path).json(&body)).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&saved)?);
+            }
+            Ok(())
         }
         Command::Ask { node, message, ai, new } => {
             let message = if message.is_empty() { read_stdin()? } else { message.join(" ") };
@@ -591,6 +610,13 @@ fn non_empty(text: Option<String>) -> Option<String> {
     text.filter(|t| !t.trim().is_empty())
 }
 
+/// The chat that `kame notify` tells.
+fn notify_target(flag: Option<String>, env: Option<String>) -> Result<String> {
+    non_empty(flag)
+        .or_else(|| non_empty(env))
+        .context("no chat to notify: give --session <id> or set KAME_SESSION_ID")
+}
+
 fn read_stdin() -> Result<String> {
     let mut text = String::new();
     std::io::stdin().read_to_string(&mut text)?;
@@ -651,6 +677,26 @@ mod tests {
         assert!(parse("kame worker wait").is_err());
         // The project is the one of the current directory.
         assert!(parse("kame worker spawn --worktree a x").is_ok());
+    }
+
+    #[test]
+    fn notify_commands_parse() {
+        let parse = |args: &str| Args::try_parse_from(args.split(' ')).map(|args| args.command);
+        let Ok(Command::Notify { session, message }) = parse("kame notify --session s1 all done")
+        else {
+            panic!()
+        };
+        assert_eq!((session.as_deref(), message.join(" ").as_str()), (Some("s1"), "all done"));
+        let Ok(Command::Notify { session: None, message }) = parse("kame notify") else { panic!() };
+        assert!(message.is_empty());
+
+        let target = |flag: Option<&str>, env: Option<&str>| {
+            notify_target(flag.map(Into::into), env.map(Into::into))
+        };
+        assert_eq!(target(Some("a"), Some("b")).unwrap(), "a");
+        assert_eq!(target(None, Some("b")).unwrap(), "b");
+        let error = target(None, Some(" ")).unwrap_err().to_string();
+        assert!(error.contains("KAME_SESSION_ID"), "{error}");
     }
 
     #[test]

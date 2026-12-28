@@ -16,7 +16,7 @@ use axum::{
         ws::{Message as Frame, WebSocket, WebSocketUpgrade},
         DefaultBodyLimit, FromRequestParts, Path, Query, Request, State,
     },
-    http::{header, request::Parts, HeaderValue, Method, StatusCode},
+    http::{header, request::Parts, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post, put},
@@ -114,6 +114,7 @@ pub fn router(core: AppState) -> Router {
         .route("/sessions/{id}/messages", get(list_messages).post(post_message))
         .route("/sessions/{id}/messages/{message_id}", delete(delete_message))
         .route("/sessions/{id}/cancel", post(cancel_reply))
+        .route("/sessions/{id}/notify", post(notify_session))
         .route("/sessions/{id}/compact", post(compact_session))
         .route("/sessions/{id}/model", patch(switch_model))
         .route("/usage", get(usage_summary))
@@ -487,7 +488,7 @@ async fn download_file(file: ProjectFile) -> Result<Response> {
         }
         ProjectFile::Remote(file) => file.download().await?,
     };
-    let mut headers = axum::http::HeaderMap::new();
+    let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("application/octet-stream"),
@@ -685,6 +686,16 @@ async fn post_message(
     Json(body): Json<PostMessage>,
 ) -> Result<Json<PostMessageResponse>> {
     Ok(Json(chat::send(core, id, body.content, body.attachments).await?))
+}
+
+async fn notify_session(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<NotifySessionRequest>,
+) -> Result<Json<Message>> {
+    let forwarded = headers.contains_key(workers::FORWARDED);
+    Ok(Json(chat::notify_session(&core, &id, &body.content, forwarded).await?))
 }
 
 async fn cancel_reply(

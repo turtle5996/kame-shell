@@ -1872,6 +1872,8 @@ async fn chats_know_the_cluster_and_their_persona() {
         "Runtime: kame-shell (NOT Orca; do not call orca CLI). Live status",
         "Parallel workers: `kame worker spawn \
          --ai <name> \"<prompt>\"`, `kame worker list`, `kame worker wait <id>`.\n",
+        "Workers notify this chat when done. Chain background shell commands with \
+         `&& kame notify \"<summary>\"` (or `|| kame notify ...`).\n",
         "run `kame ask <node> \"<msg>\"`",
         "New project/branch (shows in UI; reuse the same --name for the same git repo on another \
          node): `kame project add <path> --name <name> --git`, \
@@ -1887,6 +1889,7 @@ async fn chats_know_the_cluster_and_their_persona() {
         "- likes turtles",
         &format!("KAME_URL=http://{}", server.address),
         &format!("KAME_TOKEN={TOKEN}"),
+        "KAME_SESSION_ID=",
     ] {
         from += claude[from..].find(part).unwrap_or_else(|| panic!("{part} not in {claude}"));
     }
@@ -1897,11 +1900,13 @@ async fn chats_know_the_cluster_and_their_persona() {
     server.call(Method::PATCH, path, json!({"computer_use_enabled": true})).await;
     let line = "Computer Use enabled: run `kame computer <screenshot|windows|click|type|hotkey>` \
                 (read saved screenshot PNG to inspect screen).\n";
-    assert_eq!(context("claude").await.replacen(line, "", 1), claude);
+    let without_session = |text: &str| text.split(" KAME_SESSION_ID=").next().unwrap().to_owned();
+    let with_computer = context("claude").await.replacen(line, "", 1);
+    assert_eq!(without_session(&with_computer), without_session(&claude));
     assert!(context("claude").await.contains(line));
     assert!(!context("local").await.contains("kame computer"));
     server.call(Method::PATCH, path, json!({"computer_use_enabled": false})).await;
-    assert_eq!(context("claude").await, claude);
+    assert_eq!(without_session(&context("claude").await), without_session(&claude));
 
     // Without a shell there is nothing to run and no token to hand out.
     let local = context("local").await;
@@ -1914,7 +1919,7 @@ async fn chats_know_the_cluster_and_their_persona() {
     let claude = context("claude").await;
     assert!(claude.contains("first x") && claude.contains("x last"), "{claude}");
     assert!(claude.contains("It is over the limit: tidy it now."), "{claude}");
-    assert!(claude.len() < 9700, "{}", claude.len());
+    assert!(claude.len() < 9900, "{}", claude.len());
 }
 
 #[tokio::test]
@@ -4325,4 +4330,102 @@ async fn updates_wait_for_the_ais() {
     assert_eq!(std::fs::read_to_string(&log).unwrap(), "updated\n");
     assert_eq!(update(false).await.0, StatusCode::ACCEPTED);
     assert_eq!(a.post("/nodes/nope/update", json!({})).await.0, StatusCode::NOT_FOUND);
+}
+
+/// The contents of a session's messages, oldest first.
+async fn contents(server: &Server, session: &str) -> Vec<String> {
+    let (status, messages) = server.get(&format!("/sessions/{session}/messages")).await;
+    assert_eq!(status, StatusCode::OK, "{messages}");
+    let messages = messages.as_array().unwrap().iter();
+    messages.map(|m| m["content"].as_str().unwrap().to_owned()).collect()
+}
+
+#[tokio::test]
+async fn notices_are_added_to_chats() {
+    let server = Server::start().await;
+    let project = server.project().await;
+    let id = server.session(json!({"ai_profile_id": "claude", "project_id": project["id"]})).await;
+    server.say(&id, "session").await;
+    let (_, resumed) = server.say(&id, "session").await;
+    assert_eq!(resumed["assistant_message"]["content"], "after session");
+
+    let mut ws = server.events().await;
+    let path = format!("/sessions/{id}/notify");
+    let (status, saved) = server.post(&path, json!({"content": "build passed"})).await;
+    assert_eq!((status, &saved["role"]), (StatusCode::OK, &json!("assistant")), "{saved}");
+    let ClientEvent::MessageDone(message) = next_event(&mut ws).await else { panic!() };
+    assert_eq!((message.session_id.as_str(), message.content.as_str()), (&*id, "build passed"));
+    let ClientEvent::TurnState { session_id, project_id, status, started_at, error, .. } =
+        next_event(&mut ws).await
+    else {
+        panic!()
+    };
+    assert_eq!((session_id.as_str(), status.as_str()), (id.as_str(), "done"));
+    assert_eq!(project_id.as_deref(), project["id"].as_str());
+    assert_eq!((started_at, error), (None, None));
+    assert_eq!(contents(&server, &id).await.last().unwrap(), "build passed");
+    // The CLI's own session lacks the notice, so it is not resumed.
+    let (_, fresh) = server.say(&id, "session").await;
+    assert_eq!(fresh["assistant_message"]["content"], "new");
+
+    let empty = server.post(&path, json!({"content": " "})).await;
+    assert_eq!(empty.0, StatusCode::BAD_REQUEST);
+    let unknown = server.post("/sessions/nope/notify", json!({"content": "x"})).await;
+    assert_eq!(unknown.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn notices_reach_the_mirrored_chat() {
+    let (a, b) = paired().await;
+    // The spoke needs an address at which this test's hub really listens.
+    let code = a.code().await;
+    let (status, node) = b.post("/nodes/pair", json!({"pairing_code": code})).await;
+    assert_eq!(status, StatusCode::CREATED, "{node}");
+    let body = json!({"ai_profile_id": "myserver:codex", "node_id": "myserver"});
+    let id = a.session(body).await;
+    assert_eq!(a.say(&id, "hi").await.0, StatusCode::OK);
+    let remote = b.get("/sessions").await.1[0]["id"].as_str().unwrap().to_owned();
+    assert_ne!(remote, id);
+
+    // From the spoke to the hub, and by the spoke's id on the hub.
+    for (server, content) in [(&b, "from the spoke"), (&a, "from the hub")] {
+        let path = format!("/sessions/{remote}/notify");
+        let (status, saved) = server.post(&path, json!({"content": content})).await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        for (server, session) in [(&a, &id), (&b, &remote)] {
+            let all = contents(server, session).await;
+            assert_eq!(all.iter().filter(|c| *c == content).count(), 1, "{all:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn workers_tell_idle_chats_how_they_ended() {
+    let server = Server::start().await;
+    let idle = server.session(json!({"ai_profile_id": "claude"})).await;
+    for (prompt, notice) in [
+        ("hi", "워커 작업 완료: hi\n\necho:hi #1"),
+        ("fail", "워커 작업 실패: fail\n\nbackend exploded"),
+    ] {
+        server.spawn_worker(json!({"prompt": prompt, "notify_session_id": idle})).await;
+        let told = async {
+            while !contents(&server, &idle).await.iter().any(|c| c == notice) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), told).await.expect(notice);
+    }
+
+    let busy = server.session(json!({"ai_profile_id": "claude"})).await;
+    let mut ws = server.events().await;
+    let prompt = format!("forever {}", server.dir.path().join("dropped").display());
+    tokio::join!(server.say(&busy, &prompt), async {
+        wait_for(&mut ws, |e| matches!(e, ClientEvent::MessageDelta { .. })).await;
+        server.spawn_worker(json!({"prompt": "hi", "notify_session_id": busy})).await;
+        wait_for(&mut ws, |e| matches!(e, ClientEvent::WorkerUpdated(w) if w.status == "done"))
+            .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        server.post(&format!("/sessions/{busy}/cancel"), Value::Null).await;
+    });
+    assert_eq!(contents(&server, &busy).await, [prompt.as_str()]);
 }

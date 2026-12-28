@@ -264,6 +264,18 @@ impl Store {
             .ok_or_else(|| AppError::not_found("session", id))
     }
 
+    /// Also finds the session that is continued by `id` on its node's own server.
+    pub(crate) async fn find_by_id_or_remote(&self, id: &str) -> Result<Option<Session>> {
+        Ok(sqlx::query(
+            "SELECT * FROM sessions WHERE id = ?1 OR remote_session_id = ?1
+             ORDER BY id = ?1 DESC LIMIT 1",
+        )
+        .bind(id)
+        .try_map(session)
+        .fetch_optional(&self.db)
+        .await?)
+    }
+
     pub async fn create_session(&self, new: CreateSession) -> Result<Session> {
         let profile = self.profile(&new.ai_profile_id).await?;
         let project = match non_empty(new.project_id) {

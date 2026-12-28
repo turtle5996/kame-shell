@@ -303,6 +303,8 @@ pub(crate) async fn build_system_prompt(
              `kame status [--node <node>] [--project <name>]`.\n\
              Parallel workers: `kame worker spawn --ai <name> \"<prompt>\"`, \
              `kame worker list`, `kame worker wait <id>`.\n\
+             Workers notify this chat when done. Chain background shell commands with \
+             `&& kame notify \"<summary>\"` (or `|| kame notify ...`).\n\
              Cross-node: run `kame ask <node> \"<msg>\"`.\n\
              New project/branch (shows in UI; reuse the same --name for the same git repo \
              on another node): \

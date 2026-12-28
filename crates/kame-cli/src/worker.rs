@@ -136,6 +136,9 @@ pub async fn run(client: &Client, command: Worker, json: bool) -> Result<()> {
                 worktree_name: worktree,
                 model,
                 effort,
+                notify_session_id: std::env::var("KAME_SESSION_ID")
+                    .ok()
+                    .filter(|id| !id.trim().is_empty()),
             };
             let worker: WorkerInfo =
                 send(client.request(Method::POST, "/workers").json(&body)).await?;

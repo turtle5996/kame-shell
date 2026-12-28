@@ -28,6 +28,8 @@ use std::{
 use tokio::sync::{oneshot, watch};
 
 const MAX_TITLE_CHARS: usize = 80;
+/// How much of a worker's answer the notice of its end repeats.
+const MAX_NOTICE_BYTES: usize = 2000;
 /// Marks a request already forwarded from another server, preventing recursion.
 pub(crate) const FORWARDED: &str = "x-kame-forwarded";
 /// Keeps an unreachable peer from stalling the worker list.
@@ -580,7 +582,8 @@ pub(crate) async fn spawn(core: &AppState, new: SpawnWorkerRequest) -> Result<Wo
     // Announced first, as it may end at once.
     core.emit(ClientEvent::TaskStatus(task));
     core.emit(ClientEvent::WorkerUpdated(worker.clone()));
-    start(core, &worker.id, session.id, new.prompt, worker.title.clone(), made);
+    let notify = non_empty(new.notify_session_id);
+    start(core, &worker.id, session.id, new.prompt, worker.title.clone(), made, notify);
     Ok(worker)
 }
 
@@ -593,6 +596,7 @@ fn start(
     prompt: String,
     title: String,
     made: Option<(Worktree, Option<String>)>,
+    notify_session_id: Option<String>,
 ) {
     let (cancel, canceled) = oneshot::channel();
     let (finished, done) = watch::channel(());
@@ -633,7 +637,46 @@ fn start(
         }
         core.workers.running.lock().unwrap().remove(&id);
         drop(finished);
+        // Last, as a peer may be slow to answer.
+        if let Some(session_id) = notify_session_id {
+            notify_parent(&core, &id, &session_id).await;
+        }
     });
+}
+
+/// Tells the chat that started a worker how it ended. A busy one is left alone, as
+/// its AI is likely waiting for the worker.
+async fn notify_parent(core: &Core, id: &str, session_id: &str) {
+    if chat::busy_info(core, session_id).is_some() {
+        return;
+    }
+    let notified = match find(&core.store, id).await {
+        Ok(worker) => {
+            chat::notify_session(core, session_id, &completion_notice(&worker), false).await
+        }
+        Err(error) => Err(error),
+    };
+    if let Err(error) = notified {
+        tracing::warn!(%error, id, session_id, "cannot tell a chat that its worker has ended");
+    }
+}
+
+fn completion_notice(worker: &WorkerInfo) -> String {
+    let status = match worker.status.as_str() {
+        "done" => "완료",
+        "canceled" => "취소",
+        _ => "실패",
+    };
+    let mut notice = format!("워커 작업 {status}: {}", worker.title);
+    let detail = match worker.status.as_str() {
+        "canceled" => None,
+        _ => worker.output.as_deref().or(worker.error.as_deref()),
+    };
+    if let Some(detail) = detail.map(str::trim).filter(|d| !d.is_empty()) {
+        notice.push_str("\n\n");
+        notice.push_str(&kame_ai::truncate_middle(detail.to_owned(), MAX_NOTICE_BYTES));
+    }
+    notice
 }
 
 /// The chat announces the activity of its node, and reaches other machines.

@@ -72,7 +72,7 @@ struct Core(OnceCell<Local>);
 /// A frame of this machine's screen, for sharing it in a live call.
 #[tauri::command]
 async fn capture_screen_frame(max_height: Option<u32>) -> Result<kame_protocol::Screenshot, String> {
-    kame_node::computer_use::capture_live_frame(max_height.unwrap_or(480))
+    kame_node::computer_use::capture_live_frame(max_height.unwrap_or(720))
         .await
         .map_err(|e| e.to_string())
 }
