@@ -304,6 +304,7 @@ pub fn run() {
             overlay::overlay_set_layout,
             overlay::overlay_set_shortcut,
             overlay::mic_set_shortcut,
+            overlay::live_call_set_shortcut,
             overlay::overlay_show_main,
             overlay::overlay_is_visible,
             pointer::pointer_show,

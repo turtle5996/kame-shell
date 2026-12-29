@@ -25,6 +25,7 @@ import { getPreferences, setPreferences, usePreferences } from "./preferences";
 import { hasAi, isOffered, toSystems, withMainHost } from "./systems";
 import type { Project, Worktree } from "./types";
 import { useCore } from "./useCore";
+import { isLiveBackend } from "./liveAudio";
 import { useOverlayBridge } from "./overlayBridge";
 import { usePointerBridge } from "./pointerBridge";
 import { LiveVoiceContext, useLiveVoice } from "./useLiveVoice";
@@ -145,11 +146,14 @@ export function App() {
       () => {},
     );
   }, [core.link]);
+  const configuredLiveBackend = isLiveBackend(voice.settings.live_backend)
+    ? voice.settings.live_backend
+    : defaultLiveBackend;
   usePointerBridge(core.machineNodeId);
   useOverlayBridge({
     live,
     activeNodeName: nodes.find((n) => n.id === liveContextRef.current.nodeId)?.name ?? "",
-    defaultBackend: live.backend ?? defaultLiveBackend ?? "gemini_live",
+    defaultBackend: configuredLiveBackend ?? live.backend ?? "gemini_live",
   });
 
   const visit = useCallback(

@@ -251,7 +251,7 @@ function VolumeIcon({ muted }: { muted?: boolean }) {
 /** Floats above everything, the settings too, for as long as a live call goes on. */
 export function LiveCallBar({ live }: { live: LiveVoice }) {
   const { status, backend, muted, transcript, log, toolStatus, error } = live;
-  const { micVolume, liveVoiceVolume, micShortcut } = usePreferences();
+  const { micVolume, liveVoiceVolume, micShortcut, liveCallShortcutEnabled, liveCallShortcut } = usePreferences();
   const micPercent = Math.round(micVolume * 100);
   const voicePercent = Math.round(liveVoiceVolume * 100);
   const [showLog, setShowLog] = useState(false);
@@ -355,6 +355,7 @@ export function LiveCallBar({ live }: { live: LiveVoice }) {
 
   if (status === "idle") return null;
   const failed = status === "error";
+  const endShortcut = !failed && liveCallShortcutEnabled ? ` (${formatShortcut(liveCallShortcut)})` : "";
   const MuteIcon = muted ? MicOffIcon : MicIcon;
 
   const positionStyle = pos
@@ -423,7 +424,7 @@ export function LiveCallBar({ live }: { live: LiveVoice }) {
         <button
           type="button"
           aria-label={failed ? "닫기" : "통화 종료"}
-          title={failed ? "닫기" : "통화 종료"}
+          title={failed ? "닫기" : `통화 종료${endShortcut}`}
           onClick={live.stop}
           className="grid size-7 place-items-center rounded-full bg-red-600 text-white hover:bg-red-500"
         >
@@ -559,6 +560,7 @@ export function LiveCallBar({ live }: { live: LiveVoice }) {
             </button>
             <button
               type="button"
+              title={`통화 종료${endShortcut}`}
               onClick={live.stop}
               className="flex h-8 items-center gap-1.5 rounded-full bg-red-600 px-3 font-semibold text-white hover:bg-red-500"
             >

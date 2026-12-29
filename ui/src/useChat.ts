@@ -262,6 +262,13 @@ let queuedSeq = 0;
 export const queueKey = (profileId: string, projectId: string | null, worktreeId: string | null) =>
   `${profileId}\n${projectId ? workspaceKey(projectId, worktreeId) : ""}`;
 
+/** Moves the queued message with `id` to the front, preserving the order of the rest. */
+export function promoteQueued(queue: readonly Queued[], id: string): Queued[] {
+  const index = queue.findIndex((q) => q.id === id);
+  if (index <= 0) return [...queue];
+  return [queue[index]!, ...queue.slice(0, index), ...queue.slice(index + 1)];
+}
+
 /** Call this when a workspace is looked at; it keeps showing that an AI is at work. */
 export const clearWorkspaceStatus = (projectId: string, worktreeId?: string | null) =>
   updateTurnBook((book) => withVisit(book, workspaceKey(projectId, worktreeId)));
@@ -540,12 +547,12 @@ export function useChat(
     }
   };
 
-  const cancel = async () => {
+  const cancel = async (options?: { hold?: boolean }) => {
     const id = current.current?.id;
     if (!id || cancelling) return;
     cancelled.current = true;
     // Stopping means to think again, also about what was to come next.
-    setHeld(true);
+    if (options?.hold ?? true) setHeld(true);
     setCancelling(true);
     setError("");
     try {
@@ -600,17 +607,37 @@ export function useChat(
     changeQueue((all) => all.map((q) => (q.id === id ? { ...q, content } : q)));
   const removeQueued = (id: string) => changeQueue((all) => all.filter((q) => q.id !== id));
   const resumeQueue = () => setHeld(false);
+  /** Stops any reply under way and sends the queued message as soon as the turn settles. */
+  const sendQueuedNow = (id: string) => {
+    if (cancelling || compacting || !ready) return;
+    if (busy && !current.current) return;
+    changeQueue((all) => promoteQueued(all, id));
+    setHeld(false);
+    if (busy) void cancel({ hold: false });
+  };
+  /** Stops any reply under way and sends this message ahead of anything else in the queue. */
+  const sendNow = (content: string, files: Attachment[] = []) => {
+    if (cancelling || compacting || !ready) return;
+    if (!busy) {
+      void send(content, files);
+      return;
+    }
+    if (!current.current) return;
+    changeQueue((all) => [{ id: `queued-${++queuedSeq}`, content, files }, ...all]);
+    setHeld(false);
+    void cancel({ hold: false });
+  };
 
   const next = queue[0];
   useEffect(() => {
-    if (!next || held || busy || requesting || compacting || !ready || !active || sending.current) return;
+    if (!next || held || busy || requesting || cancelling || compacting || !ready || !active || sending.current) return;
     changeQueue((all) => all.filter((q) => q.id !== next.id));
     void send(next.content, next.files).then((reply) => {
       if (reply) return;
       setHeld(true);
       if (refused.current) changeQueue((all) => [next, ...all]);
     });
-  }, [next, held, busy, requesting, compacting, ready, active]);
+  }, [next, held, busy, requesting, cancelling, compacting, ready, active]);
 
   /** Whether it was switched. */
   const switchModel = async (change: ModelChange) => {
@@ -663,6 +690,8 @@ export function useChat(
     editQueued,
     removeQueued,
     resumeQueue,
+    sendQueuedNow,
+    sendNow,
   };
 }
 

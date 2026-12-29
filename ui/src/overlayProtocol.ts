@@ -4,6 +4,8 @@ import type { LiveStatus } from "./useLiveVoice";
 export const DEFAULT_OVERLAY_SHORTCUT = "Alt+.";
 /** Mutes and unmutes the microphone during a live call. */
 export const DEFAULT_MIC_SHORTCUT = "Alt+M";
+/** Starts and ends a live call from anywhere. */
+export const DEFAULT_LIVE_CALL_SHORTCUT = "Alt+L";
 
 export const OVERLAY_STATE_EVENT = "kame://overlay-state";
 export const OVERLAY_LEVELS_EVENT = "kame://overlay-levels";
@@ -76,6 +78,7 @@ export function cooldown(ms: number, now: () => number = Date.now): () => boolea
 export type OverlayCmd =
   | { type: "start" }
   | { type: "stop" }
+  | { type: "toggle_call" }
   | { type: "toggle_mute" }
   | { type: "stop_screen_share" }
   | { type: "send_text"; text: string; attachments?: OverlayAttachment[] }

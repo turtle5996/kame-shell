@@ -1,6 +1,13 @@
 import { useSyncExternalStore } from "react";
 import type { LiveCallServer } from "./connection";
-import { type AvatarKind, DEFAULT_MIC_SHORTCUT, DEFAULT_OVERLAY_SHORTCUT, isAvatarUrl, type OverlayFraming } from "./overlayProtocol";
+import {
+  type AvatarKind,
+  DEFAULT_LIVE_CALL_SHORTCUT,
+  DEFAULT_MIC_SHORTCUT,
+  DEFAULT_OVERLAY_SHORTCUT,
+  isAvatarUrl,
+  type OverlayFraming,
+} from "./overlayProtocol";
 import { isSoundId, type SoundId } from "./sound";
 import { applyFontScale, clampFontScale, DEFAULT_FONT_SCALE } from "./useFontScale";
 
@@ -38,10 +45,11 @@ export interface Preferences {
   liveVoiceVolume: number;
   /** Where live calls run. */
   liveCallServer: LiveCallServer;
-  /** Enable browser/OS echo cancellation (Voice Processing / call mode). Turning off prevents speaker ducking. */
-  micEchoCancellation: boolean;
   /** Global shortcut that mutes and unmutes the microphone; taken only during a live call. */
   micShortcut: string;
+  /** Global shortcut that starts and ends a live call. */
+  liveCallShortcutEnabled: boolean;
+  liveCallShortcut: string;
   quotaDisplayMode: QuotaDisplayMode;
   /** The macOS permissions were offered once; they stay in the settings. */
   permissionsOnboardingDismissed: boolean;
@@ -116,8 +124,9 @@ const DEFAULTS: Preferences = {
   micVolume: 1,
   liveVoiceVolume: 1,
   liveCallServer: "auto",
-  micEchoCancellation: true,
   micShortcut: DEFAULT_MIC_SHORTCUT,
+  liveCallShortcutEnabled: true,
+  liveCallShortcut: DEFAULT_LIVE_CALL_SHORTCUT,
   quotaDisplayMode: "remaining",
   permissionsOnboardingDismissed: false,
   pinnedProjects: [],
@@ -175,9 +184,13 @@ function load(): Preferences {
       liveVoiceVolume: clampAudioGain(stored.liveVoiceVolume),
       liveCallServer:
         stored.liveCallServer === "hub" || stored.liveCallServer === "local" ? stored.liveCallServer : "auto",
-      micEchoCancellation: stored.micEchoCancellation !== false,
       micShortcut:
         typeof stored.micShortcut === "string" && stored.micShortcut ? stored.micShortcut : DEFAULT_MIC_SHORTCUT,
+      liveCallShortcutEnabled: stored.liveCallShortcutEnabled !== false,
+      liveCallShortcut:
+        typeof stored.liveCallShortcut === "string" && stored.liveCallShortcut
+          ? stored.liveCallShortcut
+          : DEFAULT_LIVE_CALL_SHORTCUT,
       quotaDisplayMode: stored.quotaDisplayMode === "used" ? "used" : "remaining",
       permissionsOnboardingDismissed: stored.permissionsOnboardingDismissed === true,
       pinnedProjects: Array.isArray(stored.pinnedProjects)

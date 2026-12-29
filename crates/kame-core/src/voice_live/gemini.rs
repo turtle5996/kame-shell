@@ -400,6 +400,13 @@ impl Dialect for Gemini {
         json!({"setup": {
             "model": self.model,
             "generationConfig": generation,
+            // Give the user room to pause mid-sentence without prematurely cutting the turn.
+            "realtimeInputConfig": {
+                "automaticActivityDetection": {
+                    "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
+                    "silenceDurationMs": 1200
+                }
+            },
             // Drops the oldest turns instead of paying for an ever longer context.
             "contextWindowCompression": {"slidingWindow": {}},
             "systemInstruction": {"parts": [{"text": instructions}]},

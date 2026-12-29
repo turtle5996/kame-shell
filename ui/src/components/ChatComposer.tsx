@@ -90,6 +90,17 @@ export function Composer({ chat, placeholder, inputRef, onSend, className = "", 
     clear();
     attachments.clear();
   };
+  const sendNow = () => {
+    const content = serialize(draft).trim();
+    clear();
+    onSend?.();
+    attachments.clear();
+    chat.sendNow(
+      content,
+      files.flatMap((f) => f.uploaded ?? []),
+    );
+  };
+  const canSendNow = !chat.cancelling && !chat.compacting && chat.ready && (!chat.busy || !!chat.session);
   const submit = () => {
     if (queueing) queue();
     else if (!blocked) void send(draft);
@@ -125,10 +136,16 @@ export function Composer({ chat, placeholder, inputRef, onSend, className = "", 
       {chat.queue.length > 0 && (
         <QueuedMessages
           queue={chat.queue}
+          busy={chat.busy}
           held={chat.held && !chat.busy}
+          canSendNow={canSendNow}
           onEdit={chat.editQueued}
           onRemove={chat.removeQueued}
           onResume={chat.resumeQueue}
+          onSendNow={(id) => {
+            onSend?.();
+            chat.sendQueuedNow(id);
+          }}
         />
       )}
       {files.length > 0 && (
@@ -195,6 +212,10 @@ export function Composer({ chat, placeholder, inputRef, onSend, className = "", 
               if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (onKeyDown(e) || e.key !== "Enter") return;
               e.preventDefault();
+              if ((e.metaKey || e.ctrlKey) && chat.busy && queueing && canSendNow) {
+                sendNow();
+                return;
+              }
               submit();
             }}
             className="composer-input w-full rounded-lg border border-line bg-panel py-2 pr-3 pl-[70px]"
@@ -230,14 +251,26 @@ export function Composer({ chat, placeholder, inputRef, onSend, className = "", 
           <MicButton target={target} />
         </div>
         {chat.busy && queueing && (
-          <button
-            key="queue"
-            type="submit"
-            title="응답이 끝나면 이어서 보냅니다"
-            className="shrink-0 rounded-lg border border-shell/50 bg-shell/10 px-4 py-[7px] font-semibold text-shell hover:bg-shell/20"
-          >
-            대기
-          </button>
+          <>
+            <button
+              key="queue"
+              type="submit"
+              title="응답이 끝나면 이어서 보냅니다 (Enter)"
+              className="shrink-0 rounded-lg border border-shell/50 bg-shell/10 px-3 py-[7px] font-semibold text-shell hover:bg-shell/20"
+            >
+              대기
+            </button>
+            <button
+              key="send-now"
+              type="button"
+              disabled={!canSendNow}
+              onClick={sendNow}
+              title="현재 응답을 중단하고 바로 보냅니다 (⌘/Ctrl+Enter)"
+              className="shrink-0 rounded-lg bg-shell-deep px-3 py-2 font-semibold hover:brightness-110 disabled:opacity-40"
+            >
+              지금 보내기
+            </button>
+          </>
         )}
         {chat.busy ? (
           <button
@@ -419,15 +452,29 @@ const ShieldAlertIcon = ({ size }: { size: number }) => (
 
 interface QueuedProps {
   queue: Queued[];
+  /** Whether a reply is currently running. */
+  busy: boolean;
   /** Not sent by itself, as the last reply was stopped or failed. */
   held: boolean;
+  /** Whether interrupting/sending immediately is currently allowed. */
+  canSendNow: boolean;
   onEdit: (id: string, content: string) => void;
   onRemove: (id: string) => void;
   onResume: () => void;
+  onSendNow: (id: string) => void;
 }
 
 /** Messages that go out one after another, each once the reply before it is done. */
-function QueuedMessages({ queue, held, onEdit, onRemove, onResume }: QueuedProps) {
+export function QueuedMessages({
+  queue,
+  busy,
+  held,
+  canSendNow,
+  onEdit,
+  onRemove,
+  onResume,
+  onSendNow,
+}: QueuedProps) {
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState<{ id: string; text: string }>();
   const save = () => {
@@ -456,7 +503,7 @@ function QueuedMessages({ queue, held, onEdit, onRemove, onResume }: QueuedProps
             <Chevron open={open} />
           </span>
         </button>
-        {held && (
+        {held ? (
           <button
             type="button"
             onClick={onResume}
@@ -464,6 +511,24 @@ function QueuedMessages({ queue, held, onEdit, onRemove, onResume }: QueuedProps
           >
             이어서 보내기
           </button>
+        ) : (
+          !open &&
+          busy &&
+          queue[0] && (
+            <button
+              type="button"
+              disabled={!canSendNow}
+              title={
+                queue.length > 1
+                  ? "현재 응답을 중단하고 첫 번째 대기 메시지를 바로 보냅니다"
+                  : "현재 응답을 중단하고 바로 보냅니다"
+              }
+              onClick={() => onSendNow(queue[0]!.id)}
+              className="shrink-0 rounded-md border border-shell/50 px-2 py-0.5 text-shell hover:bg-shell/10 disabled:opacity-40"
+            >
+              지금 보내기
+            </button>
+          )
         )}
       </div>
       {open && (
@@ -499,7 +564,16 @@ function QueuedMessages({ queue, held, onEdit, onRemove, onResume }: QueuedProps
               </p>
             )}
             {editing?.id !== item.id && (
-              <span className="flex shrink-0 gap-1 opacity-60 group-hover:opacity-100">
+              <span className="flex shrink-0 gap-1 opacity-75 group-hover:opacity-100">
+                <button
+                  type="button"
+                  disabled={!canSendNow}
+                  title={busy ? "현재 응답을 중단하고 이 메시지를 바로 보냅니다" : "이 메시지를 바로 보냅니다"}
+                  onClick={() => onSendNow(item.id)}
+                  className="rounded px-1.5 text-shell hover:bg-shell/15 disabled:opacity-40"
+                >
+                  지금 보내기
+                </button>
                 <button
                   type="button"
                   onClick={() => setEditing({ id: item.id, text: item.content })}

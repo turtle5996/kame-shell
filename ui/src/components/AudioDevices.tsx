@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { DEFAULT_MIC_SHORTCUT } from "../overlayProtocol";
 import { MAX_AUDIO_GAIN, setPreferences, usePreferences } from "../preferences";
-import { BUTTON, Card, FIELD, OutcomeText, Row, Switch, useJob } from "./SettingsParts";
+import { BUTTON, Card, FIELD, OutcomeText, Row, useJob } from "./SettingsParts";
 import { ShortcutRow } from "./ShortcutRow";
 
 const canChooseSpeaker =
@@ -74,7 +74,7 @@ const setMicShortcut = (micShortcut: string) => setPreferences({ micShortcut });
 
 /** Which microphone and speaker this window uses; stored here, as other machines have other ones. */
 export function AudioDevices({ active, browserStt, browserTts }: Props) {
-  const { micDeviceId, speakerDeviceId, micVolume, liveVoiceVolume, micEchoCancellation, micShortcut, overlayShortcut } = usePreferences();
+  const { micDeviceId, speakerDeviceId, micVolume, liveVoiceVolume, micShortcut, overlayShortcut, liveCallShortcut } = usePreferences();
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const job = useJob<"refresh">();
   const micPercent = Math.round(micVolume * 100);
@@ -94,7 +94,7 @@ export function AudioDevices({ active, browserStt, browserTts }: Props) {
     <Card
       title="오디오 장치 (마이크 · 스피커)"
       hint="이 창에만 적용됩니다."
-      keywords="마이크 스피커 입력 출력 장치 이어폰 airpods usb 에코 제거 통화 모드 덕킹 소리 단축키 음소거"
+      keywords="마이크 스피커 입력 출력 장치 이어폰 airpods usb 소리 단축키 음소거"
       action={
         <button
           type="button"
@@ -195,22 +195,12 @@ export function AudioDevices({ active, browserStt, browserTts }: Props) {
           )}
         </div>
       </Row>
-      <Row
-        title="에코 제거 (통화 모드)"
-        hint="끄면 OS가 스피커·다른 앱 소리를 줄이거나 음질을 떨어뜨리지 않고, 실시간 통화에서는 앱이 AI 목소리의 에코만 제거합니다. 다음 통화부터 적용됩니다."
-      >
-        <Switch
-          label="에코 제거 (통화 모드)"
-          checked={micEchoCancellation}
-          onChange={(checked) => setPreferences({ micEchoCancellation: checked })}
-        />
-      </Row>
       <ShortcutRow
         title="마이크 켜기 / 끄기 단축키"
         hint="라이브 통화 중에는 다른 앱을 쓰고 있어도 작동합니다. 누른 뒤 원하는 키 조합을 입력하세요. Esc로 취소합니다."
         value={micShortcut}
         fallback={DEFAULT_MIC_SHORTCUT}
-        taken={overlayShortcut}
+        taken={[overlayShortcut, liveCallShortcut]}
         command="mic_set_shortcut"
         enabled
         onChange={setMicShortcut}

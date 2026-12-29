@@ -219,10 +219,10 @@ function record(language: string, handsFree: boolean, onRecorded: () => void): C
 
   const run = async () => {
     if (!navigator.mediaDevices || typeof MediaRecorder === "undefined") throw new Error(NOT_ALLOWED);
-    const { micDeviceId, micEchoCancellation } = getPreferences();
+    const { micDeviceId } = getPreferences();
     const media = navigator.mediaDevices;
     const stream = await media
-      .getUserMedia({ audio: micConstraints(micDeviceId, micEchoCancellation) })
+      .getUserMedia({ audio: micConstraints(micDeviceId) })
       .catch((e: DOMException) => {
         if (e.name !== "OverconstrainedError") throw e;
         return media.getUserMedia({ audio: micDeviceId ? { deviceId: { ideal: micDeviceId } } : true });

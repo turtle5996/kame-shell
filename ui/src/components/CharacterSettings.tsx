@@ -538,7 +538,7 @@ const setOverlayShortcut = (overlayShortcut: string) => setPreferences({ overlay
 
 /** The floating mini window and its Live2D / image character. */
 function OverlayCard({ onPick }: { onPick: (picked: PickedAvatar) => void }) {
-  const { overlayEnabled, overlayAutoCall, overlayShortcut, micShortcut, overlayAvatar, overlayOpacity, overlayScale, overlayFraming } = usePreferences();
+  const { overlayEnabled, overlayAutoCall, overlayShortcut, micShortcut, liveCallShortcut, overlayAvatar, overlayOpacity, overlayScale, overlayFraming } = usePreferences();
   const [error, setError] = useState("");
   const [avatarError, setAvatarError] = useState("");
   const tauri = isTauri();
@@ -586,7 +586,7 @@ function OverlayCard({ onPick }: { onPick: (picked: PickedAvatar) => void }) {
         hint="누른 뒤 원하는 키 조합을 입력하세요. Esc로 취소합니다."
         value={overlayShortcut}
         fallback={DEFAULT_OVERLAY_SHORTCUT}
-        taken={micShortcut}
+        taken={[micShortcut, liveCallShortcut]}
         command="overlay_set_shortcut"
         enabled={overlayEnabled}
         onChange={setOverlayShortcut}

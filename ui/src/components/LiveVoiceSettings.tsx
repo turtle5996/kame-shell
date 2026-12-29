@@ -3,7 +3,9 @@ import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react
 import { api } from "../api";
 import type { LiveCallServer } from "../connection";
 import { isLiveBackend } from "../liveAudio";
+import { DEFAULT_LIVE_CALL_SHORTCUT } from "../overlayProtocol";
 import { setPreferences, usePreferences } from "../preferences";
+import { ShortcutRow } from "./ShortcutRow";
 import type {
   LiveSyncStatus,
   LiveVoice,
@@ -287,12 +289,15 @@ interface LiveCardProps {
   onChange: (update: VoiceSettingsChange) => void;
 }
 
+const setLiveCallShortcut = (liveCallShortcut: string) => setPreferences({ liveCallShortcut });
+
 /**
  * Speech-to-speech calls, which do not use the STT backend below. Gemini Live
  * ones can be said by the TTS one, as set with the character (`live_output`).
  */
 export function LiveCard({ config, nodes, online, busy, onChange }: LiveCardProps) {
   const live = useLiveVoiceContext();
+  const { liveCallShortcutEnabled, liveCallShortcut, overlayShortcut, micShortcut } = usePreferences();
   const backend = isLiveBackend(config.live_backend) ? config.live_backend : "off";
   // The hub's own settings are the default of every other node.
   const others = useMemo(() => nodes.filter((n) => n.mode !== "hub" && n.mode !== "offline"), [nodes]);
@@ -342,7 +347,7 @@ export function LiveCard({ config, nodes, online, busy, onChange }: LiveCardProp
     <Card
       title="실시간 네이티브 음성 통화 (초저지연)"
       hint="아래에 통화 엔진의 API 키를 저장하면 0.3초 지연으로 사람처럼 실시간 통화하며 kame-shell 서버 작업을 지시할 수 있습니다."
-      keywords="라이브 통화 실시간 live call gemini openai realtime 전화 서버 노드 허브 기본값"
+      keywords="라이브 통화 실시간 live call gemini openai realtime 전화 서버 노드 허브 기본값 단축키"
     >
       {others.length > 0 && (
         <Row title="서버" hint="허브 설정이 다른 서버의 기본값입니다.">
@@ -402,6 +407,26 @@ export function LiveCard({ config, nodes, online, busy, onChange }: LiveCardProp
           )}
         </>
       )}
+      <Row
+        title="단축키로 라이브 통화 켜기 / 끄기"
+        hint="끄면 다른 앱에서 이 키 조합을 그대로 쓸 수 있습니다."
+      >
+        <Switch
+          label="단축키로 라이브 통화 켜기 / 끄기"
+          checked={liveCallShortcutEnabled}
+          onChange={(liveCallShortcutEnabled) => setPreferences({ liveCallShortcutEnabled })}
+        />
+      </Row>
+      <ShortcutRow
+        title="라이브 통화 단축키"
+        hint="다른 앱을 쓰고 있어도 라이브 통화를 시작하거나 종료합니다. 누른 뒤 원하는 키 조합을 입력하세요. Esc로 취소합니다."
+        value={liveCallShortcut}
+        fallback={DEFAULT_LIVE_CALL_SHORTCUT}
+        taken={[overlayShortcut, micShortcut]}
+        command="live_call_set_shortcut"
+        enabled={liveCallShortcutEnabled}
+        onChange={setLiveCallShortcut}
+      />
       {saving.outcome && (
         <Block>
           <OutcomeText outcome={saving.outcome} />

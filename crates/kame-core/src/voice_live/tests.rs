@@ -38,6 +38,15 @@ fn gemini_setup() {
         legacy["generationConfig"],
         json!({"responseModalities": ["AUDIO"], "thinkingConfig": {"thinkingBudget": 0}})
     );
+    assert_eq!(
+        setup["realtimeInputConfig"],
+        json!({
+            "automaticActivityDetection": {
+                "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
+                "silenceDurationMs": 1200,
+            }
+        })
+    );
     assert_eq!(setup["contextWindowCompression"], json!({"slidingWindow": {}}));
     assert_eq!(setup["systemInstruction"]["parts"][0]["text"], "be brief");
     let tools = setup["tools"][0]["functionDeclarations"].as_array().unwrap();
@@ -274,7 +283,10 @@ fn openai_setup() {
     assert_eq!(session["output_modalities"], json!(["audio"]));
     let pcm = json!({"type": "audio/pcm", "rate": 24000});
     assert_eq!(session["audio"]["input"]["format"], pcm);
-    assert_eq!(session["audio"]["input"]["turn_detection"], json!({"type": "server_vad"}));
+    assert_eq!(
+        session["audio"]["input"]["turn_detection"],
+        json!({"type": "server_vad", "silence_duration_ms": 1000})
+    );
     assert_eq!(session["audio"]["output"]["format"], pcm);
     assert!(session["audio"]["output"].get("voice").is_none());
     let voiced = OpenAi::new("gpt-x", Some("marin")).setup("be brief");
@@ -312,6 +324,7 @@ async fn ask_node_routes_to_matching_project() {
 
     let text = instructions(&server.core, &LiveContext::default(), None, None, None).await.unwrap();
     assert!(text.contains("kame-shell"), "{text}");
+    assert!(text.contains("성급한 실행 금지"), "{text}");
 
     let persona_text = instructions(
         &server.core,

@@ -2,6 +2,7 @@ import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import type { Link } from "../api";
 import type { ConnectionMode } from "../connection";
 import type { Node, ProviderQuota, UsageSummary } from "../types";
+import { formatShortcut } from "../overlayProtocol";
 import { usePreferences, type QuotaDisplayMode } from "../preferences";
 import { QUOTA_MODE_NAMES, quotaColor, quotaDisplayText, quotaDisplayValue, quotaHighlights } from "../quota";
 import { loadQuotas, useQuotas } from "../useQuotas";
@@ -324,16 +325,18 @@ interface LiveButtonProps {
 
 /** Starts and ends a live call; until one is set up it leads to its settings. */
 function LiveButton({ live, backend, online, onSettings }: LiveButtonProps) {
+  const { liveCallShortcutEnabled, liveCallShortcut } = usePreferences();
   const ready = isLiveBackend(backend);
+  const shortcutHint = liveCallShortcutEnabled ? ` (${formatShortcut(liveCallShortcut)})` : "";
   return (
     <button
       type="button"
       disabled={!online && ready && !live.active}
       title={
         live.active
-          ? "클릭하면 통화를 종료합니다"
+          ? `클릭하면 통화를 종료합니다${shortcutHint}`
           : ready
-            ? `${LIVE_NAMES[backend]}와 실시간으로 통화합니다`
+            ? `${LIVE_NAMES[backend]}와 실시간으로 통화합니다${shortcutHint}`
             : "클릭하면 라이브 통화를 설정합니다"
       }
       onClick={live.active ? live.stop : ready ? () => live.start(backend) : onSettings}

@@ -407,24 +407,61 @@ async fn runs_report_failures_and_never_overlap() {
 #[tokio::test]
 async fn the_scheduler_runs_what_is_due() {
     let server = Server::start().await;
+    let url = format!("{}/webhooks/1/good-webhook-token-wxyz", server.discord);
+    server.bind(json!({"mode": "webhook", "webhook_url": url})).await;
+    let ws = format!("ws://{}/ws/client?token={TOKEN}", server.address);
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws).await.unwrap();
+    ws.next().await; // the node snapshot, after which no event is missed
+
     let soon = chrono::Utc::now() + chrono::Duration::milliseconds(300);
-    let body = json!({"trigger_type": "once", "schedule": soon.to_rfc3339()});
+    let body = json!({
+        "trigger_type": "once",
+        "schedule": soon.to_rfc3339(),
+        "notify_discord": true,
+    });
     let id = server.create(body).await;
+    let failing = server
+        .create(json!({"trigger_type": "once", "schedule": soon.to_rfc3339(), "prompt": "fail"}))
+        .await;
     let later = server.create(json!({"trigger_type": "cron", "schedule": "@every 1h"})).await;
+
+    // Manually running a scheduled one-time automation does not delete it early.
+    assert_eq!(server.call(Method::POST, &format!("/automations/{id}/run"), Value::Null).await.0, StatusCode::ACCEPTED);
+    assert_eq!(server.finished(&id).await["status"], "completed");
+    assert_eq!(server.sent(1).await.len(), 1);
+    assert_eq!(server.get("/automations").await.as_array().unwrap().len(), 3);
+
     tokio::time::sleep(Duration::from_millis(400)).await;
 
     // A scheduler looks for due automations as soon as it starts.
     serve(server.core.clone()).await;
-    assert_eq!(server.finished(&id).await["status"], "completed");
-    assert_eq!(server.get(&format!("/automations/{later}/runs")).await, json!([]));
-    // A single time is over once it has passed.
-    for _ in 0..40 {
-        if server.get("/automations").await[0]["enabled"] == false {
+    // One-time automations are removed after running, even when they fail,
+    // while still delivering their Discord notification first.
+    for _ in 0..80 {
+        let list = server.get("/automations").await;
+        if list.as_array().unwrap().len() == 1 {
+            assert_eq!(list[0]["id"], later);
+            assert_eq!(server.get(&format!("/automations/{later}/runs")).await, json!([]));
+            assert_eq!(server.call(Method::GET, &format!("/automations/{id}/runs"), Value::Null).await.0, StatusCode::NOT_FOUND);
+            assert_eq!(server.call(Method::GET, &format!("/automations/{failing}/runs"), Value::Null).await.0, StatusCode::NOT_FOUND);
+            assert_eq!(server.sent(1).await[0].2["embeds"][0]["title"], "Report (completed)");
+            let mut updated = false;
+            while let Ok(Some(Ok(frame))) =
+                tokio::time::timeout(Duration::from_millis(50), ws.next()).await
+            {
+                if let Ok(ClientEvent::AutomationsUpdated {}) =
+                    serde_json::from_str(frame.to_text().unwrap_or_default())
+                {
+                    updated = true;
+                    break;
+                }
+            }
+            assert!(updated);
             return;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    panic!("still enabled");
+    panic!("one-time automations were not deleted: {}", server.get("/automations").await);
 }
 
 /// Discord's end of a bot's connection.

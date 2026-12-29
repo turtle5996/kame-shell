@@ -20,9 +20,10 @@ const element = () => ({ dataset: {}, style: { setProperty: () => {} } });
 Object.assign(globalThis, { document: { documentElement: element(), body: element() } });
 
 const load = (path: string) => vite.ssrLoadModule(path);
-const { NO_TURNS, nextTurn, resumeTurn, statusesOf, withSessions, withTurn, withVisit } = (await load(
+const { NO_TURNS, nextTurn, promoteQueued, resumeTurn, statusesOf, withSessions, withTurn, withVisit } = (await load(
   "/src/useChat.ts",
 )) as typeof import("../src/useChat.ts");
+const { QueuedMessages } = (await load("/src/components/ChatComposer.tsx")) as typeof import("../src/components/ChatComposer.tsx");
 const { workspaceKey } = (await load("/src/useWorktrees.ts")) as typeof import("../src/useWorktrees.ts");
 const { StatusMark } = (await load("/src/components/Sidebar.tsx")) as typeof import("../src/components/Sidebar.tsx");
 
@@ -148,4 +149,61 @@ test("the marks of the sidebar say what they mean", () => {
   assert.match(html("done"), /title="작업 완료"/);
   assert.match(html("error"), /title="작업 오류"/);
   for (const status of ["done", "error"] as const) assert.doesNotMatch(html(status), /spinner/);
+});
+
+test("promoteQueued moves the chosen item to the front without mutating the input", () => {
+  const q = [
+    { id: "q1", content: "first", files: [] },
+    { id: "q2", content: "second", files: [] },
+    { id: "q3", content: "third", files: [] },
+  ];
+  assert.deepEqual(
+    promoteQueued(q, "q3").map((item) => item.id),
+    ["q3", "q1", "q2"],
+  );
+  assert.deepEqual(
+    promoteQueued(q, "q1").map((item) => item.id),
+    ["q1", "q2", "q3"],
+  );
+  assert.deepEqual(
+    promoteQueued(q, "missing").map((item) => item.id),
+    ["q1", "q2", "q3"],
+  );
+  assert.deepEqual(
+    q.map((item) => item.id),
+    ["q1", "q2", "q3"],
+  );
+});
+
+test("QueuedMessages offers immediate send while busy and resume when held", () => {
+  const noop = () => undefined;
+  const queue = [{ id: "q1", content: "추가 지시", files: [] }];
+  const busyHtml = renderToStaticMarkup(
+    createElement(QueuedMessages, {
+      queue,
+      busy: true,
+      held: false,
+      canSendNow: true,
+      onEdit: noop,
+      onRemove: noop,
+      onResume: noop,
+      onSendNow: noop,
+    }),
+  );
+  assert.match(busyHtml, /지금 보내기/);
+  assert.doesNotMatch(busyHtml, /이어서 보내기/);
+
+  const heldHtml = renderToStaticMarkup(
+    createElement(QueuedMessages, {
+      queue,
+      busy: false,
+      held: true,
+      canSendNow: true,
+      onEdit: noop,
+      onRemove: noop,
+      onResume: noop,
+      onSendNow: noop,
+    }),
+  );
+  assert.match(heldHtml, /이어서 보내기/);
 });

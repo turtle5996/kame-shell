@@ -13,15 +13,12 @@ export const LIVE_NAMES: Record<LiveBackend, string> = {
 export const isLiveBackend = (value: unknown): value is LiveBackend =>
   typeof value === "string" && Object.hasOwn(LIVE_NAMES, value);
 
-/**
- * The three kinds of processing go together: with call mode off, any one of them
- * would have WebKit set up the OS voice processing, which then sends silence.
- */
-export function micConstraints(micDeviceId: string, echoCancellation: boolean): MediaTrackConstraints {
+/** Call mode is always enabled so WebKit/OS echo cancellation and noise suppression stay active. */
+export function micConstraints(micDeviceId: string): MediaTrackConstraints {
   return {
-    echoCancellation,
-    noiseSuppression: echoCancellation,
-    autoGainControl: echoCancellation,
+    echoCancellation: true,
+    noiseSuppression: true,
+    autoGainControl: true,
     // The system's microphone takes over while the chosen one is unplugged.
     ...(micDeviceId && { deviceId: { ideal: micDeviceId } }),
   };

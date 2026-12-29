@@ -143,7 +143,7 @@ impl Dialect for OpenAi {
             "audio": {
                 "input": {
                     "format": format,
-                    "turn_detection": {"type": "server_vad"},
+                    "turn_detection": {"type": "server_vad", "silence_duration_ms": 1000},
                     "transcription": {"model": TRANSCRIBER},
                 },
                 "output": output,

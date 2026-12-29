@@ -1,11 +1,19 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { eventToShortcut, formatShortcut } from "../src/overlayProtocol.ts";
+import {
+  DEFAULT_LIVE_CALL_SHORTCUT,
+  DEFAULT_MIC_SHORTCUT,
+  DEFAULT_OVERLAY_SHORTCUT,
+  eventToShortcut,
+  formatShortcut,
+} from "../src/overlayProtocol.ts";
 
 const ev = (init: Partial<KeyboardEvent>) => init as KeyboardEvent;
 
 test("formatShortcut uses Option on a Mac", () => {
-  assert.equal(formatShortcut("Alt+.", true), "Option + .");
+  assert.equal(formatShortcut(DEFAULT_OVERLAY_SHORTCUT, true), "Option + .");
+  assert.equal(formatShortcut(DEFAULT_MIC_SHORTCUT, true), "Option + M");
+  assert.equal(formatShortcut(DEFAULT_LIVE_CALL_SHORTCUT, true), "Option + L");
   assert.equal(
     formatShortcut("Ctrl+Shift+Space", true),
     "Ctrl + Shift + Space",

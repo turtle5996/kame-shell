@@ -25,7 +25,19 @@ interface Options {
 
 /** Keeps the floating mini window in step with the call, and obeys its buttons. */
 export function useOverlayBridge({ live, activeNodeName, defaultBackend }: Options) {
-  const { micShortcut, overlayShortcut, overlayEnabled, overlayAutoCall, overlayAvatar, overlayAvatarKind, overlayOpacity, overlayScale, overlayFraming } = usePreferences();
+  const {
+    micShortcut,
+    liveCallShortcutEnabled,
+    liveCallShortcut,
+    overlayShortcut,
+    overlayEnabled,
+    overlayAutoCall,
+    overlayAvatar,
+    overlayAvatarKind,
+    overlayOpacity,
+    overlayScale,
+    overlayFraming,
+  } = usePreferences();
   const coreVersion = useSyncExternalStore(subscribeCubismCore, getCubismCoreVersion);
   const [visible, setVisible] = useState(false);
   const visibleRef = useRef(visible);
@@ -80,13 +92,50 @@ export function useOverlayBridge({ live, activeNodeName, defaultBackend }: Optio
     return () => window.removeEventListener("keydown", onKey);
   }, [micShortcut, live.active]);
 
+  const toggleLiveRef = useRef<() => void>(() => {});
+  toggleLiveRef.current = () => {
+    const l = liveRef.current;
+    if (l.active) {
+      l.stop();
+      return;
+    }
+    const wanted = isLiveBackend(defaultRef.current)
+      ? defaultRef.current
+      : isLiveBackend(l.backend)
+        ? l.backend
+        : "gemini_live";
+    l.start(wanted);
+  };
+
+  useEffect(() => {
+    if (isTauri()) {
+      invoke("live_call_set_shortcut", {
+        shortcut: liveCallShortcut,
+        enabled: liveCallShortcutEnabled,
+      }).catch((e) => console.warn(e));
+      return;
+    }
+    if (!liveCallShortcutEnabled) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.repeat || eventToShortcut(e) !== liveCallShortcut) return;
+      e.preventDefault();
+      toggleLiveRef.current();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [liveCallShortcut, liveCallShortcutEnabled]);
+
   useEffect(() => {
     if (!isTauri()) return;
     const publish = () => void emit(OVERLAY_STATE_EVENT, stateRef.current).catch(() => {});
     const startLive = () => {
       const l = liveRef.current;
       if (l.active) return;
-      const wanted = isLiveBackend(l.backend) ? l.backend : isLiveBackend(defaultRef.current) ? defaultRef.current : "gemini_live";
+      const wanted = isLiveBackend(defaultRef.current)
+        ? defaultRef.current
+        : isLiveBackend(l.backend)
+          ? l.backend
+          : "gemini_live";
       l.start(wanted);
     };
     const offs = [
@@ -105,6 +154,7 @@ export function useOverlayBridge({ live, activeNodeName, defaultBackend }: Optio
         if (cmd.type === "request_state") publish();
         else if (cmd.type === "start") startLive();
         else if (cmd.type === "stop") l.stop();
+        else if (cmd.type === "toggle_call") toggleLiveRef.current();
         else if (cmd.type === "toggle_mute") l.toggleMute();
         else if (cmd.type === "stop_screen_share") l.stopScreenShare();
         else if (cmd.type === "send_text") l.sendText(cmd.text, cmd.attachments);

@@ -8,10 +8,10 @@ interface Props {
   hint: string;
   value: string;
   fallback: string;
-  /** The app's other global shortcut, which may not be registered at the moment. */
-  taken: string;
+  /** The app's other global shortcuts, which may not be registered at the moment. */
+  taken: string | readonly string[];
   /** Registers the shortcut in the desktop app, and fails when it cannot be used. */
-  command: "overlay_set_shortcut" | "mic_set_shortcut";
+  command: "overlay_set_shortcut" | "mic_set_shortcut" | "live_call_set_shortcut";
   enabled: boolean;
   onChange: (shortcut: string) => void;
 }
@@ -26,7 +26,8 @@ export function ShortcutRow({ title, hint, value, fallback, taken, command, enab
       setRecording(false);
       setError("");
       if (next === value) return;
-      if (next === taken) return setError("이미 다른 기능에서 쓰는 단축키입니다.");
+      const takenList = Array.isArray(taken) ? taken : [taken];
+      if (takenList.includes(next)) return setError("이미 다른 기능에서 쓰는 단축키입니다.");
       if (!isTauri()) return onChange(next);
       invoke(command, { shortcut: next, enabled }).then(
         () => onChange(next),

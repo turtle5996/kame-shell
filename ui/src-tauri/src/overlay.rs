@@ -27,6 +27,10 @@ struct ShortcutState_(Mutex<Option<String>>);
 #[derive(Default)]
 struct MicShortcutState(Mutex<Option<String>>);
 
+/// The shortcut that starts or ends a live call from anywhere.
+#[derive(Default)]
+struct LiveCallShortcutState(Mutex<Option<String>>);
+
 struct LayoutState {
     expanded: bool,
     scale: f64,
@@ -192,6 +196,11 @@ fn toggle_mic(app: &AppHandle) {
     let _ = app.emit(CMD_EVENT, serde_json::json!({ "type": "toggle_mute" }));
 }
 
+/// The main window holds the call; it starts or ends the call on press.
+fn toggle_live_call(app: &AppHandle) {
+    let _ = app.emit(CMD_EVENT, serde_json::json!({ "type": "toggle_call" }));
+}
+
 fn register(app: &AppHandle, spec: &str, on_press: fn(&AppHandle)) -> Result<(), String> {
     let sc: Shortcut = spec
         .parse()
@@ -212,6 +221,7 @@ fn register(app: &AppHandle, spec: &str, on_press: fn(&AppHandle)) -> Result<(),
 pub fn setup(app: &AppHandle) {
     app.manage(ShortcutState_::default());
     app.manage(MicShortcutState::default());
+    app.manage(LiveCallShortcutState::default());
     app.manage(LayoutState_::default());
     app.manage(LifecycleLock::default());
     match register(app, DEFAULT_SHORTCUT, toggle_in_background) {
@@ -331,6 +341,17 @@ pub fn mic_set_shortcut(app: AppHandle, shortcut: String, enabled: bool) -> Resu
     replace_shortcut(&app, &app.state::<MicShortcutState>().0, &shortcut, enabled, toggle_mic)
 }
 
+#[tauri::command]
+pub fn live_call_set_shortcut(app: AppHandle, shortcut: String, enabled: bool) -> Result<(), String> {
+    replace_shortcut(
+        &app,
+        &app.state::<LiveCallShortcutState>().0,
+        &shortcut,
+        enabled,
+        toggle_live_call,
+    )
+}
+
 fn replace_shortcut(
     app: &AppHandle,
     current: &Mutex<Option<String>>,
@@ -388,8 +409,9 @@ mod tests {
     #[test]
     fn default_shortcut_parses() {
         assert!(DEFAULT_SHORTCUT.parse::<Shortcut>().is_ok());
-        // DEFAULT_MIC_SHORTCUT of overlayProtocol.ts.
+        // DEFAULT_MIC_SHORTCUT and DEFAULT_LIVE_CALL_SHORTCUT of overlayProtocol.ts.
         assert!("Alt+M".parse::<Shortcut>().is_ok());
+        assert!("Alt+L".parse::<Shortcut>().is_ok());
         assert!("Bogus+".parse::<Shortcut>().is_err());
     }
 

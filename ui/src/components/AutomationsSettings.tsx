@@ -202,13 +202,16 @@ function AutomationForm({ systems, automations, online, onDone, editing: e }: Fo
               <CronPicker cron={cron} onChange={setCron} />
             )}
             {trigger === "once" && (
-              <input
-                type="datetime-local"
-                aria-label="실행 시각"
-                value={once}
-                onChange={(e) => setOnce(e.target.value)}
-                className={FIELD}
-              />
+              <>
+                <input
+                  type="datetime-local"
+                  aria-label="실행 시각"
+                  value={once}
+                  onChange={(e) => setOnce(e.target.value)}
+                  className={FIELD}
+                />
+                <p className="mt-1 text-xs text-muted">실행이 끝나면 목록에서 자동으로 삭제됩니다.</p>
+              </>
             )}
             {trigger === "webhook" && (
               <p className="py-1.5 text-xs text-muted">만들면 외부 서비스에 등록할 주소가 표시됩니다.</p>

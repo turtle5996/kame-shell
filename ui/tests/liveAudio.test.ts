@@ -86,13 +86,13 @@ test("audio files are used in the order they came, unless forgotten", async () =
   assert.deepEqual([...new Uint8Array(decodeFile("AQL/"))], [1, 2, 255]);
 });
 
-test("call mode turns all microphone processing on or off together", () => {
-  assert.deepEqual(micConstraints("", false), {
-    echoCancellation: false,
-    noiseSuppression: false,
-    autoGainControl: false,
+test("call mode microphone processing is always enabled", () => {
+  assert.deepEqual(micConstraints(""), {
+    echoCancellation: true,
+    noiseSuppression: true,
+    autoGainControl: true,
   });
-  assert.deepEqual(micConstraints("usb", true), {
+  assert.deepEqual(micConstraints("usb"), {
     echoCancellation: true,
     noiseSuppression: true,
     autoGainControl: true,

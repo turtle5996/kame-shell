@@ -441,7 +441,7 @@ pub(crate) async fn fail_interrupted(store: &Store) -> Result<()> {
 
 /// Records a new run and carries it out in the background. Refused while the
 /// previous one is still in progress.
-async fn start(core: &AppState, automation: Automation) -> Result<AutomationRun> {
+async fn start(core: &AppState, automation: Automation, delete_once: bool) -> Result<AutomationRun> {
     let mut tx = core.store.db.begin().await?;
     let at = now();
     let run = sqlx::query(
@@ -470,7 +470,7 @@ async fn start(core: &AppState, automation: Automation) -> Result<AutomationRun>
         .await?;
     tx.commit().await?;
     announce(core, &run);
-    tokio::spawn(carry_out(core.clone(), automation, run.id.clone()));
+    tokio::spawn(carry_out(core.clone(), automation, run.id.clone(), delete_once));
     Ok(run)
 }
 
@@ -482,7 +482,7 @@ fn announce(core: &AppState, run: &AutomationRun) {
     });
 }
 
-async fn carry_out(core: AppState, automation: Automation, run_id: String) {
+async fn carry_out(core: AppState, automation: Automation, run_id: String, delete_once: bool) {
     let reply = match tokio::time::timeout(MAX_RUN, ask(&core, &automation)).await {
         Ok(reply) => reply.map_err(|e| e.message),
         Err(_) => Err("no reply within an hour".to_owned()),
@@ -512,6 +512,26 @@ async fn carry_out(core: AppState, automation: Automation, run_id: String) {
     if automation.notify_discord {
         let title = format!("{} ({status})", automation.name);
         discord::notify(&core, &automation.node_id, title, summary).await;
+    }
+    if delete_once {
+        // Skip deletion if the user edited the trigger or set a new schedule while running.
+        let deleted = sqlx::query(
+            "DELETE FROM automations
+             WHERE id = ?1 AND trigger_type = 'once' AND (next_run_at IS NULL OR next_run_at IS ?2)",
+        )
+        .bind(&automation.id)
+        .bind(&automation.next_run_at)
+        .execute(&core.store.db)
+        .await;
+        match deleted {
+            Ok(result) if result.rows_affected() > 0 => {
+                core.emit(ClientEvent::AutomationsUpdated {});
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::error!(%error, id = automation.id, "cannot delete one-time automation");
+            }
+        }
     }
 }
 
@@ -567,7 +587,7 @@ async fn run_due(core: &AppState) -> Result<()> {
 
 async fn run_scheduled(core: &AppState, automation: &Automation) -> Result<()> {
     let once = automation.trigger_type == AutomationTrigger::Once;
-    match start(core, automation.clone()).await {
+    match start(core, automation.clone(), once).await {
         Ok(_) => {}
         // A single time waits for the run in progress; others skip this one.
         Err(error) if error.status == StatusCode::CONFLICT => {
@@ -889,7 +909,7 @@ async fn run_now(
         return Ok((StatusCode::ACCEPTED, Json(host.decode(host.send(request).await?)?)));
     }
     let automation = find(&core.store, &id).await?;
-    Ok((StatusCode::ACCEPTED, Json(start(&core, automation).await?)))
+    Ok((StatusCode::ACCEPTED, Json(start(&core, automation, false).await?)))
 }
 
 /// The body of the request is ignored, as anything in it would reach the AI.
@@ -904,7 +924,7 @@ async fn hook(
     if !automation.enabled {
         return Err(AppError::new(StatusCode::FORBIDDEN, "the automation is disabled"));
     }
-    Ok((StatusCode::ACCEPTED, Json(start(&core, automation).await?)))
+    Ok((StatusCode::ACCEPTED, Json(start(&core, automation, false).await?)))
 }
 
 #[cfg(test)]
