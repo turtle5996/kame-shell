@@ -21,6 +21,7 @@ mod discord_voice;
 mod discovery;
 mod error;
 mod failover;
+mod google;
 mod live_sync;
 mod mesh;
 mod overview;
@@ -92,6 +93,7 @@ pub struct Core {
     pub(crate) telegram_bots: TelegramBotManager,
     pub(crate) slack: SlackAdapter,
     pub(crate) slack_bots: SlackBotManager,
+    pub(crate) google: google::GoogleAdapter,
     token: String,
     /// The address it is served on, once it is.
     bound: OnceLock<SocketAddr>,
@@ -160,6 +162,7 @@ impl Core {
             telegram_bots: Default::default(),
             slack: SlackAdapter::new()?,
             slack_bots: Default::default(),
+            google: google::GoogleAdapter::new()?,
             token,
             bound: OnceLock::new(),
             busy: Mutex::default(),
@@ -191,6 +194,11 @@ impl Core {
     /// Sends Slack requests to another server than Slack's.
     pub fn set_slack_api(&self, base_url: &str) {
         self.slack.set_api(base_url);
+    }
+
+    /// Sends Google requests to another server than Google's.
+    pub fn set_google_api(&self, base_url: &str) {
+        self.google.set_api(base_url);
     }
 
     /// Runs the Discord voice bridge from another directory than the default one,

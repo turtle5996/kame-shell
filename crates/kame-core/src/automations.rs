@@ -635,7 +635,7 @@ async fn followed(core: &Core, headers: &HeaderMap) -> Result<Option<Remote>> {
 /// while it was away stay here.
 async fn keeper(core: &Core, headers: &HeaderMap, id: &str) -> Result<Option<Remote>> {
     // It becomes part of a URL.
-    let is_id = id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let is_id = !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
     if !is_id || find(&core.store, id).await.is_ok() {
         return Ok(None);
     }
@@ -798,15 +798,26 @@ pub fn public_routes() -> Router<AppState> {
     Router::new().route("/hooks/{automation_id}", post(hook))
 }
 
-/// On a follower, those of the Main Host and the ones that are only here.
-async fn list_automations(
-    State(core): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Json<Vec<Automation>>> {
+/// Lists automations on the Main Host (if following one) and this server.
+pub(crate) async fn list_all(core: &Core) -> Result<Vec<Automation>> {
+    list_with_headers(core, &HeaderMap::new()).await
+}
+
+/// Creates an automation on the Main Host when following one, or locally.
+pub(crate) async fn create_any(core: &Core, body: CreateAutomation) -> Result<Automation> {
+    create_with_headers(core, &HeaderMap::new(), body).await
+}
+
+/// Deletes an automation from whichever server keeps it.
+pub(crate) async fn delete_any(core: &Core, id: &str) -> Result<()> {
+    delete_with_headers(core, &HeaderMap::new(), id).await
+}
+
+async fn list_with_headers(core: &Core, headers: &HeaderMap) -> Result<Vec<Automation>> {
     let query = sqlx::query("SELECT * FROM automations ORDER BY created_at, rowid");
     let own = query.try_map(automation).fetch_all(&core.store.db).await?;
     let mut all = Vec::new();
-    if let Some(host) = followed(&core, &headers).await? {
+    if let Some(host) = followed(core, headers).await? {
         let request = forwarded(&host, Method::GET, "/automations").timeout(failover::MAX_PING);
         match host.send(request).await {
             Ok(there) => all = known(&there),
@@ -814,7 +825,45 @@ async fn list_automations(
         }
     }
     all.extend(own);
-    Ok(Json(all))
+    Ok(all)
+}
+
+async fn create_with_headers(
+    core: &Core,
+    headers: &HeaderMap,
+    body: CreateAutomation,
+) -> Result<Automation> {
+    if let Some(host) = followed(core, headers).await? {
+        if let Some(created) = create_there(&host, core, &body).await? {
+            return host.decode(created);
+        }
+    }
+    let created = create(core, body).await?;
+    core.emit(ClientEvent::AutomationsUpdated {});
+    Ok(created)
+}
+
+async fn delete_with_headers(core: &Core, headers: &HeaderMap, id: &str) -> Result<()> {
+    if let Some(host) = keeper(core, headers, id).await? {
+        let request = forwarded(&host, Method::DELETE, &format!("/automations/{id}"));
+        host.fetch(request, 1024).await?;
+        core.emit(ClientEvent::AutomationsUpdated {});
+        return Ok(());
+    }
+    let query = sqlx::query("DELETE FROM automations WHERE id = ?");
+    if query.bind(id).execute(&core.store.db).await?.rows_affected() == 0 {
+        return Err(AppError::not_found("automation", id));
+    }
+    core.emit(ClientEvent::AutomationsUpdated {});
+    Ok(())
+}
+
+/// On a follower, those of the Main Host and the ones that are only here.
+async fn list_automations(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<Automation>>> {
+    Ok(Json(list_with_headers(&core, &headers).await?))
 }
 
 async fn create_automation(
@@ -822,14 +871,7 @@ async fn create_automation(
     headers: HeaderMap,
     Json(body): Json<CreateAutomation>,
 ) -> Result<(StatusCode, Json<Automation>)> {
-    if let Some(host) = followed(&core, &headers).await? {
-        if let Some(created) = create_there(&host, &core, &body).await? {
-            return Ok((StatusCode::CREATED, Json(host.decode(created)?)));
-        }
-    }
-    let created = create(&core, body).await?;
-    core.emit(ClientEvent::AutomationsUpdated {});
-    Ok((StatusCode::CREATED, Json(created)))
+    Ok((StatusCode::CREATED, Json(create_with_headers(&core, &headers, body).await?)))
 }
 
 async fn update_automation(
@@ -861,17 +903,7 @@ async fn delete_automation(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<StatusCode> {
-    if let Some(host) = keeper(&core, &headers, &id).await? {
-        let request = forwarded(&host, Method::DELETE, &format!("/automations/{id}"));
-        host.fetch(request, 1024).await?;
-        core.emit(ClientEvent::AutomationsUpdated {});
-        return Ok(StatusCode::NO_CONTENT);
-    }
-    let query = sqlx::query("DELETE FROM automations WHERE id = ?");
-    if query.bind(&id).execute(&core.store.db).await?.rows_affected() == 0 {
-        return Err(AppError::not_found("automation", &id));
-    }
-    core.emit(ClientEvent::AutomationsUpdated {});
+    delete_with_headers(&core, &headers, &id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

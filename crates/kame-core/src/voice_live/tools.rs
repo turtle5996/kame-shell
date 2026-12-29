@@ -183,6 +183,50 @@ pub(super) async fn run_tool(core: &AppState, call: &ToolCall, ctx: &LiveContext
             )
             .await
         }
+        LIST_AUTOMATIONS => list_automations(core).await,
+        DELETE_AUTOMATION => delete_automation(core, argument("id")?).await,
+        GOOGLE_LOOKUP => {
+            let request = match argument("action")?.as_str() {
+                "brief" => GoogleRequest::Brief { days: None },
+                "events" => GoogleRequest::Events {
+                    from: optional("from"),
+                    to: optional("to"),
+                    query: optional("query"),
+                },
+                "mail" => GoogleRequest::Mail { query: optional("query"), limit: None },
+                "read_mail" => GoogleRequest::ReadMail { id: argument("id")? },
+                "drive" => GoogleRequest::Drive { query: optional("query"), limit: None },
+                "read_file" => GoogleRequest::ReadFile { id: argument("id")? },
+                _ => {
+                    return Err(AppError::bad_request(
+                        "action must be one of: brief, events, mail, read_mail, drive, read_file",
+                    ))
+                }
+            };
+            let reply = google::ask(core, request).await?;
+            Ok(kame_ai::truncate_middle(reply.text, MAX_GOOGLE_BYTES))
+        }
+        GOOGLE_EVENT => {
+            let change = GoogleEventChange {
+                title: optional("title"),
+                start: optional("start"),
+                end: optional("end"),
+                location: optional("location"),
+                description: optional("description"),
+            };
+            let calendar = optional("calendar");
+            let request = match argument("action")?.as_str() {
+                "create" => GoogleRequest::CreateEvent(change),
+                "update" => GoogleRequest::UpdateEvent { id: argument("id")?, calendar, change },
+                "delete" => GoogleRequest::DeleteEvent { id: argument("id")?, calendar },
+                _ => {
+                    return Err(AppError::bad_request(
+                        "action must be one of: create, update, delete",
+                    ))
+                }
+            };
+            Ok(google::ask(core, request).await?.text)
+        }
         SEARCH_CALLS => {
             let query = argument("query")?;
             let found = voice_live_log::search_transcript(
@@ -296,7 +340,7 @@ pub(super) async fn create_automation(
         (Some(_), None) => return Err(AppError::bad_request("no node found for the automation")),
         (None, _) => None,
     };
-    let created = automations::create(
+    let created = automations::create_any(
         core,
         CreateAutomation {
             name,
@@ -311,7 +355,6 @@ pub(super) async fn create_automation(
         },
     )
     .await?;
-    core.emit(ClientEvent::AutomationsUpdated {});
     let node_label = nodes
         .iter()
         .find(|n| n.id == created.node_id)
@@ -319,10 +362,54 @@ pub(super) async fn create_automation(
     let discord = if created.notify_discord { ", 디스코드 알림 켜짐" } else { "" };
     let next = created.next_run_at.as_deref().unwrap_or("-");
     Ok(format!(
-        "{} 자동화를 등록했습니다 (노드 {node_label}, 일정 {}, 다음 실행 {next}{discord}).",
+        "{} 자동화를 등록했습니다 (id: {}, 노드 {node_label}, 일정 {}, 다음 실행 {next}{discord}).",
         created.name,
+        created.id,
         created.schedule.as_deref().unwrap_or("-")
     ))
+}
+
+pub(super) async fn list_automations(core: &AppState) -> CoreResult<String> {
+    let list = automations::list_all(core).await?;
+    if list.is_empty() {
+        return Ok("등록된 자동화가 없습니다.".into());
+    }
+    let nodes = core.store.nodes().await?;
+    let lines: Vec<String> = list
+        .iter()
+        .map(|a| {
+            let node_label = nodes
+                .iter()
+                .find(|n| n.id == a.node_id)
+                .map_or(a.node_id.as_str(), |n| n.name.as_str());
+            let kind = match a.trigger_type {
+                AutomationTrigger::Cron => format!("반복 {}", a.schedule.as_deref().unwrap_or("-")),
+                AutomationTrigger::Once => format!("한 번 {}", a.schedule.as_deref().unwrap_or("-")),
+                AutomationTrigger::Webhook => "웹훅".to_owned(),
+            };
+            let state = if a.enabled { "켜짐" } else { "꺼짐" };
+            let next = a.next_run_at.as_deref().unwrap_or("-");
+            let discord = if a.notify_discord { ", 디스코드 알림" } else { "" };
+            format!(
+                "{} (id: {}, {kind}, 노드 {node_label}, {state}, 다음 실행 {next}{discord})",
+                a.name, a.id
+            )
+        })
+        .collect();
+    Ok(kame_ai::truncate_middle(lines.join("\n"), MAX_STATUS_BYTES))
+}
+
+pub(super) async fn delete_automation(core: &AppState, id: String) -> CoreResult<String> {
+    let label = automations::list_all(core)
+        .await?
+        .into_iter()
+        .find(|a| a.id == id)
+        .map(|a| a.name);
+    automations::delete_any(core, &id).await?;
+    Ok(match label {
+        Some(name) => format!("{name} 자동화를 삭제했습니다 (id: {id})."),
+        None => format!("자동화를 삭제했습니다 (id: {id})."),
+    })
 }
 
 /// Which AI is to do something and how, as far as the user said so.

@@ -2354,8 +2354,15 @@ async fn automations_are_created_by_voice() {
         async |arguments| run_tool(&core, &call("1", CREATE_AUTOMATION, arguments), &ctx).await;
 
     assert!(TOOLS.iter().any(|t| t.name == CREATE_AUTOMATION));
+    assert!(TOOLS.iter().any(|t| t.name == LIST_AUTOMATIONS));
+    assert!(TOOLS.iter().any(|t| t.name == DELETE_AUTOMATION));
     let prompt = instructions(&core, &ctx, None, None, None).await.unwrap();
     assert!(prompt.contains(CREATE_AUTOMATION));
+    assert!(prompt.contains(LIST_AUTOMATIONS));
+    assert!(prompt.contains(DELETE_AUTOMATION));
+
+    let empty = run_tool(&core, &call("0", LIST_AUTOMATIONS, json!({})), &ctx).await.unwrap();
+    assert!(empty.contains("없습니다"));
 
     // Must specify either cron or once, not both or neither.
     assert!(run(json!({"name": "a", "prompt": "p"})).await.is_err());
@@ -2372,10 +2379,30 @@ async fn automations_are_created_by_voice() {
     assert!(reply.contains("시험 일정 확인"));
     assert!(reply.contains("디스코드 알림 켜짐"));
 
-    let rows: Vec<(String, String, bool)> =
-        sqlx::query_as("SELECT name, schedule, notify_discord FROM automations")
+    let rows: Vec<(String, String, String, bool)> =
+        sqlx::query_as("SELECT id, name, schedule, notify_discord FROM automations")
             .fetch_all(&core.store.db)
             .await
             .unwrap();
-    assert_eq!(rows, [("시험 일정 확인".into(), "0 13 * * 1,3,5".into(), true)]);
+    assert_eq!(rows.len(), 1);
+    let (id, name, schedule, notify_discord) = &rows[0];
+    assert_eq!((name.as_str(), schedule.as_str(), *notify_discord), ("시험 일정 확인", "0 13 * * 1,3,5", true));
+    assert!(reply.contains(id));
+
+    let listed = run_tool(&core, &call("2", LIST_AUTOMATIONS, json!({})), &ctx).await.unwrap();
+    assert!(listed.contains(id));
+    assert!(listed.contains("시험 일정 확인"));
+    assert!(listed.contains("0 13 * * 1,3,5"));
+
+    assert!(run_tool(&core, &call("3", DELETE_AUTOMATION, json!({})), &ctx).await.is_err());
+    assert!(run_tool(&core, &call("4", DELETE_AUTOMATION, json!({"id": "missing"})), &ctx).await.is_err());
+
+    let deleted = run_tool(&core, &call("5", DELETE_AUTOMATION, json!({"id": id})), &ctx)
+        .await
+        .unwrap();
+    assert!(deleted.contains("시험 일정 확인"));
+    assert!(deleted.contains(id));
+
+    let after = run_tool(&core, &call("6", LIST_AUTOMATIONS, json!({})), &ctx).await.unwrap();
+    assert!(after.contains("없습니다"));
 }

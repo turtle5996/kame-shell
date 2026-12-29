@@ -93,6 +93,7 @@ mod tests {
             "discord_bindings",
             "telegram_bindings",
             "slack_bindings",
+            "google_account",
             "automations",
             "automation_runs",
             "workers",

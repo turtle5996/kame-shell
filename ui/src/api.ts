@@ -55,6 +55,9 @@ import type {
   ProviderUpdate,
   RestoreCheckpointResult,
   Session,
+  GoogleAccount,
+  GoogleReply,
+  GoogleRequest,
   SlackBinding,
   SlackUpdate,
   SpeakResponse,
@@ -748,6 +751,13 @@ export const api = {
     call<SlackBinding>("PUT", `/integrations/slack/${encodeURIComponent(nodeId)}`, update),
   testSlack: (nodeId: string) =>
     call<IntegrationTestResult>("POST", `/integrations/slack/${encodeURIComponent(nodeId)}/test`),
+  googleAccount: () => call<GoogleAccount>("GET", "/integrations/google"),
+  saveGoogle: (update: { client_id?: string; client_secret?: string }) =>
+    call<GoogleAccount>("PUT", "/integrations/google", update),
+  connectGoogle: () => call<{ url: string }>("POST", "/integrations/google/connect"),
+  finishGoogle: (url: string) => call<GoogleAccount>("POST", "/integrations/google/callback", { url }),
+  disconnectGoogle: () => call<GoogleAccount>("DELETE", "/integrations/google"),
+  google: (request: GoogleRequest) => call<GoogleReply>("POST", "/google", request),
   discordVoiceStatus: (nodeId: string) =>
     call<DiscordVoiceStatus>("GET", `${discordVoiceUrl(nodeId)}/status`),
   discordVoiceChannels: (nodeId: string) =>

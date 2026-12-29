@@ -523,6 +523,44 @@ export interface SlackUpdate {
   enabled?: boolean;
 }
 
+/** The Google account of the Main Host. */
+export interface GoogleAccount {
+  client_id?: string | null;
+  has_client_secret: boolean;
+  connected: boolean;
+  email?: string | null;
+  /** What the user consented to. */
+  calendar: boolean;
+  mail: boolean;
+  drive: boolean;
+}
+
+/** Those the app itself makes; see `GoogleRequest` in kame-protocol for all. */
+export type GoogleRequest =
+  | { action: "events"; from?: string; to?: string }
+  | { action: "create_event"; title: string; start: string; end?: string; location?: string }
+  | { action: "delete_event"; id: string; calendar?: string };
+
+export interface GoogleEvent {
+  id: string;
+  calendar: string;
+  calendar_name: string;
+  writable: boolean;
+  title: string;
+  all_day: boolean;
+  /** RFC 3339, or a date when it is `all_day`. */
+  start: string;
+  /** Like `start`; the last day when it is `all_day`. */
+  end: string;
+  location?: string | null;
+  link?: string | null;
+}
+
+export interface GoogleReply {
+  text: string;
+  events: GoogleEvent[];
+}
+
 export interface IntegrationTestResult {
   ok: boolean;
   message: string;

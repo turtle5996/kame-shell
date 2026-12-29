@@ -434,7 +434,7 @@ function CharacterLibraryRows({ onPick }: { onPick: (picked: PickedAvatar) => vo
           ) : busy ? (
             busy
           ) : (
-            "기본 파란 오브 대신 2D 이미지(PNG·GIF·WebP, 크기 제한 없음)나 Live2D(Cubism 4) 모델 폴더를 보여줍니다."
+            "기본 에너지 코어 대신 2D 이미지(PNG·GIF·WebP, 크기 제한 없음)나 Live2D(Cubism 4) 모델 폴더를 보여줍니다."
           )
         }
       >
@@ -477,7 +477,7 @@ function CharacterLibraryRows({ onPick }: { onPick: (picked: PickedAvatar) => vo
             onClick={() => select(null)}
           >
             <span className="size-8 shrink-0 rounded-full bg-[radial-gradient(circle,rgba(150,210,255,0.9),rgba(90,170,255,0.25)_60%,transparent)]" />
-            <span className="flex-1 text-left">기본 파란 오브</span>
+            <span className="flex-1 text-left">기본 에너지 코어</span>
           </button>
         </div>
         {legacy && (
@@ -527,7 +527,7 @@ function CharacterLibraryRows({ onPick }: { onPick: (picked: PickedAvatar) => vo
           );
         })}
         {overlayAvatarKind === "live2d" && library && !hasCore && (
-          <p className="text-xs text-danger">Cubism Core를 등록해야 Live2D 캐릭터가 보입니다. 등록 전에는 파란 오브로 표시됩니다.</p>
+          <p className="text-xs text-danger">Cubism Core를 등록해야 Live2D 캐릭터가 보입니다. 등록 전에는 에너지 코어로 표시됩니다.</p>
         )}
       </div>
     </>
@@ -643,7 +643,7 @@ function OverlayCard({ onPick }: { onPick: (picked: PickedAvatar) => void }) {
       ) : (
         <Row
           title="캐릭터 외형"
-          hint={avatarError ? <span className="text-danger">{avatarError}</span> : "기본 파란 오브 대신 2D 캐릭터 이미지(PNG·GIF·WebP, 2MB 이하)를 보여줍니다."}
+          hint={avatarError ? <span className="text-danger">{avatarError}</span> : "기본 에너지 코어 대신 2D 캐릭터 이미지(PNG·GIF·WebP, 2MB 이하)를 보여줍니다."}
         >
           <div className="flex items-center gap-2">
             {overlayAvatar && <img src={overlayAvatar} alt="캐릭터 미리보기" className="size-10 rounded-full border border-line object-cover" />}
@@ -668,7 +668,7 @@ function OverlayCard({ onPick }: { onPick: (picked: PickedAvatar) => void }) {
                   onPick({ src: "", kind: "image" });
                 }}
               >
-                기본 오브로 되돌리기
+                기본 에너지 코어로 되돌리기
               </button>
             )}
           </div>

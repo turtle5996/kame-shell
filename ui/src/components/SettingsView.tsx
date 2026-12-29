@@ -22,6 +22,9 @@ const ComputerUseSettings = lazy(() =>
 const DiscordSettings = lazy(() =>
   import("./DiscordSettings").then((m) => ({ default: m.DiscordSettings })),
 );
+const GoogleSettings = lazy(() =>
+  import("./GoogleSettings").then((m) => ({ default: m.GoogleSettings })),
+);
 const SlackSettings = lazy(() =>
   import("./SlackSettings").then((m) => ({ default: m.SlackSettings })),
 );
@@ -198,6 +201,13 @@ const GROUPS = [
         terms: ["슬랙", "봇 토큰", "앱 토큰", "채널 ID", "Socket Mode"],
       },
       {
+        id: "google",
+        label: "Google 연동",
+        hint: "캘린더·메일·드라이브를 연결해 일정을 관리합니다.",
+        icon: "M2.5 3.5h11v10h-11zM2.5 6.5h11M5.5 2v3M10.5 2v3M5.5 10l1.5 1.5L10.5 9",
+        terms: ["구글", "캘린더", "Calendar", "Gmail", "메일", "드라이브", "Drive", "일정", "스케줄", "브리핑", "OAuth"],
+      },
+      {
         id: "automations",
         label: "자동화",
         hint: "AI가 혼자 실행할 작업을 예약합니다.",
@@ -341,6 +351,7 @@ export function SettingsView(props: Props) {
     discord: (active) => <DiscordSettings nodes={nodes} online={online} active={active} />,
     telegram: (active) => <TelegramSettings nodes={nodes} online={online} active={active} />,
     slack: (active) => <SlackSettings nodes={nodes} online={online} active={active} />,
+    google: (active) => <GoogleSettings online={online} active={active} />,
     automations: (active) => (
       <AutomationsSettings
         systems={systems}

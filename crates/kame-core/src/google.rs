@@ -1,0 +1,632 @@
+//! The user's Google account: calendar, mail and files for the AIs.
+//!
+//! Only the Main Host has the account. The other servers pass on what they are
+//! asked, so that it is connected once for all of them.
+
+mod data;
+
+use crate::{
+    discord::shorten,
+    error::{AppError, Result},
+    failover,
+    settings::trimmed,
+    store::now,
+    AppState, Core, Store,
+};
+use axum::{
+    body::Bytes,
+    extract::{RawQuery, Request, State},
+    http::{header, HeaderMap, Method, StatusCode},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use kame_protocol::*;
+use reqwest::{redirect::Policy, Client, Url};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use sqlx::{sqlite::SqliteRow, Row};
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
+
+const TIMEOUT: Duration = Duration::from_secs(20);
+/// For what the Main Host is asked, which itself asks Google several times.
+const FORWARD_TIMEOUT: Duration = Duration::from_secs(60);
+/// Marks a request from a follower, which has to be answered where it arrives.
+const FORWARDED: &str = "x-kame-forwarded";
+/// How long the user may take to give consent.
+const CONSENT_TIME: Duration = Duration::from_secs(10 * 60);
+/// More consents than anyone has open at a time.
+const MAX_PENDING: usize = 16;
+/// How long a follower believes what it knows about the account of the Main Host.
+const KNOWN_FOR: Duration = Duration::from_secs(5 * 60);
+const MAX_JSON: usize = 32 * 1024 * 1024;
+const MAX_FORWARDED: usize = 1024 * 1024;
+
+const CALENDAR: &str = "https://www.googleapis.com/auth/calendar.events";
+const CALENDAR_LIST: &str = "https://www.googleapis.com/auth/calendar.calendarlist.readonly";
+const MAIL: &str = "https://www.googleapis.com/auth/gmail.readonly";
+const DRIVE: &str = "https://www.googleapis.com/auth/drive.readonly";
+
+#[derive(Clone, Copy)]
+enum Service {
+    Consent,
+    Token,
+    Revoke,
+    UserInfo,
+    Calendar,
+    Mail,
+    Drive,
+}
+
+impl Service {
+    /// The real address, and the path below a stand-in.
+    fn address(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Consent => ("https://accounts.google.com/o/oauth2/v2/auth", "/auth"),
+            Self::Token => ("https://oauth2.googleapis.com/token", "/token"),
+            Self::Revoke => ("https://oauth2.googleapis.com/revoke", "/revoke"),
+            Self::UserInfo => ("https://openidconnect.googleapis.com/v1/userinfo", "/userinfo"),
+            Self::Calendar => ("https://www.googleapis.com/calendar/v3", "/calendar"),
+            Self::Mail => ("https://gmail.googleapis.com/gmail/v1/users/me", "/mail"),
+            Self::Drive => ("https://www.googleapis.com/drive/v3", "/drive"),
+        }
+    }
+}
+
+struct Pending {
+    verifier: String,
+    redirect_uri: String,
+    since: Instant,
+}
+
+pub(crate) struct GoogleAdapter {
+    client: Client,
+    api: OnceLock<String>,
+    /// Consents that were asked for, by their `state`.
+    pending: Mutex<HashMap<String, Pending>>,
+    /// The access token and when to replace it. Held while getting a new one.
+    access: tokio::sync::Mutex<Option<(String, Instant)>>,
+    /// Whether the Main Host has an account, and since when this is known.
+    there: Mutex<Option<(bool, Instant)>>,
+}
+
+impl GoogleAdapter {
+    pub fn new() -> reqwest::Result<Self> {
+        // A redirect would hand the token to somebody else.
+        let client = Client::builder().redirect(Policy::none()).timeout(TIMEOUT).build()?;
+        Ok(Self {
+            client,
+            api: OnceLock::new(),
+            pending: Mutex::default(),
+            access: Default::default(),
+            there: Mutex::default(),
+        })
+    }
+
+    pub fn set_api(&self, base_url: &str) {
+        let _ = self.api.set(base_url.trim_end_matches('/').to_owned());
+    }
+
+    /// Each segment is escaped, as ids come from AIs.
+    fn url(&self, service: Service, segments: &[&str]) -> Result<Url> {
+        let (real, path) = service.address();
+        let base = self.api.get().map_or_else(|| real.to_owned(), |api| format!("{api}{path}"));
+        let mut url = Url::parse(&base).map_err(AppError::internal)?;
+        if segments.iter().any(|s| matches!(*s, "" | "." | "..")) {
+            return Err(AppError::bad_request("ID가 올바르지 않습니다."));
+        }
+        if let Ok(mut path) = url.path_segments_mut() {
+            path.extend(segments);
+        }
+        Ok(url)
+    }
+}
+
+// ---- the account ----
+
+struct Saved {
+    client_id: String,
+    client_secret: String,
+    refresh_token: Option<String>,
+    email: Option<String>,
+    scopes: String,
+}
+
+impl Saved {
+    fn has(&self, scope: &str) -> bool {
+        self.refresh_token.is_some() && self.scopes.split_whitespace().any(|s| s == scope)
+    }
+
+    fn public(self) -> GoogleAccount {
+        GoogleAccount {
+            connected: self.refresh_token.is_some(),
+            has_client_secret: true,
+            calendar: self.has(CALENDAR) && self.has(CALENDAR_LIST),
+            mail: self.has(MAIL),
+            drive: self.has(DRIVE),
+            client_id: Some(self.client_id),
+            email: self.email,
+        }
+    }
+}
+
+async fn find(store: &Store) -> Result<Option<Saved>> {
+    let saved = |r: SqliteRow| {
+        Ok(Saved {
+            client_id: r.try_get("client_id")?,
+            client_secret: r.try_get("client_secret")?,
+            refresh_token: r.try_get("refresh_token")?,
+            email: r.try_get("email")?,
+            scopes: r.try_get("scopes")?,
+        })
+    };
+    let query = sqlx::query("SELECT * FROM google_account WHERE id = 'default'");
+    Ok(query.try_map(saved).fetch_optional(&store.db).await?)
+}
+
+async fn own_account(core: &Core) -> Result<GoogleAccount> {
+    Ok(find(&core.store).await?.map(Saved::public).unwrap_or_default())
+}
+
+fn not_connected() -> AppError {
+    AppError::conflict(
+        "Google 계정이 연결되어 있지 않습니다. 설정 → 연동 & 자동화 → Google 연동에서 연결하세요.",
+    )
+}
+
+/// Whether AIs should be told about it. A follower asks the Main Host now and then.
+pub(crate) async fn is_connected(core: &Core) -> bool {
+    let host = match failover::followed(core).await {
+        Ok(Some(host)) => host,
+        Ok(None) => return own_account(core).await.is_ok_and(|a| a.connected),
+        Err(_) => return false,
+    };
+    let known = *core.google.there.lock().unwrap();
+    if let Some((connected, since)) = known {
+        if since.elapsed() < KNOWN_FOR {
+            return connected;
+        }
+    }
+    let request = host.request(Method::GET, "/integrations/google").header(FORWARDED, "1");
+    let reply = host.send(request.timeout(Duration::from_secs(2))).await;
+    // While it cannot be reached, what was known is still the best guess.
+    let connected = match reply {
+        Ok(account) => account["connected"] == true,
+        Err(_) => known.is_some_and(|(connected, _)| connected),
+    };
+    *core.google.there.lock().unwrap() = Some((connected, Instant::now()));
+    connected
+}
+
+// ---- consent ----
+
+/// 244 random bits, as text that needs no escaping.
+fn random() -> String {
+    format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
+}
+
+async fn start_consent(core: &Core) -> Result<GoogleConsent> {
+    let saved = find(&core.store).await?;
+    let saved = saved.ok_or_else(|| {
+        AppError::bad_request("OAuth 클라이언트 ID와 보안 비밀번호를 먼저 저장하세요.")
+    })?;
+    // Google sends the browser to the machine it runs on. The server there
+    // passes the code on if it is not the one that asked.
+    let redirect_uri = format!("http://127.0.0.1:{}/google/callback", core.address().port());
+    let (state, verifier) = (random(), random());
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(&verifier));
+    let scope = ["openid", "email", CALENDAR, CALENDAR_LIST, MAIL, DRIVE].join(" ");
+    let mut url = core.google.url(Service::Consent, &[])?;
+    url.query_pairs_mut().extend_pairs([
+        ("client_id", saved.client_id.as_str()),
+        ("redirect_uri", &redirect_uri),
+        ("response_type", "code"),
+        ("scope", &scope),
+        ("state", &state),
+        ("code_challenge", &challenge),
+        ("code_challenge_method", "S256"),
+        ("access_type", "offline"),
+        // Without it, Google gives a refresh token only the first time.
+        ("prompt", "consent"),
+    ]);
+    let mut pending = core.google.pending.lock().unwrap();
+    pending.retain(|_, p| p.since.elapsed() < CONSENT_TIME);
+    if pending.len() >= MAX_PENDING {
+        pending.clear();
+    }
+    pending.insert(state, Pending { verifier, redirect_uri, since: Instant::now() });
+    Ok(GoogleConsent { url: url.into() })
+}
+
+/// Takes the address the browser was sent to, which has the code in it.
+async fn finish_consent(core: &Core, url: &str) -> Result<GoogleAccount> {
+    let query = url.trim().split_once('?').map_or("", |(_, query)| query);
+    let query = query.split('#').next().unwrap_or_default();
+    let parsed = Url::parse(&format!("http://localhost/?{query}"));
+    let parsed = parsed.map_err(|_| AppError::bad_request("주소가 올바르지 않습니다."))?;
+    let given: HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+    let pending = given.get("state").and_then(|s| core.google.pending.lock().unwrap().remove(s));
+    let pending = pending.filter(|p| p.since.elapsed() < CONSENT_TIME).ok_or_else(|| {
+        AppError::bad_request("연결 요청이 만료되었거나 이미 사용되었습니다. 다시 연결하세요.")
+    })?;
+    let Some(code) = given.get("code") else {
+        return Err(AppError::bad_request("Google에서 접근을 허용하지 않았습니다."));
+    };
+    let saved = find(&core.store).await?.ok_or_else(not_connected)?;
+    let reply = token(
+        core,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("client_id", &saved.client_id),
+            ("client_secret", &saved.client_secret),
+            ("redirect_uri", &pending.redirect_uri),
+            ("code_verifier", &pending.verifier),
+        ],
+    )
+    .await
+    .map_err(|e| e.error)?;
+    let text = |name: &str| reply[name].as_str().map(str::to_owned);
+    let (Some(access), Some(refresh)) = (text("access_token"), text("refresh_token")) else {
+        return Err(AppError::new(StatusCode::BAD_GATEWAY, "Google이 토큰을 보내지 않았습니다."));
+    };
+    let url = core.google.url(Service::UserInfo, &[])?;
+    // Only shown to the user, so the connection does not depend on it.
+    let email = match core.google.client.get(url).bearer_auth(&access).send().await {
+        Ok(reply) => reply.json::<Value>().await.ok(),
+        Err(_) => None,
+    };
+    let email = email.and_then(|e| e["email"].as_str().map(str::to_owned));
+
+    let mut current = core.google.access.lock().await;
+    let saved = sqlx::query(
+        "UPDATE google_account SET refresh_token = ?, email = ?, scopes = ?, updated_at = ?
+         WHERE id = 'default' AND client_id = ?",
+    )
+    .bind(refresh)
+    .bind(email)
+    .bind(text("scope").unwrap_or_default())
+    .bind(now())
+    .bind(&saved.client_id)
+    .execute(&core.store.db)
+    .await?;
+    if saved.rows_affected() == 0 {
+        return Err(AppError::conflict("그사이 클라이언트 ID가 바뀌었습니다. 다시 연결하세요."));
+    }
+    *current = Some((access, expiry(&reply)));
+    drop(current);
+    own_account(core).await
+}
+
+/// When to get a new access token: a minute before Google wants us to.
+fn expiry(reply: &Value) -> Instant {
+    let seconds = reply["expires_in"].as_u64().unwrap_or(0).min(24 * 3600);
+    Instant::now() + Duration::from_secs(seconds.saturating_sub(60))
+}
+
+struct TokenError {
+    /// Access was withdrawn or has expired; only the user can give it again.
+    withdrawn: bool,
+    error: AppError,
+}
+
+async fn token(core: &Core, form: &[(&str, &str)]) -> std::result::Result<Value, TokenError> {
+    let failed = |error| TokenError { withdrawn: false, error };
+    let url = core.google.url(Service::Token, &[]).map_err(failed)?;
+    let reply = core.google.client.post(url).form(form).send().await;
+    let reply = reply.map_err(|e| failed(unreachable(e)))?;
+    let status = reply.status();
+    let body: Value = reply.json().await.unwrap_or_default();
+    if status.is_success() {
+        return Ok(body);
+    }
+    let reason = body["error_description"].as_str().or(body["error"].as_str());
+    let reason = shorten(reason.unwrap_or("이유 없음"), 300);
+    Err(TokenError {
+        withdrawn: body["error"] == "invalid_grant",
+        error: AppError::new(
+            StatusCode::BAD_GATEWAY,
+            format!("Google이 로그인을 거부했습니다({status}): {reason}"),
+        ),
+    })
+}
+
+fn unreachable(error: reqwest::Error) -> AppError {
+    let error = error.without_url();
+    let reason = if error.is_timeout() { "응답 시간 초과".into() } else { error.to_string() };
+    AppError::new(StatusCode::BAD_GATEWAY, format!("Google에 연결할 수 없습니다: {reason}"))
+}
+
+/// A valid access token. `refused` is one that Google no longer takes.
+async fn access(core: &Core, refused: Option<&str>) -> Result<String> {
+    let mut current = core.google.access.lock().await;
+    if let Some((token, until)) = &*current {
+        if Some(token.as_str()) != refused && Instant::now() < *until {
+            return Ok(token.clone());
+        }
+    }
+    *current = None;
+    let saved = find(&core.store).await?.ok_or_else(not_connected)?;
+    let refresh = saved.refresh_token.ok_or_else(not_connected)?;
+    let form = [
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh.as_str()),
+        ("client_id", &saved.client_id),
+        ("client_secret", &saved.client_secret),
+    ];
+    let reply = match token(core, &form).await {
+        Ok(reply) => reply,
+        Err(TokenError { withdrawn: true, .. }) => {
+            forget(core).await?;
+            return Err(AppError::conflict(
+                "Google 접근 권한이 만료되었거나 취소되었습니다. 설정 → Google 연동에서 다시 연결하세요.",
+            ));
+        }
+        Err(TokenError { error, .. }) => return Err(error),
+    };
+    let token = reply["access_token"].as_str().unwrap_or_default().to_owned();
+    if token.is_empty() {
+        return Err(AppError::new(StatusCode::BAD_GATEWAY, "Google이 토큰을 보내지 않았습니다."));
+    }
+    *current = Some((token.clone(), expiry(&reply)));
+    Ok(token)
+}
+
+/// Keeps the client, so that connecting again takes one click.
+async fn forget(core: &Core) -> Result<()> {
+    sqlx::query(
+        "UPDATE google_account SET refresh_token = NULL, email = NULL, scopes = '', updated_at = ?",
+    )
+    .bind(now())
+    .execute(&core.store.db)
+    .await?;
+    Ok(())
+}
+
+// ---- requests to Google ----
+
+struct Call<'a> {
+    method: Method,
+    service: Service,
+    path: &'a [&'a str],
+    query: &'a [(&'a str, &'a str)],
+    body: Option<&'a Value>,
+}
+
+impl<'a> Call<'a> {
+    fn get(service: Service, path: &'a [&'a str], query: &'a [(&'a str, &'a str)]) -> Self {
+        Self { method: Method::GET, service, path, query, body: None }
+    }
+
+    /// The JSON it is answered with; null when there is none.
+    async fn json(self, core: &Core) -> Result<Value> {
+        let (bytes, whole) = self.bytes(core, MAX_JSON).await?;
+        if bytes.is_empty() {
+            return Ok(Value::Null);
+        }
+        let parsed = if whole { serde_json::from_slice(&bytes).ok() } else { None };
+        parsed.ok_or_else(|| {
+            AppError::new(StatusCode::BAD_GATEWAY, "Google의 응답을 읽을 수 없습니다.")
+        })
+    }
+
+    /// Up to `limit` bytes of the answer, and whether that is all of it.
+    async fn bytes(self, core: &Core, limit: usize) -> Result<(Vec<u8>, bool)> {
+        let url = core.google.url(self.service, self.path)?;
+        let send = async |token: &str| {
+            let request = core.google.client.request(self.method.clone(), url.clone());
+            let mut request = request.query(self.query).bearer_auth(token);
+            if let Some(body) = self.body {
+                request = request.json(body);
+            }
+            request.send().await.map_err(unreachable)
+        };
+        let token = access(core, None).await?;
+        let mut reply = send(&token).await?;
+        if reply.status() == StatusCode::UNAUTHORIZED {
+            reply = send(&access(core, Some(&token)).await?).await?;
+        }
+        let status = reply.status();
+        if !status.is_success() {
+            return Err(refusal(status, &reply.json().await.unwrap_or_default()));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = reply.chunk().await.map_err(unreachable)? {
+            bytes.extend_from_slice(&chunk);
+            if bytes.len() > limit {
+                bytes.truncate(limit);
+                return Ok((bytes, false));
+            }
+        }
+        Ok((bytes, true))
+    }
+}
+
+fn refusal(status: StatusCode, body: &Value) -> AppError {
+    let error = &body["error"];
+    let reason = shorten(error["message"].as_str().unwrap_or("이유 없음"), 400);
+    match status {
+        StatusCode::NOT_FOUND | StatusCode::GONE => {
+            AppError::new(StatusCode::NOT_FOUND, "Google에서 해당 항목을 찾을 수 없습니다.")
+        }
+        StatusCode::FORBIDDEN if reason.contains("insufficient authentication scopes") => {
+            AppError::new(StatusCode::FORBIDDEN, no_consent("이 기능"))
+        }
+        // It may say which API has to be enabled, and where.
+        StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN => {
+            AppError::bad_request(format!("Google이 요청을 거부했습니다({status}): {reason}"))
+        }
+        // Not 401: to the app, that would mean that our own token is wrong.
+        _ => AppError::new(StatusCode::BAD_GATEWAY, format!("Google 오류({status}): {reason}")),
+    }
+}
+
+fn no_consent(what: &str) -> String {
+    format!(
+        "{what}에 대한 Google 접근이 허용되지 않았습니다. 설정 → Google 연동에서 다시 연결하면서 \
+         권한을 모두 선택하세요."
+    )
+}
+
+// ---- routes ----
+
+pub fn routes(core: AppState) -> Router<AppState> {
+    Router::new()
+        .route("/integrations/google", get(get_account).put(update_account).delete(disconnect))
+        .route("/integrations/google/connect", post(connect))
+        .route("/integrations/google/callback", post(callback))
+        .route("/google", post(answer))
+        .route_layer(middleware::from_fn_with_state(core, forward))
+}
+
+/// Google sends the browser here, which has no API token. The `state` that only
+/// we and Google know takes its place.
+pub fn public_routes() -> Router<AppState> {
+    Router::new().route("/google/callback", get(browser_callback))
+}
+
+/// Has the Main Host answer instead, if this server follows another one.
+async fn forward(State(core): State<AppState>, request: Request, next: Next) -> Result<Response> {
+    if request.headers().contains_key(FORWARDED) {
+        return Ok(next.run(request).await);
+    }
+    let Some(host) = failover::followed(&core).await? else {
+        return Ok(next.run(request).await);
+    };
+    let (method, path) = (request.method().clone(), request.uri().path().to_owned());
+    let body = axum::body::to_bytes(request.into_body(), MAX_FORWARDED).await;
+    let body: Bytes = body.map_err(|_| AppError::bad_request("the request is too large"))?;
+    let request = host.request(method, &path).header(FORWARDED, "1").timeout(FORWARD_TIMEOUT);
+    let request = request.header(header::CONTENT_TYPE, "application/json").body(body);
+    let reply = host.send(request).await?;
+    if let Some(connected) = reply["connected"].as_bool() {
+        *core.google.there.lock().unwrap() = Some((connected, Instant::now()));
+    }
+    Ok(Json(reply).into_response())
+}
+
+/// Does what an AI or the user asks for, on whichever server has the account.
+pub(crate) async fn ask(core: &Core, request: GoogleRequest) -> Result<GoogleReply> {
+    let Some(host) = failover::followed(core).await? else {
+        return data::answer(core, request).await;
+    };
+    let call = host.request(Method::POST, "/google").header(FORWARDED, "1").json(&request);
+    host.decode(host.send(call.timeout(FORWARD_TIMEOUT)).await?)
+}
+
+async fn answer(
+    State(core): State<AppState>,
+    Json(request): Json<GoogleRequest>,
+) -> Result<Json<GoogleReply>> {
+    Ok(Json(data::answer(&core, request).await?))
+}
+
+async fn get_account(State(core): State<AppState>) -> Result<Json<GoogleAccount>> {
+    Ok(Json(own_account(&core).await?))
+}
+
+async fn update_account(
+    State(core): State<AppState>,
+    Json(change): Json<UpdateGoogleAccount>,
+) -> Result<Json<GoogleAccount>> {
+    let mut current = core.google.access.lock().await;
+    let old = find(&core.store).await?;
+    let given = trimmed(change.client_id.as_deref());
+    let id = given.or_else(|| old.as_ref().map(|o| o.client_id.clone()));
+    let id = id.ok_or_else(|| AppError::bad_request("클라이언트 ID를 입력하세요."))?;
+    if !id.ends_with(".apps.googleusercontent.com") || id.contains(char::is_whitespace) {
+        return Err(AppError::bad_request(
+            "클라이언트 ID는 `.apps.googleusercontent.com`으로 끝나야 합니다.",
+        ));
+    }
+    // A secret belongs to one client, and so does the access that was given.
+    let same = old.filter(|o| o.client_id == id);
+    let secret = trimmed(change.client_secret.as_deref());
+    let secret = secret.or_else(|| same.as_ref().map(|o| o.client_secret.clone()));
+    let secret =
+        secret.ok_or_else(|| AppError::bad_request("클라이언트 보안 비밀번호를 입력하세요."))?;
+    if same.is_none() {
+        *current = None;
+        sqlx::query("DELETE FROM google_account").execute(&core.store.db).await?;
+    }
+    sqlx::query(
+        "INSERT INTO google_account (id, client_id, client_secret, updated_at)
+         VALUES ('default', ?, ?, ?)
+         ON CONFLICT (id) DO UPDATE SET client_secret = excluded.client_secret,
+            updated_at = excluded.updated_at",
+    )
+    .bind(id)
+    .bind(secret)
+    .bind(now())
+    .execute(&core.store.db)
+    .await?;
+    Ok(Json(own_account(&core).await?))
+}
+
+/// Also tells Google, so that the token is of no use to anyone.
+async fn disconnect(State(core): State<AppState>) -> Result<Json<GoogleAccount>> {
+    let mut current = core.google.access.lock().await;
+    *current = None;
+    let token = find(&core.store).await?.and_then(|saved| saved.refresh_token);
+    forget(&core).await?;
+    drop(current);
+    if let Some(token) = token {
+        let url = core.google.url(Service::Revoke, &[])?;
+        if let Err(error) = core.google.client.post(url).form(&[("token", token)]).send().await {
+            tracing::warn!(error = %error.without_url(), "cannot revoke the access to Google");
+        }
+    }
+    Ok(Json(own_account(&core).await?))
+}
+
+async fn connect(State(core): State<AppState>) -> Result<Json<GoogleConsent>> {
+    Ok(Json(start_consent(&core).await?))
+}
+
+async fn callback(
+    State(core): State<AppState>,
+    Json(body): Json<GoogleCallback>,
+) -> Result<Json<GoogleAccount>> {
+    Ok(Json(finish_consent(&core, &body.url).await?))
+}
+
+async fn browser_callback(
+    State(core): State<AppState>,
+    RawQuery(query): RawQuery,
+) -> (HeaderMap, Html<String>) {
+    let url = format!("http://127.0.0.1/google/callback?{}", query.unwrap_or_default());
+    let result = async {
+        match failover::followed(&core).await? {
+            Some(host) => {
+                let request = host.request(Method::POST, "/integrations/google/callback");
+                let request = request.header(FORWARDED, "1").timeout(FORWARD_TIMEOUT);
+                host.send(request.json(&GoogleCallback { url })).await?;
+                *core.google.there.lock().unwrap() = Some((true, Instant::now()));
+            }
+            None => drop(finish_consent(&core, &url).await?),
+        }
+        Ok::<_, AppError>(())
+    };
+    let (title, text) = match result.await {
+        Ok(()) => ("Google 계정을 연결했습니다", "이 창을 닫고 kame-shell로 돌아가세요.".to_owned()),
+        Err(error) => ("연결하지 못했습니다", error.message),
+    };
+    let text = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    // The address has a code in it, though one that was used up.
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    headers.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
+    headers.insert(header::CONTENT_SECURITY_POLICY, "default-src 'none'; style-src 'unsafe-inline'".parse().unwrap());
+    let page = format!(
+        "<!doctype html><html lang=ko><meta charset=utf-8><title>kame-shell</title>\
+         <body style=\"margin:20vh auto;max-width:26rem;padding:0 1rem;text-align:center;\
+         font-family:system-ui;background:#0b1013;color:#dbe7ea\"><h2>{title}</h2><p>{text}</p>"
+    );
+    (headers, Html(page))
+}

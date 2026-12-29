@@ -3,7 +3,7 @@ use crate::{
     ai_update, attachments, automations, browse, browser, chat, checkpoints, compact, discord, discord_voice,
     discovery,
     error::{AppError, Result},
-    failover, live_sync, mesh, overview, pair, permissions, persona, ping, preview, quota, remote,
+    failover, google, live_sync, mesh, overview, pair, permissions, persona, ping, preview, quota, remote,
     remote_exec::RemoteFile,
     settings, shared_memory, slack,
     store::non_empty,
@@ -97,6 +97,7 @@ pub fn router(core: AppState) -> Router {
         .merge(discord_voice::routes())
         .merge(telegram::routes())
         .merge(slack::routes())
+        .merge(google::routes(core.clone()))
         .merge(attachments::routes())
         .merge(preview::routes())
         .merge(automations::routes())
@@ -138,6 +139,7 @@ pub fn router(core: AppState) -> Router {
         .route_layer(middleware::from_fn_with_state(core.clone(), authenticate))
         .route("/api/v1/health", get(health))
         .merge(automations::public_routes())
+        .merge(google::public_routes())
         .layer(cors)
         .with_state(core)
 }

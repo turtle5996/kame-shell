@@ -2,6 +2,7 @@ mod automation;
 mod browser;
 mod client;
 mod computer;
+mod google;
 mod project;
 mod status;
 mod transfer;
@@ -129,6 +130,11 @@ enum Command {
     Automation {
         #[command(subcommand)]
         command: automation::AutomationCommand,
+    },
+    /// Use the calendar, mail and files of the connected Google account.
+    Google {
+        #[command(subcommand)]
+        command: google::Google,
     },
     /// Copy a file to another server, into its inbox unless --to is given.
     Send {
@@ -321,6 +327,7 @@ async fn main() -> Result<()> {
         Command::Browser { command } => browser::run(&client, command, json).await,
         Command::Worker { command } => worker::run(&client, command, json).await,
         Command::Automation { command } => automation::run(&client, command, json).await,
+        Command::Google { command } => google::run(&client, command, json).await,
         Command::Send { node, path, to, project } => {
             transfer::send_file(&client, &node, path, to, project.as_deref(), json).await
         }
