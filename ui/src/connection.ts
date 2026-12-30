@@ -60,7 +60,7 @@ export const toRemoteHub = (
 
 export const sameTarget = (a: ConnectionInfo, b: ConnectionInfo) => a.url === b.url && a.token === b.token;
 
-const PROBE_MS = 2_000;
+const PROBE_MS = 4_000;
 
 async function get(url: string, token?: string): Promise<Response> {
   const abort = new AbortController();
@@ -83,6 +83,20 @@ export async function isReachable(url: string, token?: string): Promise<boolean>
   } catch {
     return false;
   }
+}
+
+/** Calls back when the network or the user returns, as after sleep. Returns how to stop. */
+export function onWake(callback: () => void): () => void {
+  if (typeof window === "undefined" || typeof document === "undefined") return () => undefined;
+  const onVisible = () => {
+    if (document.visibilityState === "visible") callback();
+  };
+  window.addEventListener("online", callback);
+  document.addEventListener("visibilitychange", onVisible);
+  return () => {
+    window.removeEventListener("online", callback);
+    document.removeEventListener("visibilitychange", onVisible);
+  };
 }
 
 /** Which server runs live calls; `auto` is the hub, or this machine while that is away. */
@@ -108,8 +122,8 @@ interface Watch {
   limit?: number;
 }
 
-/** By default a server counts as lost after about six seconds. Returns how to stop. */
-export function watchHub({ probe, onLost, interval = 2_000, limit = 4 }: Watch): () => void {
+/** By default a server counts as lost after about 15 seconds. Returns how to stop. */
+export function watchHub({ probe, onLost, interval = 3_000, limit = 5 }: Watch): () => void {
   let stopped = false;
   let failures = 0;
   let timer: ReturnType<typeof setTimeout>;

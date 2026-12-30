@@ -537,9 +537,31 @@ export interface GoogleAccount {
 
 /** Those the app itself makes; see `GoogleRequest` in kame-protocol for all. */
 export type GoogleRequest =
-  | { action: "events"; from?: string; to?: string }
-  | { action: "create_event"; title: string; start: string; end?: string; location?: string }
-  | { action: "delete_event"; id: string; calendar?: string };
+  | { action: "brief"; days?: number }
+  | { action: "events"; from?: string; to?: string; query?: string }
+  | {
+      action: "create_event";
+      title: string;
+      start: string;
+      end?: string;
+      location?: string;
+      description?: string;
+    }
+  | {
+      action: "update_event";
+      id: string;
+      calendar?: string;
+      title?: string;
+      start?: string;
+      end?: string;
+      location?: string;
+      description?: string;
+    }
+  | { action: "delete_event"; id: string; calendar?: string }
+  | { action: "mail"; query?: string; limit?: number }
+  | { action: "read_mail"; id: string }
+  | { action: "drive"; query?: string; limit?: number }
+  | { action: "read_file"; id: string };
 
 export interface GoogleEvent {
   id: string;
@@ -553,12 +575,36 @@ export interface GoogleEvent {
   /** Like `start`; the last day when it is `all_day`. */
   end: string;
   location?: string | null;
+  description?: string | null;
   link?: string | null;
+}
+
+export interface GoogleMail {
+  id: string;
+  from: string;
+  subject: string;
+  date: string;
+  snippet: string;
+  unread: boolean;
+  to?: string | null;
+  body?: string | null;
+  attachments?: string[];
+}
+
+export interface GoogleFile {
+  id: string;
+  name: string;
+  mime_type: string;
+  modified_at: string;
+  link?: string | null;
+  content?: string | null;
 }
 
 export interface GoogleReply {
   text: string;
   events: GoogleEvent[];
+  mails?: GoogleMail[];
+  files?: GoogleFile[];
 }
 
 export interface IntegrationTestResult {

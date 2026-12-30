@@ -15,7 +15,7 @@
 | **Pairing** | `GET /api/v1/pair`, `POST /api/v1/nodes/pair` | 이 서버의 페어링 코드 조회, 코드로 다른 서버 등록 (아래 1.7 참조) |
 | **Mesh** | `POST /api/v1/nodes/mesh-broadcast`, `POST /api/v1/nodes/mesh-sync` | 모든 서버가 서로를 알도록 서버 목록 공유 (아래 1.7 참조) |
 | **Discovery** | `POST /api/v1/nodes/:id/discover`, `POST /api/v1/discover` | 설치 · 설정된 AI를 찾아 프로필로 연결 (아래 1.4 참조). 노드 없는 경로는 요청을 받은 서버 자신 |
-| **Nodes** | `POST /api/v1/nodes/:id/heartbeat` | 생존 신호. 10초간 없으면 `address`로 다시 확인하고, 응답이 없으면 `offline`으로 전환 후 `node.status` 발행 |
+| **Nodes** | `POST /api/v1/nodes/:id/heartbeat` | 생존 신호. 20초간 없으면 `address`로 다시 확인하고, 응답이 없으면 `offline`으로 전환 후 `node.status` 발행 |
 | **Computer Use** | `PATCH /api/v1/nodes/:id/computer-use` | `{"computer_use_enabled": true}`로 켜고 끄기. 변경된 노드를 반환하고 `node.status` 발행. `has_gui`가 `false`면 `400` |
 | **Computer Use** | `POST /api/v1/nodes/:id/computer-use` | 동작 1개 실행 (아래 1.1 참조) |
 | **Computer Use** | `POST /api/v1/nodes/:id/computer/control` | 이 서버가 그 노드에서 실행 중인 직접 실행(Gemini Flash) 작업에 개입. `{"action": "abort" \| "approve" \| "reject"}` 또는 `{"action": "steer", "instruction": "..."}`. 성공하면 `204`, 진행 중인 작업(또는 대기 중인 확인)이 없으면 `409` |

@@ -20,6 +20,7 @@ import {
 interface Props {
   online: boolean;
   active: boolean;
+  onOpenGoogle?: () => void;
 }
 
 const POLL_MS = 2000;
@@ -34,7 +35,7 @@ const COMMANDS = [
   ["kame google drive 보고서", "파일 검색"],
 ] as const;
 
-export function GoogleSettings({ online, active }: Props) {
+export function GoogleSettings({ online, active, onOpenGoogle }: Props) {
   const [account, setAccount] = useState<GoogleAccount>();
   const [error, setError] = useState("");
   const load = useCallback(
@@ -66,6 +67,16 @@ export function GoogleSettings({ online, active }: Props) {
   return (
     <>
       <AccountCard account={account} online={online} active={active} onChange={setAccount} />
+      {account.connected && onOpenGoogle && (
+        <Card title="캘린더 · 메일 · 드라이브" hint="사이드바의 ‘캘린더 · 메일’ 메뉴에서도 언제든 바로 확인할 수 있습니다.">
+          <div className="flex items-center justify-between gap-4 px-4 py-3">
+            <p className="text-xs text-muted">일정 추가·수정·삭제, 메일 검색·본문 확인, 드라이브 파일 미리보기를 지원합니다.</p>
+            <button type="button" onClick={onOpenGoogle} className={PRIMARY}>
+              캘린더 · 메일 열기
+            </button>
+          </div>
+        </Card>
+      )}
       {account.connected && account.calendar && <ScheduleCard online={online} active={active} />}
       {account.connected && (
         <Card title="명령어" hint="AI와 음성 비서도 같은 기능을 씁니다. “오늘 일정 브리핑해 줘”라고 말해 보세요.">

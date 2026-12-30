@@ -208,6 +208,35 @@ export function scaleFromDrag(
   return Number.isFinite(raw) ? Math.min(maxScale, Math.max(minScale, raw)) : startScale;
 }
 
+/** Whether `(x, y)` lies inside the circle centered in `rect`. */
+export function inCircle(x: number, y: number, rect: RectLike, slop = 0, radiusRatio = 1): boolean {
+  const w = rect.right - rect.left;
+  const h = rect.bottom - rect.top;
+  if (!(w > 0 && h > 0)) return false;
+  const cx = (rect.left + rect.right) / 2;
+  const cy = (rect.top + rect.bottom) / 2;
+  const r = (Math.min(w, h) / 2) * radiusRatio + slop;
+  return Math.hypot(x - cx, y - cy) <= r;
+}
+
+/** Whether `(x, y)` lies inside a capsule (`rounded-full`) filling `rect`. */
+export function inPill(x: number, y: number, rect: RectLike, slop = 0): boolean {
+  const w = rect.right - rect.left;
+  const h = rect.bottom - rect.top;
+  if (!(w > 0 && h > 0)) return false;
+  const r = Math.min(w, h) / 2;
+  const cx = (rect.left + rect.right) / 2;
+  const cy = (rect.top + rect.bottom) / 2;
+  if (w >= h) {
+    const halfSpan = w / 2 - r;
+    const clampedX = Math.max(cx - halfSpan, Math.min(cx + halfSpan, x));
+    return Math.hypot(x - clampedX, y - cy) <= r + slop;
+  }
+  const halfSpan = h / 2 - r;
+  const clampedY = Math.max(cy - halfSpan, Math.min(cy + halfSpan, y));
+  return Math.hypot(x - cx, y - clampedY) <= r + slop;
+}
+
 const inRect = (x: number, y: number, r: RectLike | null | undefined) =>
   !!r && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
 

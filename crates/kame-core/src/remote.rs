@@ -21,6 +21,7 @@ const MAX_RESPONSE: usize = 48 * 1024 * 1024;
 /// More than anyone has; keeps a broken server from flooding the database.
 const MAX_PROFILES: usize = 200;
 
+#[derive(Clone)]
 pub(crate) struct Remote {
     node_id: String,
     name: String,

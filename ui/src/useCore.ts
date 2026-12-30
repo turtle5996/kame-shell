@@ -12,7 +12,7 @@ import {
   syncMainHostToLocal,
   type Link,
 } from "./api";
-import { findLocalNodeId, isReachable, watchHub, type ConnectionMode } from "./connection";
+import { findLocalNodeId, isReachable, onWake, watchHub, type ConnectionMode } from "./connection";
 import { getPreferences, setPreferences } from "./preferences";
 import { isLiveCallActive, playNotificationSound, unlockSoundOnInput } from "./sound";
 import type {
@@ -82,7 +82,6 @@ export function useCore() {
   const connectionMode: ConnectionMode = connection?.mode ?? "local";
   /** The Main Host that was lost answers again. */
   const [remoteAvailable, setRemoteAvailable] = useState(false);
-  const online = useRef(false);
   /** Counts reads and changes, so an answer from before a change is dropped. */
   const projectsTurn = useRef(0);
   const activity = useActivity(link);
@@ -177,7 +176,6 @@ export function useCore() {
       }
     });
     const follow = (next: Link, reason?: string) => {
-      online.current = next === "online";
       setLink(next);
       setError(reason);
       if (next !== "online") return;
@@ -223,7 +221,8 @@ export function useCore() {
     const { url, token, local_url, remote_url, remote_token } = getConnectionInfo() ?? {};
     if (connectionMode === "remote_hub" && url && local_url && local_url !== url) {
       return watchHub({
-        probe: async () => (await isReachable(url)) && online.current,
+        // Not whether events arrive, as their stream reconnects by itself.
+        probe: () => isReachable(url, token),
         onLost: async () => {
           if (!(await isReachable(local_url))) return false;
           // It may have been left while we asked.
@@ -244,9 +243,11 @@ export function useCore() {
       };
       void check();
       const timer = setInterval(check, HUB_CHECK_MS);
+      const stopWaking = onWake(() => void check());
       return () => {
         stopped = true;
         clearInterval(timer);
+        stopWaking();
       };
     }
   }, [connectionMode, connection?.remote_url, connection?.remote_token, generation]);

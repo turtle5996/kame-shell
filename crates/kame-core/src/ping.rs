@@ -8,10 +8,30 @@ use crate::{
 use chrono::{DateTime, Utc};
 use kame_protocol::{ClientEvent, Node, NodePingResult, DEFAULT_PORT};
 use reqwest::{redirect::Policy, Client, StatusCode, Url};
-use std::time::{Duration, Instant};
+use std::{
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
 use tokio::task::JoinSet;
 
-const TIMEOUT: Duration = Duration::from_secs(4);
+const TIMEOUT: Duration = Duration::from_secs(5);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+const TCP_KEEPALIVE: Duration = Duration::from_secs(15);
+
+/// Shared by all probes, as they are frequent and a client is costly to build.
+fn client() -> Result<&'static Client, String> {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let client = Client::builder()
+        .redirect(Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .tcp_keepalive(TCP_KEEPALIVE)
+        .build()
+        .map_err(|e| format!("cannot create an HTTP client: {e}"))?;
+    Ok(CLIENT.get_or_init(|| client))
+}
 
 /// The URL behind a node address: an HTTP(S) URL, `host:port`, or a host name,
 /// which gets the default port.
@@ -48,10 +68,7 @@ enum Alive {
 async fn probe(address: &str, token: Option<&str>) -> Result<Alive, String> {
     let base = base_url(address)?;
     let check = async {
-        let client = Client::builder()
-            .redirect(Policy::none())
-            .build()
-            .map_err(|e| format!("cannot create an HTTP client: {e}"))?;
+        let client = client()?;
         let mut last = StatusCode::OK;
         for path in ["/api/v1/nodes", "/health"] {
             let mut request = client.get(format!("{base}{path}"));

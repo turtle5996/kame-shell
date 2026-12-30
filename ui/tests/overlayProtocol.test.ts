@@ -88,6 +88,19 @@ test("shouldClickThrough passes through only outside character, grips, and resiz
   assert.equal(shouldClickThrough(10, 50, { resizing: false, grips, hit: null }), false);
 });
 
+test("inCircle and inPill match circular cores and rounded pills", async () => {
+  const { inCircle, inPill } = await import("../src/overlayProtocol.ts");
+  const core = { left: 50, right: 150, top: 10, bottom: 110 }; // 100x100 centered at (100, 60)
+  assert.equal(inCircle(100, 60, core, 0, 0.94), true);
+  assert.equal(inCircle(146, 60, core, 0, 0.94), true);
+  assert.equal(inCircle(52, 12, core, 4, 0.94), false); // transparent corner outside circle
+
+  const pill = { left: 0, right: 148, top: 0, bottom: 64 }; // capsule radius 32
+  assert.equal(inPill(74, 32, pill), true);
+  assert.equal(inPill(16, 32, pill), true);
+  assert.equal(inPill(2, 2, pill), false); // transparent corner outside rounded-full
+});
+
 test("scaleFromDrag handles both top-left and bottom-right grips", async () => {
   const { scaleFromDrag } = await import("../src/overlayProtocol.ts");
   const base = [150, 200] as const;

@@ -4,6 +4,7 @@ import {
   findSameNode,
   liveCallConnection,
   localConnection,
+  onWake,
   sameTarget,
   toLocalFallback,
   toRemoteHub,
@@ -902,6 +903,12 @@ export function onEvent(listener: (event: ClientEvent) => void): () => void {
   return () => listeners.delete(listener);
 }
 
+/** A socket can hang while connecting, as after sleep. */
+export const CONNECT_TIMEOUT_MS = 6_000;
+const FIRST_RETRY_MS = 500;
+const WS_PING_MS = 20_000;
+const WS_PONG_TIMEOUT_MS = 10_000;
+
 /**
  * Keeps one event stream open, reconnecting with backoff, until the returned
  * function is called. `onSwitch` is called when another server takes over, before
@@ -913,18 +920,51 @@ export function openEvents(
 ): () => void {
   let socket: WebSocket | undefined;
   let timer: number | undefined;
-  let delay = 500;
+  let connectTimer: number | undefined;
+  let pingTimer: number | undefined;
+  let pongTimer: number | undefined;
+  let supportsPong = false;
+  let delay = FIRST_RETRY_MS;
   /** Only the newest attempt counts. */
   let attempt = 0;
 
+  const clearHeartbeat = () => {
+    clearTimeout(pingTimer);
+    clearTimeout(pongTimer);
+  };
+  const schedulePing = (mine: number, opened: WebSocket) => {
+    clearTimeout(pingTimer);
+    pingTimer = window.setTimeout(() => {
+      if (mine !== attempt || opened.readyState !== WebSocket.OPEN) return;
+      try {
+        opened.send("ping");
+      } catch {
+        close();
+        retry();
+        return;
+      }
+      if (supportsPong) {
+        clearTimeout(pongTimer);
+        pongTimer = window.setTimeout(() => {
+          if (mine !== attempt) return;
+          close();
+          retry();
+        }, WS_PONG_TIMEOUT_MS);
+      }
+      schedulePing(mine, opened);
+    }, WS_PING_MS);
+  };
+
   const retry = (error?: string) => {
-    onLink("offline", error);
+    // Most drops are over by the first retry.
+    onLink(delay === FIRST_RETRY_MS ? "connecting" : "offline", error);
     timer = window.setTimeout(open, delay);
     // A Main Host that is back should be noticed before it is given up.
     delay = Math.min(delay * 2, connected?.mode === "remote_hub" ? 2_000 : 10_000);
   };
   const open = async () => {
     const mine = ++attempt;
+    supportsPong = false;
     let opened: WebSocket;
     try {
       const { url, token } = await connect();
@@ -936,27 +976,53 @@ export function openEvents(
       return;
     }
     socket = opened;
+    connectTimer = window.setTimeout(() => {
+      if (mine !== attempt || opened.readyState !== WebSocket.CONNECTING) return;
+      // Not left to `onclose`, which may be late for a socket that hangs.
+      close();
+      retry();
+    }, CONNECT_TIMEOUT_MS);
     opened.onopen = () => {
       if (mine !== attempt) return;
-      delay = 500;
+      clearTimeout(connectTimer);
+      delay = FIRST_RETRY_MS;
       onLink("online");
+      schedulePing(mine, opened);
     };
     opened.onmessage = (frame) => {
-      if (mine === attempt) emit(JSON.parse(frame.data) as ClientEvent);
+      if (mine !== attempt) return;
+      clearTimeout(pongTimer);
+      schedulePing(mine, opened);
+      if (frame.data === "pong") {
+        supportsPong = true;
+        return;
+      }
+      emit(JSON.parse(frame.data) as ClientEvent);
     };
     opened.onclose = () => {
-      if (mine === attempt) retry();
+      if (mine !== attempt) return;
+      clearTimeout(connectTimer);
+      clearHeartbeat();
+      retry();
     };
   };
   const close = () => {
     attempt++;
     clearTimeout(timer);
+    clearTimeout(connectTimer);
+    clearHeartbeat();
     socket?.close();
   };
+  const stopWaking = onWake(() => {
+    if (socket?.readyState === WebSocket.OPEN) return;
+    close();
+    delay = FIRST_RETRY_MS;
+    void open();
+  });
   const stopWatching = onConnectionChange((switched) => {
     if (!switched) return;
     close();
-    delay = 500;
+    delay = FIRST_RETRY_MS;
     onSwitch?.();
     onLink("connecting");
     void open();
@@ -966,6 +1032,7 @@ export function openEvents(
   void open();
   return () => {
     stopWatching();
+    stopWaking();
     close();
   };
 }

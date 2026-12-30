@@ -18,7 +18,7 @@ use std::{
 };
 use tokio::{net::TcpListener, sync::OnceCell};
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// What the UI talks to. With a Main Host on another machine that is the Main
 /// Host, or the server of this machine for as long as the former is away.

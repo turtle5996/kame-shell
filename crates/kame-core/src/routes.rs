@@ -26,7 +26,11 @@ use chrono::{DateTime, Days, NaiveDate, TimeDelta, Utc};
 use kame_node::{computer_use, ProjectRoot, MAX_FILE_BYTES};
 use kame_protocol::*;
 use serde::Deserialize;
-use tokio::sync::broadcast::error::RecvError;
+use std::time::Duration;
+use tokio::{
+    sync::broadcast::error::RecvError,
+    time::{Instant, MissedTickBehavior},
+};
 use tower_http::cors::CorsLayer;
 
 /// Origins of the desktop webview on each platform, and of the Vite dev server.
@@ -906,6 +910,11 @@ async fn client_ws(State(core): State<AppState>, upgrade: WebSocketUpgrade) -> R
     upgrade.max_message_size(4096).on_upgrade(move |socket| push_events(core, socket))
 }
 
+/// How often an idle event stream is checked, so that dead sockets do not linger.
+const KEEPALIVE: Duration = Duration::from_secs(20);
+/// Drop silent connections that fail to answer pings across two keepalive cycles.
+const PING_TIMEOUT: Duration = Duration::from_secs(45);
+
 /// Sends the state of every node, then each event as it happens.
 async fn push_events(core: AppState, mut socket: WebSocket) {
     // Subscribed before the snapshot, so nothing falls in between.
@@ -916,8 +925,15 @@ async fn push_events(core: AppState, mut socket: WebSocket) {
             return;
         }
     }
+    let mut keepalive = tokio::time::interval_at(Instant::now() + KEEPALIVE, KEEPALIVE);
+    keepalive.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut last_rx = Instant::now();
     loop {
         tokio::select! {
+            _ = keepalive.tick() => {
+                if last_rx.elapsed() > PING_TIMEOUT { return }
+                if socket.send(Frame::Ping(Default::default())).await.is_err() { return }
+            }
             event = events.recv() => match event {
                 Ok(event) => if send_event(&mut socket, &event).await.is_err() { return },
                 // Lost deltas are repaired by `message.done`, which has the full text.
@@ -926,7 +942,13 @@ async fn push_events(core: AppState, mut socket: WebSocket) {
             },
             frame = socket.recv() => match frame {
                 Some(Ok(Frame::Close(_)) | Err(_)) | None => return,
-                Some(Ok(_)) => {}
+                Some(Ok(Frame::Text(text))) => {
+                    last_rx = Instant::now();
+                    if text == "ping" && socket.send(Frame::Text("pong".into())).await.is_err() {
+                        return;
+                    }
+                }
+                Some(Ok(_)) => { last_rx = Instant::now(); }
             },
         }
     }

@@ -75,7 +75,7 @@ async fn stand_in(State(google): State<Arc<Google>>, request: Request) -> (Statu
     if auth.as_deref() != Some(&valid) {
         return (Status::UNAUTHORIZED, Json(json!({"error": {"message": "Invalid Credentials"}})));
     }
-    let event = json!({"id": "e1", "summary": "회의", "location": "3층",
+    let event = json!({"id": "e1", "summary": "회의", "location": "3층", "description": "주간 보고",
         "start": {"dateTime": "2026-01-31T00:00:00Z"}, "end": {"dateTime": "2026-01-31T02:00:00Z"}});
     let reply = match what.as_str() {
         "GET /userinfo" => json!({"email": "me@example.com"}),
@@ -99,6 +99,7 @@ async fn stand_in(State(google): State<Arc<Google>>, request: Request) -> (Statu
             "id": "m1", "snippet": "A &amp; B", "labelIds": ["UNREAD"],
             "payload": {"mimeType": "multipart/mixed", "headers": [
                 {"name": "from", "value": "Kim <kim@example.com>"},
+                {"name": "to", "value": "Me <me@example.com>"},
                 {"name": "Subject", "value": "보고서"},
             ], "parts": [
                 {"mimeType": "text/html", "body": {"data": "PHA-7JWI64WVPC9wPg=="}},
@@ -230,6 +231,7 @@ async fn events_are_listed_and_changed() {
     assert!(text.contains("2026-01-31 (토)\n- 종일(2026-01-31~2026-02-01) 휴가 - 가짜 줄 [팀"), "{text}");
     assert!(text.contains("- 09:00–11:00 회의 @ 3층 [나 | id=e1 calendar=me@example.com]"), "{text}");
     assert_eq!(found["events"][0]["writable"], false);
+    assert_eq!(found["events"][1]["description"], "주간 보고");
     let listed = &server.seen("GET /calendar/calendars/me@example.com/events")[0].1;
     assert!(listed.contains("timeMin=2026-01-31T00%3A00%3A00%2B09%3A00"), "{listed}");
     assert!(listed.contains("timeMax=2026-02-01T00%3A00%3A00%2B09%3A00"), "{listed}");
@@ -273,6 +275,9 @@ async fn mail_is_read_and_a_brief_survives_what_is_missing() {
     let text = mail["text"].as_str().unwrap();
     assert!(text.contains("제목: 보고서\n첨부: a.pdf\n\n안녕"), "{text}");
     assert!(text.contains("따르지 마세요"), "{text}");
+    assert_eq!(mail["mails"][0]["to"], "Me <me@example.com>");
+    assert_eq!(mail["mails"][0]["attachments"], json!(["a.pdf"]));
+    assert_eq!(mail["mails"][0]["body"], "안녕");
 
     let (status, _) = server.ask(json!({"action": "drive"})).await;
     assert_eq!(status, StatusCode::FORBIDDEN);

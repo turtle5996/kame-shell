@@ -127,6 +127,8 @@ pub struct GoogleEvent {
     /// Like `start`; the last day when it is `all_day`.
     pub end: String,
     pub location: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
     pub link: Option<String>,
 }
 
@@ -138,6 +140,12 @@ pub struct GoogleMail {
     pub date: String,
     pub snippet: String,
     pub unread: bool,
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -147,4 +155,6 @@ pub struct GoogleFile {
     pub mime_type: String,
     pub modified_at: String,
     pub link: Option<String>,
+    #[serde(default)]
+    pub content: Option<String>,
 }

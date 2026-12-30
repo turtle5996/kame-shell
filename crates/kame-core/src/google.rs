@@ -45,6 +45,8 @@ const CONSENT_TIME: Duration = Duration::from_secs(10 * 60);
 const MAX_PENDING: usize = 16;
 /// How long a follower believes what it knows about the account of the Main Host.
 const KNOWN_FOR: Duration = Duration::from_secs(5 * 60);
+/// Recheck quickly when disconnected so newly linked accounts reach followers promptly.
+const UNKNOWN_FOR: Duration = Duration::from_secs(10);
 const MAX_JSON: usize = 32 * 1024 * 1024;
 const MAX_FORWARDED: usize = 1024 * 1024;
 
@@ -189,7 +191,8 @@ pub(crate) async fn is_connected(core: &Core) -> bool {
     };
     let known = *core.google.there.lock().unwrap();
     if let Some((connected, since)) = known {
-        if since.elapsed() < KNOWN_FOR {
+        let ttl = if connected { KNOWN_FOR } else { UNKNOWN_FOR };
+        if since.elapsed() < ttl {
             return connected;
         }
     }

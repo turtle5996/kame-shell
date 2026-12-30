@@ -31,7 +31,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Mutex,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::{sync::Notify, task::JoinSet};
 
@@ -42,6 +42,10 @@ const BATCH_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const MAX_PING: Duration = Duration::from_secs(5);
 /// How long to wait after a failure of our own database.
 const RETRY: Duration = Duration::from_secs(5);
+/// A pause this much longer than asked for means that the machine was asleep.
+const OVERSLEPT: Duration = Duration::from_secs(5);
+/// How many heartbeats in a row have to fail before a node works alone.
+const MIN_FAILURES: u32 = 2;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -53,10 +57,28 @@ pub fn routes() -> Router<AppState> {
         .route("/failover/main-host", get(get_main_host))
 }
 
+struct Contact {
+    /// When the Main Host last answered.
+    last: Option<String>,
+    /// When the wait for an answer began.
+    waiting_since: Instant,
+    /// Heartbeats that failed since then.
+    failures: u32,
+}
+
+impl Contact {
+    /// Gives the Main Host the full timeout to answer, counted from now.
+    fn restart(&mut self) {
+        self.waiting_since = Instant::now();
+        self.failures = 0;
+    }
+}
+
 /// What is known about the Main Host since this server started.
 pub(crate) struct Failover {
-    /// When it last answered, and when the wait for an answer began.
-    contact: Mutex<(Option<String>, Instant)>,
+    contact: Mutex<Contact>,
+    /// The connection to the Main Host, with the URL and token it is for.
+    upstream: Mutex<Option<(String, Option<String>, Remote)>>,
     resyncing: AtomicBool,
     /// Held while sending, so that batches are not sent twice at once.
     sending: tokio::sync::Mutex<()>,
@@ -69,7 +91,12 @@ pub(crate) struct Failover {
 impl Default for Failover {
     fn default() -> Self {
         Self {
-            contact: Mutex::new((None, Instant::now())),
+            contact: Mutex::new(Contact {
+                last: None,
+                waiting_since: Instant::now(),
+                failures: 0,
+            }),
+            upstream: Mutex::default(),
             resyncing: AtomicBool::new(false),
             sending: tokio::sync::Mutex::default(),
             changed: Notify::new(),
@@ -117,7 +144,7 @@ async fn get_status(State(core): State<AppState>) -> Result<Json<FailoverStatus>
     };
     Ok(Json(FailoverStatus {
         state: state.into(),
-        last_contact_at: core.failover.contact.lock().unwrap().0.clone(),
+        last_contact_at: core.failover.contact.lock().unwrap().last.clone(),
         unsynced_messages,
         main_host_url: config.main_host_url,
         heartbeat_timeout_secs: config.heartbeat_timeout_secs,
@@ -135,13 +162,12 @@ async fn put_config(
 async fn configure(core: &Core, change: UpdateFailoverConfig) -> Result<FailoverConfig> {
     let before = core.store.failover_config().await?.config;
     let config = core.store.update_failover_config(change).await?;
-    // A host gets the full timeout to answer, counted from now.
     let moved = before.main_host_url != config.main_host_url;
     {
         let mut contact = core.failover.contact.lock().unwrap();
-        contact.1 = Instant::now();
+        contact.restart();
         if moved {
-            contact.0 = None;
+            contact.last = None;
         }
     }
     if moved || !config.auto_standalone {
@@ -387,7 +413,7 @@ async fn get_main_host(State(core): State<AppState>) -> Result<Json<Option<Remot
 
 async fn resync_now(State(core): State<AppState>) -> Result<Json<ResyncResult>> {
     let saved = core.store.failover_config().await?;
-    let Some(upstream) = upstream(&saved)? else {
+    let Some(upstream) = upstream(&core, &saved)? else {
         return Err(AppError::bad_request("Main Host가 설정되어 있지 않습니다."));
     };
     ping(&core, &upstream, MAX_PING).await?;
@@ -407,7 +433,7 @@ pub(crate) fn spawn_failover_monitor(core: AppState) -> JoinSet<()> {
 
 async fn monitor(core: AppState) {
     let changed = &core.failover.changed;
-    core.failover.contact.lock().unwrap().1 = Instant::now();
+    core.failover.contact.lock().unwrap().restart();
     if let Err(error) = mark_followed(&core).await {
         tracing::warn!(%error, "cannot mark the Main Host");
     }
@@ -431,10 +457,24 @@ async fn monitor(core: AppState) {
             }
             last_problem = problem;
         }
+        let paused = (Instant::now(), SystemTime::now());
         tokio::select! {
-            () = tokio::time::sleep(wait.unwrap_or_default()), if wait.is_some() => {}
+            () = tokio::time::sleep(wait.unwrap_or_default()), if wait.is_some() => {
+                // Only the wall clock goes on during sleep on every platform.
+                let slept = paused.0.elapsed().max(paused.1.elapsed().unwrap_or_default());
+                after_pause(&core, wait.unwrap_or_default(), slept);
+            }
             () = changed.notified() => {}
         }
+    }
+}
+
+/// After the machine was asleep the network needs a moment, so that the Main
+/// Host gets the full timeout again.
+fn after_pause(core: &Core, wait: Duration, slept: Duration) {
+    if slept > wait + OVERSLEPT {
+        tracing::info!(?slept, "woke up, waiting for the Main Host anew");
+        core.failover.contact.lock().unwrap().restart();
     }
 }
 
@@ -443,7 +483,7 @@ async fn monitor(core: AppState) {
 async fn beat(core: &Core) -> Result<(Option<Duration>, Option<AppError>)> {
     let saved = core.store.failover_config().await?;
     let config = &saved.config;
-    let upstream = match upstream(&saved)? {
+    let upstream = match upstream(core, &saved)? {
         Some(upstream) if config.auto_standalone => upstream,
         _ => {
             settle(core, config).await?;
@@ -462,8 +502,12 @@ async fn beat(core: &Core) -> Result<(Option<Duration>, Option<AppError>)> {
             Err(error) => Some(error),
         },
         Err(error) => {
-            let waiting_since = core.failover.contact.lock().unwrap().1;
-            if waiting_since.elapsed() >= timeout {
+            let lost = {
+                let mut contact = core.failover.contact.lock().unwrap();
+                contact.failures = contact.failures.saturating_add(1);
+                contact.waiting_since.elapsed() >= timeout && contact.failures >= MIN_FAILURES
+            };
+            if lost {
                 set_mode(core, NodeMode::Standalone).await?;
             }
             Some(error)
@@ -472,9 +516,16 @@ async fn beat(core: &Core) -> Result<(Option<Duration>, Option<AppError>)> {
     Ok((Some(Duration::from_secs(config.heartbeat_interval_secs)), problem))
 }
 
-fn upstream(saved: &Saved) -> Result<Option<Remote>> {
+/// Kept while the address and the token stay the same, so that connections are reused.
+fn upstream(core: &Core, saved: &Saved) -> Result<Option<Remote>> {
     let Some(url) = &saved.config.main_host_url else { return Ok(None) };
-    Remote::connect(String::new(), "Main Host".into(), url, saved.token.clone()).map(Some)
+    let mut kept = core.failover.upstream.lock().unwrap();
+    if let Some((_, _, remote)) = kept.as_ref().filter(|(u, t, _)| u == url && *t == saved.token) {
+        return Ok(Some(remote.clone()));
+    }
+    let remote = Remote::connect(String::new(), "Main Host".into(), url, saved.token.clone())?;
+    *kept = Some((url.clone(), saved.token.clone(), remote.clone()));
+    Ok(Some(remote))
 }
 
 /// The Main Host this server follows, if it is another one that we have access to.
@@ -483,7 +534,7 @@ pub(crate) async fn followed(core: &Core) -> Result<Option<Remote>> {
     if saved.token.as_deref().is_none_or(str::is_empty) {
         return Ok(None);
     }
-    upstream(&saved)
+    upstream(core, &saved)
 }
 
 /// Succeeds only if the Main Host accepts our token, as nothing works otherwise.
@@ -492,7 +543,9 @@ async fn ping(core: &Core, upstream: &Remote, timeout: Duration) -> Result<()> {
     if !reply["id"].is_string() {
         return Err(upstream.unrecognized());
     }
-    *core.failover.contact.lock().unwrap() = (Some(now()), Instant::now());
+    let mut contact = core.failover.contact.lock().unwrap();
+    contact.last = Some(now());
+    contact.restart();
     Ok(())
 }
 
@@ -985,5 +1038,73 @@ impl Store {
         }
         tx.commit().await?;
         Ok((accepted, new_profiles))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kame_ai::AiConfig;
+
+    /// A node whose Main Host does not answer, and never did within the timeout.
+    async fn abandoned(dir: &Path) -> AppState {
+        let ai = AiConfig { secrets: Default::default(), pricing: Default::default() };
+        let core = Core::open(dir, "t".into(), Box::new(ai)).await.unwrap();
+        let change = UpdateFailoverConfig {
+            main_host_url: Some("http://127.0.0.1:1".into()),
+            main_host_token: Some("secret".into()),
+            heartbeat_timeout_secs: Some(1),
+            ..Default::default()
+        };
+        configure(&core, change).await.unwrap();
+        wait_out(&core);
+        core
+    }
+
+    fn wait_out(core: &Core) {
+        let past = Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
+        core.failover.contact.lock().unwrap().waiting_since = past;
+    }
+
+    async fn mode_after_beat(core: &Core) -> NodeMode {
+        assert!(beat(core).await.unwrap().1.is_some());
+        core.store.node(&core.local_node_id).await.unwrap().mode
+    }
+
+    #[tokio::test]
+    async fn one_failed_heartbeat_is_not_enough_to_work_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = abandoned(dir.path()).await;
+        assert_eq!(mode_after_beat(&core).await, NodeMode::Connected);
+        assert_eq!(mode_after_beat(&core).await, NodeMode::Standalone);
+    }
+
+    #[tokio::test]
+    async fn waking_up_starts_the_wait_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = abandoned(dir.path()).await;
+        let wait = Duration::from_secs(3);
+        assert_eq!(mode_after_beat(&core).await, NodeMode::Connected);
+        after_pause(&core, wait, wait + OVERSLEPT);
+        assert_eq!(core.failover.contact.lock().unwrap().failures, 1);
+        after_pause(&core, wait, Duration::from_secs(3600));
+        // Neither the time nor the failures from before count any more.
+        assert!(core.failover.contact.lock().unwrap().waiting_since.elapsed() < wait);
+        wait_out(&core);
+        assert_eq!(mode_after_beat(&core).await, NodeMode::Connected);
+        assert_eq!(mode_after_beat(&core).await, NodeMode::Standalone);
+    }
+
+    #[tokio::test]
+    async fn the_upstream_is_kept_until_its_address_or_token_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = abandoned(dir.path()).await;
+        let mut saved = core.store.failover_config().await.unwrap();
+        let marker = Remote::connect("kept".into(), String::new(), "http://127.0.0.1:1", None);
+        upstream(&core, &saved).unwrap().unwrap();
+        core.failover.upstream.lock().unwrap().as_mut().unwrap().2 = marker.unwrap();
+        assert_eq!(upstream(&core, &saved).unwrap().unwrap().node_id(), "kept");
+        saved.token = Some("other".into());
+        assert_eq!(upstream(&core, &saved).unwrap().unwrap().node_id(), "");
     }
 }

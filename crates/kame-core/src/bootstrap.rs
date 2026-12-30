@@ -73,9 +73,12 @@ pub async fn expire_heartbeats(core: AppState) {
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
-        let cutoff = Utc::now() - Duration::seconds(HEARTBEAT_TIMEOUT_SECS);
-        ping::refresh_silent(&core, cutoff).await;
-        match core.store.expire_nodes(&core.local_node_id, cutoff).await {
+        let now = Utc::now();
+        let refresh_cutoff = now - Duration::seconds(HEARTBEAT_TIMEOUT_SECS);
+        ping::refresh_silent(&core, refresh_cutoff).await;
+        // Give silent nodes extra grace so a single transient probe failure does not flap offline.
+        let expire_cutoff = now - Duration::seconds(HEARTBEAT_TIMEOUT_SECS + 10);
+        match core.store.expire_nodes(&core.local_node_id, expire_cutoff).await {
             Ok(nodes) => nodes.into_iter().for_each(|n| core.emit(ClientEvent::NodeStatus(n))),
             Err(error) => tracing::warn!(%error, "heartbeat check failed"),
         }

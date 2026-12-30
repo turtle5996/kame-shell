@@ -333,6 +333,7 @@ fn event(e: &Value, calendar: &Calendar, zone: Tz) -> Option<(DateTime<Tz>, Goog
         start: shown(start),
         end: shown(last),
         location: optional(&e["location"]),
+        description: optional(&e["description"]),
         link: optional(&e["htmlLink"]),
     };
     Some((start.start(zone), event))
@@ -498,6 +499,9 @@ fn mail(message: &Value) -> GoogleMail {
         date: header_of(message, "Date"),
         snippet: one_line(&unescape(&text(&message["snippet"]))),
         unread: labels.iter().any(|label| label == "UNREAD"),
+        to: None,
+        body: None,
+        attachments: Vec::new(),
     }
 }
 
@@ -533,24 +537,26 @@ async fn mails(core: &Core, query: &str, limit: Option<u32>) -> Result<GoogleRep
 async fn read_mail(core: &Core, id: &str) -> Result<GoogleReply> {
     let path = ["messages", id];
     let message = Call::get(Service::Mail, &path, &[("format", "full")]).json(core).await?;
-    let about = mail(&message);
+    let mut about = mail(&message);
+    let to = header_of(&message, "To");
     let body = part(&message["payload"], "text/plain")
         .filter(|body| !body.trim().is_empty())
         .or_else(|| part(&message["payload"], "text/html").map(|html| plain(&html)))
         .unwrap_or_else(|| about.snippet.clone());
+    let body = kame_ai::truncate_middle(body.trim().to_owned(), MAX_TEXT);
     let mut names = Vec::new();
     attachments(&message["payload"], &mut names);
     let mut out = format!(
-        "보낸 사람: {}\n받는 사람: {}\n날짜: {}\n제목: {}\n",
-        about.from,
-        header_of(&message, "To"),
-        about.date,
-        about.subject
+        "보낸 사람: {}\n받는 사람: {to}\n날짜: {}\n제목: {}\n",
+        about.from, about.date, about.subject
     );
     if !names.is_empty() {
         let _ = writeln!(out, "첨부: {}", names.join(", "));
     }
-    let _ = write!(out, "\n{}", kame_ai::truncate_middle(body.trim().to_owned(), MAX_TEXT));
+    let _ = write!(out, "\n{body}");
+    about.to = (!to.is_empty()).then_some(to);
+    about.attachments = names;
+    about.body = Some(body);
     Ok(GoogleReply { text: out, mails: vec![about], ..Default::default() })
 }
 
@@ -663,6 +669,7 @@ fn file(f: &Value) -> GoogleFile {
         mime_type: text(&f["mimeType"]),
         modified_at: text(&f["modifiedTime"]),
         link: optional(&f["webViewLink"]),
+        content: None,
     }
 }
 
@@ -710,7 +717,7 @@ async fn files(core: &Core, query: Option<&str>, limit: Option<u32>) -> Result<G
 
 async fn read_file(core: &Core, id: &str) -> Result<GoogleReply> {
     let about = [("fields", FILE_FIELDS), ("supportsAllDrives", "true")];
-    let about = file(&Call::get(Service::Drive, &["files", id], &about).json(core).await?);
+    let mut about = file(&Call::get(Service::Drive, &["files", id], &about).json(core).await?);
     let kind = about.mime_type.as_str();
     let export = match kind {
         "application/vnd.google-apps.document" | "application/vnd.google-apps.presentation" => {
@@ -737,11 +744,12 @@ async fn read_file(core: &Core, id: &str) -> Result<GoogleReply> {
     match content {
         Some((bytes, whole)) => {
             let text = String::from_utf8_lossy(&bytes);
-            let text = text.trim_start_matches('\u{feff}').trim().to_owned();
-            let _ = write!(out, "\n{}", kame_ai::truncate_middle(text, MAX_TEXT));
+            let text = kame_ai::truncate_middle(text.trim_start_matches('\u{feff}').trim().to_owned(), MAX_TEXT);
+            let _ = write!(out, "\n{text}");
             if !whole {
                 out.push_str("\n(파일이 커서 앞부분만 읽었습니다.)");
             }
+            about.content = Some(text);
         }
         None => out.push_str("\n이 형식은 텍스트로 읽을 수 없습니다. 링크로 여세요."),
     }

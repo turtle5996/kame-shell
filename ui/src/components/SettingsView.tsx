@@ -237,6 +237,7 @@ interface Props extends Omit<ServerSettingsProps, "active"> {
   automations: Automations;
   updates: ClusterUpdate;
   onComputerUse: (nodeId: string, enabled: boolean) => Promise<void>;
+  onOpenGoogle?: () => void;
   onClose: () => void;
 }
 
@@ -351,7 +352,7 @@ export function SettingsView(props: Props) {
     discord: (active) => <DiscordSettings nodes={nodes} online={online} active={active} />,
     telegram: (active) => <TelegramSettings nodes={nodes} online={online} active={active} />,
     slack: (active) => <SlackSettings nodes={nodes} online={online} active={active} />,
-    google: (active) => <GoogleSettings online={online} active={active} />,
+    google: (active) => <GoogleSettings online={online} active={active} onOpenGoogle={context.onOpenGoogle} />,
     automations: (active) => (
       <AutomationsSettings
         systems={systems}

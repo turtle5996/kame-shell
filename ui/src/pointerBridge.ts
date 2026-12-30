@@ -1,7 +1,7 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useRef, useSyncExternalStore } from "react";
-import { getConnectionInfo, onConnectionChange, onEvent, request } from "./api";
+import { CONNECT_TIMEOUT_MS, getConnectionInfo, onConnectionChange, onEvent, request } from "./api";
 import { getPreferences } from "./preferences";
 import type { ClientEvent, ComputerPointer, ComputerStatus } from "./types";
 
@@ -95,11 +95,16 @@ export function usePointerBridge(machineNodeId: string | null | undefined) {
     if (!isTauri() || !away || !url || !token || !ownId) return;
     let socket: WebSocket;
     let timer: number | undefined;
+    let connectTimer: number | undefined;
     let closed = false;
     const open = () => {
       socket = new WebSocket(`${url.replace(/^http/, "ws")}/ws/client?${new URLSearchParams({ token })}`);
+      // One that hangs, as after sleep, is closed and so tried again.
+      connectTimer = window.setTimeout(() => socket.close(), CONNECT_TIMEOUT_MS);
+      socket.onopen = () => clearTimeout(connectTimer);
       socket.onmessage = (frame) => show.current(JSON.parse(frame.data) as ClientEvent, ownId, true);
       socket.onclose = () => {
+        clearTimeout(connectTimer);
         if (!closed) timer = window.setTimeout(open, RETRY_MS);
       };
     };
@@ -107,6 +112,7 @@ export function usePointerBridge(machineNodeId: string | null | undefined) {
     return () => {
       closed = true;
       clearTimeout(timer);
+      clearTimeout(connectTimer);
       socket.close();
     };
   }, [away, url, token, ownId]);

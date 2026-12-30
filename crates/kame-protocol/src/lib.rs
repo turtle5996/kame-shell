@@ -57,4 +57,4 @@ pub use worktrees::*;
 /// Default port of `kame-core`, used by every client when none is configured.
 pub const DEFAULT_PORT: u16 = 7878;
 /// Nodes whose last heartbeat is older than this are considered offline.
-pub const HEARTBEAT_TIMEOUT_SECS: i64 = 10;
+pub const HEARTBEAT_TIMEOUT_SECS: i64 = 20;

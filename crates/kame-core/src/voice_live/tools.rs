@@ -186,16 +186,20 @@ pub(super) async fn run_tool(core: &AppState, call: &ToolCall, ctx: &LiveContext
         LIST_AUTOMATIONS => list_automations(core).await,
         DELETE_AUTOMATION => delete_automation(core, argument("id")?).await,
         GOOGLE_LOOKUP => {
+            let number = |name: &str| match &call.arguments[name] {
+                Value::Number(n) => n.as_u64().and_then(|v| u32::try_from(v).ok()),
+                _ => optional(name).and_then(|s| s.parse().ok()),
+            };
             let request = match argument("action")?.as_str() {
-                "brief" => GoogleRequest::Brief { days: None },
+                "brief" => GoogleRequest::Brief { days: number("days") },
                 "events" => GoogleRequest::Events {
                     from: optional("from"),
                     to: optional("to"),
                     query: optional("query"),
                 },
-                "mail" => GoogleRequest::Mail { query: optional("query"), limit: None },
+                "mail" => GoogleRequest::Mail { query: optional("query"), limit: number("limit") },
                 "read_mail" => GoogleRequest::ReadMail { id: argument("id")? },
-                "drive" => GoogleRequest::Drive { query: optional("query"), limit: None },
+                "drive" => GoogleRequest::Drive { query: optional("query"), limit: number("limit") },
                 "read_file" => GoogleRequest::ReadFile { id: argument("id")? },
                 _ => {
                     return Err(AppError::bad_request(

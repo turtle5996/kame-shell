@@ -2406,3 +2406,83 @@ async fn automations_are_created_by_voice() {
     let after = run_tool(&core, &call("6", LIST_AUTOMATIONS, json!({})), &ctx).await.unwrap();
     assert!(after.contains("없습니다"));
 }
+
+#[tokio::test]
+async fn google_tools_and_instructions_reflect_connection() {
+    let server = Server::start().await;
+    let ctx = LiveContext::default();
+    assert!(TOOLS.iter().any(|t| t.name == GOOGLE_LOOKUP));
+    assert!(TOOLS.iter().any(|t| t.name == GOOGLE_EVENT));
+
+    let disconnected = instructions(&server.core, &ctx, None, None, None).await.unwrap();
+    assert!(disconnected.contains("Google 계정 미연결"), "{disconnected}");
+
+    let app = Router::new()
+        .route(
+            "/token",
+            any(|| async { axum::Json(json!({"access_token": "acc", "expires_in": 3600})) }),
+        )
+        .route(
+            "/calendar/users/me/calendarList",
+            any(|| async {
+                axum::Json(json!({"items": [
+                    {"id": "primary", "summary": "나", "primary": true, "accessRole": "owner", "timeZone": "Asia/Seoul"}
+                ]}))
+            }),
+        )
+        .route(
+            "/calendar/calendars/primary/events",
+            any(|req: Request| async move {
+                if req.method() == reqwest::Method::POST {
+                    axum::Json(json!({
+                        "id": "e9", "summary": "치과",
+                        "start": {"dateTime": "2026-02-01T10:00:00+09:00"},
+                        "end": {"dateTime": "2026-02-01T11:00:00+09:00"}
+                    }))
+                } else {
+                    axum::Json(json!({"items": []}))
+                }
+            }),
+        )
+        .route(
+            "/mail/messages",
+            any(|req: Request| async move {
+                assert!(req.uri().query().unwrap_or_default().contains("maxResults=15"));
+                axum::Json(json!({"messages": []}))
+            }),
+        );
+    server.core.set_google_api(&format!("http://{}", serve(app).await));
+    sqlx::query(
+        "INSERT INTO google_account (id, client_id, client_secret, refresh_token, scopes, updated_at)
+         VALUES ('default', '1-a.apps.googleusercontent.com', 'sec', 'tok',
+                 'https://www.googleapis.com/auth/calendar.events \
+                  https://www.googleapis.com/auth/calendar.calendarlist.readonly \
+                  https://www.googleapis.com/auth/gmail.readonly', '2026-01-01T00:00:00Z')",
+    )
+    .execute(&server.core.store.db)
+    .await
+    .unwrap();
+
+    let connected = instructions(&server.core, &ctx, None, None, None).await.unwrap();
+    assert!(connected.contains("Google 계정 연결됨"), "{connected}");
+    assert!(connected.contains(GOOGLE_LOOKUP), "{connected}");
+    assert!(connected.contains(GOOGLE_EVENT), "{connected}");
+
+    let mail = run_tool(
+        &server.core,
+        &call("1", GOOGLE_LOOKUP, json!({"action": "mail", "query": "in:inbox", "limit": 15})),
+        &ctx,
+    )
+    .await
+    .unwrap();
+    assert!(mail.contains("메일이 없습니다"), "{mail}");
+
+    let created = run_tool(
+        &server.core,
+        &call("2", GOOGLE_EVENT, json!({"action": "create", "title": "치과", "start": "2026-02-01T10:00"})),
+        &ctx,
+    )
+    .await
+    .unwrap();
+    assert!(created.contains("치과"), "{created}");
+}

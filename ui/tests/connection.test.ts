@@ -143,7 +143,7 @@ test("a server is reachable only if it takes the token", async () => {
 });
 
 test("the Main Host is given up after several failures in a row", async () => {
-  const answers = [false, false, false, true, false, false, false, false, false];
+  const answers = [false, false, false, false, true, false, false, false, false, false, false];
   let probes = 0;
   let asked = 0;
   await new Promise<void>((resolve) => {
@@ -159,7 +159,7 @@ test("the Main Host is given up after several failures in a row", async () => {
     });
   });
   await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.deepEqual([probes, asked], [9, 2]);
+  assert.deepEqual([probes, asked], [11, 2]);
 });
 
 test("a live call goes to the chosen server, with the ids that one knows", async () => {

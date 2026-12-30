@@ -69,7 +69,7 @@ cargo run --release -p kame-cli -- browser screenshot   # PNG 경로 출력
 
 데이터(`kame.db`, API 토큰 `token`, 프로필)는 OS별 사용자 데이터 폴더의 `kame-shell/`에 저장됩니다(macOS: `~/Library/Application Support/kame-shell`).
 
-다른 기기를 Main Host로 지정하면 데스크톱 앱은 그 서버에 직접 연결하고, 이 기기의 `kame-core`도 계속 실행합니다. Main Host가 약 6초 동안 응답하지 않으면 이 기기의 서버로 자동 전환하며(단독 모드), 복구되면 상태 표시줄의 **재연결**로 돌아갑니다.
+다른 기기를 Main Host로 지정하면 데스크톱 앱은 그 서버에 직접 연결하고, 이 기기의 `kame-core`도 계속 실행합니다. Main Host가 약 15초 동안 응답하지 않으면 이 기기의 서버로 자동 전환하며(단독 모드), 복구되면 상태 표시줄의 **재연결**로 돌아갑니다.
 
 | 설정 | 용도 |
 |---|---|

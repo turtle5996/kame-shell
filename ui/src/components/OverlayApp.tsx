@@ -8,6 +8,8 @@ import {
   OVERLAY_LEVELS_EVENT,
   OVERLAY_STATE_EVENT,
   OVERLAY_VISIBILITY_EVENT,
+  inCircle,
+  inPill,
   scaleFromDrag,
   shouldClickThrough,
   type OverlayAttachment,
@@ -366,8 +368,24 @@ function Pill({
   const { dragging, beginDrag } = useWindowDrag();
   const level = () => Math.max(levels.current.mic, levels.current.ai);
   const hit: HitRef = useRef(null);
+  const pillRef = useRef<HTMLDivElement>(null);
+  const orbRef = useRef<HTMLDivElement>(null);
+  const isLive2dFull = framing === "full" && state.avatarKind === "live2d" && !!state.avatar;
   const onCharacter = (e: PointerEvent) => hit.current?.(e.clientX, e.clientY) ?? true;
-  useClickThrough(framing === "full" && state.avatarKind === "live2d" && !!state.avatar, hit);
+  useEffect(() => {
+    if (isLive2dFull) return;
+    const transparentCard = (state.opacity ?? 0.9) < 0.05;
+    const radiusRatio = state.avatar ? 1 : 0.94;
+    hit.current = (x, y) => {
+      if (transparentCard) {
+        const rect = orbRef.current?.getBoundingClientRect();
+        return rect ? inCircle(x, y, rect, 4, radiusRatio) : true;
+      }
+      const rect = pillRef.current?.getBoundingClientRect();
+      return rect ? inPill(x, y, rect) : true;
+    };
+  }, [isLive2dFull, state.opacity, state.avatar]);
+  useClickThrough(true, hit);
 
   const startWindowDrag = (e: PointerEvent) => {
     if (e.button !== 0 || e.target !== e.currentTarget) return;
@@ -396,7 +414,7 @@ function Pill({
     if (d && !d.dragged) onExpand();
   };
 
-  if (framing === "full" && state.avatarKind === "live2d" && state.avatar) {
+  if (isLive2dFull) {
     return (
       <div
         onPointerDown={startWindowDrag}
@@ -435,11 +453,13 @@ function Pill({
   const av = Math.round(40 * scale);
   return (
     <div
+      ref={pillRef}
       onPointerDown={startWindowDrag}
       style={cardStyle(state.opacity)}
       className="group relative flex h-full w-full items-center justify-center rounded-full border px-3 text-text select-none"
     >
       <div
+        ref={orbRef}
         role="button"
         tabIndex={0}
         aria-label="캐릭터 눌러서 미니 창 펼치기"
