@@ -2,6 +2,7 @@
 //! everything else goes through the same HTTP/WebSocket API as other clients.
 
 mod characters;
+mod cli_sync;
 mod finder;
 mod macos;
 mod overlay;
@@ -277,6 +278,7 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
             overlay::setup(app.handle());
+            cli_sync::spawn();
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

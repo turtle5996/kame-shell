@@ -4,6 +4,7 @@
 use crate::{
     db,
     error::{AppError, Result},
+    google,
     remote::Remote,
     remote_exec::SESSION_SOURCE,
     store::{
@@ -418,6 +419,7 @@ async fn resync_now(State(core): State<AppState>) -> Result<Json<ResyncResult>> 
     };
     ping(&core, &upstream, MAX_PING).await?;
     let accepted = resync(&core, &upstream).await?;
+    google::catch_up(&core).await;
     set_mode(&core, NodeMode::Connected).await?;
     Ok(Json(ResyncResult { accepted, deleted_projects: Vec::new() }))
 }
@@ -491,11 +493,19 @@ async fn beat(core: &Core) -> Result<(Option<Duration>, Option<AppError>)> {
         }
     };
     let timeout = Duration::from_secs(config.heartbeat_timeout_secs);
+    let was_away = {
+        let contact = core.failover.contact.lock().unwrap();
+        contact.last.is_none() || contact.failures > 0
+    };
     let problem = match ping(core, &upstream, timeout.min(MAX_PING)).await {
         // Also sends what was written while connected. If that fails, a node
         // that works alone goes on doing so.
         Ok(()) => match resync(core, &upstream).await {
             Ok(_) => {
+                // Before anything is asked of the Main Host again.
+                if was_away || is_standalone(core).await? {
+                    google::catch_up(core).await;
+                }
                 set_mode(core, NodeMode::Connected).await?;
                 None
             }
@@ -535,6 +545,18 @@ pub(crate) async fn followed(core: &Core) -> Result<Option<Remote>> {
         return Ok(None);
     }
     upstream(core, &saved)
+}
+
+/// Like [`followed`], but none while this node works alone.
+pub(crate) async fn reachable(core: &Core) -> Result<Option<Remote>> {
+    match followed(core).await? {
+        Some(host) if !is_standalone(core).await? => Ok(Some(host)),
+        _ => Ok(None),
+    }
+}
+
+async fn is_standalone(core: &Core) -> Result<bool> {
+    Ok(core.store.node(&core.local_node_id).await?.mode == NodeMode::Standalone)
 }
 
 /// Succeeds only if the Main Host accepts our token, as nothing works otherwise.
@@ -651,7 +673,7 @@ async fn source_node(core: &Core, batch: &ResyncBatch) -> Result<Node> {
 }
 
 /// In the form the database sorts by.
-fn normalized(time: &str) -> Result<String> {
+pub(crate) fn normalized(time: &str) -> Result<String> {
     DateTime::parse_from_rfc3339(time)
         .map(|time| timestamp(time.to_utc()))
         .map_err(|_| AppError::bad_request(format!("not an RFC 3339 time: {time}")))

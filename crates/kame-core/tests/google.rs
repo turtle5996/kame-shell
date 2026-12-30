@@ -9,7 +9,7 @@ use axum::{
     Json, Router,
 };
 use kame_ai::{AiProvider, ProviderFactory, ProviderSettings};
-use kame_core::Core;
+use kame_core::{AppState, Core};
 use kame_node::{ComputerUseDriver, Machine};
 use kame_protocol::*;
 use reqwest::{Method, StatusCode, Url};
@@ -17,8 +17,9 @@ use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
+    time::Duration,
 };
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, runtime::Runtime};
 
 const TOKEN: &str = "test-token";
 const CLIENT: &str = "1-a.apps.googleusercontent.com";
@@ -180,7 +181,16 @@ struct Server {
     address: String,
     google: Arc<Google>,
     client: reqwest::Client,
+    core: AppState,
+    /// Its own, as open connections would outlive the listener otherwise.
+    runtime: Option<Runtime>,
     _dir: tempfile::TempDir,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 impl Server {
@@ -198,8 +208,70 @@ impl Server {
         tokio::spawn(async move { axum::serve(listener, app).await });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
-        tokio::spawn(kame_core::serve(listener, core));
-        Self { address, google, client: reqwest::Client::new(), _dir: dir }
+        drop(listener);
+        let client = reqwest::Client::new();
+        let mut server = Self { address, google, client, core, runtime: None, _dir: dir };
+        server.run().await;
+        server
+    }
+
+    async fn run(&mut self) {
+        let runtime = Runtime::new().unwrap();
+        let (address, core) = (self.address.clone(), self.core.clone());
+        let listener = runtime.spawn(async move { TcpListener::bind(address).await.unwrap() });
+        runtime.spawn(kame_core::serve(listener.await.unwrap(), core));
+        self.runtime = Some(runtime);
+    }
+
+    fn stop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+
+    async fn follow(&self, hub: &Server, change: Value) {
+        let mut config = json!({"main_host_url": format!("http://{}", hub.address),
+            "main_host_token": TOKEN});
+        config.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+        let (status, body) = self.call(Method::PUT, "/failover/config", config).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    /// The account as this server has it, whomever it follows.
+    async fn own_account(&self) -> Value {
+        let url = format!("http://{}/api/v1/integrations/google", self.address);
+        let request = self.client.get(url).bearer_auth(TOKEN).header("x-kame-forwarded", "1");
+        request.send().await.unwrap().json().await.unwrap()
+    }
+
+    async fn wait_until_connected(&self, connected: bool) {
+        for _ in 0..100 {
+            if self.own_account().await["connected"] == connected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("never became connected={connected}: {}", self.own_account().await);
+    }
+
+    async fn wait_for_state(&self, state: &str) {
+        let mut status = Value::Null;
+        for _ in 0..100 {
+            status = self.call(Method::GET, "/failover/status", Value::Null).await.1;
+            if status["state"] == state {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("never became {state}: {status}");
+    }
+
+    /// What `/integrations/google/sync` answers to a server with that account.
+    async fn exchange(&self, account: Value) -> Value {
+        let (status, newest) =
+            self.call(Method::POST, "/integrations/google/sync", account).await;
+        assert_eq!(status, StatusCode::OK, "{newest}");
+        newest
     }
 
     async fn call(&self, method: Method, path: &str, body: Value) -> (StatusCode, Value) {
@@ -552,4 +624,231 @@ async fn mail_can_be_starred_archived_trashed_and_deleted() {
     assert_eq!(server.ask(json!({"action": "delete_mail", "id": "m1"})).await.0, StatusCode::OK);
     assert_eq!(server.seen("DELETE /mail/messages/m1").len(), 1);
     assert_eq!(server.ask(json!({"action": "delete_mail", "id": ".."})).await.0, StatusCode::BAD_REQUEST);
+}
+
+/// Goes on without the Main Host as soon as it is away.
+fn quick() -> Value {
+    json!({"heartbeat_interval_secs": 1, "heartbeat_timeout_secs": 1})
+}
+
+/// Stays connected, so that every request tries the Main Host first.
+fn never_alone() -> Value {
+    json!({"auto_standalone": false})
+}
+
+async fn connected_with_drive(id: &str) -> Server {
+    let server = Server::start(id).await;
+    *server.google.drive.lock().unwrap() = true;
+    let consent = server.consent().await;
+    server.browse(&format!("code=c&state={}", consent["state"])).await;
+    server
+}
+
+async fn answers_alone(laptop: &Server) {
+    // Its stand-in for Google has not given out a token yet.
+    assert!(laptop.google.seen.lock().unwrap().is_empty());
+    let (status, account) = laptop.call(Method::GET, "/integrations/google", Value::Null).await;
+    assert_eq!((status, &account["connected"]), (StatusCode::OK, &json!(true)), "{account}");
+    let (status, mail) = laptop.ask(json!({"action": "mail"})).await;
+    assert_eq!((status, &mail["mails"][0]["id"]), (StatusCode::OK, &json!("m1")), "{mail}");
+    let (status, _, _, bytes) = laptop.download("/google/drive/pic/media").await;
+    assert_eq!((status, bytes), (StatusCode::OK, PNG.to_vec()));
+    let attachment = laptop.download("/google/mail/m2/attachments/a1").await;
+    assert_eq!((attachment.0, attachment.3), (StatusCode::OK, PNG.to_vec()));
+    assert!(laptop.core.is_google_connected().await);
+    let request = GoogleRequest::ReadMail { id: "m1".into() };
+    assert_eq!(laptop.core.ask_google(request).await.unwrap().mails[0].id, "m1");
+    let new = json!({"action": "create_event", "title": "회의", "start": "2026-01-31T09:00"});
+    assert_eq!(laptop.ask(new).await.0, StatusCode::OK);
+    assert_eq!(laptop.seen("POST /calendar/calendars/primary/events").len(), 1);
+    assert!(laptop.seen("POST /token")[0].2.contains("refresh_token=refresh"));
+}
+
+#[tokio::test]
+async fn followers_get_a_copy_without_leaking_it() {
+    let hub = connected("hub").await;
+    let laptop = Server::start("laptop").await;
+    laptop.follow(&hub, quick()).await;
+    laptop.wait_until_connected(true).await;
+
+    for server in [&hub, &laptop] {
+        let (_, account) = server.call(Method::GET, "/integrations/google", Value::Null).await;
+        assert_eq!(account, server.own_account().await);
+        assert_eq!(account["email"], "me@example.com");
+        let text = account.to_string();
+        assert!(!text.contains(SECRET) && !text.contains("refresh"), "{text}");
+        assert!(account.get("client_secret").is_none() && account.get("updated_at").is_none());
+
+        let url = format!("http://{}/api/v1/integrations/google/sync", server.address);
+        let reply = server.client.post(url).json(&Value::Null).send().await.unwrap();
+        assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+    }
+    let copy = laptop.exchange(Value::Null).await;
+    assert_eq!(copy, hub.exchange(Value::Null).await);
+    assert_eq!((&copy["client_secret"], &copy["refresh_token"]), (&json!(SECRET), &json!("refresh")));
+}
+
+#[tokio::test]
+async fn followers_go_on_when_the_main_host_cannot_be_reached() {
+    let mut hub = connected_with_drive("hub").await;
+    let laptop = Server::start("laptop").await;
+    laptop.follow(&hub, never_alone()).await;
+    // The Main Host has an account that is not here yet, which makes up for it.
+    assert!(laptop.core.is_google_connected().await);
+    assert_eq!(laptop.own_account().await["connected"], true);
+
+    // It is there but refuses, which is an answer as well.
+    let refused = laptop.ask(json!({"action": "delete_event", "id": "no"})).await;
+    assert_eq!(refused.0, StatusCode::NOT_FOUND);
+    assert!(laptop.google.seen.lock().unwrap().is_empty());
+
+    hub.stop();
+    answers_alone(&laptop).await;
+}
+
+#[tokio::test]
+async fn followers_go_on_in_standalone_mode() {
+    let mut hub = connected_with_drive("hub").await;
+    let laptop = Server::start("laptop").await;
+    laptop.follow(&hub, quick()).await;
+    laptop.wait_until_connected(true).await;
+    hub.stop();
+    laptop.wait_for_state("standalone").await;
+    // Takes connections without ever answering, so only what does not ask it is quick.
+    let _silent = TcpListener::bind(&hub.address).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), answers_alone(&laptop)).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_event_is_not_added_twice() {
+    let hub = connected("hub").await;
+    let laptop = Server::start("laptop").await;
+    laptop.follow(&hub, never_alone()).await;
+    assert!(laptop.core.is_google_connected().await);
+
+    // Takes every request and hangs up without an answer.
+    let broken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", broken.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = broken.accept().await.unwrap();
+            stream.readable().await.unwrap();
+            let _ = stream.try_read(&mut [0; 65536]);
+        }
+    });
+    let (status, _) =
+        laptop.call(Method::PUT, "/failover/config", json!({"main_host_url": url})).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let new = json!({"action": "create_event", "title": "회의", "start": "2026-01-31T09:00"});
+    assert_eq!(laptop.ask(new).await.0, StatusCode::BAD_GATEWAY);
+    assert!(laptop.google.seen.lock().unwrap().is_empty());
+    assert_eq!(laptop.ask(json!({"action": "mail"})).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn disconnecting_reaches_the_other_servers() {
+    let mut hub = connected("hub").await;
+    let laptop = Server::start("laptop").await;
+    laptop.follow(&hub, quick()).await;
+    laptop.wait_until_connected(true).await;
+
+    // While the Main Host is away, and it learns of it once it is back.
+    hub.stop();
+    laptop.wait_for_state("standalone").await;
+    let (_, account) = laptop.call(Method::DELETE, "/integrations/google", Value::Null).await;
+    assert_eq!(account["connected"], false);
+    assert_eq!(laptop.seen("POST /revoke").len(), 1);
+    assert!(!laptop.core.is_google_connected().await);
+    hub.run().await;
+    laptop.wait_for_state("connected").await;
+    assert_eq!(hub.own_account().await["connected"], false);
+
+    // Connecting while it is away reaches it as well.
+    hub.stop();
+    laptop.wait_for_state("standalone").await;
+    let consent = laptop.consent().await;
+    let page = laptop.browse(&format!("code=c&state={}", consent["state"])).await;
+    assert!(page.contains("Google 계정을 연결했습니다"), "{page}");
+    hub.run().await;
+    laptop.wait_for_state("connected").await;
+    assert_eq!(hub.own_account().await["connected"], true);
+    assert_eq!(hub.ask(json!({"action": "mail"})).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_disconnect_on_the_main_host_clears_the_copy() {
+    let hub = connected("hub").await;
+    let laptop = Server::start("laptop").await;
+    laptop.follow(&hub, never_alone()).await;
+    assert!(laptop.core.is_google_connected().await);
+    // Fills the caches and the access token of the copy.
+    let mail = GoogleRequest::Mail { query: None, limit: None };
+    let ask_here = async || {
+        let url = format!("http://{}/api/v1/google", laptop.address);
+        let request = laptop.client.post(url).bearer_auth(TOKEN).header("x-kame-forwarded", "1");
+        request.json(&mail).send().await.unwrap().status()
+    };
+    assert_eq!(ask_here().await, StatusCode::OK);
+
+    hub.call(Method::DELETE, "/integrations/google", Value::Null).await;
+    laptop.exchange(hub.exchange(Value::Null).await).await;
+    assert_eq!(laptop.own_account().await["connected"], false);
+    assert_eq!(laptop.own_account().await["client_id"], CLIENT);
+    assert_eq!(ask_here().await, StatusCode::CONFLICT);
+    assert!(laptop.exchange(Value::Null).await["refresh_token"].is_null());
+
+    // Passed on by a follower, changes reach its copy at once.
+    let consent = laptop.consent().await;
+    laptop.browse(&format!("code=c&state={}", consent["state"])).await;
+    assert_eq!(laptop.own_account().await["connected"], true);
+    laptop.call(Method::DELETE, "/integrations/google", Value::Null).await;
+    assert_eq!(laptop.own_account().await["connected"], false);
+}
+
+#[tokio::test]
+async fn the_newest_account_wins() {
+    let server = connected("hub").await;
+    let ours = server.exchange(Value::Null).await;
+    let version = |at: &str, token: Value| {
+        let mut account = ours.clone();
+        account["updated_at"] = json!(at);
+        account["refresh_token"] = token;
+        account
+    };
+    assert_eq!(server.exchange(version("2020-01-01T00:00:00Z", Value::Null)).await, ours);
+    let bad = version("yesterday", Value::Null);
+    let (status, _) = server.call(Method::POST, "/integrations/google/sync", bad).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 15:00 in UTC, from a server whose clock is far ahead.
+    let newest = server.exchange(version("2100-01-01T00:00:00+09:00", json!("other"))).await;
+    assert_eq!(newest["updated_at"], "2099-12-31T15:00:00.000Z");
+    assert_eq!(newest["refresh_token"], "other");
+    // What the user does here still comes after it.
+    server.call(Method::DELETE, "/integrations/google", Value::Null).await;
+    let newest = server.exchange(newest).await;
+    assert_eq!(newest["updated_at"], "2099-12-31T15:00:00.001Z");
+    assert!(newest["refresh_token"].is_null());
+}
+
+#[tokio::test]
+async fn an_outdated_copy_does_not_end_newer_access() {
+    let laptop = connected("laptop").await;
+    let old = laptop.exchange(Value::Null).await;
+    *laptop.google.withdrawn.lock().unwrap() = true;
+    *laptop.google.tokens.lock().unwrap() += 1;
+    assert_eq!(laptop.ask(json!({"action": "mail"})).await.0, StatusCode::CONFLICT);
+    let withdrawn = laptop.exchange(Value::Null).await;
+    assert!(withdrawn["refresh_token"].is_null());
+
+    // The same access is over everywhere, but not one that was given since.
+    let hub = Server::start("hub").await;
+    hub.exchange(old.clone()).await;
+    assert!(hub.exchange(withdrawn.clone()).await["refresh_token"].is_null());
+    let mut renewed = old;
+    renewed["refresh_token"] = json!("renewed");
+    renewed["updated_at"] = json!(chrono::Utc::now().to_rfc3339());
+    hub.exchange(renewed).await;
+    assert_eq!(hub.exchange(withdrawn).await["refresh_token"], "renewed");
 }

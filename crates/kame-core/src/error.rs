@@ -10,13 +10,23 @@ use kame_node::NodeError;
 pub struct AppError {
     pub status: StatusCode,
     pub message: String,
+    pub(crate) silence: Option<Silence>,
+}
+
+/// Why another server gave no answer at all, unlike one that refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Silence {
+    /// It cannot have seen the request.
+    NotConnected,
+    /// The connection broke or took too long, so it may have done what was asked.
+    NoAnswer,
 }
 
 pub type Result<T, E = AppError> = std::result::Result<T, E>;
 
 impl AppError {
     pub fn new(status: StatusCode, message: impl Into<String>) -> Self {
-        Self { status, message: message.into() }
+        Self { status, message: message.into(), silence: None }
     }
     pub fn bad_request(message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, message)

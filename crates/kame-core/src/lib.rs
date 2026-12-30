@@ -201,6 +201,21 @@ impl Core {
         self.google.set_api(base_url);
     }
 
+    /// What an AI on this server gets from Google. For tests.
+    #[doc(hidden)]
+    pub async fn ask_google(
+        &self,
+        request: kame_protocol::GoogleRequest,
+    ) -> Result<kame_protocol::GoogleReply> {
+        Ok(google::ask(self, request).await?)
+    }
+
+    /// Whether AIs on this server are told about Google. For tests.
+    #[doc(hidden)]
+    pub async fn is_google_connected(&self) -> bool {
+        google::is_connected(self).await
+    }
+
     /// Runs the Discord voice bridge from another directory than the default one,
     /// such as a stand-in. Only the first call has an effect.
     pub fn set_discord_voice_bridge(&self, dir: &Path) {
@@ -306,6 +321,7 @@ pub async fn serve_also(
     let _monitor = failover::spawn_failover_monitor(core.clone());
     let _shared_memory = shared_memory::spawn_sync(core.clone());
     let _live_sync = live_sync::spawn_sync(core.clone());
+    let _google = google::spawn_sync(core.clone());
     let _releases = release::spawn_check(core.clone());
     let _ai_updates = ai_update::spawn_check(core.clone());
     let _worktrees = worktrees::spawn_watch(core.clone());

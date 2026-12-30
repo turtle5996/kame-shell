@@ -60,7 +60,7 @@ export function AppUpdate({ active }: { active: boolean }) {
       : state.kind === "current"
         ? "최신 버전입니다."
         : state.kind === "available"
-          ? `v${state.update.version}이 있습니다. 설치하면 앱과 앱 안의 서버가 다시 시작됩니다.`
+          ? `v${state.update.version}이 있습니다. 설치하면 앱·서버·kame CLI가 함께 업데이트되고 다시 시작됩니다.`
           : state.kind === "installing"
             ? `설치 중${state.percent === undefined ? "…" : ` ${state.percent}%`}`
             : `확인하지 못했습니다: ${state.message}`;

@@ -1,20 +1,21 @@
 //! The user's Google account: calendar, mail and files for the AIs.
 //!
-//! Only the Main Host has the account. The other servers pass on what they are
-//! asked, so that it is connected once for all of them.
+//! The Main Host answers for all servers. The others pass on what they are asked,
+//! and keep a copy of the account to answer by themselves while it is away. The
+//! newest one wins whenever two servers talk.
 
 mod data;
 
 use crate::{
     discord::shorten,
-    error::{AppError, Result},
+    error::{AppError, Result, Silence},
     failover,
     settings::trimmed,
-    store::now,
+    store::{now, timestamp},
     AppState, Core, Store,
 };
 use axum::{
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{Path, Query, RawQuery, Request, State},
     http::{header, HeaderMap, Method, StatusCode},
     middleware::{self, Next},
@@ -23,9 +24,10 @@ use axum::{
     Json, Router,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use chrono::{DateTime, TimeDelta};
 use kame_protocol::*;
 use reqwest::{redirect::Policy, Client, Url};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{sqlite::SqliteRow, Row};
@@ -34,10 +36,14 @@ use std::{
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
+use tokio::{task::JoinSet, time::MissedTickBehavior};
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 /// For what the Main Host is asked, which itself asks Google several times.
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(60);
+/// Short, as the user may be waiting for it.
+const SYNC_TIMEOUT: Duration = Duration::from_secs(5);
+const SYNC_INTERVAL: Duration = Duration::from_secs(60);
 /// Marks a request from a follower, which has to be answered where it arrives.
 const FORWARDED: &str = "x-kame-forwarded";
 /// How long the user may take to give consent.
@@ -349,17 +355,34 @@ impl GoogleAdapter {
 
 // ---- the account ----
 
+/// With its secrets, which only paired servers are sent. Not `Debug` for that reason.
+#[derive(Serialize, Deserialize)]
 struct Saved {
     client_id: String,
     client_secret: String,
     refresh_token: Option<String>,
     email: Option<String>,
     scopes: String,
+    updated_at: String,
 }
 
 impl Saved {
     fn has(&self, scope: &str) -> bool {
         self.refresh_token.is_some() && self.scopes.split_whitespace().any(|s| s == scope)
+    }
+
+    /// Of two from the same moment all servers pick the same.
+    fn is_newer_than(&self, other: &Self) -> bool {
+        let version = |s: &Self| {
+            let texts = [&s.updated_at, &s.client_id, &s.client_secret].map(String::clone);
+            (texts, s.refresh_token.clone())
+        };
+        version(self) > version(other)
+    }
+
+    /// The same client without access to an account.
+    fn without_access(self, updated_at: String) -> Self {
+        Self { refresh_token: None, email: None, scopes: String::new(), updated_at, ..self }
     }
 
     fn public(self) -> GoogleAccount {
@@ -385,10 +408,41 @@ async fn find(store: &Store) -> Result<Option<Saved>> {
             refresh_token: r.try_get("refresh_token")?,
             email: r.try_get("email")?,
             scopes: r.try_get("scopes")?,
+            updated_at: r.try_get("updated_at")?,
         })
     };
     let query = sqlx::query("SELECT * FROM google_account WHERE id = 'default'");
     Ok(query.try_map(saved).fetch_optional(&store.db).await?)
+}
+
+/// Replaces the account. Only to be called while `access` is locked.
+async fn save(core: &Core, account: &Saved) -> Result<()> {
+    sqlx::query(
+        "INSERT OR REPLACE INTO google_account
+            (id, client_id, client_secret, refresh_token, email, scopes, updated_at)
+         VALUES ('default', ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&account.client_id)
+    .bind(&account.client_secret)
+    .bind(&account.refresh_token)
+    .bind(&account.email)
+    .bind(&account.scopes)
+    .bind(&account.updated_at)
+    .execute(&core.store.db)
+    .await?;
+    core.google.clear_caches();
+    Ok(())
+}
+
+/// The moment right after `time`.
+fn just_after(time: &str) -> String {
+    let time = DateTime::parse_from_rfc3339(time);
+    time.map(|t| timestamp(t.to_utc() + TimeDelta::milliseconds(1))).unwrap_or_default()
+}
+
+/// Now, but newer than `old` even if that came from a server whose clock is ahead.
+fn now_after(old: &str) -> String {
+    just_after(old).max(now())
 }
 
 async fn own_account(core: &Core) -> Result<GoogleAccount> {
@@ -401,11 +455,87 @@ fn not_connected() -> AppError {
     )
 }
 
+// ---- sync ----
+
+/// Keeps catching up until the returned set is dropped.
+pub(crate) fn spawn_sync(core: AppState) -> JoinSet<()> {
+    let mut tasks = JoinSet::new();
+    tasks.spawn(async move {
+        let mut ticks = tokio::time::interval(SYNC_INTERVAL);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            catch_up(&core).await;
+        }
+    });
+    tasks
+}
+
+/// Exchanges the account with the Main Host, if there is one. When that fails, a
+/// later attempt makes up for it.
+pub(crate) async fn catch_up(core: &Core) {
+    match sync(core).await {
+        Ok(()) => {}
+        // The heartbeat already tells of it.
+        Err(error) if error.silence.is_some() => {
+            tracing::debug!(%error, "cannot sync the Google account")
+        }
+        Err(error) => tracing::warn!(%error, "cannot sync the Google account"),
+    }
+}
+
+async fn sync(core: &Core) -> Result<()> {
+    let Some(host) = failover::followed(core).await? else { return Ok(()) };
+    let ours = find(&core.store).await?;
+    let request = host.request(Method::POST, "/integrations/google/sync").timeout(SYNC_TIMEOUT);
+    let theirs = host.decode(host.send(request.json(&ours)).await?)?;
+    merge(core, theirs).await?;
+    Ok(())
+}
+
+/// Takes the account of a follower if it is newer, and answers with the newest.
+async fn receive(
+    State(core): State<AppState>,
+    Json(theirs): Json<Option<Saved>>,
+) -> Result<Json<Option<Saved>>> {
+    Ok(Json(merge(&core, theirs).await?))
+}
+
+/// Keeps the newer account, and returns it.
+async fn merge(core: &Core, theirs: Option<Saved>) -> Result<Option<Saved>> {
+    let mut current = core.google.access.lock().await;
+    let ours = find(&core.store).await?;
+    let Some(mut theirs) = theirs else { return Ok(ours) };
+    theirs.updated_at = failover::normalized(&theirs.updated_at)?;
+    if ours.as_ref().is_some_and(|ours| !theirs.is_newer_than(ours)) {
+        return Ok(ours);
+    }
+    *current = None;
+    save(core, &theirs).await?;
+    Ok(Some(theirs))
+}
+
+/// Whether to do here what the Main Host was asked for, as it is away. What must
+/// not happen twice is only done if it cannot have done it already.
+fn falls_back(error: &AppError, repeatable: bool) -> bool {
+    match error.silence {
+        Some(Silence::NotConnected) => true,
+        Some(Silence::NoAnswer) => repeatable,
+        None => false,
+    }
+}
+
+/// Doing it again changes nothing, unlike adding an event.
+fn is_repeatable(request: &GoogleRequest) -> bool {
+    !matches!(request, GoogleRequest::CreateEvent(_))
+}
+
 /// Whether AIs should be told about it. A follower asks the Main Host now and then.
 pub(crate) async fn is_connected(core: &Core) -> bool {
-    let host = match failover::followed(core).await {
+    let own = async || own_account(core).await.is_ok_and(|a| a.connected);
+    let host = match failover::reachable(core).await {
         Ok(Some(host)) => host,
-        Ok(None) => return own_account(core).await.is_ok_and(|a| a.connected),
+        Ok(None) => return own().await,
         Err(_) => return false,
     };
     let known = *core.google.there.lock().unwrap();
@@ -417,9 +547,16 @@ pub(crate) async fn is_connected(core: &Core) -> bool {
     }
     let request = host.request(Method::GET, "/integrations/google").header(FORWARDED, "1");
     let reply = host.send(request.timeout(Duration::from_secs(2))).await;
-    // While it cannot be reached, what was known is still the best guess.
     let connected = match reply {
-        Ok(account) => account["connected"] == true,
+        Ok(account) => {
+            let connected = account["connected"] == true;
+            if connected && !own().await {
+                catch_up(core).await;
+            }
+            connected
+        }
+        Err(error) if falls_back(&error, true) => own().await,
+        // What was known is still the best guess.
         Err(_) => known.is_some_and(|(connected, _)| connected),
     };
     *core.google.there.lock().unwrap() = Some((connected, Instant::now()));
@@ -466,13 +603,24 @@ async fn start_consent(core: &Core) -> Result<GoogleConsent> {
     Ok(GoogleConsent { url: url.into() })
 }
 
-/// Takes the address the browser was sent to, which has the code in it.
-async fn finish_consent(core: &Core, url: &str) -> Result<GoogleAccount> {
+/// The parameters in the address the browser was sent to.
+fn parameters(url: &str) -> Result<HashMap<String, String>> {
     let query = url.trim().split_once('?').map_or("", |(_, query)| query);
     let query = query.split('#').next().unwrap_or_default();
     let parsed = Url::parse(&format!("http://localhost/?{query}"));
     let parsed = parsed.map_err(|_| AppError::bad_request("주소가 올바르지 않습니다."))?;
-    let given: HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+    Ok(parsed.query_pairs().into_owned().collect())
+}
+
+/// Whether this server asked for the consent that the browser returns from.
+fn asked_here(core: &Core, url: &str) -> bool {
+    let state = parameters(url).ok().and_then(|mut given| given.remove("state"));
+    state.is_some_and(|state| core.google.pending.lock().unwrap().contains_key(&state))
+}
+
+/// Takes the address the browser was sent to, which has the code in it.
+async fn finish_consent(core: &Core, url: &str) -> Result<GoogleAccount> {
+    let given = parameters(url)?;
     let pending = given.get("state").and_then(|s| core.google.pending.lock().unwrap().remove(s));
     let pending = pending.filter(|p| p.since.elapsed() < CONSENT_TIME).ok_or_else(|| {
         AppError::bad_request("연결 요청이 만료되었거나 이미 사용되었습니다. 다시 연결하세요.")
@@ -507,24 +655,20 @@ async fn finish_consent(core: &Core, url: &str) -> Result<GoogleAccount> {
     let email = email.and_then(|e| e["email"].as_str().map(str::to_owned));
 
     let mut current = core.google.access.lock().await;
-    let saved = sqlx::query(
-        "UPDATE google_account SET refresh_token = ?, email = ?, scopes = ?, updated_at = ?
-         WHERE id = 'default' AND client_id = ?",
-    )
-    .bind(refresh)
-    .bind(email)
-    .bind(text("scope").unwrap_or_default())
-    .bind(now())
-    .bind(&saved.client_id)
-    .execute(&core.store.db)
-    .await?;
-    if saved.rows_affected() == 0 {
-        return Err(AppError::conflict("그사이 클라이언트 ID가 바뀌었습니다. 다시 연결하세요."));
-    }
+    let latest = find(&core.store).await?.filter(|latest| latest.client_id == saved.client_id);
+    let latest = latest.ok_or_else(|| {
+        AppError::conflict("그사이 클라이언트 ID가 바뀌었습니다. 다시 연결하세요.")
+    })?;
+    let account = Saved {
+        refresh_token: Some(refresh),
+        email,
+        scopes: text("scope").unwrap_or_default(),
+        updated_at: now_after(&latest.updated_at),
+        ..latest
+    };
+    save(core, &account).await?;
     *current = Some((access, expiry(&reply)));
-    drop(current);
-    core.google.clear_caches();
-    own_account(core).await
+    Ok(account.public())
 }
 
 /// When to get a new access token: a minute before Google wants us to.
@@ -576,7 +720,7 @@ async fn access(core: &Core, refused: Option<&str>) -> Result<String> {
     }
     *current = None;
     let saved = find(&core.store).await?.ok_or_else(not_connected)?;
-    let refresh = saved.refresh_token.ok_or_else(not_connected)?;
+    let refresh = saved.refresh_token.clone().ok_or_else(not_connected)?;
     let form = [
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh.as_str()),
@@ -586,7 +730,10 @@ async fn access(core: &Core, refused: Option<&str>) -> Result<String> {
     let reply = match token(core, &form).await {
         Ok(reply) => reply,
         Err(TokenError { withdrawn: true, .. }) => {
-            forget(core).await?;
+            // Only this access is known to be gone. Were it dated now, a server with an
+            // old copy would also end a newer one that the others have.
+            let updated_at = just_after(&saved.updated_at);
+            save(core, &saved.without_access(updated_at)).await?;
             return Err(AppError::conflict(
                 "Google 접근 권한이 만료되었거나 취소되었습니다. 설정 → Google 연동에서 다시 연결하세요.",
             ));
@@ -599,18 +746,6 @@ async fn access(core: &Core, refused: Option<&str>) -> Result<String> {
     }
     *current = Some((token.clone(), expiry(&reply)));
     Ok(token)
-}
-
-/// Keeps the client, so that connecting again takes one click.
-async fn forget(core: &Core) -> Result<()> {
-    sqlx::query(
-        "UPDATE google_account SET refresh_token = NULL, email = NULL, scopes = '', updated_at = ?",
-    )
-    .bind(now())
-    .execute(&core.store.db)
-    .await?;
-    core.google.clear_caches();
-    Ok(())
 }
 
 // ---- requests to Google ----
@@ -709,6 +844,8 @@ pub fn routes(core: AppState) -> Router<AppState> {
         .route("/google/drive/{id}/media", get(drive_media))
         .route("/google/mail/{id}/attachments/{attachment_id}", get(mail_attachment))
         .route_layer(middleware::from_fn_with_state(core, forward))
+        // After the layer, as it is for the server it is sent to.
+        .route("/integrations/google/sync", post(receive))
 }
 
 /// Google sends the browser here, which has no API token. The `state` that only
@@ -717,21 +854,39 @@ pub fn public_routes() -> Router<AppState> {
     Router::new().route("/google/callback", get(browser_callback))
 }
 
-/// Has the Main Host answer instead, if this server follows another one.
+/// Has the Main Host answer instead, if this server follows one that is there.
 async fn forward(State(core): State<AppState>, request: Request, next: Next) -> Result<Response> {
     if request.headers().contains_key(FORWARDED) {
         return Ok(next.run(request).await);
     }
-    let Some(host) = failover::followed(&core).await? else {
+    let Some(host) = failover::reachable(&core).await? else {
         return Ok(next.run(request).await);
     };
-    let method = request.method().clone();
-    let path = request.uri().path_and_query().map_or("/", |path| path.as_str()).to_owned();
-    let body = axum::body::to_bytes(request.into_body(), MAX_FORWARDED).await;
+    let (parts, body) = request.into_parts();
+    let path = parts.uri.path_and_query().map_or("/", |path| path.as_str());
+    let body = axum::body::to_bytes(body, MAX_FORWARDED).await;
     let body: Bytes = body.map_err(|_| AppError::bad_request("the request is too large"))?;
-    let request = host.request(method, &path).header(FORWARDED, "1").timeout(FORWARD_TIMEOUT);
-    let request = request.header(header::CONTENT_TYPE, "application/json").body(body);
-    let (headers, bytes) = host.fetch(request, MAX_MEDIA).await?;
+    let request = host.request(parts.method.clone(), path).header(FORWARDED, "1");
+    let request = request.header(header::CONTENT_TYPE, "application/json").body(body.clone());
+    let (headers, bytes) = match host.fetch(request.timeout(FORWARD_TIMEOUT), MAX_MEDIA).await {
+        Ok(answer) => answer,
+        Err(error) => {
+            // What is not such a request can be repeated as well.
+            let repeatable = serde_json::from_slice(&body).map_or(true, |r| is_repeatable(&r));
+            if !falls_back(&error, repeatable) {
+                return Err(error);
+            }
+            tracing::debug!(%error, "answering for the Main Host");
+            return Ok(next.run(Request::from_parts(parts, Body::from(body))).await);
+        }
+    };
+    let changes_account = match parts.uri.path() {
+        "/integrations/google" => parts.method != Method::GET,
+        path => path == "/integrations/google/callback",
+    };
+    if changes_account {
+        catch_up(&core).await;
+    }
     let kind = headers.get(header::CONTENT_TYPE).and_then(|kind| kind.to_str().ok());
     let kind = kind.unwrap_or_default();
     if kind.starts_with("application/json") {
@@ -793,11 +948,17 @@ async fn mail_attachment(
 
 /// Does what an AI or the user asks for, on whichever server has the account.
 pub(crate) async fn ask(core: &Core, request: GoogleRequest) -> Result<GoogleReply> {
-    let Some(host) = failover::followed(core).await? else {
+    let Some(host) = failover::reachable(core).await? else {
         return data::answer(core, request).await;
     };
     let call = host.request(Method::POST, "/google").header(FORWARDED, "1").json(&request);
-    host.decode(host.send(call.timeout(FORWARD_TIMEOUT)).await?)
+    match host.send(call.timeout(FORWARD_TIMEOUT)).await {
+        Ok(reply) => host.decode(reply),
+        Err(error) if falls_back(&error, is_repeatable(&request)) => {
+            data::answer(core, request).await
+        }
+        Err(error) => Err(error),
+    }
 }
 
 async fn answer(
@@ -825,37 +986,42 @@ async fn update_account(
             "클라이언트 ID는 `.apps.googleusercontent.com`으로 끝나야 합니다.",
         ));
     }
+    let updated_at = old.as_ref().map_or_else(now, |o| now_after(&o.updated_at));
     // A secret belongs to one client, and so does the access that was given.
     let same = old.filter(|o| o.client_id == id);
     let secret = trimmed(change.client_secret.as_deref());
     let secret = secret.or_else(|| same.as_ref().map(|o| o.client_secret.clone()));
     let secret =
         secret.ok_or_else(|| AppError::bad_request("클라이언트 보안 비밀번호를 입력하세요."))?;
-    if same.is_none() {
-        *current = None;
-        core.google.clear_caches();
-        sqlx::query("DELETE FROM google_account").execute(&core.store.db).await?;
-    }
-    sqlx::query(
-        "INSERT INTO google_account (id, client_id, client_secret, updated_at)
-         VALUES ('default', ?, ?, ?)
-         ON CONFLICT (id) DO UPDATE SET client_secret = excluded.client_secret,
-            updated_at = excluded.updated_at",
-    )
-    .bind(id)
-    .bind(secret)
-    .bind(now())
-    .execute(&core.store.db)
-    .await?;
-    Ok(Json(own_account(&core).await?))
+    let account = match same {
+        Some(same) => Saved { client_secret: secret, updated_at, ..same },
+        None => {
+            *current = None;
+            Saved {
+                client_id: id,
+                client_secret: secret,
+                refresh_token: None,
+                email: None,
+                scopes: String::new(),
+                updated_at,
+            }
+        }
+    };
+    save(&core, &account).await?;
+    Ok(Json(account.public()))
 }
 
-/// Also tells Google, so that the token is of no use to anyone.
+/// Keeps the client, so that connecting again takes one click. Also tells Google,
+/// so that the token is of no use to anyone.
 async fn disconnect(State(core): State<AppState>) -> Result<Json<GoogleAccount>> {
     let mut current = core.google.access.lock().await;
     *current = None;
-    let token = find(&core.store).await?.and_then(|saved| saved.refresh_token);
-    forget(&core).await?;
+    let mut token = None;
+    if let Some(mut saved) = find(&core.store).await? {
+        token = saved.refresh_token.take();
+        let updated_at = now_after(&saved.updated_at);
+        save(&core, &saved.without_access(updated_at)).await?;
+    }
     drop(current);
     if let Some(token) = token {
         let url = core.google.url(Service::Revoke, &[])?;
@@ -883,16 +1049,26 @@ async fn browser_callback(
 ) -> (HeaderMap, Html<String>) {
     let url = format!("http://127.0.0.1/google/callback?{}", query.unwrap_or_default());
     let result = async {
-        match failover::followed(&core).await? {
-            Some(host) => {
-                let request = host.request(Method::POST, "/integrations/google/callback");
-                let request = request.header(FORWARDED, "1").timeout(FORWARD_TIMEOUT);
-                host.send(request.json(&GoogleCallback { url })).await?;
-                *core.google.there.lock().unwrap() = Some((true, Instant::now()));
-            }
-            None => drop(finish_consent(&core, &url).await?),
+        let Some(host) = failover::reachable(&core).await? else {
+            return finish_consent(&core, &url).await.map(drop);
+        };
+        // The Main Host may have come back since the user was sent to Google.
+        if asked_here(&core, &url) {
+            finish_consent(&core, &url).await?;
+            catch_up(&core).await;
+            return Ok(());
         }
-        Ok::<_, AppError>(())
+        let request = host.request(Method::POST, "/integrations/google/callback");
+        let request = request.header(FORWARDED, "1").timeout(FORWARD_TIMEOUT);
+        match host.send(request.json(&GoogleCallback { url: url.clone() })).await {
+            Ok(_) => {
+                catch_up(&core).await;
+                *core.google.there.lock().unwrap() = Some((true, Instant::now()));
+                Ok(())
+            }
+            Err(error) if falls_back(&error, true) => finish_consent(&core, &url).await.map(drop),
+            Err(error) => Err(error),
+        }
     };
     let (title, text) = match result.await {
         Ok(()) => ("Google 계정을 연결했습니다", "이 창을 닫고 kame-shell로 돌아가세요.".to_owned()),

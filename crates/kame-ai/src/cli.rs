@@ -402,8 +402,15 @@ fn search_path() -> OsString {
 
 /// Where package and version managers put executables under a home directory.
 fn home_bin_dirs(home: &Path) -> Vec<PathBuf> {
-    let fixed =
-        [".local/bin", ".opencode/bin", ".npm-global/bin", ".bun/bin", ".volta/bin", ".cargo/bin"];
+    let fixed = [
+        ".kame/bin",
+        ".local/bin",
+        ".opencode/bin",
+        ".npm-global/bin",
+        ".bun/bin",
+        ".volta/bin",
+        ".cargo/bin",
+    ];
     let managed = [
         ".local/share/fnm/aliases/default/bin",
         "Library/Application Support/fnm/aliases/default/bin",

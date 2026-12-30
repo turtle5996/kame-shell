@@ -100,6 +100,13 @@ jobs:
       - name: Install UI dependencies
         working-directory: ui
         run: npm ci
+      - name: Build kame CLI
+        run: cargo build --release --locked -p kame-cli --target x86_64-pc-windows-msvc
+      - name: Stage kame CLI for desktop bundle
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force ui/src-tauri/bin | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/kame.exe ui/src-tauri/bin/kame-x86_64-pc-windows-msvc.exe -Force
       - name: Build the desktop installer
         working-directory: ui
         run: npx tauri build --bundles nsis

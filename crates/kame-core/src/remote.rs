@@ -1,7 +1,7 @@
 //! Talks to the `kame-core` of another machine on behalf of the user.
 
 use crate::{
-    error::{AppError, Result},
+    error::{AppError, Result, Silence},
     ping, Core,
 };
 use axum::http::{HeaderMap, StatusCode};
@@ -163,10 +163,13 @@ impl Remote {
     ) -> Result<(HeaderMap, Vec<u8>)> {
         let unreachable = |error: reqwest::Error| {
             let reason = if error.is_timeout() { "응답 시간 초과" } else { "연결 실패" };
-            self.failed(format!(
+            let silence =
+                if error.is_connect() { Silence::NotConnected } else { Silence::NoAnswer };
+            let error = self.failed(format!(
                 "({})에 연결할 수 없습니다: {reason}. 서버와 kame-core가 실행 중인지 확인하세요.",
                 self.base
-            ))
+            ));
+            AppError { silence: Some(silence), ..error }
         };
         let mut response = request.send().await.map_err(unreachable)?;
         let status = response.status();

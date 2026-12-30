@@ -32,6 +32,10 @@ done
 
 TAURI_SIGNING_PRIVATE_KEY="$(cat "$HOME/.tauri/kame-shell.key")"
 export TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD=""
+host_arch="$(uname -m)"
+[ "$host_arch" = arm64 ] && host_arch=aarch64
+mkdir -p ui/src-tauri/bin
+cp "$CARGO_TARGET_DIR/$host_arch-apple-darwin/release/kame" "ui/src-tauri/bin/kame-$host_arch-apple-darwin"
 (cd ui && npm ci && npx tauri build --bundles app)
 bundle="$CARGO_TARGET_DIR/release/bundle/macos"
 xattr -cr "$bundle/kame-shell.app"

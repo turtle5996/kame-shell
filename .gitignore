@@ -7,3 +7,4 @@ dist/
 .env
 .DS_Store
 ui/src-tauri/gen/schemas/
+ui/src-tauri/bin/
