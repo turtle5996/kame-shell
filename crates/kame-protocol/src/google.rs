@@ -10,6 +10,10 @@ pub struct GoogleAccount {
     /// What the user consented to, as each can be left out.
     pub calendar: bool,
     pub mail: bool,
+    #[serde(default)]
+    pub mail_modify: bool,
+    #[serde(default)]
+    pub mail_delete: bool,
     pub drive: bool,
 }
 
@@ -74,6 +78,22 @@ pub enum GoogleRequest {
         limit: Option<u32>,
     },
     ReadMail {
+        id: String,
+    },
+    /// Star/unstar, mark read/unread, archive/unarchive, or trash/untrash a mail.
+    ModifyMail {
+        id: String,
+        #[serde(default)]
+        starred: Option<bool>,
+        #[serde(default)]
+        unread: Option<bool>,
+        #[serde(default)]
+        archive: Option<bool>,
+        #[serde(default)]
+        trash: Option<bool>,
+    },
+    /// Permanently delete a mail (bypasses Trash).
+    DeleteMail {
         id: String,
     },
     /// Finds files by name or content; the latest ones by default.
@@ -150,6 +170,12 @@ pub struct GoogleMail {
     pub date: String,
     pub snippet: String,
     pub unread: bool,
+    #[serde(default)]
+    pub starred: bool,
+    #[serde(default)]
+    pub in_inbox: bool,
+    #[serde(default)]
+    pub trashed: bool,
     #[serde(default)]
     pub to: Option<String>,
     #[serde(default)]

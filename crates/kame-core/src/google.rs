@@ -48,6 +48,15 @@ const MAX_PENDING: usize = 16;
 const KNOWN_FOR: Duration = Duration::from_secs(5 * 60);
 /// Recheck quickly when disconnected so newly linked accounts reach followers promptly.
 const UNKNOWN_FOR: Duration = Duration::from_secs(10);
+/// How long the parsed calendar list is kept in memory.
+const CALENDARS_TTL: Duration = Duration::from_secs(5 * 60);
+const REPLY_CACHE_CAP: usize = 64;
+const REPLY_TTL_SHORT: Duration = Duration::from_secs(60);
+const REPLY_TTL_READ_MAIL: Duration = Duration::from_secs(5 * 60);
+const REPLY_TTL_READ_FILE: Duration = Duration::from_secs(2 * 60);
+pub(super) const MEDIA_CACHE_MAX_ITEM: usize = 2 * 1024 * 1024;
+const MEDIA_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const MEDIA_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const MAX_JSON: usize = 32 * 1024 * 1024;
 const MAX_FORWARDED: usize = 1024 * 1024;
 /// Of a file or an attachment, and of any answer of the Main Host.
@@ -57,6 +66,8 @@ const UNKNOWN_TYPE: &str = "application/octet-stream";
 const CALENDAR: &str = "https://www.googleapis.com/auth/calendar.events";
 const CALENDAR_LIST: &str = "https://www.googleapis.com/auth/calendar.calendarlist.readonly";
 const MAIL: &str = "https://www.googleapis.com/auth/gmail.readonly";
+const MAIL_MODIFY: &str = "https://www.googleapis.com/auth/gmail.modify";
+const MAIL_FULL: &str = "https://mail.google.com/";
 const DRIVE: &str = "https://www.googleapis.com/auth/drive.readonly";
 
 #[derive(Clone, Copy)]
@@ -91,6 +102,86 @@ struct Pending {
     since: Instant,
 }
 
+#[derive(Clone, Hash, PartialEq, Eq)]
+pub(super) enum ReplyKey {
+    Brief(u32),
+    Events { from: Option<String>, to: Option<String>, query: Option<String> },
+    Mail { query: Option<String>, limit: u32 },
+    ReadMail(String),
+    Drive {
+        query: Option<String>,
+        limit: u32,
+        folder_id: Option<String>,
+        page_token: Option<String>,
+    },
+    ReadFile(String),
+}
+
+impl ReplyKey {
+    pub(super) fn from_request(request: &GoogleRequest) -> Option<(Self, Duration)> {
+        match request {
+            GoogleRequest::Brief { days } => {
+                Some((Self::Brief(days.unwrap_or(1).clamp(1, 31)), REPLY_TTL_SHORT))
+            }
+            GoogleRequest::Events { from, to, query } => Some((
+                Self::Events {
+                    from: trimmed(from.as_deref()),
+                    to: trimmed(to.as_deref()),
+                    query: trimmed(query.as_deref()),
+                },
+                REPLY_TTL_SHORT,
+            )),
+            GoogleRequest::Mail { query, limit } => Some((
+                Self::Mail {
+                    query: trimmed(query.as_deref()),
+                    limit: limit.unwrap_or(data::DEFAULT_LISTED).clamp(1, data::MAX_LISTED),
+                },
+                REPLY_TTL_SHORT,
+            )),
+            GoogleRequest::ReadMail { id } => Some((Self::ReadMail(id.clone()), REPLY_TTL_READ_MAIL)),
+            GoogleRequest::Drive { query, limit, folder_id, page_token } => Some((
+                Self::Drive {
+                    query: trimmed(query.as_deref()),
+                    limit: limit.unwrap_or(data::DEFAULT_LISTED).clamp(1, data::MAX_BROWSE),
+                    folder_id: folder_id.clone(),
+                    page_token: page_token.clone().filter(|t| !t.is_empty()),
+                },
+                REPLY_TTL_SHORT,
+            )),
+            GoogleRequest::ReadFile { id } => Some((Self::ReadFile(id.clone()), REPLY_TTL_READ_FILE)),
+            GoogleRequest::CreateEvent(_)
+            | GoogleRequest::UpdateEvent { .. }
+            | GoogleRequest::DeleteEvent { .. }
+            | GoogleRequest::ModifyMail { .. }
+            | GoogleRequest::DeleteMail { .. } => None,
+        }
+    }
+}
+
+struct Cached<T> {
+    value: T,
+    inserted: Instant,
+    ttl: Duration,
+}
+
+impl<T> Cached<T> {
+    fn fresh(&self) -> bool {
+        self.inserted.elapsed() < self.ttl
+    }
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+pub(super) enum MediaKey {
+    Drive(String),
+    MailAttachment { message: String, id: String },
+}
+
+#[derive(Default)]
+struct MediaCache {
+    entries: HashMap<MediaKey, Cached<(String, Vec<u8>)>>,
+    bytes: usize,
+}
+
 pub(crate) struct GoogleAdapter {
     client: Client,
     api: OnceLock<String>,
@@ -100,6 +191,12 @@ pub(crate) struct GoogleAdapter {
     access: tokio::sync::Mutex<Option<(String, Instant)>>,
     /// Whether the Main Host has an account, and since when this is known.
     there: Mutex<Option<(bool, Instant)>>,
+    /// Cached `calendarList` response.
+    calendars: Mutex<Option<(Vec<data::Calendar>, Instant)>>,
+    /// Short-TTL cache for read-only `GoogleReply` responses.
+    replies: Mutex<HashMap<ReplyKey, Cached<GoogleReply>>>,
+    /// Bounded cache for small Drive files and Gmail attachments.
+    media: Mutex<MediaCache>,
 }
 
 impl GoogleAdapter {
@@ -112,7 +209,123 @@ impl GoogleAdapter {
             pending: Mutex::default(),
             access: Default::default(),
             there: Mutex::default(),
+            calendars: Mutex::default(),
+            replies: Mutex::default(),
+            media: Mutex::default(),
         })
+    }
+
+    fn cached_calendars(&self) -> Option<Vec<data::Calendar>> {
+        let mut cache = self.calendars.lock().unwrap();
+        if let Some((list, since)) = cache.as_ref() {
+            if since.elapsed() < CALENDARS_TTL {
+                return Some(list.clone());
+            }
+            *cache = None;
+        }
+        None
+    }
+
+    fn cache_calendars(&self, list: Vec<data::Calendar>) {
+        *self.calendars.lock().unwrap() = Some((list, Instant::now()));
+    }
+
+    pub(super) fn get_reply(&self, key: &ReplyKey) -> Option<GoogleReply> {
+        let mut cache = self.replies.lock().unwrap();
+        if let Some(entry) = cache.get(key) {
+            if entry.fresh() {
+                return Some(entry.value.clone());
+            }
+            cache.remove(key);
+        }
+        None
+    }
+
+    pub(super) fn put_reply(&self, key: ReplyKey, value: GoogleReply, ttl: Duration) {
+        let mut cache = self.replies.lock().unwrap();
+        cache.retain(|_, entry| entry.fresh());
+        if cache.len() >= REPLY_CACHE_CAP && !cache.contains_key(&key) {
+            if let Some(oldest) =
+                cache.iter().min_by_key(|(_, entry)| entry.inserted).map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(key, Cached { value, inserted: Instant::now(), ttl });
+    }
+
+    pub(super) fn invalidate_events(&self) {
+        self.replies
+            .lock()
+            .unwrap()
+            .retain(|k, _| !matches!(k, ReplyKey::Events { .. } | ReplyKey::Brief(_)));
+    }
+
+    pub(super) fn invalidate_mail(&self) {
+        self.replies
+            .lock()
+            .unwrap()
+            .retain(|k, _| !matches!(k, ReplyKey::Mail { .. } | ReplyKey::ReadMail(_) | ReplyKey::Brief(_)));
+    }
+
+    pub(super) fn get_media(&self, key: &MediaKey) -> Option<(String, Vec<u8>)> {
+        let mut cache = self.media.lock().unwrap();
+        if let Some(entry) = cache.entries.get(key) {
+            if entry.fresh() {
+                return Some(entry.value.clone());
+            }
+            if let Some(removed) = cache.entries.remove(key) {
+                cache.bytes = cache.bytes.saturating_sub(removed.value.1.len());
+            }
+        }
+        None
+    }
+
+    pub(super) fn put_media(&self, key: MediaKey, mime_type: String, bytes: Vec<u8>) {
+        let size = bytes.len();
+        if size > MEDIA_CACHE_MAX_ITEM {
+            return;
+        }
+        let mut cache = self.media.lock().unwrap();
+        let cache = &mut *cache;
+        cache.entries.retain(|_, entry| {
+            let keep = entry.fresh();
+            if !keep {
+                cache.bytes = cache.bytes.saturating_sub(entry.value.1.len());
+            }
+            keep
+        });
+        if let Some(old) = cache.entries.remove(&key) {
+            cache.bytes = cache.bytes.saturating_sub(old.value.1.len());
+        }
+        while cache.bytes + size > MEDIA_CACHE_MAX_BYTES {
+            let Some(oldest) = cache
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.inserted)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = cache.entries.remove(&oldest) {
+                cache.bytes = cache.bytes.saturating_sub(removed.value.1.len());
+            }
+        }
+        cache.bytes += size;
+        cache.entries.insert(
+            key,
+            Cached { value: (mime_type, bytes), inserted: Instant::now(), ttl: MEDIA_CACHE_TTL },
+        );
+    }
+
+    pub(super) fn clear_caches(&self) {
+        *self.calendars.lock().unwrap() = None;
+        self.replies.lock().unwrap().clear();
+        let mut media = self.media.lock().unwrap();
+        media.entries.clear();
+        media.bytes = 0;
+        drop(media);
+        *self.there.lock().unwrap() = None;
     }
 
     pub fn set_api(&self, base_url: &str) {
@@ -154,7 +367,9 @@ impl Saved {
             connected: self.refresh_token.is_some(),
             has_client_secret: true,
             calendar: self.has(CALENDAR) && self.has(CALENDAR_LIST),
-            mail: self.has(MAIL),
+            mail: self.has(MAIL) || self.has(MAIL_MODIFY) || self.has(MAIL_FULL),
+            mail_modify: self.has(MAIL_MODIFY) || self.has(MAIL_FULL),
+            mail_delete: self.has(MAIL_FULL),
             drive: self.has(DRIVE),
             client_id: Some(self.client_id),
             email: self.email,
@@ -228,7 +443,7 @@ async fn start_consent(core: &Core) -> Result<GoogleConsent> {
     let redirect_uri = format!("http://127.0.0.1:{}/google/callback", core.address().port());
     let (state, verifier) = (random(), random());
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(&verifier));
-    let scope = ["openid", "email", CALENDAR, CALENDAR_LIST, MAIL, DRIVE].join(" ");
+    let scope = ["openid", "email", CALENDAR, CALENDAR_LIST, MAIL_FULL, DRIVE].join(" ");
     let mut url = core.google.url(Service::Consent, &[])?;
     url.query_pairs_mut().extend_pairs([
         ("client_id", saved.client_id.as_str()),
@@ -308,6 +523,7 @@ async fn finish_consent(core: &Core, url: &str) -> Result<GoogleAccount> {
     }
     *current = Some((access, expiry(&reply)));
     drop(current);
+    core.google.clear_caches();
     own_account(core).await
 }
 
@@ -393,6 +609,7 @@ async fn forget(core: &Core) -> Result<()> {
     .bind(now())
     .execute(&core.store.db)
     .await?;
+    core.google.clear_caches();
     Ok(())
 }
 
@@ -616,6 +833,7 @@ async fn update_account(
         secret.ok_or_else(|| AppError::bad_request("클라이언트 보안 비밀번호를 입력하세요."))?;
     if same.is_none() {
         *current = None;
+        core.google.clear_caches();
         sqlx::query("DELETE FROM google_account").execute(&core.store.db).await?;
     }
     sqlx::query(

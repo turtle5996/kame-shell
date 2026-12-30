@@ -13,6 +13,7 @@ const vite = await createServer({
 after(() => vite.close());
 
 const {
+  BoundedCache,
   stripAiWarning,
   formatEventTime,
   eventFormDefaults,
@@ -209,4 +210,20 @@ test("splitLinks leaves the punctuation around addresses", () => {
   ]);
   assert.equal(splitLinks("https://a.example/b_(c)")[0].href, "https://a.example/b_(c)");
   assert.deepEqual(splitLinks("주소 없음"), [{ text: "주소 없음" }]);
+});
+
+test("BoundedCache tracks freshness and evicts least-recently-used entries", () => {
+  const cache = new BoundedCache<string>(2, 1000);
+  cache.set("a", "first", 100);
+  cache.set("b", "second", 200);
+  assert.deepEqual(cache.get("a", 500), { value: "first", fresh: true });
+  // Reading "a" refreshes its recency, so "b" is evicted next.
+  cache.set("c", "third", 600);
+  assert.equal(cache.get("b", 600), undefined);
+  assert.deepEqual(cache.get("a", 1100), { value: "first", fresh: false });
+  assert.deepEqual(cache.get("c", 1100), { value: "third", fresh: true });
+  cache.delete("a");
+  assert.equal(cache.get("a", 1100), undefined);
+  cache.clear();
+  assert.equal(cache.get("c", 1100), undefined);
 });

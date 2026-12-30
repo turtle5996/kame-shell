@@ -10,7 +10,7 @@ use kame_protocol::{
 };
 use reqwest::{redirect::Policy, Client, Method, RequestBuilder, Url};
 use serde_json::Value;
-use std::time::Duration;
+use std::{sync::LazyLock, time::Duration};
 
 /// Longer than the remote's own provider tests take.
 const TIMEOUT: Duration = Duration::from_secs(12);
@@ -29,6 +29,18 @@ pub(crate) struct Remote {
     token: Option<String>,
     client: Client,
 }
+
+/// Reused across `Remote` instances so requests share connection pools and TLS state.
+static SHARED_CLIENT: LazyLock<Client> = LazyLock::new(|| {
+    // Without redirects the token can only ever reach the saved address.
+    Client::builder()
+        .redirect(Policy::none())
+        .timeout(TIMEOUT)
+        .connect_timeout(CONNECT_TIMEOUT)
+        .tcp_keepalive(KEEPALIVE)
+        .build()
+        .expect("HTTP client configuration is valid")
+});
 
 impl Remote {
     pub async fn open(core: &Core, node: &Node) -> Result<Self> {
@@ -49,22 +61,12 @@ impl Remote {
         address: &str,
         token: Option<String>,
     ) -> Result<Self> {
-        // Without redirects the token can only ever reach the saved address.
-        let client = Client::builder()
-            .redirect(Policy::none())
-            .timeout(TIMEOUT)
-            .connect_timeout(CONNECT_TIMEOUT)
-            .tcp_keepalive(KEEPALIVE)
-            .build()
-            .map_err(|e| {
-                AppError::new(StatusCode::BAD_GATEWAY, format!("cannot create an HTTP client: {e}"))
-            })?;
         Ok(Self {
             node_id,
             base: ping::base_url(address).map_err(AppError::bad_request)?,
             token,
             name,
-            client,
+            client: SHARED_CLIENT.clone(),
         })
     }
 

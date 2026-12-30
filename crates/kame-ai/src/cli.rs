@@ -135,12 +135,46 @@ impl CliProvider {
                 args.push("--dangerously-skip-permissions");
             }
         }
+        if self.provider == Provider::AgyCli && self.permission_mode == PermissionMode::AcceptEdits
+        {
+            args.extend(["--mode", "accept-edits"]);
+        }
         if self.provider == Provider::ClaudeCli
             && self.permission_mode == PermissionMode::AcceptEdits
         {
             args.extend(["--permission-mode", "acceptEdits"]);
         }
+        if self.provider == Provider::GeminiCli {
+            match self.permission_mode {
+                PermissionMode::AutoApprove => args.extend(["--approval-mode", "yolo"]),
+                PermissionMode::AcceptEdits => args.extend(["--approval-mode", "auto_edit"]),
+                PermissionMode::Safe => {}
+            }
+        }
+        let codex_effort = (self.provider == Provider::CodexCli)
+            .then_some(effort)
+            .flatten()
+            .filter(|e| !e.is_empty())
+            .map(|e| {
+                let mapped = if e == "max" { "xhigh" } else { e };
+                format!("model_reasoning_effort={mapped}")
+            });
+        if let Some(ref cfg) = codex_effort {
+            args.extend(["-c", cfg.as_str()]);
+        }
         if self.provider == Provider::CodexCli {
+            match self.permission_mode {
+                PermissionMode::AutoApprove => {
+                    args.push("--dangerously-bypass-approvals-and-sandbox");
+                }
+                PermissionMode::AcceptEdits => {
+                    args.extend(["--sandbox", "workspace-write"]);
+                    if !self.env.is_empty() {
+                        args.extend(["-c", "sandbox_workspace_write.network_access=true"]);
+                    }
+                }
+                PermissionMode::Safe => {}
+            }
             args.push("-");
         }
         let mut args: Vec<String> = args.into_iter().map(str::to_owned).collect();
@@ -163,12 +197,24 @@ impl CliProvider {
     fn agy_permissions(&self) -> Vec<String> {
         let mut rules: Vec<&str> =
             self.allowed_tools.iter().filter_map(|tool| agy_rule(tool)).collect();
+        if !self.env.is_empty() {
+            rules.push("command(kame *)");
+        }
         rules.sort_unstable();
         rules.dedup();
-        if rules.is_empty() {
+        let deny = (!self.env.is_empty() && !self.computer_use)
+            .then_some(vec!["command(kame computer *)"]);
+        if rules.is_empty() && deny.is_none() {
             return Vec::new();
         }
-        let settings = serde_json::json!({"permissions": {"allow": rules}});
+        let mut permissions = serde_json::Map::new();
+        if !rules.is_empty() {
+            permissions.insert("allow".into(), serde_json::json!(rules));
+        }
+        if let Some(deny) = deny {
+            permissions.insert("deny".into(), serde_json::json!(deny));
+        }
+        let settings = serde_json::json!({ "permissions": permissions });
         vec!["--settings".to_owned(), settings.to_string()]
     }
 
@@ -613,25 +659,62 @@ mod tests {
     #[test]
     fn effort_and_auto_approval_reach_the_clis_that_know_them() {
         const SKIP: &str = "--dangerously-skip-permissions";
-        for (provider, supported) in [
+        for (provider, effort_supported) in [
             (Provider::ClaudeCli, true),
             (Provider::AgyCli, true),
-            (Provider::CodexCli, false),
+            (Provider::CodexCli, true),
             (Provider::GeminiCli, false),
             (Provider::OpencodeCli, false),
         ] {
             let mut cli = CliProvider::with_program(provider, "x".into(), Pricing::default());
-            let has_effort = |args: &[String]| args.windows(2).any(|a| a == ["--effort", "high"]);
+            let has_effort = |args: &[String]| {
+                args.windows(2).any(|a| {
+                    a == ["--effort", "high"] || a == ["-c", "model_reasoning_effort=high"]
+                })
+            };
             let args = cli.args("m", Some("high"), None);
-            assert_eq!(has_effort(&args), supported, "{args:?}");
+            assert_eq!(has_effort(&args), effort_supported, "{args:?}");
             assert!(!args.iter().any(|a| a == SKIP), "{args:?}");
             for none in [None, Some("")] {
-                assert!(!cli.args("m", none, None).iter().any(|a| a == "--effort"));
+                let args = cli.args("m", none, None);
+                assert!(
+                    !args.iter().any(|a| a == "--effort" || a.contains("model_reasoning_effort")),
+                    "{args:?}"
+                );
             }
             cli.permission_mode = PermissionMode::AutoApprove;
             let args = cli.args("m", None, None);
-            assert_eq!(args.iter().any(|a| a == SKIP), supported, "{args:?}");
+            let auto_flag = match provider {
+                Provider::ClaudeCli | Provider::AgyCli => args.iter().any(|a| a == SKIP),
+                Provider::GeminiCli => args.windows(2).any(|a| a == ["--approval-mode", "yolo"]),
+                Provider::CodexCli => {
+                    args.iter().any(|a| a == "--dangerously-bypass-approvals-and-sandbox")
+                }
+                _ => true,
+            };
+            assert!(auto_flag, "{provider}: {args:?}");
         }
+
+        // Codex accept_edits enables workspace-write and localhost network for `kame`.
+        let mut codex =
+            CliProvider::with_program(Provider::CodexCli, "x".into(), Pricing::default());
+        codex.permission_mode = PermissionMode::AcceptEdits;
+        codex.env.push(("KAME_URL".into(), "http://127.0.0.1:7878".into()));
+        let args = codex.args("m", Some("max"), None);
+        assert!(args.windows(2).any(|a| a == ["--sandbox", "workspace-write"]), "{args:?}");
+        assert!(
+            args.windows(2).any(|a| a == ["-c", "sandbox_workspace_write.network_access=true"]),
+            "{args:?}"
+        );
+        assert!(args.windows(2).any(|a| a == ["-c", "model_reasoning_effort=xhigh"]), "{args:?}");
+
+        // Agy pre-allows `kame` when session env is configured, denying `kame computer` unless enabled.
+        let mut agy = CliProvider::with_program(Provider::AgyCli, "x".into(), Pricing::default());
+        agy.env.push(("KAME_URL".into(), "http://127.0.0.1:7878".into()));
+        let args = agy.args("m", None, None);
+        let settings = args.last().unwrap();
+        assert!(settings.contains("command(kame *)"), "{settings}");
+        assert!(settings.contains("command(kame computer *)"), "{settings}");
     }
 
     #[test]

@@ -532,6 +532,8 @@ export interface GoogleAccount {
   /** What the user consented to. */
   calendar: boolean;
   mail: boolean;
+  mail_modify?: boolean;
+  mail_delete?: boolean;
   drive: boolean;
 }
 
@@ -560,6 +562,15 @@ export type GoogleRequest =
   | { action: "delete_event"; id: string; calendar?: string }
   | { action: "mail"; query?: string; limit?: number }
   | { action: "read_mail"; id: string }
+  | {
+      action: "modify_mail";
+      id: string;
+      starred?: boolean;
+      unread?: boolean;
+      archive?: boolean;
+      trash?: boolean;
+    }
+  | { action: "delete_mail"; id: string }
   | { action: "drive"; query?: string; limit?: number; folder_id?: string; page_token?: string }
   | { action: "read_file"; id: string };
 
@@ -596,6 +607,9 @@ export interface GoogleMail {
   date: string;
   snippet: string;
   unread: boolean;
+  starred?: boolean;
+  in_inbox?: boolean;
+  trashed?: boolean;
   to?: string | null;
   body?: string | null;
   attachments?: string[];

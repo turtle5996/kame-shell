@@ -6,8 +6,6 @@ import type { Message, PermissionDecision, PermissionRequest, WorkerInfo } from 
 export const RECENT_MS = 3 * 60_000;
 /** How often the list is looked at again while only finished workers are shown. */
 const FINISHED_TICK_MS = 5000;
-/** Ends of workers may be missed while disconnected, so running ones are checked again. */
-const CHECK_MS = 30_000;
 /** While an AI replies it may start workers at any time. */
 const TURN_CHECK_MS = 3000;
 
@@ -180,9 +178,12 @@ function start() {
     list.change(() => []);
     load();
   });
+  let ticks = 0;
   const timer = window.setInterval(() => {
-    if (list.failed() || snapshot.workers.some((w) => workerState(w) === "running")) load();
-  }, CHECK_MS);
+    ticks = (ticks + 1) % 6;
+    const running = snapshot.workers.some((w) => workerState(w) === "running");
+    if (running || (ticks === 0 && list.failed())) load();
+  }, 5000);
   window.addEventListener("focus", load);
   load();
   return () => {

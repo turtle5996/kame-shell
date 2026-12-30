@@ -18,10 +18,13 @@ const DEFAULT_DAYS: u64 = 7;
 const MAX_CALENDARS: usize = 20;
 /// Fits a busy month.
 const MAX_EVENTS: usize = 250;
-const DEFAULT_LISTED: u32 = 10;
-const MAX_LISTED: u32 = 25;
+const EVENT_FIELDS: &str = "nextPageToken,items(id,summary,start,end,location,description,htmlLink)";
+const MAIL_METADATA_FIELDS: &str = "id,labelIds,snippet,payload/headers";
+pub(super) const DEFAULT_LISTED: u32 = 10;
+pub(super) const MAX_LISTED: u32 = 25;
 /// Of the files on a page.
-const MAX_BROWSE: u32 = 100;
+pub(super) const MAX_BROWSE: u32 = 100;
+const GMAIL_BATCH_URL: &str = "https://gmail.googleapis.com/batch/gmail/v1";
 /// Of what is read from a file, and of what is given to an AI.
 const MAX_FILE: usize = 2 * 1024 * 1024;
 const MAX_TEXT: usize = 40 * 1024;
@@ -58,7 +61,15 @@ pub(super) async fn answer(core: &Core, request: GoogleRequest) -> Result<Google
             allowed(account.calendar, "캘린더")?
         }
         Mail { .. } | ReadMail { .. } => allowed(account.mail, "메일")?,
+        ModifyMail { .. } => allowed(account.mail_modify, "메일 정리")?,
+        DeleteMail { .. } => allowed(account.mail_delete, "메일 영구 삭제")?,
         Drive { .. } | ReadFile { .. } => allowed(account.drive, "드라이브")?,
+    }
+    let cache_key = ReplyKey::from_request(&request);
+    if let Some((key, _)) = &cache_key {
+        if let Some(cached) = core.google.get_reply(key) {
+            return Ok(cached);
+        }
     }
     let mut reply = match request {
         Brief { days } => brief(core, &account, days).await?,
@@ -66,15 +77,22 @@ pub(super) async fn answer(core: &Core, request: GoogleRequest) -> Result<Google
             events(core, from.as_deref(), to.as_deref(), query.as_deref()).await?
         }
         // What is only confirmed was not written by others.
-        CreateEvent(change) => return create_event(core, change).await,
+        CreateEvent(change) => {
+            let reply = create_event(core, change).await?;
+            core.google.invalidate_events();
+            return Ok(reply);
+        }
         UpdateEvent { id, calendar, change } => {
-            return update_event(core, &id, calendar.as_deref(), change).await
+            let reply = update_event(core, &id, calendar.as_deref(), change).await?;
+            core.google.invalidate_events();
+            return Ok(reply);
         }
         DeleteEvent { id, calendar } => {
             let calendar = calendar.as_deref().unwrap_or("primary");
             let path = ["calendars", calendar, "events", &id];
             let call = Call { method: Method::DELETE, ..Call::get(Service::Calendar, &path, &[]) };
             call.json(core).await?;
+            core.google.invalidate_events();
             return Ok(GoogleReply { text: "일정을 삭제했습니다.".into(), ..Default::default() });
         }
         Mail { query, limit } => {
@@ -82,6 +100,16 @@ pub(super) async fn answer(core: &Core, request: GoogleRequest) -> Result<Google
             mails(core, query.as_deref().unwrap_or(UNREAD), limit).await?
         }
         ReadMail { id } => read_mail(core, &id).await?,
+        ModifyMail { id, starred, unread, archive, trash } => {
+            let reply = modify_mail(core, &id, starred, unread, archive, trash).await?;
+            core.google.invalidate_mail();
+            return Ok(reply);
+        }
+        DeleteMail { id } => {
+            let reply = delete_mail(core, &id).await?;
+            core.google.invalidate_mail();
+            return Ok(reply);
+        }
         Drive { query, limit, folder_id, page_token } => {
             files(core, query.as_deref(), limit, folder_id.as_deref(), page_token.as_deref())
                 .await?
@@ -89,6 +117,9 @@ pub(super) async fn answer(core: &Core, request: GoogleRequest) -> Result<Google
         ReadFile { id } => read_file(core, &id).await?,
     };
     reply.text = format!("{WARNING}\n{}", reply.text);
+    if let Some((key, ttl)) = cache_key {
+        core.google.put_reply(key, reply.clone(), ttl);
+    }
     Ok(reply)
 }
 
@@ -143,7 +174,8 @@ async fn brief(core: &Core, account: &GoogleAccount, days: Option<u32>) -> Resul
 
 // ---- calendar ----
 
-struct Calendar {
+#[derive(Clone)]
+pub(super) struct Calendar {
     id: String,
     name: String,
     zone: Option<Tz>,
@@ -153,6 +185,9 @@ struct Calendar {
 
 /// Those that the user has ticked in Google Calendar, the main one first.
 async fn calendars(core: &Core) -> Result<Vec<Calendar>> {
+    if let Some(cached) = core.google.cached_calendars() {
+        return Ok(cached);
+    }
     let query = [("minAccessRole", "reader"), ("maxResults", "250")];
     let list = Call::get(Service::Calendar, &["users", "me", "calendarList"], &query);
     let list = list.json(core).await?;
@@ -169,6 +204,7 @@ async fn calendars(core: &Core) -> Result<Vec<Calendar>> {
         .collect();
     all.sort_by_key(|c| !c.primary);
     all.truncate(MAX_CALENDARS);
+    core.google.cache_calendars(all.clone());
     Ok(all)
 }
 
@@ -294,6 +330,7 @@ async fn list_events(
         ("singleEvents", "true"),
         ("orderBy", "startTime"),
         ("maxResults", &limit),
+        ("fields", EVENT_FIELDS),
     ];
     parameters.extend(query.map(str::trim).filter(|q| !q.is_empty()).map(|q| ("q", q)));
     let found = join_all(calendars.iter().map(async |calendar| {
@@ -524,6 +561,9 @@ fn mail(message: &Value) -> GoogleMail {
         date: header_of(message, "Date"),
         snippet: one_line(&unescape(&text(&message["snippet"]))),
         unread: labels.iter().any(|label| label == "UNREAD"),
+        starred: labels.iter().any(|label| label == "STARRED"),
+        in_inbox: labels.iter().any(|label| label == "INBOX"),
+        trashed: labels.iter().any(|label| label == "TRASH"),
         to: None,
         body: None,
         attachments: Vec::new(),
@@ -532,21 +572,174 @@ fn mail(message: &Value) -> GoogleMail {
     }
 }
 
+fn gmail_batch_request(ids: &[String], boundary: &str) -> Result<String> {
+    let mut body = String::new();
+    for (i, id) in ids.iter().enumerate() {
+        if matches!(id.as_str(), "" | "." | "..") {
+            return Err(AppError::bad_request("ID가 올바르지 않습니다."));
+        }
+        let mut url = Url::parse("https://gmail.googleapis.com/gmail/v1/users/me")
+            .map_err(AppError::internal)?;
+        if let Ok(mut path) = url.path_segments_mut() {
+            path.extend(["messages", id.as_str()]);
+        }
+        url.query_pairs_mut().extend_pairs([
+            ("format", "metadata"),
+            ("metadataHeaders", "From"),
+            ("metadataHeaders", "Subject"),
+            ("metadataHeaders", "Date"),
+            ("fields", MAIL_METADATA_FIELDS),
+        ]);
+        let target = format!("{}?{}", url.path(), url.query().unwrap_or_default());
+        let _ = write!(
+            body,
+            "--{boundary}\r\nContent-Type: application/http\r\nContent-ID: <item-{i}>\r\n\r\n\
+             GET {target} HTTP/1.1\r\n\r\n"
+        );
+    }
+    let _ = write!(body, "--{boundary}--\r\n");
+    Ok(body)
+}
+
+fn multipart_boundary(content_type: &str) -> Option<&str> {
+    content_type.split(';').skip(1).find_map(|param| {
+        let (key, value) = param.trim().split_once('=')?;
+        if key.trim().eq_ignore_ascii_case("boundary") {
+            let value = value.trim().trim_matches('"');
+            (!value.is_empty()).then_some(value)
+        } else {
+            None
+        }
+    })
+}
+
+fn split_header_body(text: &str) -> Option<(&str, &str)> {
+    let crlf = text.find("\r\n\r\n").map(|i| (i, 4));
+    let lf = text.find("\n\n").map(|i| (i, 2));
+    let (at, sep) = match (crlf, lf) {
+        (Some(a), Some(b)) => if a.0 <= b.0 { a } else { b },
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    Some((&text[..at], &text[at + sep..]))
+}
+
+/// Parses a Gmail `multipart/mixed` batch response into JSON values ordered by `item-N`.
+fn parse_gmail_batch(content_type: &str, body: &str, expected: usize) -> Option<Vec<Value>> {
+    let boundary = multipart_boundary(content_type)?;
+    let delim = format!("--{boundary}");
+    let end_delim = format!("--{boundary}--");
+    let mut parts: Vec<Vec<&str>> = Vec::new();
+    let mut current: Option<Vec<&str>> = None;
+    for line in body.split('\n') {
+        let trimmed = line.strip_suffix('\r').unwrap_or(line);
+        if trimmed == end_delim {
+            if let Some(lines) = current.take() {
+                parts.push(lines);
+            }
+            break;
+        }
+        if trimmed == delim {
+            if let Some(lines) = current.take() {
+                parts.push(lines);
+            }
+            current = Some(Vec::new());
+            continue;
+        }
+        if let Some(lines) = &mut current {
+            lines.push(line);
+        }
+    }
+    let mut items: Vec<Option<Value>> = vec![None; expected];
+    for (pos, lines) in parts.into_iter().enumerate() {
+        let part = lines.join("\n");
+        let (outer_headers, inner) = split_header_body(&part)?;
+        let index = outer_headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if !name.trim().eq_ignore_ascii_case("content-id") {
+                    return None;
+                }
+                let cid = value.trim().trim_matches(['<', '>']);
+                let cid = cid.strip_prefix("response-").unwrap_or(cid);
+                cid.strip_prefix("item-")?.parse::<usize>().ok()
+            })
+            .unwrap_or(pos);
+        if index >= expected || items[index].is_some() {
+            return None;
+        }
+        let (http_headers, payload) = split_header_body(inner)?;
+        let status_line = http_headers.lines().next()?.trim();
+        let code: u16 = status_line.split_whitespace().nth(1)?.parse().ok()?;
+        if !(200..300).contains(&code) {
+            return None;
+        }
+        items[index] = Some(serde_json::from_str(payload.trim()).ok()?);
+    }
+    items.into_iter().collect()
+}
+
+async fn mails_batch(core: &Core, ids: &[String]) -> Option<Vec<Value>> {
+    let boundary = format!("kame_{}", uuid::Uuid::new_v4().simple());
+    let body = gmail_batch_request(ids, &boundary).ok()?;
+    let content_type = format!("multipart/mixed; boundary={boundary}");
+    let send = async |token: &str| {
+        core.google
+            .client
+            .post(GMAIL_BATCH_URL)
+            .bearer_auth(token)
+            .header(header::CONTENT_TYPE, &content_type)
+            .body(body.clone())
+            .send()
+            .await
+            .ok()
+    };
+    let token = access(core, None).await.ok()?;
+    let mut reply = send(&token).await?;
+    if reply.status() == StatusCode::UNAUTHORIZED {
+        let refreshed = access(core, Some(&token)).await.ok()?;
+        reply = send(&refreshed).await?;
+    }
+    if !reply.status().is_success() {
+        return None;
+    }
+    let response_type = reply
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = reply.chunk().await.ok()? {
+        bytes.extend_from_slice(&chunk);
+        if bytes.len() > MAX_JSON {
+            return None;
+        }
+    }
+    let text = std::str::from_utf8(&bytes).ok()?;
+    parse_gmail_batch(&response_type, text, ids.len())
+}
+
 async fn mails(core: &Core, query: &str, limit: Option<u32>) -> Result<GoogleReply> {
     let limit = limit.unwrap_or(DEFAULT_LISTED).clamp(1, MAX_LISTED).to_string();
     let parameters = [("q", query), ("maxResults", &limit)];
     let list = Call::get(Service::Mail, &["messages"], &parameters).json(core).await?;
     let ids: Vec<String> = array(&list["messages"]).iter().map(|m| text(&m["id"])).collect();
-    let wanted = [
-        ("format", "metadata"),
-        ("metadataHeaders", "From"),
-        ("metadataHeaders", "Subject"),
-        ("metadataHeaders", "Date"),
-    ];
-    let found = join_all(ids.iter().map(async |id| {
-        Call::get(Service::Mail, &["messages", id], &wanted).json(core).await
-    }));
-    let mails = found.await.into_iter().map(|m| m.map(|m| mail(&m))).collect::<Result<Vec<_>>>()?;
+    let messages = if ids.is_empty() {
+        Vec::new()
+    } else if ids.len() > 1 && core.google.api.get().is_none() {
+        if let Some(batched) = mails_batch(core, &ids).await {
+            batched
+        } else {
+            tracing::warn!("gmail batch request failed; falling back to individual fetches");
+            fetch_mail_metadata(core, &ids).await?
+        }
+    } else {
+        fetch_mail_metadata(core, &ids).await?
+    };
+    let mails: Vec<_> = messages.iter().map(mail).collect();
     let mut out = String::new();
     for m in &mails {
         let unread = if m.unread { " (안 읽음)" } else { "" };
@@ -559,6 +752,20 @@ async fn mails(core: &Core, query: &str, limit: Option<u32>) -> Result<GoogleRep
         out.push_str("(메일이 더 있습니다.)");
     }
     Ok(GoogleReply { text: out.trim_end().into(), mails, ..Default::default() })
+}
+
+async fn fetch_mail_metadata(core: &Core, ids: &[String]) -> Result<Vec<Value>> {
+    let wanted = [
+        ("format", "metadata"),
+        ("metadataHeaders", "From"),
+        ("metadataHeaders", "Subject"),
+        ("metadataHeaders", "Date"),
+        ("fields", MAIL_METADATA_FIELDS),
+    ];
+    let found = join_all(ids.iter().map(async |id| {
+        Call::get(Service::Mail, &["messages", id], &wanted).json(core).await
+    }));
+    found.await.into_iter().collect()
 }
 
 async fn read_mail(core: &Core, id: &str) -> Result<GoogleReply> {
@@ -592,6 +799,70 @@ async fn read_mail(core: &Core, id: &str) -> Result<GoogleReply> {
         about.html_body = Some(with_images(core, id, html, &images).await);
     }
     Ok(GoogleReply { text: out, mails: vec![about], ..Default::default() })
+}
+
+async fn modify_mail(
+    core: &Core,
+    id: &str,
+    starred: Option<bool>,
+    unread: Option<bool>,
+    archive: Option<bool>,
+    trash: Option<bool>,
+) -> Result<GoogleReply> {
+    if !is_file_id(id) {
+        return Err(AppError::bad_request("메일 ID가 올바르지 않습니다."));
+    }
+    let empty = json!({});
+    let mut actions: Vec<&str> = Vec::new();
+    match trash {
+        Some(true) => {
+            let path = ["messages", id, "trash"];
+            let call = Call { method: Method::POST, body: Some(&empty), ..Call::get(Service::Mail, &path, &[]) };
+            call.json(core).await?;
+            actions.push("휴지통으로 이동");
+        }
+        Some(false) => {
+            let path = ["messages", id, "untrash"];
+            let call = Call { method: Method::POST, body: Some(&empty), ..Call::get(Service::Mail, &path, &[]) };
+            call.json(core).await?;
+            actions.push("휴지통에서 복원");
+        }
+        None => {}
+    }
+    let mut add = Vec::new();
+    let mut remove = Vec::new();
+    if let Some(on) = starred {
+        if on { add.push("STARRED"); actions.push("별표 추가"); } else { remove.push("STARRED"); actions.push("별표 해제"); }
+    }
+    if let Some(on) = unread {
+        if on { add.push("UNREAD"); actions.push("안 읽음 표시"); } else { remove.push("UNREAD"); actions.push("읽음 표시"); }
+    }
+    if let Some(on) = archive {
+        if on { remove.push("INBOX"); actions.push("보관"); } else { add.push("INBOX"); actions.push("받은편지함으로 이동"); }
+    }
+    if !add.is_empty() || !remove.is_empty() {
+        let path = ["messages", id, "modify"];
+        let body = json!({ "addLabelIds": add, "removeLabelIds": remove });
+        let call = Call { method: Method::POST, body: Some(&body), ..Call::get(Service::Mail, &path, &[]) };
+        call.json(core).await?;
+    }
+    if actions.is_empty() {
+        return Err(AppError::bad_request("변경할 내용이 없습니다."));
+    }
+    Ok(GoogleReply {
+        text: format!("메일을 업데이트했습니다({}).", actions.join(", ")),
+        ..Default::default()
+    })
+}
+
+async fn delete_mail(core: &Core, id: &str) -> Result<GoogleReply> {
+    if !is_file_id(id) {
+        return Err(AppError::bad_request("메일 ID가 올바르지 않습니다."));
+    }
+    let path = ["messages", id];
+    let call = Call { method: Method::DELETE, ..Call::get(Service::Mail, &path, &[]) };
+    call.json(core).await?;
+    Ok(GoogleReply { text: "메일을 영구 삭제했습니다.".into(), ..Default::default() })
 }
 
 /// The first text of this type in a message, whose parts can contain others.
@@ -770,7 +1041,15 @@ async fn attachment(core: &Core, message: &str, id: &str, limit: usize) -> Resul
 
 pub(super) async fn mail_attachment(core: &Core, message: &str, id: &str) -> Result<Vec<u8>> {
     allowed(connected_account(core).await?.mail, "메일")?;
-    attachment(core, message, id, MAX_MEDIA).await
+    let key = MediaKey::MailAttachment { message: message.to_owned(), id: id.to_owned() };
+    if let Some((_, bytes)) = core.google.get_media(&key) {
+        return Ok(bytes);
+    }
+    let bytes = attachment(core, message, id, MAX_MEDIA).await?;
+    if bytes.len() <= MEDIA_CACHE_MAX_ITEM {
+        core.google.put_media(key, String::new(), bytes.clone());
+    }
+    Ok(bytes)
 }
 
 /// The text of a page, roughly as it is read.
@@ -942,6 +1221,10 @@ pub(super) async fn drive_media(core: &Core, id: &str) -> Result<(String, Vec<u8
     if !is_file_id(id) {
         return Err(AppError::bad_request("파일 ID가 올바르지 않습니다."));
     }
+    let key = MediaKey::Drive(id.to_owned());
+    if let Some(cached) = core.google.get_media(&key) {
+        return Ok(cached);
+    }
     let path = ["files", id];
     let about = [("fields", "id,name,mimeType"), ("supportsAllDrives", "true")];
     let about = Call::get(Service::Drive, &path, &about).json(core).await?;
@@ -953,7 +1236,13 @@ pub(super) async fn drive_media(core: &Core, id: &str) -> Result<(String, Vec<u8
     }
     let query = [("alt", "media"), ("supportsAllDrives", "true")];
     let (bytes, whole) = Call::get(Service::Drive, &path, &query).bytes(core, MAX_MEDIA).await?;
-    if whole { Ok((mime_type, bytes)) } else { Err(too_large()) }
+    if !whole {
+        return Err(too_large());
+    }
+    if bytes.len() <= MEDIA_CACHE_MAX_ITEM {
+        core.google.put_media(key, mime_type.clone(), bytes.clone());
+    }
+    Ok((mime_type, bytes))
 }
 
 async fn read_file(core: &Core, id: &str) -> Result<GoogleReply> {
@@ -1088,5 +1377,63 @@ mod tests {
         assert!(search(Some("a' or name contains '")).contains(r"name contains 'a\' or name contains \''"));
         assert!(search(Some(r"a\")).contains(r"'a\\'"));
         assert!(!search(Some(" ")).contains("fullText"));
+    }
+
+    #[test]
+    fn gmail_batch_request_builds_multipart_mixed() {
+        let ids = vec!["m1".to_owned(), "m/2".to_owned()];
+        let body = gmail_batch_request(&ids, "b123").unwrap();
+        assert!(body.starts_with("--b123\r\n"));
+        assert!(body.contains(
+            "Content-ID: <item-0>\r\n\r\nGET /gmail/v1/users/me/messages/m1?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date&fields=id%2ClabelIds%2Csnippet%2Cpayload%2Fheaders HTTP/1.1\r\n\r\n"
+        ));
+        assert!(body.contains("Content-ID: <item-1>\r\n\r\nGET /gmail/v1/users/me/messages/m%2F2?format=metadata"));
+        assert!(body.contains("fields=id%2ClabelIds%2Csnippet%2Cpayload%2Fheaders"));
+        assert!(body.ends_with("--b123--\r\n"));
+        assert!(gmail_batch_request(&["..".to_owned()], "b123").is_err());
+    }
+
+    #[test]
+    fn gmail_batch_response_parses_out_of_order_and_rejects_errors() {
+        let content_type = "multipart/mixed; boundary=\"batch_xyz\"";
+        let body = concat!(
+            "--batch_xyz\r\n",
+            "Content-Type: application/http\r\n",
+            "Content-ID: <response-item-1>\r\n",
+            "\r\n",
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: application/json; charset=UTF-8\r\n",
+            "\r\n",
+            "{\"id\":\"m2\",\"snippet\":\"second\"}\r\n",
+            "--batch_xyz\r\n",
+            "Content-Type: application/http\r\n",
+            "Content-ID: <response-item-0>\r\n",
+            "\r\n",
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: application/json\r\n",
+            "\r\n",
+            "{\"id\":\"m1\",\"snippet\":\"--batch_xyz\"}\r\n",
+            "--batch_xyz--\r\n",
+        );
+        let parsed = parse_gmail_batch(content_type, body, 2).unwrap();
+        assert_eq!(parsed[0]["id"], "m1");
+        assert_eq!(parsed[0]["snippet"], "--batch_xyz");
+        assert_eq!(parsed[1]["id"], "m2");
+
+        // LF-only endings and unquoted boundary without Content-ID fallback to position.
+        let lf_body = "--b1\nContent-Type: application/http\n\nHTTP/1.1 200 OK\n\n{\"id\":\"only\"}\n--b1--\n";
+        assert_eq!(parse_gmail_batch("multipart/mixed; boundary=b1", lf_body, 1).unwrap()[0]["id"], "only");
+
+        // Non-2xx sub-response, missing part, or wrong boundary fails so caller falls back.
+        let err_body = "--b1\r\nContent-Type: application/http\r\nContent-ID: <response-item-0>\r\n\r\nHTTP/1.1 429 Too Many Requests\r\n\r\n{}\r\n--b1--\r\n";
+        assert!(parse_gmail_batch("multipart/mixed; boundary=b1", err_body, 1).is_none());
+        assert!(parse_gmail_batch("multipart/mixed; boundary=b1", lf_body, 2).is_none());
+        assert!(parse_gmail_batch("application/json", body, 2).is_none());
+        // Duplicate Content-ID rejected.
+        let dup_body = concat!(
+            "--b1\nContent-ID: <response-item-0>\n\nHTTP/1.1 200 OK\n\n{\"id\":\"a\"}\n",
+            "--b1\nContent-ID: <response-item-0>\n\nHTTP/1.1 200 OK\n\n{\"id\":\"b\"}\n--b1--\n",
+        );
+        assert!(parse_gmail_batch("multipart/mixed; boundary=b1", dup_body, 2).is_none());
     }
 }

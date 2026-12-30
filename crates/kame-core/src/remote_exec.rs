@@ -7,6 +7,7 @@ use crate::{
     permissions,
     remote::{self, Remote},
     store::{is_synced, new_id},
+    workers,
     worktrees::{self, same_path},
     AppState, Core,
 };
@@ -268,10 +269,20 @@ impl Relay {
         };
         let (stop, stopped) = oneshot::channel();
         let (ready, listening) = oneshot::channel();
-        let (core, session) = (core.clone(), session.clone());
+        let (core, session, task_remote) = (core.clone(), session.clone(), remote.clone());
         let (remote_id, message_id) = (remote_id.to_owned(), message_id.to_owned());
         let task = tokio::spawn(async move {
-            relay(&core, url.as_str(), &session, &remote_id, &message_id, ready, stopped).await;
+            relay(
+                &core,
+                &task_remote,
+                url.as_str(),
+                &session,
+                &remote_id,
+                &message_id,
+                ready,
+                stopped,
+            )
+            .await;
         });
         let relay = Self { stop, task };
         if timeout(RELAY_CONNECT_TIMEOUT, listening).await.is_ok_and(|ready| ready.is_ok()) {
@@ -290,6 +301,7 @@ impl Relay {
 
 async fn relay(
     core: &Core,
+    remote: &Remote,
     url: &str,
     session: &Session,
     remote_id: &str,
@@ -309,6 +321,7 @@ async fn relay(
         }
     };
     let mut ready = Some(ready);
+    let mut remote_map: Option<(Option<String>, std::collections::HashMap<String, String>)> = None;
     loop {
         let frame = tokio::select! {
             biased;
@@ -361,6 +374,24 @@ async fn relay(
                     decided_at: None,
                 };
                 permissions::adopt(core, session, request).await;
+            }
+            Ok(ClientEvent::WorkerUpdated(worker)) => {
+                if remote_map.is_none() {
+                    let own_id = remote.own_id().await.ok();
+                    let local_projects = core.store.projects().await.unwrap_or_default();
+                    let remote_projects: Vec<Project> = remote
+                        .call(Method::GET, "/projects", None)
+                        .await
+                        .ok()
+                        .and_then(|v| remote.decode(v).ok())
+                        .unwrap_or_default();
+                    let map = workers::project_map(&local_projects, &session.node_id, &remote_projects);
+                    remote_map = Some((own_id, map));
+                }
+                let (own_id, map) = remote_map.as_ref().unwrap();
+                let mapped =
+                    workers::map_remote_worker(worker, &session.node_id, own_id.as_deref(), map);
+                core.emit(ClientEvent::WorkerUpdated(mapped));
             }
             _ => {}
         }

@@ -303,6 +303,19 @@ pub(crate) fn gemini_cli(v: &Value, turn: &mut Turn) -> Result<Option<String>> {
     match v["type"].as_str() {
         Some("init") => turn.model = text(&v["model"]),
         Some("message") if v["role"] == "assistant" => return Ok(text(&v["content"])),
+        Some("tool_result") if v["status"] == "error" => {
+            let kind = v["error"]["type"].as_str().unwrap_or_default();
+            let message = v["error"]["message"].as_str().unwrap_or_default();
+            let lower = message.to_ascii_lowercase();
+            if kind == "TOOL_NOT_ALLOWED"
+                || lower.contains("denied")
+                || lower.contains("policy")
+                || lower.contains("approval")
+                || lower.contains("permission")
+            {
+                turn.deny(text(&v["tool_name"]).or_else(|| text(&v["tool_id"])));
+            }
+        }
         Some("result") => {
             if v["status"] == "error" {
                 bail!("gemini CLI: {}", error_text(&v["error"]));

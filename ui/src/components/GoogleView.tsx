@@ -72,8 +72,14 @@ interface Props {
 
 export function GoogleView({ online, onBack, onOpenGoogleSettings }: Props) {
   const [tab, setTab] = useState<Tab>("calendar");
+  const [visited, setVisited] = useState<Set<Tab>>(() => new Set(["calendar"]));
   const [account, setAccount] = useState<GoogleAccount>();
   const [error, setError] = useState("");
+
+  const selectTab = (next: Tab) => {
+    setTab(next);
+    setVisited((prev) => (prev.has(next) ? prev : new Set(prev).add(next)));
+  };
 
   const loadAccount = useCallback(() => {
     if (!online) return;
@@ -121,7 +127,7 @@ export function GoogleView({ online, onBack, onOpenGoogleSettings }: Props) {
               type="button"
               role="tab"
               aria-selected={tab === item.id}
-              onClick={() => setTab(item.id)}
+              onClick={() => selectTab(item.id)}
               className={`rounded-md px-3 py-1 text-xs transition-colors ${
                 tab === item.id ? "bg-shell-deep/60 font-medium text-text" : "text-muted hover:text-text"
               }`}
@@ -160,28 +166,46 @@ export function GoogleView({ online, onBack, onOpenGoogleSettings }: Props) {
             </div>
           </div>
         </div>
-      ) : missingConsent ? (
-        <div className="flex flex-1 items-center justify-center p-6">
-          <div className="max-w-md space-y-3 rounded-xl border border-line bg-panel p-6 text-center">
-            <h2 className="text-base font-semibold">
-              {TABS.find((t) => t.id === tab)?.label} 접근 권한이 허용되지 않았습니다
-            </h2>
-            <p className="text-xs leading-5 text-muted">
-              Google 연동 설정에서 계정을 다시 연결하면서 필요한 권한을 모두 선택해 주세요.
-            </p>
-            <div className="pt-1">
-              <button type="button" onClick={onOpenGoogleSettings} className={PRIMARY}>
-                권한 다시 연결하기
-              </button>
-            </div>
-          </div>
-        </div>
-      ) : tab === "calendar" ? (
-        <CalendarPane online={online} />
-      ) : tab === "mail" ? (
-        <MailPane online={online} />
       ) : (
-        <DrivePane online={online} />
+        <>
+          {missingConsent && (
+            <div className="flex flex-1 items-center justify-center p-6">
+              <div className="max-w-md space-y-3 rounded-xl border border-line bg-panel p-6 text-center">
+                <h2 className="text-base font-semibold">
+                  {TABS.find((t) => t.id === tab)?.label} 접근 권한이 허용되지 않았습니다
+                </h2>
+                <p className="text-xs leading-5 text-muted">
+                  Google 연동 설정에서 계정을 다시 연결하면서 필요한 권한을 모두 선택해 주세요.
+                </p>
+                <div className="pt-1">
+                  <button type="button" onClick={onOpenGoogleSettings} className={PRIMARY}>
+                    권한 다시 연결하기
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+          {account.calendar && visited.has("calendar") && (
+            <div className={tab === "calendar" && !missingConsent ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+              <CalendarPane online={online} />
+            </div>
+          )}
+          {account.mail && visited.has("mail") && (
+            <div className={tab === "mail" && !missingConsent ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+              <MailPane
+                online={online}
+                canModify={account.mail_modify ?? false}
+                canDelete={account.mail_delete ?? false}
+                onOpenSettings={onOpenGoogleSettings}
+              />
+            </div>
+          )}
+          {account.drive && visited.has("drive") && (
+            <div className={tab === "drive" && !missingConsent ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+              <DrivePane online={online} />
+            </div>
+          )}
+        </>
       )}
     </section>
   );

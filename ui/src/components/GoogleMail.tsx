@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import {
+  BoundedCache,
   formatFileSize,
   formatMailDate,
   formatSender,
@@ -10,6 +11,7 @@ import {
 } from "../google";
 import type { GoogleMail, GoogleMailAttachment } from "../types";
 import { BlobDownload } from "./BlobDownload";
+import { ArchiveIcon, InboxIcon, RestoreIcon, StarIcon, TrashIcon } from "./Icons";
 import { ImageLightboxModal } from "./ImageViewer";
 import { MailHtml } from "./MailHtml";
 import { openExternal } from "./Markdown";
@@ -17,18 +19,40 @@ import { BUTTON, Empty, LoadError } from "./SettingsParts";
 import { SplitPane } from "./SplitPane";
 
 const MAIL_FILTERS = [
-  { id: "unread", label: "안 읽은 메일", query: undefined },
+  { id: "unread", label: "안 읽음", query: undefined },
   { id: "inbox", label: "받은편지함", query: "in:inbox" },
-  { id: "recent", label: "최근 7일", query: "newer_than:7d" },
+  { id: "starred", label: "별표", query: "is:starred" },
+  { id: "archive", label: "보관함", query: "-in:inbox -in:trash -in:spam -in:sent -in:draft" },
+  { id: "trash", label: "휴지통", query: "in:trash" },
 ] as const;
 
-export function MailPane({ online }: { online: boolean }) {
+const CACHE_LIMIT = 20;
+const LIST_CACHE_TTL_MS = 60_000;
+const DETAIL_CACHE_TTL_MS = 5 * 60_000;
+
+interface MailPaneProps {
+  online: boolean;
+  canModify: boolean;
+  canDelete: boolean;
+  onOpenSettings: () => void;
+}
+
+type MailPatch = {
+  starred?: boolean;
+  unread?: boolean;
+  archive?: boolean;
+  trash?: boolean;
+};
+
+export function MailPane({ online, canModify, canDelete, onOpenSettings }: MailPaneProps) {
   const [preset, setPreset] = useState<(typeof MAIL_FILTERS)[number]["id"] | "custom">("unread");
   const [searchInput, setSearchInput] = useState("");
   const [customQuery, setCustomQuery] = useState("");
   const [mails, setMails] = useState<GoogleMail[]>();
   const [listLoading, setListLoading] = useState(false);
   const [listError, setListError] = useState("");
+  const [actionError, setActionError] = useState("");
+  const [busyId, setBusyId] = useState<string>();
   const [selectedId, setSelectedId] = useState<string>();
   const [detail, setDetail] = useState<{ mail: GoogleMail; fallbackText: string }>();
   const [detailLoading, setDetailLoading] = useState(false);
@@ -36,16 +60,39 @@ export function MailPane({ online }: { online: boolean }) {
   const [resizing, setResizing] = useState(false);
   const [revision, setRevision] = useState(0);
   const detailSeq = useRef(0);
-  const reload = () => setRevision((n) => n + 1);
+  const listCache = useRef(new BoundedCache<GoogleMail[]>(CACHE_LIMIT, LIST_CACHE_TTL_MS));
+  const detailCache = useRef(new BoundedCache<{ mail: GoogleMail; fallbackText: string }>(CACHE_LIMIT, DETAIL_CACHE_TTL_MS));
+  const prevListKey = useRef<string | undefined>(undefined);
+  const reload = () => {
+    listCache.current.clear();
+    detailCache.current.clear();
+    setActionError("");
+    setRevision((n) => n + 1);
+  };
 
   const activeQuery =
     preset === "custom"
       ? customQuery
       : MAIL_FILTERS.find((f) => f.id === preset)?.query;
+  const listKey = activeQuery === undefined ? "__unread__" : `q:${activeQuery}`;
 
   useEffect(() => {
     if (!online) return;
     let current = true;
+    const cached = listCache.current.get(listKey);
+    const switchedKey = prevListKey.current !== listKey;
+    prevListKey.current = listKey;
+    if (cached) {
+      setMails(cached.value);
+      setListError("");
+      if (cached.fresh) {
+        setListLoading(false);
+        return;
+      }
+    } else if (switchedKey) {
+      setMails(undefined);
+      setListError("");
+    }
     setListLoading(true);
     api
       .google({
@@ -56,11 +103,13 @@ export function MailPane({ online }: { online: boolean }) {
       .then(
         (reply) => {
           if (!current) return;
-          setMails(reply.mails ?? []);
+          const loaded = reply.mails ?? [];
+          listCache.current.set(listKey, loaded);
+          setMails(loaded);
           setListError("");
         },
         (e: Error) => {
-          if (current) setListError(e.message);
+          if (current && !cached) setListError(e.message);
         },
       )
       .finally(() => {
@@ -69,23 +118,32 @@ export function MailPane({ online }: { online: boolean }) {
     return () => {
       current = false;
     };
-  }, [online, activeQuery, revision]);
+  }, [online, activeQuery, listKey, revision]);
 
   const openMail = (mail: GoogleMail) => {
     setSelectedId(mail.id);
     setDetailError("");
-    setDetailLoading(true);
     const seq = ++detailSeq.current;
+    const cached = detailCache.current.get(mail.id);
+    if (cached) {
+      setDetail(cached.value);
+      setDetailLoading(false);
+      if (cached.fresh) return;
+    } else {
+      setDetailLoading(true);
+    }
     api
       .google({ action: "read_mail", id: mail.id })
       .then(
         (reply) => {
           if (detailSeq.current !== seq) return;
-          const loaded = reply.mails?.[0] ?? mail;
-          setDetail({ mail: loaded, fallbackText: stripAiWarning(reply.text) });
+          const value = { mail: reply.mails?.[0] ?? mail, fallbackText: stripAiWarning(reply.text) };
+          detailCache.current.set(mail.id, value);
+          setDetail(value);
+          setDetailError("");
         },
         (e: Error) => {
-          if (detailSeq.current === seq) setDetailError(e.message);
+          if (detailSeq.current === seq && !cached) setDetailError(e.message);
         },
       )
       .finally(() => {
@@ -93,10 +151,90 @@ export function MailPane({ online }: { online: boolean }) {
       });
   };
 
+  const applyPatchToMail = (mail: GoogleMail, patch: MailPatch): GoogleMail => ({
+    ...mail,
+    ...(patch.starred !== undefined && { starred: patch.starred }),
+    ...(patch.unread !== undefined && { unread: patch.unread }),
+    ...(patch.archive !== undefined && { in_inbox: !patch.archive }),
+    ...(patch.trash !== undefined && { trashed: patch.trash, ...(patch.trash && { in_inbox: false }) }),
+  });
+
+  const leavesCurrentFilter = (mail: GoogleMail): boolean => {
+    if (preset === "unread") return !mail.unread || Boolean(mail.trashed) || mail.in_inbox === false;
+    if (preset === "inbox") return Boolean(mail.trashed) || mail.in_inbox === false;
+    if (preset === "starred") return !mail.starred || Boolean(mail.trashed);
+    if (preset === "archive") return Boolean(mail.trashed) || mail.in_inbox === true;
+    if (preset === "trash") return !mail.trashed;
+    return Boolean(mail.trashed);
+  };
+
+  const modifyMail = async (target: GoogleMail, patch: MailPatch) => {
+    if (!online || busyId) return;
+    if (!canModify) {
+      setActionError("메일 정리 기능을 사용하려면 계정 설정에서 Google을 다시 연결해 권한을 허용해 주세요.");
+      return;
+    }
+    setActionError("");
+    setBusyId(target.id);
+    try {
+      await api.google({ action: "modify_mail", id: target.id, ...patch });
+      listCache.current.clear();
+      const updated = applyPatchToMail(target, patch);
+      const removed = leavesCurrentFilter(updated);
+      setMails((prev) =>
+        prev?.flatMap((m) => {
+          if (m.id !== target.id) return [m];
+          const next = applyPatchToMail(m, patch);
+          return leavesCurrentFilter(next) ? [] : [next];
+        }),
+      );
+      if (removed && selectedId === target.id) {
+        setSelectedId(undefined);
+        setDetail(undefined);
+        detailCache.current.delete(target.id);
+      } else {
+        setDetail((prev) => {
+          if (!prev || prev.mail.id !== target.id) return prev;
+          const next = { ...prev, mail: applyPatchToMail(prev.mail, patch) };
+          detailCache.current.set(target.id, next);
+          return next;
+        });
+      }
+    } catch (e) {
+      setActionError((e as Error).message);
+    } finally {
+      setBusyId(undefined);
+    }
+  };
+
+  const deleteMail = async (target: GoogleMail) => {
+    if (!online || busyId) return;
+    if (!canDelete) {
+      setActionError("영구 삭제 기능을 사용하려면 계정 설정에서 Google을 다시 연결해 주세요.");
+      return;
+    }
+    setActionError("");
+    setBusyId(target.id);
+    try {
+      await api.google({ action: "delete_mail", id: target.id });
+      listCache.current.clear();
+      detailCache.current.delete(target.id);
+      setMails((prev) => prev?.filter((m) => m.id !== target.id));
+      if (selectedId === target.id) {
+        setSelectedId(undefined);
+        setDetail(undefined);
+      }
+    } catch (e) {
+      setActionError((e as Error).message);
+    } finally {
+      setBusyId(undefined);
+    }
+  };
+
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex flex-wrap items-center gap-2 border-b border-line bg-panel px-4 py-2.5">
-        <div className="flex gap-1.5">
+        <div className="flex flex-wrap gap-1.5">
           {MAIL_FILTERS.map((f) => (
             <button
               key={f.id}
@@ -114,7 +252,7 @@ export function MailPane({ online }: { online: boolean }) {
           ))}
         </div>
         <form
-          className="flex min-w-52 flex-1 items-center gap-1.5 sm:max-w-sm"
+          className="flex min-w-48 flex-1 items-center gap-1.5 sm:max-w-xs"
           onSubmit={(e) => {
             e.preventDefault();
             const q = searchInput.trim();
@@ -154,6 +292,22 @@ export function MailPane({ online }: { online: boolean }) {
           {listLoading ? "불러오는 중…" : "새로고침"}
         </button>
       </div>
+      {!canModify && (
+        <div className="flex items-center justify-between gap-2 border-b border-line bg-raised/60 px-4 py-1.5 text-xs text-muted">
+          <span>별표·보관함·휴지통·삭제 기능을 사용하려면 계정 설정에서 Google을 다시 연결해 주세요.</span>
+          <button type="button" onClick={onOpenSettings} className={BUTTON}>
+            계정 설정
+          </button>
+        </div>
+      )}
+      {actionError && (
+        <div className="flex items-center justify-between gap-2 border-b border-danger/30 bg-danger/10 px-4 py-1.5 text-xs text-danger">
+          <span>{actionError}</span>
+          <button type="button" onClick={() => setActionError("")} className="hover:underline">
+            닫기
+          </button>
+        </div>
+      )}
 
       <SplitPane
         storageKey="kame-google-mail-split"
@@ -177,16 +331,32 @@ export function MailPane({ online }: { online: boolean }) {
                 {mails.map((mail) => {
                   const sender = formatSender(mail.from);
                   const selected = selectedId === mail.id;
+                  const starred = Boolean(mail.starred);
                   return (
-                    <li key={mail.id}>
+                    <li
+                      key={mail.id}
+                      className={`group flex items-start gap-1 px-2 py-2.5 transition-colors ${
+                        selected ? "bg-shell-deep/35" : "hover:bg-raised"
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        disabled={!online || busyId === mail.id}
+                        aria-label={starred ? "별표 해제" : "별표 추가"}
+                        title={starred ? "별표 해제" : "별표 추가"}
+                        onClick={() => void modifyMail(mail, { starred: !starred })}
+                        className={`mt-0.5 rounded p-1 transition-colors disabled:opacity-40 ${
+                          starred ? "text-amber-400 hover:text-amber-300" : "text-muted/50 hover:text-text"
+                        }`}
+                      >
+                        <StarIcon size={13} filled={starred} />
+                      </button>
                       <button
                         type="button"
                         onClick={() => openMail(mail)}
-                        className={`w-full px-3.5 py-2.5 text-left transition-colors ${
-                          selected ? "bg-shell-deep/35" : "hover:bg-raised"
-                        }`}
+                        className="min-w-0 flex-1 pr-1.5 text-left"
                       >
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-1.5">
                           <span
                             aria-label={mail.unread ? "안 읽음" : undefined}
                             className={`size-1.5 shrink-0 rounded-full ${
@@ -200,10 +370,10 @@ export function MailPane({ online }: { online: boolean }) {
                             {formatMailDate(mail.date)}
                           </span>
                         </div>
-                        <p className={`mt-0.5 truncate pl-3.5 text-xs ${mail.unread ? "font-semibold text-text" : "text-text/90"}`}>
+                        <p className={`mt-0.5 truncate pl-3 text-xs ${mail.unread ? "font-semibold text-text" : "text-text/90"}`}>
                           {mail.subject}
                         </p>
-                        <p className="mt-0.5 line-clamp-1 pl-3.5 text-[11px] text-muted">
+                        <p className="mt-0.5 line-clamp-1 pl-3 text-[11px] text-muted">
                           {mail.snippet}
                         </p>
                       </button>
@@ -235,6 +405,12 @@ export function MailPane({ online }: { online: boolean }) {
                 mail={detail.mail}
                 fallbackText={detail.fallbackText}
                 resizing={resizing}
+                online={online}
+                busy={busyId === detail.mail.id}
+                inTrash={Boolean(detail.mail.trashed) || preset === "trash"}
+                inArchive={preset === "archive" || detail.mail.in_inbox === false}
+                onModify={(patch) => void modifyMail(detail.mail, patch)}
+                onDelete={() => void deleteMail(detail.mail)}
               />
             )}
           </div>
@@ -245,9 +421,35 @@ export function MailPane({ online }: { online: boolean }) {
 }
 
 const PILL = "rounded-md border border-line bg-ink px-2 py-0.5 text-[11px] text-muted";
+const ICON_ACTION =
+  "inline-flex items-center gap-1 rounded-md border border-line bg-panel px-2 py-1 text-xs text-muted hover:bg-raised hover:text-text disabled:opacity-40";
 
-function MailDetail({ mail, fallbackText, resizing }: { mail: GoogleMail; fallbackText: string; resizing: boolean }) {
+interface MailDetailProps {
+  mail: GoogleMail;
+  fallbackText: string;
+  resizing: boolean;
+  online: boolean;
+  busy: boolean;
+  inTrash: boolean;
+  inArchive: boolean;
+  onModify: (patch: MailPatch) => void;
+  onDelete: () => void;
+}
+
+function MailDetail({
+  mail,
+  fallbackText,
+  resizing,
+  online,
+  busy,
+  inTrash,
+  inArchive,
+  onModify,
+  onDelete,
+}: MailDetailProps) {
   const [mode, setMode] = useState<"html" | "text">("html");
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const starred = Boolean(mail.starred);
   const html = mode === "html" ? mail.html_body : null;
   // The sender may have given no name.
   const items = (mail.attachment_items ?? []).map((a) => ({ ...a, filename: a.filename || "이름 없는 첨부파일" }));
@@ -258,29 +460,116 @@ function MailDetail({ mail, fallbackText, resizing }: { mail: GoogleMail; fallba
   return (
     <article className="mx-auto max-w-4xl space-y-4">
       <header className="space-y-2 border-b border-line pb-4">
-        <div className="flex items-start gap-3">
+        <div className="flex flex-wrap items-start gap-2">
           <h2 className="selectable min-w-0 flex-1 text-base font-semibold break-words">{mail.subject}</h2>
-          {mail.html_body && (
-            <div
-              role="group"
-              aria-label="본문 형식"
-              className="flex shrink-0 gap-0.5 rounded-lg border border-line bg-panel p-0.5 text-xs"
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              disabled={!online || busy}
+              title={starred ? "별표 해제" : "별표 추가"}
+              aria-label={starred ? "별표 해제" : "별표 추가"}
+              onClick={() => onModify({ starred: !starred })}
+              className={`${ICON_ACTION} ${starred ? "border-amber-400/50 text-amber-400" : ""}`}
             >
-              {(["html", "text"] as const).map((id) => (
+              <StarIcon size={13} filled={starred} />
+            </button>
+            <button
+              type="button"
+              disabled={!online || busy}
+              onClick={() => onModify({ unread: !mail.unread })}
+              className={ICON_ACTION}
+            >
+              {mail.unread ? "읽음" : "안 읽음"}
+            </button>
+            {inTrash ? (
+              <>
                 <button
-                  key={id}
                   type="button"
-                  aria-pressed={mode === id}
-                  onClick={() => setMode(id)}
-                  className={`rounded-md px-2.5 py-0.5 ${
-                    mode === id ? "bg-shell-deep/60 font-medium text-text" : "text-muted hover:text-text"
-                  }`}
+                  disabled={!online || busy}
+                  onClick={() => onModify({ trash: false })}
+                  className={ICON_ACTION}
                 >
-                  {id === "html" ? "HTML" : "텍스트"}
+                  <RestoreIcon size={13} />
+                  복원
                 </button>
-              ))}
-            </div>
-          )}
+                {confirmDelete ? (
+                  <span className="flex items-center gap-1 rounded-md border border-danger/40 bg-danger/10 px-2 py-0.5 text-xs">
+                    <span className="text-danger">영구 삭제?</span>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => setConfirmDelete(false)}
+                      className="px-1 text-muted hover:text-text"
+                    >
+                      취소
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!online || busy}
+                      onClick={onDelete}
+                      className="px-1 font-medium text-danger hover:underline"
+                    >
+                      삭제
+                    </button>
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={!online || busy}
+                    onClick={() => setConfirmDelete(true)}
+                    className={`${ICON_ACTION} border-danger/40 text-danger hover:bg-danger/10 hover:text-danger`}
+                  >
+                    <TrashIcon size={13} />
+                    영구 삭제
+                  </button>
+                )}
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  disabled={!online || busy}
+                  title={inArchive ? "받은편지함으로 이동" : "보관"}
+                  onClick={() => onModify({ archive: !inArchive })}
+                  className={ICON_ACTION}
+                >
+                  {inArchive ? <InboxIcon size={13} /> : <ArchiveIcon size={13} />}
+                  {inArchive ? "받은편지함" : "보관"}
+                </button>
+                <button
+                  type="button"
+                  disabled={!online || busy}
+                  title="휴지통으로 이동"
+                  onClick={() => onModify({ trash: true })}
+                  className={ICON_ACTION}
+                >
+                  <TrashIcon size={13} />
+                  휴지통
+                </button>
+              </>
+            )}
+            {mail.html_body && (
+              <div
+                role="group"
+                aria-label="본문 형식"
+                className="flex shrink-0 gap-0.5 rounded-lg border border-line bg-panel p-0.5 text-xs"
+              >
+                {(["html", "text"] as const).map((id) => (
+                  <button
+                    key={id}
+                    type="button"
+                    aria-pressed={mode === id}
+                    onClick={() => setMode(id)}
+                    className={`rounded-md px-2.5 py-0.5 ${
+                      mode === id ? "bg-shell-deep/60 font-medium text-text" : "text-muted hover:text-text"
+                    }`}
+                  >
+                    {id === "html" ? "HTML" : "텍스트"}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
         <dl className="space-y-1 text-xs text-muted">
           <div className="flex gap-2">

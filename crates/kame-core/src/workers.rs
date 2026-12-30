@@ -314,7 +314,7 @@ pub(crate) fn project_map(local: &[Project], node_id: &str, remote: &[Project]) 
 
 /// Rewrites a worker reported by `node_id` so its node, project and AI profile match
 /// this server. `own_id` is what the node calls itself.
-fn map_remote_worker(
+pub(crate) fn map_remote_worker(
     mut worker: WorkerInfo,
     node_id: &str,
     own_id: Option<&str>,

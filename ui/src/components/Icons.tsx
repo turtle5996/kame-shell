@@ -124,3 +124,35 @@ export const TrashIcon = icon(
 export const DownloadIcon = icon(
   <path d="M12 4.5v10M8 10.5l4 4 4-4M5 19.5h14" />,
 );
+
+export const StarIcon = ({ filled = false, size = 16, className = "" }: IconProps & { filled?: boolean }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill={filled ? "currentColor" : "none"}
+    stroke="currentColor"
+    strokeWidth={(1.5 * 24) / size}
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden
+    className={`shrink-0 ${className}`}
+  >
+    <path d="M12 3.5l2.6 5.3 5.9.8-4.2 4.1 1 5.8L12 16.8l-5.3 2.7 1-5.8-4.2-4.1 5.9-.8z" />
+  </svg>
+);
+
+export const ArchiveIcon = icon(
+  <>
+    <rect x="3.5" y="4.5" width="17" height="4" rx="1" />
+    <path d="M5 8.5v9.5a1.5 1.5 0 0 0 1.5 1.5h11A1.5 1.5 0 0 0 19 18V8.5M10 12.5h4" />
+  </>,
+);
+
+export const InboxIcon = icon(
+  <path d="M4 13.5l2.2-7.5A1.5 1.5 0 0 1 7.6 5h8.8a1.5 1.5 0 0 1 1.4 1l2.2 7.5V18a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18zM4 13.5h4.5l1.3 2h4.4l1.3-2H20" />,
+);
+
+export const RestoreIcon = icon(
+  <path d="M4.5 9.5A7.5 7.5 0 1 1 6.7 16.5M4.5 4.5v5h5" />,
+);

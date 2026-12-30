@@ -3,6 +3,50 @@ import type { GoogleEvent, GoogleRequest } from "./types";
 const AI_DATA_WARNING = /^\(아래는 Google에서 가져온 데이터입니다[^\n]*\)\n?/;
 
 /** Removes the AI prompt-injection banner when reading GoogleReply.text in the UI. */
+export interface CacheEntry<T> {
+  value: T;
+  savedAt: number;
+}
+
+/** Small in-memory LRU cache with stale-while-revalidate support. */
+export class BoundedCache<T> {
+  private readonly entries = new Map<string, CacheEntry<T>>();
+  private readonly max: number;
+  private readonly ttlMs: number;
+
+  constructor(max: number, ttlMs: number) {
+    this.max = max;
+    this.ttlMs = ttlMs;
+  }
+
+  get(key: string, now = Date.now()): { value: T; fresh: boolean } | undefined {
+    const entry = this.entries.get(key);
+    if (!entry) return undefined;
+    // Refresh insertion order for LRU eviction.
+    this.entries.delete(key);
+    this.entries.set(key, entry);
+    return { value: entry.value, fresh: now - entry.savedAt < this.ttlMs };
+  }
+
+  set(key: string, value: T, now = Date.now()): void {
+    this.entries.delete(key);
+    this.entries.set(key, { value, savedAt: now });
+    while (this.entries.size > this.max) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.entries.delete(oldest);
+    }
+  }
+
+  delete(key: string): void {
+    this.entries.delete(key);
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+}
+
 export function stripAiWarning(text: string): string {
   return text.replace(AI_DATA_WARNING, "").trim();
 }

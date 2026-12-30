@@ -47,6 +47,8 @@ struct Google {
     withdrawn: Mutex<bool>,
     /// Whether the user consents to that as well.
     drive: Mutex<bool>,
+    /// Whether the user consents to full mail management.
+    mail_full: Mutex<bool>,
 }
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\xff";
@@ -75,9 +77,16 @@ async fn json_reply(google: Arc<Google>, request: Request) -> (Status, Json<Valu
         }
         let mut tokens = google.tokens.lock().unwrap();
         *tokens += 1;
-        let scope = "openid https://www.googleapis.com/auth/calendar.events \
-                     https://www.googleapis.com/auth/calendar.calendarlist.readonly \
-                     https://www.googleapis.com/auth/gmail.readonly";
+        let mail_scope = if *google.mail_full.lock().unwrap() {
+            "https://mail.google.com/"
+        } else {
+            "https://www.googleapis.com/auth/gmail.readonly"
+        };
+        let scope = format!(
+            "openid https://www.googleapis.com/auth/calendar.events \
+             https://www.googleapis.com/auth/calendar.calendarlist.readonly \
+             {mail_scope}"
+        );
         let drive = if *google.drive.lock().unwrap() {
             " https://www.googleapis.com/auth/drive.readonly"
         } else {
@@ -118,7 +127,7 @@ async fn json_reply(google: Arc<Google>, request: Request) -> (Status, Json<Valu
         "DELETE /calendar/calendars/primary/events/e1" => return (Status::NO_CONTENT, Json(Value::Null)),
         "GET /mail/messages" => json!({"messages": [{"id": "m1"}]}),
         "GET /mail/messages/m1" => json!({
-            "id": "m1", "snippet": "A &amp; B", "labelIds": ["UNREAD"],
+            "id": "m1", "snippet": "A &amp; B", "labelIds": ["UNREAD", "INBOX", "STARRED"],
             "payload": {"mimeType": "multipart/mixed", "headers": [
                 {"name": "from", "value": "Kim <kim@example.com>"},
                 {"name": "to", "value": "Me <me@example.com>"},
@@ -148,6 +157,10 @@ async fn json_reply(google: Arc<Google>, request: Request) -> (Status, Json<Valu
                 ], "body": {"attachmentId": "a2", "size": 3}},
             ]}}),
         "GET /mail/messages/m2/attachments/a1" => json!({"size": 9, "data": "iVBORw0KGgr_"}),
+        "POST /mail/messages/m1/modify"
+        | "POST /mail/messages/m1/trash"
+        | "POST /mail/messages/m1/untrash" => json!({"id": "m1", "labelIds": []}),
+        "DELETE /mail/messages/m1" => return (Status::NO_CONTENT, Json(Value::Null)),
         "GET /drive/files" => json!({"nextPageToken": "p3", "files": [
             {"id": "d1", "name": "폴더", "mimeType": "application/vnd.google-apps.folder",
              "modifiedTime": "2026-01-31T00:00:00Z", "parents": ["root1"]},
@@ -266,7 +279,8 @@ async fn consent_is_bound_to_the_request() {
     assert_eq!(
         account,
         json!({"client_id": CLIENT, "has_client_secret": true, "connected": true,
-               "email": "me@example.com", "calendar": true, "mail": true, "drive": false})
+               "email": "me@example.com", "calendar": true, "mail": true,
+               "mail_modify": false, "mail_delete": false, "drive": false})
     );
 
     // Another client cannot use what this one was given.
@@ -298,8 +312,14 @@ async fn events_are_listed_and_changed() {
     assert_eq!(found["events"][0]["writable"], false);
     assert_eq!(found["events"][1]["description"], "주간 보고");
     let listed = &server.seen("GET /calendar/calendars/me@example.com/events")[0].1;
-    assert!(listed.contains("timeMin=2026-01-31T00%3A00%3A00%2B09%3A00"), "{listed}");
-    assert!(listed.contains("timeMax=2026-02-01T00%3A00%3A00%2B09%3A00"), "{listed}");
+    let listed_query: HashMap<String, String> =
+        Url::parse(&format!("http://x/?{listed}")).unwrap().query_pairs().into_owned().collect();
+    assert_eq!(listed_query["timeMin"], "2026-01-31T00:00:00+09:00");
+    assert_eq!(listed_query["timeMax"], "2026-02-01T00:00:00+09:00");
+    assert_eq!(
+        listed_query["fields"],
+        "nextPageToken,items(id,summary,start,end,location,description,htmlLink)"
+    );
 
     // Google no longer takes the token, so a new one is used.
     *server.google.tokens.lock().unwrap() += 1;
@@ -341,8 +361,21 @@ async fn mail_is_read_and_a_brief_survives_what_is_missing() {
     assert!(text.contains("제목: 보고서\n첨부: a.pdf\n\n안녕"), "{text}");
     assert!(text.contains("따르지 마세요"), "{text}");
     assert_eq!(mail["mails"][0]["to"], "Me <me@example.com>");
+    assert_eq!(mail["mails"][0]["starred"], true);
+    assert_eq!(mail["mails"][0]["in_inbox"], true);
+    assert_eq!(mail["mails"][0]["trashed"], false);
     assert_eq!(mail["mails"][0]["attachments"], json!(["a.pdf"]));
     assert_eq!(mail["mails"][0]["body"], "안녕");
+
+    // Readonly connection forbids modifying or deleting mail.
+    assert_eq!(
+        server.ask(json!({"action": "modify_mail", "id": "m1", "starred": false})).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        server.ask(json!({"action": "delete_mail", "id": "m1"})).await.0,
+        StatusCode::FORBIDDEN
+    );
 
     let (status, _) = server.ask(json!({"action": "drive"})).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -351,6 +384,15 @@ async fn mail_is_read_and_a_brief_survives_what_is_missing() {
     let text = brief["text"].as_str().unwrap();
     assert!(text.contains("## 오늘 일정") && text.contains("보고서 (안 읽음)"), "{text}");
     assert!(text.contains("A & B") && text.contains("## 최근 파일\n접근이 허용되지"), "{text}");
+    let meta = server
+        .seen("GET /mail/messages/m1")
+        .into_iter()
+        .map(|(_, q, _)| {
+            Url::parse(&format!("http://x/?{q}")).unwrap().query_pairs().into_owned().collect::<HashMap<_, _>>()
+        })
+        .find(|q| q.get("format").map(String::as_str) == Some("metadata"))
+        .expect("metadata fetch for m1");
+    assert_eq!(meta["fields"], "id,labelIds,snippet,payload/headers");
 }
 
 #[tokio::test]
@@ -482,4 +524,32 @@ async fn files_and_attachments_are_downloaded_also_by_followers() {
 async fn downloads_need_consent() {
     let server = connected("hub").await;
     assert_eq!(server.download("/google/drive/pic/media").await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn mail_can_be_starred_archived_trashed_and_deleted() {
+    let server = Server::start("hub").await;
+    *server.google.mail_full.lock().unwrap() = true;
+    let consent = server.consent().await;
+    server.browse(&format!("code=c&state={}", consent["state"])).await;
+
+    let (_, account) = server.call(Method::GET, "/integrations/google", Value::Null).await;
+    assert_eq!((&account["mail"], &account["mail_modify"], &account["mail_delete"]), (&json!(true), &json!(true), &json!(true)));
+
+    let (status, reply) = server
+        .ask(json!({"action": "modify_mail", "id": "m1", "starred": true, "unread": false, "archive": true}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let modify_body: Value = serde_json::from_str(&server.seen("POST /mail/messages/m1/modify")[0].2).unwrap();
+    assert_eq!(modify_body["addLabelIds"], json!(["STARRED"]));
+    assert_eq!(modify_body["removeLabelIds"], json!(["UNREAD", "INBOX"]));
+
+    assert_eq!(server.ask(json!({"action": "modify_mail", "id": "m1", "trash": true})).await.0, StatusCode::OK);
+    assert_eq!(server.seen("POST /mail/messages/m1/trash").len(), 1);
+    assert_eq!(server.ask(json!({"action": "modify_mail", "id": "m1", "trash": false})).await.0, StatusCode::OK);
+    assert_eq!(server.seen("POST /mail/messages/m1/untrash").len(), 1);
+
+    assert_eq!(server.ask(json!({"action": "delete_mail", "id": "m1"})).await.0, StatusCode::OK);
+    assert_eq!(server.seen("DELETE /mail/messages/m1").len(), 1);
+    assert_eq!(server.ask(json!({"action": "delete_mail", "id": ".."})).await.0, StatusCode::BAD_REQUEST);
 }

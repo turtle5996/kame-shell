@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import {
+  BoundedCache,
   driveKindLabel,
   FOLDER_MIME,
   formatFileSize,
@@ -30,6 +31,16 @@ const SOURCES: readonly Crumb[] = [
 
 const isFolder = (file: GoogleFile) => file.mime_type === FOLDER_MIME;
 
+const CACHE_LIMIT = 20;
+const LIST_CACHE_TTL_MS = 60_000;
+const PREVIEW_CACHE_TTL_MS = 2 * 60_000;
+const DRIVE_PAGE_SIZE = 50;
+
+interface CachedDriveList {
+  files: GoogleFile[];
+  nextPage?: string;
+}
+
 export function DrivePane({ online }: { online: boolean }) {
   const [path, setPath] = useState<Crumb[]>([SOURCES[0]!]);
   const [searchInput, setSearchInput] = useState("");
@@ -43,40 +54,63 @@ export function DrivePane({ online }: { online: boolean }) {
   const [selected, setSelected] = useState<GoogleFile>();
   const [revision, setRevision] = useState(0);
   const listSeq = useRef(0);
-  const reload = () => setRevision((n) => n + 1);
+  const listCache = useRef(new BoundedCache<CachedDriveList>(CACHE_LIMIT, LIST_CACHE_TTL_MS));
+  const previewCache = useRef(new BoundedCache<string>(CACHE_LIMIT, PREVIEW_CACHE_TTL_MS));
+  const prevListKey = useRef<string | undefined>(undefined);
+  const reload = () => {
+    listCache.current.clear();
+    previewCache.current.clear();
+    setRevision((n) => n + 1);
+  };
 
   const source = path[0]!;
   const folderId = path.at(-1)!.id;
   // A search is across the whole drive.
   const request = {
     action: "drive",
-    limit: 100,
+    limit: DRIVE_PAGE_SIZE,
     ...(query ? { query } : folderId && { folder_id: folderId }),
   } as const;
-
-  // The files of another place must not be there to click on meanwhile.
-  useEffect(() => {
-    setFiles(undefined);
-  }, [folderId, query]);
+  const listKey = query ? `q:${query}` : `f:${folderId ?? "__recent__"}`;
 
   useEffect(() => {
     if (!online) return;
     const seq = ++listSeq.current;
-    setLoading(true);
+    const cached = listCache.current.get(listKey);
+    const switchedKey = prevListKey.current !== listKey;
+    prevListKey.current = listKey;
     setLoadingMore(false);
-    setNextPage(undefined);
-    setError("");
     setMoreError("");
+    if (cached) {
+      setFiles(cached.value.files);
+      setNextPage(cached.value.nextPage);
+      setError("");
+      if (cached.fresh) {
+        setLoading(false);
+        return () => {
+          listSeq.current++;
+        };
+      }
+    } else if (switchedKey) {
+      // The files of another place must not be there to click on meanwhile.
+      setFiles(undefined);
+      setNextPage(undefined);
+      setError("");
+    }
+    setLoading(true);
     api
       .google(request)
       .then(
         (reply) => {
           if (listSeq.current !== seq) return;
-          setFiles(reply.files ?? []);
-          setNextPage(reply.next_page_token ?? undefined);
+          const loaded = { files: reply.files ?? [], nextPage: reply.next_page_token ?? undefined };
+          listCache.current.set(listKey, loaded);
+          setFiles(loaded.files);
+          setNextPage(loaded.nextPage);
+          setError("");
         },
         (e: Error) => {
-          if (listSeq.current === seq) setError(e.message);
+          if (listSeq.current === seq && !cached) setError(e.message);
         },
       )
       .finally(() => {
@@ -85,7 +119,7 @@ export function DrivePane({ online }: { online: boolean }) {
     return () => {
       listSeq.current++;
     };
-  }, [online, folderId, query, revision]);
+  }, [online, folderId, query, listKey, revision]);
 
   const loadMore = () => {
     if (!nextPage || loadingMore) return;
@@ -97,11 +131,14 @@ export function DrivePane({ online }: { online: boolean }) {
       .then(
         (reply) => {
           if (listSeq.current !== seq) return;
+          const next = reply.next_page_token ?? undefined;
           setFiles((prev = []) => {
             const known = new Set(prev.map((f) => f.id));
-            return [...prev, ...(reply.files ?? []).filter((f) => !known.has(f.id))];
+            const merged = [...prev, ...(reply.files ?? []).filter((f) => !known.has(f.id))];
+            listCache.current.set(listKey, { files: merged, nextPage: next });
+            return merged;
           });
-          setNextPage(reply.next_page_token ?? undefined);
+          setNextPage(next);
         },
         (e: Error) => {
           if (listSeq.current === seq) setMoreError(e.message);
@@ -268,7 +305,7 @@ export function DrivePane({ online }: { online: boolean }) {
         }
         right={
           selected ? (
-            <DrivePreview key={selected.id} file={selected} />
+            <DrivePreview key={selected.id} file={selected} textCache={previewCache.current} />
           ) : (
             <div className="flex-1 bg-panel/40 p-5">
               <Empty>목록에서 파일을 선택하면 미리보기가 표시됩니다.</Empty>
@@ -282,7 +319,7 @@ export function DrivePane({ online }: { online: boolean }) {
 
 type Preview = { kind: "image"; blob: Blob; url: string } | { kind: "text"; text: string };
 
-function DrivePreview({ file }: { file: GoogleFile }) {
+function DrivePreview({ file, textCache }: { file: GoogleFile; textCache: BoundedCache<string> }) {
   const [preview, setPreview] = useState<Preview>();
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
@@ -292,23 +329,37 @@ function DrivePreview({ file }: { file: GoogleFile }) {
   useEffect(() => {
     const abort = new AbortController();
     let url: string | undefined;
+    let cachedText: { value: string; fresh: boolean } | undefined;
+    setError("");
+    if (!image) {
+      cachedText = textCache.get(id);
+      if (cachedText) {
+        setPreview({ kind: "text", text: cachedText.value });
+        if (cachedText.fresh) {
+          return () => {
+            abort.abort();
+          };
+        }
+      }
+    }
     const load = async (): Promise<Preview | undefined> => {
       if (!image) {
         const reply = await api.google({ action: "read_file", id });
-        return { kind: "text", text: reply.files?.[0]?.content ?? stripAiWarning(reply.text) };
+        const text = reply.files?.[0]?.content ?? stripAiWarning(reply.text);
+        textCache.set(id, text);
+        return { kind: "text", text };
       }
       const blob = await api.googleDriveMediaBlob(id, abort.signal);
       if (abort.signal.aborted) return undefined;
       url = URL.createObjectURL(blob);
       return { kind: "image", blob, url };
     };
-    setError("");
     load().then(
       (found) => {
         if (!abort.signal.aborted) setPreview(found);
       },
       (e: Error) => {
-        if (!abort.signal.aborted) setError(e.message);
+        if (!abort.signal.aborted && !cachedText) setError(e.message);
       },
     );
     return () => {
@@ -316,7 +367,7 @@ function DrivePreview({ file }: { file: GoogleFile }) {
       if (url) URL.revokeObjectURL(url);
       setPreview(undefined);
     };
-  }, [id, image, revision]);
+  }, [id, image, revision, textCache]);
 
   return (
     <article className="flex min-h-0 flex-1 flex-col bg-panel/40">
@@ -354,7 +405,14 @@ function DrivePreview({ file }: { file: GoogleFile }) {
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto p-5">
           {error ? (
-            <LoadError what="파일 내용을" error={error} onRetry={() => setRevision((n) => n + 1)} />
+            <LoadError
+              what="파일 내용을"
+              error={error}
+              onRetry={() => {
+                textCache.delete(id);
+                setRevision((n) => n + 1);
+              }}
+            />
           ) : !preview ? (
             <Empty>파일 내용을 불러오는 중…</Empty>
           ) : (
