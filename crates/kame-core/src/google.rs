@@ -75,6 +75,7 @@ const MAIL: &str = "https://www.googleapis.com/auth/gmail.readonly";
 const MAIL_MODIFY: &str = "https://www.googleapis.com/auth/gmail.modify";
 const MAIL_FULL: &str = "https://mail.google.com/";
 const DRIVE: &str = "https://www.googleapis.com/auth/drive.readonly";
+const DRIVE_FULL: &str = "https://www.googleapis.com/auth/drive";
 
 #[derive(Clone, Copy)]
 enum Service {
@@ -159,7 +160,9 @@ impl ReplyKey {
             | GoogleRequest::UpdateEvent { .. }
             | GoogleRequest::DeleteEvent { .. }
             | GoogleRequest::ModifyMail { .. }
-            | GoogleRequest::DeleteMail { .. } => None,
+            | GoogleRequest::EmptyMailTrash
+            | GoogleRequest::ModifyDrive { .. }
+            | GoogleRequest::EmptyDriveTrash => None,
         }
     }
 }
@@ -272,6 +275,12 @@ impl GoogleAdapter {
             .lock()
             .unwrap()
             .retain(|k, _| !matches!(k, ReplyKey::Mail { .. } | ReplyKey::ReadMail(_) | ReplyKey::Brief(_)));
+    }
+
+    pub(super) fn invalidate_drive(&self) {
+        self.replies.lock().unwrap().retain(|k, _| {
+            !matches!(k, ReplyKey::Drive { .. } | ReplyKey::ReadFile(_) | ReplyKey::Brief(_))
+        });
     }
 
     pub(super) fn get_media(&self, key: &MediaKey) -> Option<(String, Vec<u8>)> {
@@ -393,7 +402,8 @@ impl Saved {
             mail: self.has(MAIL) || self.has(MAIL_MODIFY) || self.has(MAIL_FULL),
             mail_modify: self.has(MAIL_MODIFY) || self.has(MAIL_FULL),
             mail_delete: self.has(MAIL_FULL),
-            drive: self.has(DRIVE),
+            drive: self.has(DRIVE) || self.has(DRIVE_FULL),
+            drive_modify: self.has(DRIVE_FULL),
             client_id: Some(self.client_id),
             email: self.email,
         }
@@ -525,9 +535,15 @@ fn falls_back(error: &AppError, repeatable: bool) -> bool {
     }
 }
 
-/// Doing it again changes nothing, unlike adding an event.
+/// Doing it again changes nothing, unlike adding an event or emptying a trash,
+/// which could take what was put there in between.
 fn is_repeatable(request: &GoogleRequest) -> bool {
-    !matches!(request, GoogleRequest::CreateEvent(_))
+    !matches!(
+        request,
+        GoogleRequest::CreateEvent(_)
+            | GoogleRequest::EmptyMailTrash
+            | GoogleRequest::EmptyDriveTrash
+    )
 }
 
 /// Whether AIs should be told about it. A follower asks the Main Host now and then.
@@ -580,7 +596,7 @@ async fn start_consent(core: &Core) -> Result<GoogleConsent> {
     let redirect_uri = format!("http://127.0.0.1:{}/google/callback", core.address().port());
     let (state, verifier) = (random(), random());
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(&verifier));
-    let scope = ["openid", "email", CALENDAR, CALENDAR_LIST, MAIL_FULL, DRIVE].join(" ");
+    let scope = ["openid", "email", CALENDAR, CALENDAR_LIST, MAIL_FULL, DRIVE_FULL].join(" ");
     let mut url = core.google.url(Service::Consent, &[])?;
     url.query_pairs_mut().extend_pairs([
         ("client_id", saved.client_id.as_str()),

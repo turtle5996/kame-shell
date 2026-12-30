@@ -15,6 +15,9 @@ pub struct GoogleAccount {
     #[serde(default)]
     pub mail_delete: bool,
     pub drive: bool,
+    /// Whether files can be moved and trashed.
+    #[serde(default)]
+    pub drive_modify: bool,
 }
 
 /// Fields left out are unchanged. Not `Debug`, as it carries a secret.
@@ -80,9 +83,13 @@ pub enum GoogleRequest {
     ReadMail {
         id: String,
     },
-    /// Star/unstar, mark read/unread, archive/unarchive, or trash/untrash a mail.
+    /// Star/unstar, mark read/unread, archive/unarchive, or trash/untrash mails,
+    /// given by `id`, `ids` or both.
     ModifyMail {
+        #[serde(default)]
         id: String,
+        #[serde(default)]
+        ids: Vec<String>,
         #[serde(default)]
         starred: Option<bool>,
         #[serde(default)]
@@ -92,18 +99,16 @@ pub enum GoogleRequest {
         #[serde(default)]
         trash: Option<bool>,
     },
-    /// Permanently delete a mail (bypasses Trash).
-    DeleteMail {
-        id: String,
-    },
+    /// Permanently delete all mail in Trash.
+    EmptyMailTrash,
     /// Finds files by name or content; the latest ones by default.
     Drive {
         #[serde(default)]
         query: Option<String>,
         #[serde(default)]
         limit: Option<u32>,
-        /// Lists this folder instead, unless there is a `query`. Also `root` or
-        /// `sharedWithMe`.
+        /// Lists this folder instead, unless there is a `query`. Also `root`,
+        /// `sharedWithMe` or `trash`.
         #[serde(default)]
         folder_id: Option<String>,
         /// The `next_page_token` of the page before.
@@ -113,6 +118,17 @@ pub enum GoogleRequest {
     ReadFile {
         id: String,
     },
+    /// Move files and folders, or trash/untrash them.
+    ModifyDrive {
+        ids: Vec<String>,
+        /// The ID of the folder to move them into, or `root`.
+        #[serde(default)]
+        move_to: Option<String>,
+        #[serde(default)]
+        trash: Option<bool>,
+    },
+    /// Permanently delete all files in the Drive trash.
+    EmptyDriveTrash,
 }
 
 /// Fields left out are unchanged, or empty in a new event, which needs at least

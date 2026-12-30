@@ -537,6 +537,7 @@ export interface GoogleAccount {
   mail_modify?: boolean;
   mail_delete?: boolean;
   drive: boolean;
+  drive_modify?: boolean;
 }
 
 /** Those the app itself makes; see `GoogleRequest` in kame-protocol for all. */
@@ -566,15 +567,18 @@ export type GoogleRequest =
   | { action: "read_mail"; id: string }
   | {
       action: "modify_mail";
-      id: string;
+      id?: string;
+      ids?: string[];
       starred?: boolean;
       unread?: boolean;
       archive?: boolean;
       trash?: boolean;
     }
-  | { action: "delete_mail"; id: string }
+  | { action: "empty_mail_trash" }
   | { action: "drive"; query?: string; limit?: number; folder_id?: string; page_token?: string }
-  | { action: "read_file"; id: string };
+  | { action: "read_file"; id: string }
+  | { action: "modify_drive"; ids: string[]; move_to?: string; trash?: boolean }
+  | { action: "empty_drive_trash" };
 
 export interface GoogleEvent {
   id: string;

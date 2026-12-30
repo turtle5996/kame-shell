@@ -202,7 +202,11 @@ export function GoogleView({ online, onBack, onOpenGoogleSettings }: Props) {
           )}
           {account.drive && visited.has("drive") && (
             <div className={tab === "drive" && !missingConsent ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
-              <DrivePane online={online} />
+              <DrivePane
+                online={online}
+                canModify={account.drive_modify ?? false}
+                onOpenSettings={onOpenGoogleSettings}
+              />
             </div>
           )}
         </>

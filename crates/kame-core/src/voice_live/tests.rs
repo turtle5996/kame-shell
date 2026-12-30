@@ -2413,10 +2413,13 @@ async fn google_tools_and_instructions_reflect_connection() {
     let ctx = LiveContext::default();
     assert!(TOOLS.iter().any(|t| t.name == GOOGLE_LOOKUP));
     assert!(TOOLS.iter().any(|t| t.name == GOOGLE_EVENT));
+    assert!(TOOLS.iter().any(|t| t.name == GOOGLE_MAIL));
 
     let disconnected = instructions(&server.core, &ctx, None, None, None).await.unwrap();
     assert!(disconnected.contains("Google 계정 미연결"), "{disconnected}");
 
+    let seen_mail_ops = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_mail_ops_route = seen_mail_ops.clone();
     let app = Router::new()
         .route(
             "/token",
@@ -2447,8 +2450,32 @@ async fn google_tools_and_instructions_reflect_connection() {
         .route(
             "/mail/messages",
             any(|req: Request| async move {
-                assert!(req.uri().query().unwrap_or_default().contains("maxResults=15"));
+                let query = req.uri().query().unwrap_or_default();
+                if query.contains("labelIds=TRASH") {
+                    return axum::Json(json!({"messages": [{"id": "m3"}]}));
+                }
+                assert!(query.contains("maxResults=15"));
                 axum::Json(json!({"messages": []}))
+            }),
+        )
+        .route(
+            "/mail/messages/{id}/trash",
+            any({
+                let seen = seen_mail_ops_route.clone();
+                move |axum::extract::Path(id): axum::extract::Path<String>| async move {
+                    seen.lock().unwrap().push(format!("trash:{id}"));
+                    axum::Json(json!({"id": id, "labelIds": ["TRASH"]}))
+                }
+            }),
+        )
+        .route(
+            "/mail/messages/batchDelete",
+            any({
+                let seen = seen_mail_ops_route;
+                move |body: String| async move {
+                    seen.lock().unwrap().push(format!("batchDelete:{body}"));
+                    axum::Json(json!({}))
+                }
             }),
         );
     server.core.set_google_api(&format!("http://{}", serve(app).await));
@@ -2457,7 +2484,7 @@ async fn google_tools_and_instructions_reflect_connection() {
          VALUES ('default', '1-a.apps.googleusercontent.com', 'sec', 'tok',
                  'https://www.googleapis.com/auth/calendar.events \
                   https://www.googleapis.com/auth/calendar.calendarlist.readonly \
-                  https://www.googleapis.com/auth/gmail.readonly', '2026-01-01T00:00:00Z')",
+                  https://mail.google.com/', '2026-01-01T00:00:00Z')",
     )
     .execute(&server.core.store.db)
     .await
@@ -2467,6 +2494,7 @@ async fn google_tools_and_instructions_reflect_connection() {
     assert!(connected.contains("Google 계정 연결됨"), "{connected}");
     assert!(connected.contains(GOOGLE_LOOKUP), "{connected}");
     assert!(connected.contains(GOOGLE_EVENT), "{connected}");
+    assert!(connected.contains(GOOGLE_MAIL), "{connected}");
 
     let mail = run_tool(
         &server.core,
@@ -2485,4 +2513,31 @@ async fn google_tools_and_instructions_reflect_connection() {
     .await
     .unwrap();
     assert!(created.contains("치과"), "{created}");
+
+    let trashed = run_tool(
+        &server.core,
+        &call("3", GOOGLE_MAIL, json!({"action": "trash", "id": "m1, m2"})),
+        &ctx,
+    )
+    .await
+    .unwrap();
+    assert!(trashed.contains("2건"), "{trashed}");
+
+    let gone = run_tool(
+        &server.core,
+        &call("4", GOOGLE_MAIL, json!({"action": "delete", "id": "m3"})),
+        &ctx,
+    )
+    .await;
+    assert!(gone.is_err());
+
+    let emptied = run_tool(&server.core, &call("5", GOOGLE_MAIL, json!({"action": "empty_trash"})), &ctx)
+        .await
+        .unwrap();
+    assert!(emptied.contains("1건"), "{emptied}");
+
+    let ops = seen_mail_ops.lock().unwrap().clone();
+    assert!(ops.contains(&"trash:m1".to_owned()), "{ops:?}");
+    assert!(ops.contains(&"trash:m2".to_owned()), "{ops:?}");
+    assert!(ops.contains(&r#"batchDelete:{"ids":["m3"]}"#.to_owned()), "{ops:?}");
 }

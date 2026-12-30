@@ -236,6 +236,39 @@ pub(super) async fn run_tool(core: &AppState, call: &ToolCall, ctx: &LiveContext
             };
             Ok(google::ask(core, request).await?.text)
         }
+        GOOGLE_MAIL => {
+            let action = argument("action")?;
+            let (starred, unread, archive, trash) = match action.as_str() {
+                "empty_trash" => {
+                    return Ok(google::ask(core, GoogleRequest::EmptyMailTrash).await?.text)
+                }
+                "trash" => (None, None, None, Some(true)),
+                "untrash" => (None, None, None, Some(false)),
+                "archive" => (None, None, Some(true), None),
+                "unarchive" => (None, None, Some(false), None),
+                "star" => (Some(true), None, None, None),
+                "unstar" => (Some(false), None, None, None),
+                "read" => (None, Some(false), None, None),
+                "unread" => (None, Some(true), None, None),
+                _ => {
+                    return Err(AppError::bad_request(
+                        "action must be one of: trash, untrash, empty_trash, archive, unarchive, star, unstar, read, unread",
+                    ))
+                }
+            };
+            let ids: Vec<String> = argument("id")?
+                .split(',')
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if ids.is_empty() {
+                return Err(AppError::bad_request("id is required"));
+            }
+            let id = String::new();
+            let request = GoogleRequest::ModifyMail { id, ids, starred, unread, archive, trash };
+            Ok(google::ask(core, request).await?.text)
+        }
         SEARCH_CALLS => {
             let query = argument("query")?;
             let found = voice_live_log::search_transcript(

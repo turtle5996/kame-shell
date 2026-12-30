@@ -50,6 +50,8 @@ struct Google {
     drive: Mutex<bool>,
     /// Whether the user consents to full mail management.
     mail_full: Mutex<bool>,
+    /// Whether the user consents to organizing files.
+    drive_full: Mutex<bool>,
 }
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\xff";
@@ -71,7 +73,7 @@ async fn json_reply(google: Arc<Google>, request: Request) -> (Status, Json<Valu
     let auth = request.headers().get("authorization").map(|v| v.to_str().unwrap().to_owned());
     let body = axum::body::to_bytes(request.into_body(), 1 << 20).await.unwrap();
     let body = String::from_utf8(body.to_vec()).unwrap();
-    google.seen.lock().unwrap().push((what.clone(), query, body.clone()));
+    google.seen.lock().unwrap().push((what.clone(), query.clone(), body.clone()));
     if what == "POST /token" {
         if *google.withdrawn.lock().unwrap() {
             return (Status::BAD_REQUEST, Json(json!({"error": "invalid_grant"})));
@@ -92,6 +94,11 @@ async fn json_reply(google: Arc<Google>, request: Request) -> (Status, Json<Valu
             " https://www.googleapis.com/auth/drive.readonly"
         } else {
             ""
+        };
+        let drive = if *google.drive_full.lock().unwrap() {
+            " https://www.googleapis.com/auth/drive"
+        } else {
+            drive
         };
         let scope = format!("{scope}{drive}");
         return (
@@ -126,6 +133,14 @@ async fn json_reply(google: Arc<Google>, request: Request) -> (Status, Json<Valu
         | "PATCH /calendar/calendars/primary/events/e1"
         | "POST /calendar/calendars/primary/events" => event,
         "DELETE /calendar/calendars/primary/events/e1" => return (Status::NO_CONTENT, Json(Value::Null)),
+        // The trash has two pages.
+        "GET /mail/messages" if query.contains("labelIds=TRASH") => {
+            if query.contains("pageToken=next") {
+                json!({"messages": [{"id": "t2"}]})
+            } else {
+                json!({"messages": [{"id": "t1"}], "nextPageToken": "next"})
+            }
+        }
         "GET /mail/messages" => json!({"messages": [{"id": "m1"}]}),
         "GET /mail/messages/m1" => json!({
             "id": "m1", "snippet": "A &amp; B", "labelIds": ["UNREAD", "INBOX", "STARRED"],
@@ -161,7 +176,14 @@ async fn json_reply(google: Arc<Google>, request: Request) -> (Status, Json<Valu
         "POST /mail/messages/m1/modify"
         | "POST /mail/messages/m1/trash"
         | "POST /mail/messages/m1/untrash" => json!({"id": "m1", "labelIds": []}),
-        "DELETE /mail/messages/m1" => return (Status::NO_CONTENT, Json(Value::Null)),
+        "POST /mail/messages/m2/trash" => json!({"id": "m2", "labelIds": []}),
+        "POST /mail/messages/batchModify" | "POST /mail/messages/batchDelete" => {
+            return (Status::NO_CONTENT, Json(Value::Null))
+        }
+        "DELETE /drive/files/trash" => return (Status::NO_CONTENT, Json(Value::Null)),
+        "GET /drive/files/root" => json!({"id": "root1"}),
+        "GET /drive/files/f1" => json!({"id": "f1", "parents": ["old"]}),
+        "PATCH /drive/files/f1" => json!({"id": "f1"}),
         "GET /drive/files" => json!({"nextPageToken": "p3", "files": [
             {"id": "d1", "name": "폴더", "mimeType": "application/vnd.google-apps.folder",
              "modifiedTime": "2026-01-31T00:00:00Z", "parents": ["root1"]},
@@ -352,7 +374,7 @@ async fn consent_is_bound_to_the_request() {
         account,
         json!({"client_id": CLIENT, "has_client_secret": true, "connected": true,
                "email": "me@example.com", "calendar": true, "mail": true,
-               "mail_modify": false, "mail_delete": false, "drive": false})
+               "mail_modify": false, "mail_delete": false, "drive": false, "drive_modify": false})
     );
 
     // Another client cannot use what this one was given.
@@ -445,7 +467,7 @@ async fn mail_is_read_and_a_brief_survives_what_is_missing() {
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        server.ask(json!({"action": "delete_mail", "id": "m1"})).await.0,
+        server.ask(json!({"action": "empty_mail_trash"})).await.0,
         StatusCode::FORBIDDEN
     );
 
@@ -621,9 +643,92 @@ async fn mail_can_be_starred_archived_trashed_and_deleted() {
     assert_eq!(server.ask(json!({"action": "modify_mail", "id": "m1", "trash": false})).await.0, StatusCode::OK);
     assert_eq!(server.seen("POST /mail/messages/m1/untrash").len(), 1);
 
-    assert_eq!(server.ask(json!({"action": "delete_mail", "id": "m1"})).await.0, StatusCode::OK);
-    assert_eq!(server.seen("DELETE /mail/messages/m1").len(), 1);
-    assert_eq!(server.ask(json!({"action": "delete_mail", "id": ".."})).await.0, StatusCode::BAD_REQUEST);
+    // One request for the labels of several, one each to trash them.
+    let several = json!({"action": "modify_mail", "id": "m1", "ids": ["m2", "m1", ""], "unread": true});
+    let (status, reply) = server.ask(several).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let batch: Value = serde_json::from_str(&server.seen("POST /mail/messages/batchModify")[0].2).unwrap();
+    assert_eq!(batch, json!({"ids": ["m1", "m2"], "addLabelIds": ["UNREAD"], "removeLabelIds": []}));
+    let trash = json!({"action": "modify_mail", "ids": ["m1", "m2"], "trash": true});
+    assert_eq!(server.ask(trash).await.0, StatusCode::OK);
+    assert_eq!(server.seen("POST /mail/messages/m1/trash").len(), 2);
+    assert_eq!(server.seen("POST /mail/messages/m2/trash").len(), 1);
+    for ids in [json!([]), json!(["m1", ".."])] {
+        let bad = json!({"action": "modify_mail", "ids": ids, "trash": true});
+        assert_eq!(server.ask(bad).await.0, StatusCode::BAD_REQUEST);
+    }
+
+    let (status, reply) = server.ask(json!({"action": "empty_mail_trash"})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert!(reply["text"].as_str().unwrap().contains("2건"), "{reply}");
+    let deleted: Value = serde_json::from_str(&server.seen("POST /mail/messages/batchDelete")[0].2).unwrap();
+    assert_eq!(deleted, json!({"ids": ["t1", "t2"]}));
+    let listed = server.seen("GET /mail/messages");
+    assert!(listed.iter().any(|(_, q, _)| q.contains("labelIds=TRASH") && q.contains("pageToken=next")));
+
+    assert_eq!(server.ask(json!({"action": "mail", "query": "in:spam"})).await.0, StatusCode::OK);
+    assert_eq!(
+        server.ask(json!({"action": "mail", "query": "-in:trash -in:spam"})).await.0,
+        StatusCode::OK
+    );
+    let list_queries: Vec<String> =
+        server.seen("GET /mail/messages").into_iter().map(|(_, q, _)| q).collect();
+    assert!(list_queries.iter().any(|q| q.contains("q=in%3Aspam") && q.contains("includeSpamTrash=true")));
+    assert!(list_queries.iter().any(|q| q.contains("-in%3Aspam") && !q.contains("includeSpamTrash")));
+}
+
+#[tokio::test]
+async fn files_are_moved_trashed_and_the_trash_emptied() {
+    let server = connected_with_drive("hub").await;
+    let (_, account) = server.call(Method::GET, "/integrations/google", Value::Null).await;
+    assert_eq!((&account["drive"], &account["drive_modify"]), (&json!(true), &json!(false)));
+    for request in [
+        json!({"action": "modify_drive", "ids": ["f1"], "trash": true}),
+        json!({"action": "empty_drive_trash"}),
+    ] {
+        assert_eq!(server.ask(request).await.0, StatusCode::FORBIDDEN);
+    }
+
+    *server.google.drive_full.lock().unwrap() = true;
+    let consent = server.consent().await;
+    assert!(consent["scope"].split(' ').any(|s| s == "https://www.googleapis.com/auth/drive"));
+    server.browse(&format!("code=c&state={}", consent["state"])).await;
+    let (_, account) = server.call(Method::GET, "/integrations/google", Value::Null).await;
+    assert_eq!((&account["drive"], &account["drive_modify"]), (&json!(true), &json!(true)));
+
+    let listing = json!({"action": "drive", "folder_id": "trash"});
+    assert_eq!(server.ask(listing.clone()).await.0, StatusCode::OK);
+    assert!(server.seen("GET /drive/files").pop().unwrap().1.contains("q=trashed+%3D+true"));
+
+    let moved = json!({"action": "modify_drive", "ids": ["f1", "f1"], "move_to": "root"});
+    let (status, reply) = server.ask(moved).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let patches = server.seen("PATCH /drive/files/f1");
+    assert_eq!(patches.len(), 1);
+    assert!(patches[0].1.contains("addParents=root1") && patches[0].1.contains("removeParents=old"));
+    // What was listed before is asked for again.
+    assert_eq!(server.ask(listing).await.0, StatusCode::OK);
+    assert_eq!(server.seen("GET /drive/files").len(), 2);
+
+    let trashed = json!({"action": "modify_drive", "ids": ["f1"], "trash": true});
+    assert_eq!(server.ask(trashed).await.0, StatusCode::OK);
+    assert_eq!(server.seen("PATCH /drive/files/f1")[1].2, r#"{"trashed":true}"#);
+
+    for bad in [
+        json!({"ids": [], "trash": true}),
+        json!({"ids": ["root"], "trash": true}),
+        json!({"ids": [".."], "trash": true}),
+        json!({"ids": ["f1"], "move_to": "f1"}),
+        json!({"ids": ["f1"], "move_to": "trash"}),
+        json!({"ids": ["f1"]}),
+    ] {
+        let mut request = bad.clone();
+        request["action"] = json!("modify_drive");
+        assert_eq!(server.ask(request).await.0, StatusCode::BAD_REQUEST, "{bad}");
+    }
+
+    assert_eq!(server.ask(json!({"action": "empty_drive_trash"})).await.0, StatusCode::OK);
+    assert_eq!(server.seen("DELETE /drive/files/trash").len(), 1);
 }
 
 /// Goes on without the Main Host as soon as it is away.

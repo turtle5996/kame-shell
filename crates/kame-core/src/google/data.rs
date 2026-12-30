@@ -12,7 +12,7 @@ use chrono::{DateTime, Datelike, Days, NaiveDate, NaiveDateTime, SecondsFormat, 
 use chrono_tz::Tz;
 use futures::future::join_all;
 use serde_json::json;
-use std::{fmt::Write, ops::Range};
+use std::{collections::HashSet, fmt::Write, ops::Range};
 
 const DEFAULT_DAYS: u64 = 7;
 const MAX_CALENDARS: usize = 20;
@@ -62,8 +62,10 @@ pub(super) async fn answer(core: &Core, request: GoogleRequest) -> Result<Google
         }
         Mail { .. } | ReadMail { .. } => allowed(account.mail, "메일")?,
         ModifyMail { .. } => allowed(account.mail_modify, "메일 정리")?,
-        DeleteMail { .. } => allowed(account.mail_delete, "메일 영구 삭제")?,
+        EmptyMailTrash => allowed(account.mail_delete, "메일 휴지통 비우기")?,
         Drive { .. } | ReadFile { .. } => allowed(account.drive, "드라이브")?,
+        ModifyDrive { .. } => allowed(account.drive_modify, "드라이브 정리")?,
+        EmptyDriveTrash => allowed(account.drive_modify, "드라이브 휴지통 비우기")?,
     }
     let cache_key = ReplyKey::from_request(&request);
     if let Some((key, _)) = &cache_key {
@@ -100,15 +102,29 @@ pub(super) async fn answer(core: &Core, request: GoogleRequest) -> Result<Google
             mails(core, query.as_deref().unwrap_or(UNREAD), limit).await?
         }
         ReadMail { id } => read_mail(core, &id).await?,
-        ModifyMail { id, starred, unread, archive, trash } => {
-            let reply = modify_mail(core, &id, starred, unread, archive, trash).await?;
+        // What fails halfway has changed some, so the cache is dropped either way.
+        ModifyMail { id, ids, starred, unread, archive, trash } => {
+            let reply = modify_mail(core, id, ids, starred, unread, archive, trash).await;
             core.google.invalidate_mail();
-            return Ok(reply);
+            return reply;
         }
-        DeleteMail { id } => {
-            let reply = delete_mail(core, &id).await?;
+        EmptyMailTrash => {
+            let reply = empty_mail_trash(core).await;
             core.google.invalidate_mail();
-            return Ok(reply);
+            return reply;
+        }
+        ModifyDrive { ids, move_to, trash } => {
+            let reply = modify_drive(core, &ids, move_to.as_deref(), trash).await;
+            core.google.invalidate_drive();
+            return reply;
+        }
+        EmptyDriveTrash => {
+            let call = Call { method: Method::DELETE, ..Call::get(Service::Drive, &["files", "trash"], &[]) };
+            let reply = call.json(core).await;
+            core.google.invalidate_drive();
+            reply?;
+            let text = "드라이브 휴지통을 비웠습니다.".into();
+            return Ok(GoogleReply { text, ..Default::default() });
         }
         Drive { query, limit, folder_id, page_token } => {
             files(core, query.as_deref(), limit, folder_id.as_deref(), page_token.as_deref())
@@ -724,7 +740,10 @@ async fn mails_batch(core: &Core, ids: &[String]) -> Option<Vec<Value>> {
 
 async fn mails(core: &Core, query: &str, limit: Option<u32>) -> Result<GoogleReply> {
     let limit = limit.unwrap_or(DEFAULT_LISTED).clamp(1, MAX_LISTED).to_string();
-    let parameters = [("q", query), ("maxResults", &limit)];
+    let mut parameters = vec![("q", query), ("maxResults", limit.as_str())];
+    if includes_spam_or_trash(query) {
+        parameters.push(("includeSpamTrash", "true"));
+    }
     let list = Call::get(Service::Mail, &["messages"], &parameters).json(core).await?;
     let ids: Vec<String> = array(&list["messages"]).iter().map(|m| text(&m["id"])).collect();
     let messages = if ids.is_empty() {
@@ -752,6 +771,17 @@ async fn mails(core: &Core, query: &str, limit: Option<u32>) -> Result<GoogleRep
         out.push_str("(메일이 더 있습니다.)");
     }
     Ok(GoogleReply { text: out.trim_end().into(), mails, ..Default::default() })
+}
+
+/// Gmail's `messages.list` excludes SPAM and TRASH unless `includeSpamTrash=true`.
+fn includes_spam_or_trash(query: &str) -> bool {
+    query.split_whitespace().any(|token| {
+        let token = token.trim_matches(['(', ')']);
+        matches!(
+            token.to_ascii_lowercase().as_str(),
+            "in:spam" | "in:trash" | "is:spam" | "is:trash" | "label:spam" | "label:trash" | "in:anywhere"
+        )
+    })
 }
 
 async fn fetch_mail_metadata(core: &Core, ids: &[String]) -> Result<Vec<Value>> {
@@ -801,36 +831,32 @@ async fn read_mail(core: &Core, id: &str) -> Result<GoogleReply> {
     Ok(GoogleReply { text: out, mails: vec![about], ..Default::default() })
 }
 
+/// Gmail takes no more IDs than this at once.
+const MAIL_BATCH: usize = 1000;
+
 async fn modify_mail(
     core: &Core,
-    id: &str,
+    id: String,
+    ids: Vec<String>,
     starred: Option<bool>,
     unread: Option<bool>,
     archive: Option<bool>,
     trash: Option<bool>,
 ) -> Result<GoogleReply> {
-    if !is_file_id(id) {
+    let mut seen = HashSet::new();
+    let ids: Vec<String> = std::iter::once(id)
+        .chain(ids)
+        .filter(|id| !id.is_empty() && seen.insert(id.clone()))
+        .collect();
+    if ids.is_empty() || !ids.iter().all(|id| is_file_id(id)) {
         return Err(AppError::bad_request("메일 ID가 올바르지 않습니다."));
     }
-    let empty = json!({});
     let mut actions: Vec<&str> = Vec::new();
-    match trash {
-        Some(true) => {
-            let path = ["messages", id, "trash"];
-            let call = Call { method: Method::POST, body: Some(&empty), ..Call::get(Service::Mail, &path, &[]) };
-            call.json(core).await?;
-            actions.push("휴지통으로 이동");
-        }
-        Some(false) => {
-            let path = ["messages", id, "untrash"];
-            let call = Call { method: Method::POST, body: Some(&empty), ..Call::get(Service::Mail, &path, &[]) };
-            call.json(core).await?;
-            actions.push("휴지통에서 복원");
-        }
-        None => {}
-    }
     let mut add = Vec::new();
     let mut remove = Vec::new();
+    if let Some(on) = trash {
+        actions.push(if on { "휴지통으로 이동" } else { "휴지통에서 복원" });
+    }
     if let Some(on) = starred {
         if on { add.push("STARRED"); actions.push("별표 추가"); } else { remove.push("STARRED"); actions.push("별표 해제"); }
     }
@@ -840,29 +866,70 @@ async fn modify_mail(
     if let Some(on) = archive {
         if on { remove.push("INBOX"); actions.push("보관"); } else { add.push("INBOX"); actions.push("받은편지함으로 이동"); }
     }
-    if !add.is_empty() || !remove.is_empty() {
-        let path = ["messages", id, "modify"];
-        let body = json!({ "addLabelIds": add, "removeLabelIds": remove });
-        let call = Call { method: Method::POST, body: Some(&body), ..Call::get(Service::Mail, &path, &[]) };
-        call.json(core).await?;
-    }
     if actions.is_empty() {
         return Err(AppError::bad_request("변경할 내용이 없습니다."));
     }
+    if let Some(on) = trash {
+        let verb = if on { "trash" } else { "untrash" };
+        let calls = ids.iter().map(|id| async move {
+            let empty = json!({});
+            let path = ["messages", id.as_str(), verb];
+            let call = Call { method: Method::POST, body: Some(&empty), ..Call::get(Service::Mail, &path, &[]) };
+            call.json(core).await
+        });
+        for result in join_all(calls).await {
+            result?;
+        }
+    }
+    if !add.is_empty() || !remove.is_empty() {
+        let single = ["messages", ids[0].as_str(), "modify"];
+        if ids.len() == 1 {
+            let body = json!({ "addLabelIds": add, "removeLabelIds": remove });
+            let call = Call { method: Method::POST, body: Some(&body), ..Call::get(Service::Mail, &single, &[]) };
+            call.json(core).await?;
+        } else {
+            for chunk in ids.chunks(MAIL_BATCH) {
+                let body = json!({ "ids": chunk, "addLabelIds": add, "removeLabelIds": remove });
+                let path = ["messages", "batchModify"];
+                let call = Call { method: Method::POST, body: Some(&body), ..Call::get(Service::Mail, &path, &[]) };
+                call.json(core).await?;
+            }
+        }
+    }
+    let count = if ids.len() == 1 { String::new() } else { format!(" {}건", ids.len()) };
     Ok(GoogleReply {
-        text: format!("메일을 업데이트했습니다({}).", actions.join(", ")),
+        text: format!("메일{count}을 업데이트했습니다({}).", actions.join(", ")),
         ..Default::default()
     })
 }
 
-async fn delete_mail(core: &Core, id: &str) -> Result<GoogleReply> {
-    if !is_file_id(id) {
-        return Err(AppError::bad_request("메일 ID가 올바르지 않습니다."));
+async fn empty_mail_trash(core: &Core) -> Result<GoogleReply> {
+    // All are listed before any is deleted, which would shift the pages.
+    let mut ids = Vec::new();
+    let mut page = None::<String>;
+    loop {
+        let mut parameters =
+            vec![("labelIds", "TRASH"), ("includeSpamTrash", "true"), ("maxResults", "500")];
+        parameters.extend(page.as_deref().map(|page| ("pageToken", page)));
+        let list = Call::get(Service::Mail, &["messages"], &parameters).json(core).await?;
+        ids.extend(array(&list["messages"]).iter().map(|m| text(&m["id"])));
+        page = optional(&list["nextPageToken"]);
+        if page.is_none() {
+            break;
+        }
     }
-    let path = ["messages", id];
-    let call = Call { method: Method::DELETE, ..Call::get(Service::Mail, &path, &[]) };
-    call.json(core).await?;
-    Ok(GoogleReply { text: "메일을 영구 삭제했습니다.".into(), ..Default::default() })
+    if ids.is_empty() {
+        let text = "휴지통이 이미 비어 있습니다.".into();
+        return Ok(GoogleReply { text, ..Default::default() });
+    }
+    for chunk in ids.chunks(MAIL_BATCH) {
+        let body = json!({ "ids": chunk });
+        let path = ["messages", "batchDelete"];
+        let call = Call { method: Method::POST, body: Some(&body), ..Call::get(Service::Mail, &path, &[]) };
+        call.json(core).await?;
+    }
+    let text = format!("휴지통의 메일 {}건을 영구 삭제했습니다.", ids.len());
+    Ok(GoogleReply { text, ..Default::default() })
 }
 
 /// The first text of this type in a message, whose parts can contain others.
@@ -1169,6 +1236,7 @@ fn inside(folder: &str) -> Result<String> {
     }
     Ok(match folder {
         "sharedWithMe" => "trashed = false and sharedWithMe = true".into(),
+        "trash" => "trashed = true".into(),
         _ => format!("trashed = false and '{folder}' in parents"),
     })
 }
@@ -1213,6 +1281,79 @@ async fn files(
     }
     let next_page_token = optional(&list["nextPageToken"]);
     Ok(GoogleReply { text: out.trim_end().into(), files, next_page_token, ..Default::default() })
+}
+
+/// Not places of their own that can be moved or trashed.
+const VIRTUAL_FOLDERS: [&str; 3] = ["root", "sharedWithMe", "trash"];
+
+async fn modify_drive(
+    core: &Core,
+    ids: &[String],
+    move_to: Option<&str>,
+    trash: Option<bool>,
+) -> Result<GoogleReply> {
+    let bad = |what| Err(AppError::bad_request(what));
+    let mut seen = HashSet::new();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).filter(|id| seen.insert(*id)).collect();
+    if ids.is_empty() || !ids.iter().all(|id| is_file_id(id) && !VIRTUAL_FOLDERS.contains(id)) {
+        return bad("파일 ID가 올바르지 않습니다.");
+    }
+    if let Some(to) = move_to {
+        if !is_file_id(to) || matches!(to, "sharedWithMe" | "trash") || ids.contains(&to) {
+            return bad("옮길 폴더가 올바르지 않습니다.");
+        }
+    }
+    if move_to.is_none() && trash.is_none() {
+        return bad("변경할 내용이 없습니다.");
+    }
+    // `root` is only an alias, which would not match the parent it stands for.
+    let root = match move_to {
+        Some("root") => {
+            let wanted = [("fields", "id")];
+            let found = Call::get(Service::Drive, &["files", "root"], &wanted).json(core).await?;
+            optional(&found["id"])
+        }
+        _ => None,
+    };
+    let move_to = root.as_deref().or(move_to);
+    let changes = ids.iter().map(|&id| async move {
+        let path = ["files", id];
+        let mut parents = String::new();
+        if let Some(to) = move_to {
+            let wanted = [("fields", "id,parents"), ("supportsAllDrives", "true")];
+            let found = Call::get(Service::Drive, &path, &wanted).json(core).await?;
+            let old: Vec<String> = array(&found["parents"]).iter().map(text).collect();
+            parents = old.into_iter().filter(|p| p != to).collect::<Vec<_>>().join(",");
+        }
+        let mut query = vec![("supportsAllDrives", "true")];
+        if let Some(to) = move_to {
+            query.push(("addParents", to));
+            if !parents.is_empty() {
+                query.push(("removeParents", parents.as_str()));
+            }
+        }
+        let body = trash.map_or_else(|| json!({}), |trashed| json!({ "trashed": trashed }));
+        let call = Call { method: Method::PATCH, body: Some(&body), ..Call::get(Service::Drive, &path, &query) };
+        call.json(core).await.map(drop)
+    });
+    let results: Vec<Result<()>> = join_all(changes).await;
+    let done = results.iter().filter(|r| r.is_ok()).count();
+    if let Some(error) = results.into_iter().find_map(Result::err) {
+        if done == 0 {
+            return Err(error);
+        }
+        let failed = ids.len() - done;
+        return Err(AppError::new(
+            error.status,
+            format!("{done}개는 처리했고 {failed}개는 실패했습니다: {}", error.message),
+        ));
+    }
+    let what = match (move_to, trash) {
+        (_, Some(true)) => "휴지통으로 옮겼습니다",
+        (Some(_), _) => "이동했습니다",
+        _ => "복원했습니다",
+    };
+    Ok(GoogleReply { text: format!("{done}개 항목을 {what}."), ..Default::default() })
 }
 
 /// A file as it is, with its type.
@@ -1435,5 +1576,20 @@ mod tests {
             "--b1\nContent-ID: <response-item-0>\n\nHTTP/1.1 200 OK\n\n{\"id\":\"b\"}\n--b1--\n",
         );
         assert!(parse_gmail_batch("multipart/mixed; boundary=b1", dup_body, 2).is_none());
+    }
+
+    #[test]
+    fn the_trash_is_listed_like_a_folder() {
+        assert_eq!(inside("trash").unwrap(), "trashed = true");
+        assert_eq!(inside("root").unwrap(), "trashed = false and 'root' in parents");
+    }
+
+    #[test]
+    fn includes_spam_or_trash_matches_positive_terms_only() {
+        assert!(includes_spam_or_trash("in:spam"));
+        assert!(includes_spam_or_trash("from:vultr (in:trash)"));
+        assert!(includes_spam_or_trash("IN:ANYWHERE"));
+        assert!(!includes_spam_or_trash("-in:inbox -in:trash -in:spam -in:sent -in:draft"));
+        assert!(!includes_spam_or_trash("in:inbox"));
     }
 }

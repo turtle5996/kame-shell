@@ -11,6 +11,8 @@ import {
 } from "../google";
 import type { GoogleFile } from "../types";
 import { BlobDownload } from "./BlobDownload";
+import { DriveFolderPicker } from "./GoogleDriveFolderPicker";
+import { EmptyTrashBar, SelectionBar, toggled } from "./GoogleSelection";
 import { FolderIcon } from "./Icons";
 import { ZoomableImage } from "./ImageViewer";
 import { openExternal } from "./Markdown";
@@ -27,6 +29,7 @@ const SOURCES: readonly Crumb[] = [
   { id: "root", name: "내 드라이브" },
   { id: "sharedWithMe", name: "공유 문서함" },
   { id: undefined, name: "최근 파일" },
+  { id: "trash", name: "휴지통" },
 ];
 
 const isFolder = (file: GoogleFile) => file.mime_type === FOLDER_MIME;
@@ -41,7 +44,13 @@ interface CachedDriveList {
   nextPage?: string;
 }
 
-export function DrivePane({ online }: { online: boolean }) {
+interface DrivePaneProps {
+  online: boolean;
+  canModify: boolean;
+  onOpenSettings: () => void;
+}
+
+export function DrivePane({ online, canModify, onOpenSettings }: DrivePaneProps) {
   const [path, setPath] = useState<Crumb[]>([SOURCES[0]!]);
   const [searchInput, setSearchInput] = useState("");
   const [query, setQuery] = useState("");
@@ -53,6 +62,10 @@ export function DrivePane({ online }: { online: boolean }) {
   const [moreError, setMoreError] = useState("");
   const [selected, setSelected] = useState<GoogleFile>();
   const [revision, setRevision] = useState(0);
+  const [picked, setPicked] = useState<ReadonlySet<string>>(new Set());
+  const [working, setWorking] = useState(false);
+  const [moving, setMoving] = useState(false);
+  const [actionError, setActionError] = useState("");
   const listSeq = useRef(0);
   const listCache = useRef(new BoundedCache<CachedDriveList>(CACHE_LIMIT, LIST_CACHE_TTL_MS));
   const previewCache = useRef(new BoundedCache<string>(CACHE_LIMIT, PREVIEW_CACHE_TTL_MS));
@@ -60,6 +73,7 @@ export function DrivePane({ online }: { online: boolean }) {
   const reload = () => {
     listCache.current.clear();
     previewCache.current.clear();
+    setActionError("");
     setRevision((n) => n + 1);
   };
 
@@ -79,6 +93,10 @@ export function DrivePane({ online }: { online: boolean }) {
     const cached = listCache.current.get(listKey);
     const switchedKey = prevListKey.current !== listKey;
     prevListKey.current = listKey;
+    if (switchedKey) {
+      setPicked(new Set());
+      setMoving(false);
+    }
     setLoadingMore(false);
     setMoreError("");
     if (cached) {
@@ -154,8 +172,51 @@ export function DrivePane({ online }: { online: boolean }) {
     setQuery("");
     setSearchInput("");
   };
+  const inTrash = !query && source.id === "trash";
+  // Only what is still listed counts as picked.
+  const pickedIds = (files ?? []).filter((f) => picked.has(f.id)).map((f) => f.id);
+
+  /** Changes files, then asks for the list again. */
+  const run = async (action: () => Promise<unknown>, gone: (id: string) => boolean) => {
+    if (!online || working) return;
+    setActionError("");
+    setWorking(true);
+    try {
+      await action();
+      listCache.current.clear();
+      previewCache.current.clear();
+      setFiles((prev) => prev?.filter((f) => !gone(f.id)));
+      setSelected((prev) => (prev && gone(prev.id) ? undefined : prev));
+      setPicked(new Set());
+      setRevision((n) => n + 1);
+    } catch (e) {
+      // Some may have changed all the same.
+      reload();
+      setActionError((e as Error).message);
+    } finally {
+      setWorking(false);
+    }
+  };
+
+  const modify = (change: { move_to?: string; trash?: boolean }) => {
+    const ids = new Set(pickedIds);
+    // Moved files stay among those found or recent.
+    const leaves = change.trash !== undefined || (!query && !!folderId && change.move_to !== folderId);
+    void run(
+      () => api.google({ action: "modify_drive", ids: [...ids], ...change }),
+      (id) => leaves && ids.has(id),
+    );
+  };
+
+  const emptyTrash = () =>
+    void run(
+      () => api.google({ action: "empty_drive_trash" }),
+      () => true,
+    );
+
   const open = (file: GoogleFile) => {
-    if (!isFolder(file)) setSelected(file);
+    // What is in a trashed folder cannot be listed by itself.
+    if (!isFolder(file) || inTrash) setSelected(file);
     // Where a found folder is in the drive is not known.
     else goTo([...(query ? [source] : path), { id: file.id, name: file.name }]);
   };
@@ -244,6 +305,29 @@ export function DrivePane({ online }: { online: boolean }) {
         </nav>
       )}
 
+      {!canModify && (
+        <div className="flex items-center justify-between gap-2 border-b border-line bg-raised/60 px-4 py-1.5 text-xs text-muted">
+          <span>이동·휴지통 기능을 사용하려면 계정 설정에서 Google을 다시 연결해 주세요.</span>
+          <button type="button" onClick={onOpenSettings} className={BUTTON}>
+            계정 설정
+          </button>
+        </div>
+      )}
+      {actionError && (
+        <div className="flex items-center justify-between gap-2 border-b border-danger/30 bg-danger/10 px-4 py-1.5 text-xs text-danger">
+          <span>{actionError}</span>
+          <button type="button" onClick={() => setActionError("")} className="hover:underline">
+            닫기
+          </button>
+        </div>
+      )}
+      {inTrash && (
+        <EmptyTrashBar
+          disabled={!online || working || !canModify || !(files?.length || nextPage)}
+          onEmpty={emptyTrash}
+        />
+      )}
+
       <SplitPane
         storageKey="kame-google-drive-split"
         left={
@@ -262,13 +346,45 @@ export function DrivePane({ online }: { online: boolean }) {
               </div>
             ) : (
               <>
+                {canModify && files.length > 0 && (
+                  <SelectionBar
+                    total={files.length}
+                    count={pickedIds.length}
+                    onAll={(all) => setPicked(new Set(all ? files.map((f) => f.id) : []))}
+                    onClear={() => setPicked(new Set())}
+                  >
+                    {inTrash ? (
+                      <button type="button" disabled={!online || working} onClick={() => modify({ trash: false })} className={BUTTON}>
+                        복원
+                      </button>
+                    ) : (
+                      <>
+                        <button type="button" disabled={!online || working} onClick={() => setMoving(true)} className={BUTTON}>
+                          이동
+                        </button>
+                        <button type="button" disabled={!online || working} onClick={() => modify({ trash: true })} className={BUTTON}>
+                          휴지통
+                        </button>
+                      </>
+                    )}
+                  </SelectionBar>
+                )}
                 <ul className="divide-y divide-line">
                   {files.map((file) => (
-                    <li key={file.id}>
+                    <li key={file.id} className="flex items-center">
+                      {canModify && (
+                        <input
+                          type="checkbox"
+                          checked={picked.has(file.id)}
+                          onChange={() => setPicked((prev) => toggled(prev, file.id))}
+                          aria-label={`${file.name} 선택`}
+                          className="ml-3.5 shrink-0"
+                        />
+                      )}
                       <button
                         type="button"
                         onClick={() => open(file)}
-                        className={`flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition-colors ${
+                        className={`flex min-w-0 flex-1 items-center gap-2.5 px-3.5 py-2.5 text-left transition-colors ${
                           selected?.id === file.id ? "bg-shell-deep/35" : "hover:bg-raised"
                         }`}
                       >
@@ -282,7 +398,7 @@ export function DrivePane({ online }: { online: boolean }) {
                             <span className="shrink-0 tabular-nums">{file.modified_at.slice(0, 10)}</span>
                           </span>
                         </span>
-                        {isFolder(file) && (
+                        {isFolder(file) && !inTrash && (
                           <span aria-hidden className="text-base text-muted">
                             ›
                           </span>
@@ -313,6 +429,17 @@ export function DrivePane({ online }: { online: boolean }) {
           )
         }
       />
+      {moving && pickedIds.length > 0 && (
+        <DriveFolderPicker
+          excluded={new Set(pickedIds)}
+          current={query ? undefined : folderId}
+          onClose={() => setMoving(false)}
+          onPick={(to) => {
+            setMoving(false);
+            modify({ move_to: to });
+          }}
+        />
+      )}
     </div>
   );
 }

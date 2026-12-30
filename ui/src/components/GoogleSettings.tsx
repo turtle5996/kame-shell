@@ -140,6 +140,7 @@ function AccountCard({ account, online, active, onChange }: AccountProps) {
     !account.mail && "메일",
     account.mail && (!account.mail_modify || !account.mail_delete) && "메일 정리·삭제",
     !account.drive && "드라이브",
+    account.drive && !account.drive_modify && "드라이브 정리",
   ].filter(Boolean);
 
   return (
@@ -184,7 +185,7 @@ function AccountCard({ account, online, active, onChange }: AccountProps) {
             두면 7일마다 연결이 끊깁니다.
           </p>
           <p>3. OAuth 클라이언트를 “데스크톱 앱” 유형으로 만들어 ID와 보안 비밀번호를 아래에 붙여 넣습니다.</p>
-          <p>메일은 읽기 및 정리(별표·보관·휴지통·삭제), 드라이브는 읽기만, 캘린더는 일정 추가·변경·삭제까지 허용합니다. 정보는 메인 호스트에만 저장됩니다.</p>
+          <p>메일은 읽기 및 정리(별표·보관·휴지통·삭제), 드라이브는 읽기 및 정리(이동·휴지통), 캘린더는 일정 추가·변경·삭제까지 허용합니다. 정보는 메인 호스트에만 저장됩니다.</p>
         </div>
         <div className="grid grid-cols-2 gap-3">
           <Labeled label="클라이언트 ID">

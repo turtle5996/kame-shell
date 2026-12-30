@@ -51,6 +51,21 @@ pub enum Google {
     },
     /// Print a mail.
     ReadMail { id: String },
+    /// Star/unstar, mark read/unread, archive/unarchive, or trash/untrash mails.
+    ModifyMail {
+        #[arg(required = true)]
+        ids: Vec<String>,
+        #[arg(long)]
+        starred: Option<bool>,
+        #[arg(long)]
+        unread: Option<bool>,
+        #[arg(long)]
+        archive: Option<bool>,
+        #[arg(long)]
+        trash: Option<bool>,
+    },
+    /// Permanently delete all mail in Trash.
+    EmptyMailTrash,
     /// Find files by name or content, by default the latest.
     Drive {
         query: Vec<String>,
@@ -59,6 +74,18 @@ pub enum Google {
     },
     /// Print the text of a file.
     ReadFile { id: String },
+    /// Move files and folders, or trash/untrash them.
+    ModifyDrive {
+        #[arg(required = true)]
+        ids: Vec<String>,
+        /// The ID of a folder, or `root`.
+        #[arg(long)]
+        move_to: Option<String>,
+        #[arg(long)]
+        trash: Option<bool>,
+    },
+    /// Permanently delete all files in the Drive trash.
+    EmptyDriveTrash,
 }
 
 #[derive(Args)]
@@ -96,6 +123,12 @@ impl From<Google> for GoogleRequest {
             Google::Delete { id, calendar } => Self::DeleteEvent { id, calendar },
             Google::Mail { query, limit } => Self::Mail { query: words(query), limit },
             Google::ReadMail { id } => Self::ReadMail { id },
+            Google::ModifyMail { ids, starred, unread, archive, trash } => {
+                Self::ModifyMail { id: String::new(), ids, starred, unread, archive, trash }
+            }
+            Google::EmptyMailTrash => Self::EmptyMailTrash,
+            Google::ModifyDrive { ids, move_to, trash } => Self::ModifyDrive { ids, move_to, trash },
+            Google::EmptyDriveTrash => Self::EmptyDriveTrash,
             Google::Drive { query, limit } => Self::Drive {
                 query: words(query),
                 limit,

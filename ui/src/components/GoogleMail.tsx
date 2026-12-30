@@ -12,6 +12,7 @@ import {
 import type { GoogleMail, GoogleMailAttachment } from "../types";
 import { BlobDownload } from "./BlobDownload";
 import { ArchiveIcon, InboxIcon, RestoreIcon, StarIcon, TrashIcon } from "./Icons";
+import { EmptyTrashBar, SelectionBar, toggled } from "./GoogleSelection";
 import { ImageLightboxModal } from "./ImageViewer";
 import { MailHtml } from "./MailHtml";
 import { openExternal } from "./Markdown";
@@ -59,6 +60,10 @@ export function MailPane({ online, canModify, canDelete, onOpenSettings }: MailP
   const [detailError, setDetailError] = useState("");
   const [resizing, setResizing] = useState(false);
   const [revision, setRevision] = useState(0);
+  const [picked, setPicked] = useState<ReadonlySet<string>>(new Set());
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const selectedRef = useRef(selectedId);
+  selectedRef.current = selectedId;
   const detailSeq = useRef(0);
   const listCache = useRef(new BoundedCache<GoogleMail[]>(CACHE_LIMIT, LIST_CACHE_TTL_MS));
   const detailCache = useRef(new BoundedCache<{ mail: GoogleMail; fallbackText: string }>(CACHE_LIMIT, DETAIL_CACHE_TTL_MS));
@@ -82,6 +87,7 @@ export function MailPane({ online, canModify, canDelete, onOpenSettings }: MailP
     const cached = listCache.current.get(listKey);
     const switchedKey = prevListKey.current !== listKey;
     prevListKey.current = listKey;
+    if (switchedKey) setPicked(new Set());
     if (cached) {
       setMails(cached.value);
       setListError("");
@@ -169,7 +175,7 @@ export function MailPane({ online, canModify, canDelete, onOpenSettings }: MailP
   };
 
   const modifyMail = async (target: GoogleMail, patch: MailPatch) => {
-    if (!online || busyId) return;
+    if (!online || busyId || bulkBusy) return;
     if (!canModify) {
       setActionError("메일 정리 기능을 사용하려면 계정 설정에서 Google을 다시 연결해 권한을 허용해 주세요.");
       return;
@@ -207,29 +213,70 @@ export function MailPane({ online, canModify, canDelete, onOpenSettings }: MailP
     }
   };
 
-  const deleteMail = async (target: GoogleMail) => {
-    if (!online || busyId) return;
-    if (!canDelete) {
-      setActionError("영구 삭제 기능을 사용하려면 계정 설정에서 Google을 다시 연결해 주세요.");
-      return;
-    }
+  // Only what is still listed counts as picked.
+  const pickedIds = (mails ?? []).filter((m) => picked.has(m.id)).map((m) => m.id);
+  const working = bulkBusy || busyId !== undefined;
+  const inTrash = preset === "trash";
+
+  const closeDetail = () => {
+    detailSeq.current++;
+    setDetailLoading(false);
+    setDetailError("");
+    setSelectedId(undefined);
+    setDetail(undefined);
+  };
+
+  /** Runs what changes many mails at once, then asks for the list again. */
+  const runBulk = async (action: () => Promise<unknown>, done: () => void) => {
+    if (!online || working) return;
     setActionError("");
-    setBusyId(target.id);
+    setBulkBusy(true);
     try {
-      await api.google({ action: "delete_mail", id: target.id });
+      await action();
       listCache.current.clear();
-      detailCache.current.delete(target.id);
-      setMails((prev) => prev?.filter((m) => m.id !== target.id));
-      if (selectedId === target.id) {
-        setSelectedId(undefined);
-        setDetail(undefined);
-      }
+      done();
+      setPicked(new Set());
+      setRevision((n) => n + 1);
     } catch (e) {
+      // Some may have changed all the same.
+      reload();
       setActionError((e as Error).message);
     } finally {
-      setBusyId(undefined);
+      setBulkBusy(false);
     }
   };
+
+  const modifyPicked = (patch: MailPatch) => {
+    const ids = pickedIds;
+    void runBulk(
+      () => api.google({ action: "modify_mail", ids, ...patch }),
+      () => {
+        const changed = new Set(ids);
+        ids.forEach((id) => detailCache.current.delete(id));
+        setMails((prev) =>
+          prev?.flatMap((m) => {
+            if (!changed.has(m.id)) return [m];
+            const next = applyPatchToMail(m, patch);
+            return leavesCurrentFilter(next) ? [] : [next];
+          }),
+        );
+        const open = mails?.find((m) => m.id === selectedRef.current);
+        if (!open || !changed.has(open.id)) return;
+        if (leavesCurrentFilter(applyPatchToMail(open, patch))) closeDetail();
+        else setDetail((prev) => prev && { ...prev, mail: applyPatchToMail(prev.mail, patch) });
+      },
+    );
+  };
+
+  const emptyTrash = () =>
+    void runBulk(
+      () => api.google({ action: "empty_mail_trash" }),
+      () => {
+        detailCache.current.clear();
+        setMails([]);
+        closeDetail();
+      },
+    );
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -294,7 +341,7 @@ export function MailPane({ online, canModify, canDelete, onOpenSettings }: MailP
       </div>
       {!canModify && (
         <div className="flex items-center justify-between gap-2 border-b border-line bg-raised/60 px-4 py-1.5 text-xs text-muted">
-          <span>별표·보관함·휴지통·삭제 기능을 사용하려면 계정 설정에서 Google을 다시 연결해 주세요.</span>
+          <span>별표·보관함·휴지통 기능을 사용하려면 계정 설정에서 Google을 다시 연결해 주세요.</span>
           <button type="button" onClick={onOpenSettings} className={BUTTON}>
             계정 설정
           </button>
@@ -307,6 +354,14 @@ export function MailPane({ online, canModify, canDelete, onOpenSettings }: MailP
             닫기
           </button>
         </div>
+      )}
+
+      {inTrash && (
+        <EmptyTrashBar
+          disabled={!online || working || !canDelete || !mails?.length}
+          hint={canDelete ? undefined : "휴지통을 비우려면 계정 설정에서 Google을 다시 연결해 주세요."}
+          onEmpty={emptyTrash}
+        />
       )}
 
       <SplitPane
@@ -327,6 +382,37 @@ export function MailPane({ online, canModify, canDelete, onOpenSettings }: MailP
                 <Empty>메일이 없습니다.</Empty>
               </div>
             ) : (
+              <>
+              {canModify && (
+                <SelectionBar
+                  total={mails.length}
+                  count={pickedIds.length}
+                  onAll={(all) => setPicked(new Set(all ? mails.map((m) => m.id) : []))}
+                  onClear={() => setPicked(new Set())}
+                >
+                  {(inTrash
+                    ? [["복원", { trash: false }] as const]
+                    : [
+                        preset === "archive"
+                          ? (["받은편지함", { archive: false }] as const)
+                          : (["보관", { archive: true }] as const),
+                        ["읽음", { unread: false }] as const,
+                        ["안 읽음", { unread: true }] as const,
+                        ["휴지통", { trash: true }] as const,
+                      ]
+                  ).map(([label, patch]) => (
+                    <button
+                      key={label}
+                      type="button"
+                      disabled={!online || working}
+                      onClick={() => modifyPicked(patch)}
+                      className={ICON_ACTION}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </SelectionBar>
+              )}
               <ul className="divide-y divide-line">
                 {mails.map((mail) => {
                   const sender = formatSender(mail.from);
@@ -339,9 +425,18 @@ export function MailPane({ online, canModify, canDelete, onOpenSettings }: MailP
                         selected ? "bg-shell-deep/35" : "hover:bg-raised"
                       }`}
                     >
+                      {canModify && (
+                        <input
+                          type="checkbox"
+                          checked={picked.has(mail.id)}
+                          onChange={() => setPicked((prev) => toggled(prev, mail.id))}
+                          aria-label={`${mail.subject} 선택`}
+                          className="mx-1.5 mt-1.5 shrink-0"
+                        />
+                      )}
                       <button
                         type="button"
-                        disabled={!online || busyId === mail.id}
+                        disabled={!online || working}
                         aria-label={starred ? "별표 해제" : "별표 추가"}
                         title={starred ? "별표 해제" : "별표 추가"}
                         onClick={() => void modifyMail(mail, { starred: !starred })}
@@ -381,6 +476,7 @@ export function MailPane({ online, canModify, canDelete, onOpenSettings }: MailP
                   );
                 })}
               </ul>
+              </>
             )}
           </div>
         }
@@ -406,11 +502,10 @@ export function MailPane({ online, canModify, canDelete, onOpenSettings }: MailP
                 fallbackText={detail.fallbackText}
                 resizing={resizing}
                 online={online}
-                busy={busyId === detail.mail.id}
+                busy={bulkBusy || busyId === detail.mail.id}
                 inTrash={Boolean(detail.mail.trashed) || preset === "trash"}
                 inArchive={preset === "archive" || detail.mail.in_inbox === false}
                 onModify={(patch) => void modifyMail(detail.mail, patch)}
-                onDelete={() => void deleteMail(detail.mail)}
               />
             )}
           </div>
@@ -433,7 +528,6 @@ interface MailDetailProps {
   inTrash: boolean;
   inArchive: boolean;
   onModify: (patch: MailPatch) => void;
-  onDelete: () => void;
 }
 
 function MailDetail({
@@ -445,10 +539,8 @@ function MailDetail({
   inTrash,
   inArchive,
   onModify,
-  onDelete,
 }: MailDetailProps) {
   const [mode, setMode] = useState<"html" | "text">("html");
-  const [confirmDelete, setConfirmDelete] = useState(false);
   const starred = Boolean(mail.starred);
   const html = mode === "html" ? mail.html_body : null;
   // The sender may have given no name.
@@ -482,48 +574,15 @@ function MailDetail({
               {mail.unread ? "읽음" : "안 읽음"}
             </button>
             {inTrash ? (
-              <>
-                <button
-                  type="button"
-                  disabled={!online || busy}
-                  onClick={() => onModify({ trash: false })}
-                  className={ICON_ACTION}
-                >
-                  <RestoreIcon size={13} />
-                  복원
-                </button>
-                {confirmDelete ? (
-                  <span className="flex items-center gap-1 rounded-md border border-danger/40 bg-danger/10 px-2 py-0.5 text-xs">
-                    <span className="text-danger">영구 삭제?</span>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => setConfirmDelete(false)}
-                      className="px-1 text-muted hover:text-text"
-                    >
-                      취소
-                    </button>
-                    <button
-                      type="button"
-                      disabled={!online || busy}
-                      onClick={onDelete}
-                      className="px-1 font-medium text-danger hover:underline"
-                    >
-                      삭제
-                    </button>
-                  </span>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={!online || busy}
-                    onClick={() => setConfirmDelete(true)}
-                    className={`${ICON_ACTION} border-danger/40 text-danger hover:bg-danger/10 hover:text-danger`}
-                  >
-                    <TrashIcon size={13} />
-                    영구 삭제
-                  </button>
-                )}
-              </>
+              <button
+                type="button"
+                disabled={!online || busy}
+                onClick={() => onModify({ trash: false })}
+                className={ICON_ACTION}
+              >
+                <RestoreIcon size={13} />
+                복원
+              </button>
             ) : (
               <>
                 <button
