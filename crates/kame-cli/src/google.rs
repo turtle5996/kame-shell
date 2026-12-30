@@ -96,7 +96,12 @@ impl From<Google> for GoogleRequest {
             Google::Delete { id, calendar } => Self::DeleteEvent { id, calendar },
             Google::Mail { query, limit } => Self::Mail { query: words(query), limit },
             Google::ReadMail { id } => Self::ReadMail { id },
-            Google::Drive { query, limit } => Self::Drive { query: words(query), limit },
+            Google::Drive { query, limit } => Self::Drive {
+                query: words(query),
+                limit,
+                folder_id: None,
+                page_token: None,
+            },
             Google::ReadFile { id } => Self::ReadFile { id },
         }
     }

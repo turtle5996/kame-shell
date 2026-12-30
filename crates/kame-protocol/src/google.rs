@@ -82,6 +82,13 @@ pub enum GoogleRequest {
         query: Option<String>,
         #[serde(default)]
         limit: Option<u32>,
+        /// Lists this folder instead, unless there is a `query`. Also `root` or
+        /// `sharedWithMe`.
+        #[serde(default)]
+        folder_id: Option<String>,
+        /// The `next_page_token` of the page before.
+        #[serde(default)]
+        page_token: Option<String>,
     },
     ReadFile {
         id: String,
@@ -111,6 +118,9 @@ pub struct GoogleReply {
     pub mails: Vec<GoogleMail>,
     #[serde(default)]
     pub files: Vec<GoogleFile>,
+    /// Given when there are more files.
+    #[serde(default)]
+    pub next_page_token: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -146,6 +156,26 @@ pub struct GoogleMail {
     pub body: Option<String>,
     #[serde(default)]
     pub attachments: Vec<String>,
+    /// The page as it was sent, with its inline images in it. Not sanitized.
+    #[serde(default)]
+    pub html_body: Option<String>,
+    #[serde(default)]
+    pub attachment_items: Vec<GoogleMailAttachment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GoogleMailAttachment {
+    pub id: String,
+    /// Empty when the sender gave none.
+    pub filename: String,
+    pub mime_type: String,
+    #[serde(default)]
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub content_id: Option<String>,
+    /// Whether it is meant to be shown within the mail.
+    #[serde(default)]
+    pub inline: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -157,4 +187,9 @@ pub struct GoogleFile {
     pub link: Option<String>,
     #[serde(default)]
     pub content: Option<String>,
+    /// In bytes; folders and Google's own formats have none.
+    #[serde(default)]
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub parents: Vec<String>,
 }

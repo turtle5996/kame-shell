@@ -1,0 +1,369 @@
+import { useEffect, useRef, useState } from "react";
+import { api } from "../api";
+import {
+  driveKindLabel,
+  FOLDER_MIME,
+  formatFileSize,
+  isPreviewableImageMime,
+  isWorkspaceMime,
+  stripAiWarning,
+} from "../google";
+import type { GoogleFile } from "../types";
+import { BlobDownload } from "./BlobDownload";
+import { FolderIcon } from "./Icons";
+import { ZoomableImage } from "./ImageViewer";
+import { openExternal } from "./Markdown";
+import { BUTTON, Empty, LoadError } from "./SettingsParts";
+import { SplitPane } from "./SplitPane";
+
+/** A place in the path. The recent files are in no folder. */
+interface Crumb {
+  id?: string;
+  name: string;
+}
+
+const SOURCES: readonly Crumb[] = [
+  { id: "root", name: "내 드라이브" },
+  { id: "sharedWithMe", name: "공유 문서함" },
+  { id: undefined, name: "최근 파일" },
+];
+
+const isFolder = (file: GoogleFile) => file.mime_type === FOLDER_MIME;
+
+export function DrivePane({ online }: { online: boolean }) {
+  const [path, setPath] = useState<Crumb[]>([SOURCES[0]!]);
+  const [searchInput, setSearchInput] = useState("");
+  const [query, setQuery] = useState("");
+  const [files, setFiles] = useState<GoogleFile[]>();
+  const [nextPage, setNextPage] = useState<string>();
+  const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [error, setError] = useState("");
+  const [moreError, setMoreError] = useState("");
+  const [selected, setSelected] = useState<GoogleFile>();
+  const [revision, setRevision] = useState(0);
+  const listSeq = useRef(0);
+  const reload = () => setRevision((n) => n + 1);
+
+  const source = path[0]!;
+  const folderId = path.at(-1)!.id;
+  // A search is across the whole drive.
+  const request = {
+    action: "drive",
+    limit: 100,
+    ...(query ? { query } : folderId && { folder_id: folderId }),
+  } as const;
+
+  // The files of another place must not be there to click on meanwhile.
+  useEffect(() => {
+    setFiles(undefined);
+  }, [folderId, query]);
+
+  useEffect(() => {
+    if (!online) return;
+    const seq = ++listSeq.current;
+    setLoading(true);
+    setLoadingMore(false);
+    setNextPage(undefined);
+    setError("");
+    setMoreError("");
+    api
+      .google(request)
+      .then(
+        (reply) => {
+          if (listSeq.current !== seq) return;
+          setFiles(reply.files ?? []);
+          setNextPage(reply.next_page_token ?? undefined);
+        },
+        (e: Error) => {
+          if (listSeq.current === seq) setError(e.message);
+        },
+      )
+      .finally(() => {
+        if (listSeq.current === seq) setLoading(false);
+      });
+    return () => {
+      listSeq.current++;
+    };
+  }, [online, folderId, query, revision]);
+
+  const loadMore = () => {
+    if (!nextPage || loadingMore) return;
+    const seq = listSeq.current;
+    setLoadingMore(true);
+    setMoreError("");
+    api
+      .google({ ...request, page_token: nextPage })
+      .then(
+        (reply) => {
+          if (listSeq.current !== seq) return;
+          setFiles((prev = []) => {
+            const known = new Set(prev.map((f) => f.id));
+            return [...prev, ...(reply.files ?? []).filter((f) => !known.has(f.id))];
+          });
+          setNextPage(reply.next_page_token ?? undefined);
+        },
+        (e: Error) => {
+          if (listSeq.current === seq) setMoreError(e.message);
+        },
+      )
+      .finally(() => {
+        if (listSeq.current === seq) setLoadingMore(false);
+      });
+  };
+
+  const goTo = (next: Crumb[]) => {
+    setPath(next);
+    setQuery("");
+    setSearchInput("");
+  };
+  const open = (file: GoogleFile) => {
+    if (!isFolder(file)) setSelected(file);
+    // Where a found folder is in the drive is not known.
+    else goTo([...(query ? [source] : path), { id: file.id, name: file.name }]);
+  };
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex flex-wrap items-center gap-2 border-b border-line bg-panel px-4 py-2.5">
+        <div className="flex gap-1.5">
+          {SOURCES.map((item) => {
+            const active = !query && source.id === item.id;
+            return (
+              <button
+                key={item.name}
+                type="button"
+                aria-pressed={active}
+                onClick={() => goTo([item])}
+                className={`${BUTTON} ${active ? "border-shell/70 text-shell" : ""}`}
+              >
+                {item.name}
+              </button>
+            );
+          })}
+        </div>
+        <form
+          className="flex min-w-52 flex-1 items-center gap-1.5 sm:max-w-sm"
+          onSubmit={(e) => {
+            e.preventDefault();
+            setQuery(searchInput.trim());
+          }}
+        >
+          <input
+            type="search"
+            value={searchInput}
+            onChange={(e) => {
+              setSearchInput(e.target.value);
+              if (e.target.value === "") setQuery("");
+            }}
+            placeholder="드라이브 전체 검색"
+            aria-label="드라이브 전체 검색"
+            className="min-w-0 flex-1 rounded-md border border-line bg-ink px-2.5 py-1 text-xs placeholder:text-muted"
+          />
+          <button type="submit" disabled={!online} className={BUTTON}>
+            검색
+          </button>
+        </form>
+        <button type="button" disabled={!online || loading} onClick={reload} className={`${BUTTON} ml-auto`}>
+          {loading ? "불러오는 중…" : "새로고침"}
+        </button>
+      </div>
+
+      {!query && (source.id === "root" || path.length > 1) && (
+        <nav
+          aria-label="폴더 경로"
+          className="flex items-center gap-2 border-b border-line bg-panel/60 px-4 py-1.5 text-xs"
+        >
+          {path.length > 1 && (
+            <button type="button" onClick={() => goTo(path.slice(0, -1))} className={BUTTON}>
+              ↑ 상위 폴더
+            </button>
+          )}
+          <ol className="flex min-w-0 flex-wrap items-center gap-1">
+            {path.map((crumb, i) => {
+              const last = i === path.length - 1;
+              return (
+                <li key={`${i}-${crumb.id}`} className="flex min-w-0 items-center gap-1">
+                  {i > 0 && (
+                    <span aria-hidden className="text-muted">
+                      ›
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    disabled={last}
+                    aria-current={last ? "location" : undefined}
+                    onClick={() => goTo(path.slice(0, i + 1))}
+                    className={`max-w-56 truncate rounded px-1 py-0.5 ${
+                      last ? "font-medium text-text" : "text-muted hover:bg-raised hover:text-text"
+                    }`}
+                  >
+                    {crumb.name}
+                  </button>
+                </li>
+              );
+            })}
+          </ol>
+        </nav>
+      )}
+
+      <SplitPane
+        storageKey="kame-google-drive-split"
+        left={
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            {error ? (
+              <div className="p-3">
+                <LoadError what="파일 목록을" error={error} onRetry={reload} />
+              </div>
+            ) : !files ? (
+              <div className="p-6">
+                <Empty>{online ? "불러오는 중…" : "서버에 연결되면 표시됩니다."}</Empty>
+              </div>
+            ) : files.length === 0 && !nextPage ? (
+              <div className="p-6">
+                <Empty>{query ? "검색된 파일이 없습니다." : "파일이 없습니다."}</Empty>
+              </div>
+            ) : (
+              <>
+                <ul className="divide-y divide-line">
+                  {files.map((file) => (
+                    <li key={file.id}>
+                      <button
+                        type="button"
+                        onClick={() => open(file)}
+                        className={`flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition-colors ${
+                          selected?.id === file.id ? "bg-shell-deep/35" : "hover:bg-raised"
+                        }`}
+                      >
+                        {isFolder(file) && <FolderIcon className="text-shell" />}
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-xs font-medium text-text">{file.name}</span>
+                          <span className="mt-0.5 flex items-center justify-between gap-2 text-[11px] text-muted">
+                            <span className="truncate">
+                              {[driveKindLabel(file.mime_type), formatFileSize(file.size)].filter(Boolean).join(" · ")}
+                            </span>
+                            <span className="shrink-0 tabular-nums">{file.modified_at.slice(0, 10)}</span>
+                          </span>
+                        </span>
+                        {isFolder(file) && (
+                          <span aria-hidden className="text-base text-muted">
+                            ›
+                          </span>
+                        )}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+                {nextPage && (
+                  <div className="space-y-2 p-3 text-center text-xs">
+                    {moreError && <p className="text-danger">{moreError}</p>}
+                    <button type="button" disabled={!online || loadingMore} onClick={loadMore} className={BUTTON}>
+                      {loadingMore ? "불러오는 중…" : "더 불러오기"}
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        }
+        right={
+          selected ? (
+            <DrivePreview key={selected.id} file={selected} />
+          ) : (
+            <div className="flex-1 bg-panel/40 p-5">
+              <Empty>목록에서 파일을 선택하면 미리보기가 표시됩니다.</Empty>
+            </div>
+          )
+        }
+      />
+    </div>
+  );
+}
+
+type Preview = { kind: "image"; blob: Blob; url: string } | { kind: "text"; text: string };
+
+function DrivePreview({ file }: { file: GoogleFile }) {
+  const [preview, setPreview] = useState<Preview>();
+  const [error, setError] = useState("");
+  const [revision, setRevision] = useState(0);
+  const { id, link, name } = file;
+  const image = isPreviewableImageMime(file.mime_type);
+
+  useEffect(() => {
+    const abort = new AbortController();
+    let url: string | undefined;
+    const load = async (): Promise<Preview | undefined> => {
+      if (!image) {
+        const reply = await api.google({ action: "read_file", id });
+        return { kind: "text", text: reply.files?.[0]?.content ?? stripAiWarning(reply.text) };
+      }
+      const blob = await api.googleDriveMediaBlob(id, abort.signal);
+      if (abort.signal.aborted) return undefined;
+      url = URL.createObjectURL(blob);
+      return { kind: "image", blob, url };
+    };
+    setError("");
+    load().then(
+      (found) => {
+        if (!abort.signal.aborted) setPreview(found);
+      },
+      (e: Error) => {
+        if (!abort.signal.aborted) setError(e.message);
+      },
+    );
+    return () => {
+      abort.abort();
+      if (url) URL.revokeObjectURL(url);
+      setPreview(undefined);
+    };
+  }, [id, image, revision]);
+
+  return (
+    <article className="flex min-h-0 flex-1 flex-col bg-panel/40">
+      <header className="flex flex-wrap items-center gap-2 border-b border-line px-5 py-3">
+        <div className="min-w-0 flex-1 basis-48">
+          <h2 title={name} className="selectable truncate text-base font-semibold">
+            {name}
+          </h2>
+          <p className="text-xs text-muted">
+            {[driveKindLabel(file.mime_type), formatFileSize(file.size), `수정 ${file.modified_at.slice(0, 10)}`]
+              .filter(Boolean)
+              .join(" · ")}
+          </p>
+        </div>
+        {!isWorkspaceMime(file.mime_type) && (
+          <BlobDownload
+            name={name}
+            load={async () => (preview?.kind === "image" ? preview.blob : await api.googleDriveMediaBlob(id))}
+          />
+        )}
+        {link && (
+          <button type="button" onClick={() => openExternal(link)} className={BUTTON}>
+            브라우저에서 열기
+          </button>
+        )}
+      </header>
+      {preview?.kind === "image" ? (
+        <ZoomableImage
+          src={preview.url}
+          alt={name}
+          metaSuffix={formatFileSize(preview.blob.size)}
+          padding={24}
+          variant="pane"
+        />
+      ) : (
+        <div className="min-h-0 flex-1 overflow-y-auto p-5">
+          {error ? (
+            <LoadError what="파일 내용을" error={error} onRetry={() => setRevision((n) => n + 1)} />
+          ) : !preview ? (
+            <Empty>파일 내용을 불러오는 중…</Empty>
+          ) : (
+            <div className="selectable mx-auto max-w-3xl text-xs leading-6 break-words whitespace-pre-wrap text-text">
+              {preview.text}
+            </div>
+          )}
+        </div>
+      )}
+    </article>
+  );
+}

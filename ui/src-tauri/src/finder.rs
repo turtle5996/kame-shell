@@ -1,5 +1,6 @@
 //! Shows files and folders of this machine in its file manager, and saves downloads.
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::{
     path::{Path, PathBuf},
     process::Command,
@@ -13,7 +14,6 @@ pub async fn save_download(
     url: String,
     filename: String,
 ) -> Result<String, String> {
-    let dir = app.path().download_dir().map_err(|e| format!("다운로드 폴더를 찾을 수 없습니다: {e}"))?;
     let response = reqwest::get(&url)
         .await
         .map_err(|e| format!("파일을 받지 못했습니다: {e}"))?;
@@ -21,12 +21,26 @@ pub async fn save_download(
         return Err(format!("다운로드 실패 ({})", response.status()));
     }
     let bytes = response.bytes().await.map_err(|e| format!("파일을 읽지 못했습니다: {e}"))?;
-    let safe_name = sanitize_filename(&filename);
-    let dest = unique_path(&dir, &safe_name);
-    let saved = dest.clone();
+    save(&app, &bytes, &filename)
+}
+
+/// Like `save_download`, for data the page already has.
+#[tauri::command(async)]
+pub fn save_bytes(
+    app: tauri::AppHandle,
+    data_base64: String,
+    filename: String,
+) -> Result<String, String> {
+    let bytes = STANDARD.decode(data_base64).map_err(|e| format!("파일을 읽지 못했습니다: {e}"))?;
+    save(&app, &bytes, &filename)
+}
+
+fn save(app: &tauri::AppHandle, bytes: &[u8], filename: &str) -> Result<String, String> {
+    let dir = app.path().download_dir().map_err(|e| format!("다운로드 폴더를 찾을 수 없습니다: {e}"))?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("다운로드 폴더를 만들 수 없습니다: {e}"))?;
-    std::fs::write(&dest, &bytes).map_err(|e| format!("파일을 저장하지 못했습니다: {e}"))?;
-    Ok(saved.to_string_lossy().into_owned())
+    let dest = unique_path(&dir, &sanitize_filename(filename));
+    std::fs::write(&dest, bytes).map_err(|e| format!("파일을 저장하지 못했습니다: {e}"))?;
+    Ok(dest.to_string_lossy().into_owned())
 }
 
 fn sanitize_filename(name: &str) -> String {

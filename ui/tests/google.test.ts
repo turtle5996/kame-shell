@@ -19,6 +19,12 @@ const {
   buildEventRequest,
   formatSender,
   formatMailDate,
+  sanitizeMailHtml,
+  isPreviewableImageMime,
+  buildMonthGrid,
+  eventsForDay,
+  formatFileSize,
+  splitLinks,
 } = await vite.ssrLoadModule("/src/google.ts");
 
 const timedEvent: GoogleEvent = {
@@ -115,4 +121,92 @@ test("formatSender and formatMailDate format display labels cleanly", () => {
   assert.equal(formatMailDate("2026-12-30T09:05:00+09:00", now), "09:05");
   assert.equal(formatMailDate("2026-12-28T09:05:00+09:00", now), "12. 28.");
   assert.equal(formatMailDate("2025-11-01T09:05:00+09:00", now), "2025. 11. 1.");
+});
+
+test("sanitizeMailHtml removes what could run and keeps the content", () => {
+  const clean = sanitizeMailHtml(
+    `<style>p{color:red}</style><script>alert(1)</script><noscript>x</noscript><meta http-equiv="refresh" content="0">
+    <base href="https://evil.example"><iframe src="https://evil.example"></iframe><object data="x"></object><embed src="x">
+    <form action="https://evil.example"><p onclick="alert(1)" class="a">본문</p></form>
+    <img src="data:image/png;base64,AAAA" onerror=alert(1)><img src="cid:logo">`,
+  );
+  assert.doesNotMatch(clean, /<\/?(script|noscript|meta|base|iframe|object|embed|form)\b|alert|evil/i);
+  assert.match(clean, /<style>p\{color:red\}<\/style>/);
+  assert.match(clean, /<p class="a">본문<\/p>/);
+  assert.match(clean, /src="data:image\/png;base64,AAAA"/);
+  assert.match(clean, /src="cid:logo"/);
+});
+
+test("sanitizeMailHtml blocks unsafe addresses, however they are written", () => {
+  for (const url of [
+    "javascript:alert(1)",
+    " JaVaScRiPt:alert(1)",
+    "java\nscript:alert(1)",
+    "&#106;avascript:alert(1)",
+    "&#x6a;avascript&colon;alert(1)",
+    "vbscript:x",
+    "data:text/html,<b>x</b>",
+  ]) {
+    assert.doesNotMatch(sanitizeMailHtml(`<a href="${url}">x</a>`), /href/, url);
+  }
+  for (const url of ["https://a.example/?q=1", "http://a.example", "mailto:a@b.c", "tel:123", "#top"]) {
+    assert.ok(sanitizeMailHtml(`<a href="${url}">x</a>`).includes(`href="${url}"`), url);
+  }
+  assert.doesNotMatch(sanitizeMailHtml(`<td background='javascript:x'><a target=_top>x</a>`), /background|target/);
+  assert.doesNotMatch(sanitizeMailHtml("<scr<script></script>ipt>alert(1)</script>"), /<script/i);
+});
+
+test("isPreviewableImageMime only takes the images a browser shows safely", () => {
+  for (const mime of ["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/avif", "IMAGE/PNG"]) {
+    assert.equal(isPreviewableImageMime(mime), true, mime);
+  }
+  for (const mime of ["image/svg+xml", "image/heic", "application/pdf", ""]) {
+    assert.equal(isPreviewableImageMime(mime), false, mime);
+  }
+});
+
+test("buildMonthGrid covers whole weeks from Sunday", () => {
+  const january = buildMonthGrid(2026, 0, "2026-01-31");
+  assert.equal(january.length, 35);
+  assert.deepEqual(january[0], { isoDate: "2025-12-28", day: 28, inMonth: false, isToday: false, weekday: 0 });
+  assert.deepEqual(january.at(-1), { isoDate: "2026-01-31", day: 31, inMonth: true, isToday: true, weekday: 6 });
+  // 28 days that start on a Sunday, and 31 that start on a Saturday.
+  assert.equal(buildMonthGrid(2026, 1).length, 35);
+  assert.equal(buildMonthGrid(2026, 7).length, 42);
+  const december = buildMonthGrid(2026, 11, "2026-12-30");
+  assert.equal(december.at(-1).isoDate, "2027-01-02");
+  assert.equal(december.filter((d: { inMonth: boolean }) => d.inMonth).length, 31);
+});
+
+test("eventsForDay finds events of one and of several days", () => {
+  const events = [timedEvent, allDayEvent];
+  const ids = (day: string, from = events) => eventsForDay(from, day).map((e: GoogleEvent) => e.id);
+  assert.deepEqual(ids("2026-01-30"), []);
+  assert.deepEqual(ids("2026-01-31"), ["e2", "e1"]);
+  assert.deepEqual(ids("2026-02-01"), ["e2"]);
+  assert.deepEqual(ids("2026-02-02"), ["e2"]);
+  assert.deepEqual(ids("2026-02-03"), []);
+
+  const night = { ...timedEvent, start: "2026-01-31T22:00:00+09:00", end: "2026-02-01T00:00:00+09:00" };
+  assert.deepEqual(ids("2026-01-31", [night]), ["e1"]);
+  assert.deepEqual(ids("2026-02-01", [night]), []);
+  assert.deepEqual(ids("2026-02-01", [{ ...night, end: "2026-02-01T00:30:00+09:00" }]), ["e1"]);
+});
+
+test("formatFileSize is short, and empty when the size is not known", () => {
+  assert.equal(formatFileSize(), "");
+  assert.equal(formatFileSize(null), "");
+  assert.equal(formatFileSize(0), "0 B");
+  assert.equal(formatFileSize(1536), "1.5 KB");
+  assert.equal(formatFileSize(25 * 1024 * 1024), "25 MB");
+});
+
+test("splitLinks leaves the punctuation around addresses", () => {
+  assert.deepEqual(splitLinks("보기 (https://a.example/x?y=1). 끝"), [
+    { text: "보기 (" },
+    { text: "https://a.example/x?y=1", href: "https://a.example/x?y=1" },
+    { text: "). 끝" },
+  ]);
+  assert.equal(splitLinks("https://a.example/b_(c)")[0].href, "https://a.example/b_(c)");
+  assert.deepEqual(splitLinks("주소 없음"), [{ text: "주소 없음" }]);
 });

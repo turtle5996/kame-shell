@@ -199,7 +199,12 @@ pub(super) async fn run_tool(core: &AppState, call: &ToolCall, ctx: &LiveContext
                 },
                 "mail" => GoogleRequest::Mail { query: optional("query"), limit: number("limit") },
                 "read_mail" => GoogleRequest::ReadMail { id: argument("id")? },
-                "drive" => GoogleRequest::Drive { query: optional("query"), limit: number("limit") },
+                "drive" => GoogleRequest::Drive {
+                    query: optional("query"),
+                    limit: number("limit"),
+                    folder_id: None,
+                    page_token: None,
+                },
                 "read_file" => GoogleRequest::ReadFile { id: argument("id")? },
                 _ => {
                     return Err(AppError::bad_request(

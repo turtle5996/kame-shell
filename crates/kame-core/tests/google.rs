@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use axum::{
     extract::{Request, State},
     http::StatusCode as Status,
+    response::{IntoResponse, Response},
     routing::any,
     Json, Router,
 };
@@ -44,9 +45,24 @@ struct Google {
     /// The access tokens given out so far; only the latest is valid.
     tokens: Mutex<u32>,
     withdrawn: Mutex<bool>,
+    /// Whether the user consents to that as well.
+    drive: Mutex<bool>,
 }
 
-async fn stand_in(State(google): State<Arc<Google>>, request: Request) -> (Status, Json<Value>) {
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\xff";
+
+async fn stand_in(State(google): State<Arc<Google>>, request: Request) -> Response {
+    let query = request.uri().query().unwrap_or_default();
+    if request.uri().path() == "/drive/files/pic" && query.contains("alt=media") {
+        return PNG.into_response();
+    }
+    if request.uri().path() == "/drive/files/big" && query.contains("alt=media") {
+        return vec![0; 15 * 1024 * 1024 + 1].into_response();
+    }
+    json_reply(google, request).await.into_response()
+}
+
+async fn json_reply(google: Arc<Google>, request: Request) -> (Status, Json<Value>) {
     let what = format!("{} {}", request.method(), request.uri().path());
     let query = request.uri().query().unwrap_or_default().to_owned();
     let auth = request.headers().get("authorization").map(|v| v.to_str().unwrap().to_owned());
@@ -62,6 +78,12 @@ async fn stand_in(State(google): State<Arc<Google>>, request: Request) -> (Statu
         let scope = "openid https://www.googleapis.com/auth/calendar.events \
                      https://www.googleapis.com/auth/calendar.calendarlist.readonly \
                      https://www.googleapis.com/auth/gmail.readonly";
+        let drive = if *google.drive.lock().unwrap() {
+            " https://www.googleapis.com/auth/drive.readonly"
+        } else {
+            ""
+        };
+        let scope = format!("{scope}{drive}");
         return (
             Status::OK,
             Json(json!({"access_token": format!("access-{tokens}"), "refresh_token": "refresh",
@@ -105,6 +127,37 @@ async fn stand_in(State(google): State<Arc<Google>>, request: Request) -> (Statu
                 {"mimeType": "text/html", "body": {"data": "PHA-7JWI64WVPC9wPg=="}},
                 {"mimeType": "application/pdf", "filename": "a.pdf", "body": {"attachmentId": "x"}},
             ]}}),
+        "GET /mail/messages/m2" => json!({
+            "id": "m2", "snippet": "", "payload": {"mimeType": "multipart/mixed", "parts": [
+                {"mimeType": "multipart/related", "parts": [
+                    // <p>hi</p><img src="cid:logo@x"><img src="CID:dot%40x"><img src="cid:svg@x">
+                    {"mimeType": "text/html", "body": {"data": "PHA-aGk8L3A-PGltZyBzcmM9ImNpZDpsb2dvQHgiPjxpbWcgc3JjPSJDSUQ6ZG90JTQweCI-PGltZyBzcmM9ImNpZDpzdmdAeCI-"}},
+                    {"mimeType": "image/png", "filename": "logo.png", "headers": [
+                        {"name": "Content-Id", "value": "<logo@x>"},
+                        {"name": "Content-Disposition", "value": "inline; filename=logo.png"},
+                    ], "body": {"attachmentId": "a1", "size": 9}},
+                    {"mimeType": "image/gif", "filename": "", "headers": [
+                        {"name": "Content-ID", "value": "<dot@x>"},
+                    ], "body": {"data": "R0lG"}},
+                    {"mimeType": "image/svg+xml", "filename": "", "headers": [
+                        {"name": "Content-ID", "value": "<svg@x>"},
+                    ], "body": {"data": "R0lG"}},
+                ]},
+                {"mimeType": "application/pdf", "filename": "a.pdf", "headers": [
+                    {"name": "Content-Disposition", "value": "attachment; filename=a.pdf"},
+                ], "body": {"attachmentId": "a2", "size": 3}},
+            ]}}),
+        "GET /mail/messages/m2/attachments/a1" => json!({"size": 9, "data": "iVBORw0KGgr_"}),
+        "GET /drive/files" => json!({"nextPageToken": "p3", "files": [
+            {"id": "d1", "name": "폴더", "mimeType": "application/vnd.google-apps.folder",
+             "modifiedTime": "2026-01-31T00:00:00Z", "parents": ["root1"]},
+            {"id": "pic", "name": "a.png", "mimeType": "image/png",
+             "modifiedTime": "2026-01-31T00:00:00Z", "size": "9", "parents": ["root1"]},
+        ]}),
+        "GET /drive/files/pic" => json!({"id": "pic", "name": "a.png", "mimeType": "image/png"}),
+        "GET /drive/files/big" => json!({"id": "big", "name": "b", "mimeType": "video/mp4"}),
+        "GET /drive/files/d1" => json!({"id": "d1", "name": "폴더",
+            "mimeType": "application/vnd.google-apps.folder"}),
         _ => return (Status::NOT_FOUND, Json(json!({"error": {"message": "Not Found"}}))),
     };
     (Status::OK, Json(reply))
@@ -141,6 +194,18 @@ impl Server {
         let request = self.client.request(method, url).bearer_auth(TOKEN).json(&body);
         let response = request.send().await.unwrap();
         (response.status(), response.json().await.unwrap_or_default())
+    }
+
+    /// The status, type, other headers that matter, and content.
+    async fn download(&self, path: &str) -> (StatusCode, String, String, Vec<u8>) {
+        let url = format!("http://{}/api/v1{path}", self.address);
+        let response = self.client.get(url).bearer_auth(TOKEN).send().await.unwrap();
+        let header = |name: &str| {
+            response.headers().get(name).map(|v| v.to_str().unwrap()).unwrap_or_default().to_owned()
+        };
+        let kind = header("content-type");
+        let others = format!("{}; {}", header("x-content-type-options"), header("cache-control"));
+        (response.status(), kind, others, response.bytes().await.unwrap().to_vec())
     }
 
     async fn ask(&self, body: Value) -> (StatusCode, Value) {
@@ -309,4 +374,112 @@ async fn followers_use_the_account_of_the_main_host() {
     let url = format!("http://{}/api/v1/google", laptop.address);
     let reply = laptop.client.post(url).json(&json!({"action": "brief"})).send().await.unwrap();
     assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn pages_of_mail_have_their_images() {
+    let server = connected("hub").await;
+    let (status, reply) = server.ask(json!({"action": "read_mail", "id": "m2"})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let mail = &reply["mails"][0];
+    assert_eq!(
+        mail["html_body"],
+        "<p>hi</p><img src=\"data:image/png;base64,iVBORw0KGgr/\">\
+         <img src=\"data:image/gif;base64,R0lG\"><img src=\"cid:svg@x\">"
+    );
+    assert_eq!(mail["body"], "hi");
+    assert_eq!(mail["attachments"], json!(["logo.png", "a.pdf"]));
+    assert_eq!(
+        mail["attachment_items"],
+        json!([
+            {"id": "a1", "filename": "logo.png", "mime_type": "image/png", "size": 9,
+             "content_id": "logo@x", "inline": true},
+            {"id": "a2", "filename": "a.pdf", "mime_type": "application/pdf", "size": 3,
+             "content_id": null, "inline": false},
+        ])
+    );
+    assert!(!reply["text"].as_str().unwrap().contains("base64"), "{reply}");
+}
+
+#[tokio::test]
+async fn folders_are_listed_page_by_page() {
+    let server = Server::start("hub").await;
+    *server.google.drive.lock().unwrap() = true;
+    let consent = server.consent().await;
+    server.browse(&format!("code=c&state={}", consent["state"])).await;
+    let sent = || -> HashMap<String, String> {
+        let query = server.seen("GET /drive/files").pop().unwrap().1;
+        let url = Url::parse(&format!("http://x/?{query}")).unwrap();
+        url.query_pairs().into_owned().collect()
+    };
+
+    let page = json!({"action": "drive", "folder_id": "root", "page_token": "p2", "limit": 500});
+    let (status, reply) = server.ask(page).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["next_page_token"], "p3");
+    assert_eq!((&reply["files"][0]["size"], &reply["files"][1]["size"]), (&Value::Null, &json!(9)));
+    assert_eq!(reply["files"][1]["parents"], json!(["root1"]));
+    let query = sent();
+    assert_eq!(query["q"], "trashed = false and 'root' in parents");
+    assert_eq!(query["orderBy"], "folder,modifiedTime desc");
+    assert_eq!((query["pageToken"].as_str(), query["pageSize"].as_str()), ("p2", "100"));
+
+    // Without a folder it still is the latest files.
+    assert_eq!(server.ask(json!({"action": "drive"})).await.0, StatusCode::OK);
+    let query = sent();
+    assert_eq!(query["q"], "trashed = false and mimeType != 'application/vnd.google-apps.folder'");
+    assert_eq!((query["orderBy"].as_str(), query["pageSize"].as_str()), ("modifiedTime desc", "10"));
+    assert!(!query.contains_key("pageToken"));
+    // Words are looked for everywhere.
+    server.ask(json!({"action": "drive", "query": "a", "folder_id": "root"})).await;
+    assert!(sent()["q"].contains("fullText contains 'a'") && !sent().contains_key("orderBy"));
+
+    let bad = json!({"action": "drive", "folder_id": "x' or 'a"});
+    assert_eq!(server.ask(bad).await.0, StatusCode::BAD_REQUEST);
+    let (_, folder) = server.ask(json!({"action": "read_file", "id": "d1"})).await;
+    assert!(folder["text"].as_str().unwrap().ends_with("폴더입니다."), "{folder}");
+}
+
+#[tokio::test]
+async fn files_and_attachments_are_downloaded_also_by_followers() {
+    let hub = Server::start("hub").await;
+    *hub.google.drive.lock().unwrap() = true;
+    let consent = hub.consent().await;
+    hub.browse(&format!("code=c&state={}", consent["state"])).await;
+    let laptop = Server::start("laptop").await;
+    let follow = json!({"main_host_url": format!("http://{}", hub.address), "main_host_token": TOKEN});
+    let (status, body) = laptop.call(Method::PUT, "/failover/config", follow).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let attachment = "/google/mail/m2/attachments/a1";
+    for server in [&hub, &laptop] {
+        let expected = |kind: &str| {
+            let others = "nosniff; private, max-age=300".to_owned();
+            (StatusCode::OK, kind.to_owned(), others, PNG.to_vec())
+        };
+        assert_eq!(server.download("/google/drive/pic/media").await, expected("image/png"));
+        assert_eq!(server.download(attachment).await, expected("application/octet-stream"));
+        let typed = server.download(&format!("{attachment}?mime=image%2Fpng")).await;
+        assert_eq!(typed, expected("image/png"));
+        // It could run scripts here.
+        let page = server.download(&format!("{attachment}?mime=text/html")).await;
+        assert_eq!(page, expected("application/octet-stream"));
+
+        let status = async |path| server.download(path).await.0;
+        assert_eq!(status("/google/drive/d1/media").await, StatusCode::BAD_REQUEST);
+        assert_eq!(status("/google/drive/a%20b/media").await, StatusCode::BAD_REQUEST);
+        assert_eq!(status("/google/drive/big/media").await, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(status("/google/mail/m2/attachments/no").await, StatusCode::NOT_FOUND);
+    }
+    assert!(laptop.google.seen.lock().unwrap().is_empty());
+
+    let url = format!("http://{}/api/v1/google/drive/pic/media", laptop.address);
+    let reply = laptop.client.get(url).send().await.unwrap();
+    assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn downloads_need_consent() {
+    let server = connected("hub").await;
+    assert_eq!(server.download("/google/drive/pic/media").await.0, StatusCode::FORBIDDEN);
 }

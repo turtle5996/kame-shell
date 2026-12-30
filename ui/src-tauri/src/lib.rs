@@ -293,6 +293,7 @@ pub fn run() {
             capture_screen_frame,
             finder::reveal_in_finder,
             finder::save_download,
+            finder::save_bytes,
             macos::macos_permissions,
             macos::open_macos_privacy,
             overlay::overlay_toggle,

@@ -15,7 +15,7 @@ use crate::{
 };
 use axum::{
     body::Bytes,
-    extract::{RawQuery, Request, State},
+    extract::{Path, Query, RawQuery, Request, State},
     http::{header, HeaderMap, Method, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -25,6 +25,7 @@ use axum::{
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use kame_protocol::*;
 use reqwest::{redirect::Policy, Client, Url};
+use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{sqlite::SqliteRow, Row};
@@ -49,6 +50,9 @@ const KNOWN_FOR: Duration = Duration::from_secs(5 * 60);
 const UNKNOWN_FOR: Duration = Duration::from_secs(10);
 const MAX_JSON: usize = 32 * 1024 * 1024;
 const MAX_FORWARDED: usize = 1024 * 1024;
+/// Of a file or an attachment, and of any answer of the Main Host.
+pub(super) const MAX_MEDIA: usize = 15 * 1024 * 1024;
+const UNKNOWN_TYPE: &str = "application/octet-stream";
 
 const CALENDAR: &str = "https://www.googleapis.com/auth/calendar.events";
 const CALENDAR_LIST: &str = "https://www.googleapis.com/auth/calendar.calendarlist.readonly";
@@ -485,6 +489,8 @@ pub fn routes(core: AppState) -> Router<AppState> {
         .route("/integrations/google/connect", post(connect))
         .route("/integrations/google/callback", post(callback))
         .route("/google", post(answer))
+        .route("/google/drive/{id}/media", get(drive_media))
+        .route("/google/mail/{id}/attachments/{attachment_id}", get(mail_attachment))
         .route_layer(middleware::from_fn_with_state(core, forward))
 }
 
@@ -502,16 +508,70 @@ async fn forward(State(core): State<AppState>, request: Request, next: Next) -> 
     let Some(host) = failover::followed(&core).await? else {
         return Ok(next.run(request).await);
     };
-    let (method, path) = (request.method().clone(), request.uri().path().to_owned());
+    let method = request.method().clone();
+    let path = request.uri().path_and_query().map_or("/", |path| path.as_str()).to_owned();
     let body = axum::body::to_bytes(request.into_body(), MAX_FORWARDED).await;
     let body: Bytes = body.map_err(|_| AppError::bad_request("the request is too large"))?;
     let request = host.request(method, &path).header(FORWARDED, "1").timeout(FORWARD_TIMEOUT);
     let request = request.header(header::CONTENT_TYPE, "application/json").body(body);
-    let reply = host.send(request).await?;
-    if let Some(connected) = reply["connected"].as_bool() {
-        *core.google.there.lock().unwrap() = Some((connected, Instant::now()));
+    let (headers, bytes) = host.fetch(request, MAX_MEDIA).await?;
+    let kind = headers.get(header::CONTENT_TYPE).and_then(|kind| kind.to_str().ok());
+    let kind = kind.unwrap_or_default();
+    if kind.starts_with("application/json") {
+        let reply: Value = serde_json::from_slice(&bytes).map_err(|_| host.unrecognized())?;
+        if let Some(connected) = reply["connected"].as_bool() {
+            *core.google.there.lock().unwrap() = Some((connected, Instant::now()));
+        }
+        return Ok(Json(reply).into_response());
     }
-    Ok(Json(reply).into_response())
+    // Anything else, such as a page, comes from something in front of it.
+    if kind != UNKNOWN_TYPE && safe_image(kind).is_none() {
+        return Err(host.unrecognized());
+    }
+    let mut response = bytes.into_response();
+    for name in [header::CONTENT_TYPE, header::X_CONTENT_TYPE_OPTIONS, header::CACHE_CONTROL] {
+        if let Some(value) = headers.get(&name) {
+            response.headers_mut().insert(name, value.clone());
+        }
+    }
+    Ok(response)
+}
+
+/// The type of an image that cannot run scripts, unlike SVG.
+fn safe_image(mime_type: &str) -> Option<&'static str> {
+    let given = mime_type.split(';').next().unwrap_or_default().trim();
+    ["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/avif"]
+        .into_iter()
+        .find(|safe| given.eq_ignore_ascii_case(safe))
+}
+
+/// Others wrote it, so a browser may show it as an image or not at all.
+fn media(mime_type: &str, bytes: Vec<u8>) -> Response {
+    let headers = [
+        (header::CONTENT_TYPE, safe_image(mime_type).unwrap_or(UNKNOWN_TYPE)),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::CACHE_CONTROL, "private, max-age=300"),
+    ];
+    (headers, bytes).into_response()
+}
+
+async fn drive_media(State(core): State<AppState>, Path(id): Path<String>) -> Result<Response> {
+    let (mime_type, bytes) = data::drive_media(&core, &id).await?;
+    Ok(media(&mime_type, bytes))
+}
+
+#[derive(Deserialize)]
+struct MediaQuery {
+    mime: Option<String>,
+}
+
+async fn mail_attachment(
+    State(core): State<AppState>,
+    Path((id, attachment_id)): Path<(String, String)>,
+    Query(query): Query<MediaQuery>,
+) -> Result<Response> {
+    let bytes = data::mail_attachment(&core, &id, &attachment_id).await?;
+    Ok(media(query.mime.as_deref().unwrap_or_default(), bytes))
 }
 
 /// Does what an AI or the user asks for, on whichever server has the account.

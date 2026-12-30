@@ -1,18 +1,19 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { api } from "../api";
 import {
   buildEventRequest,
-  driveKindLabel,
+  buildMonthGrid,
   eventDay,
   eventFormDefaults,
+  eventsForDay,
   formatEventTime,
-  formatMailDate,
-  formatSender,
   localIsoDate,
-  stripAiWarning,
   type EventFormValues,
+  type MonthDay,
 } from "../google";
-import type { GoogleAccount, GoogleEvent, GoogleFile, GoogleMail, GoogleReply } from "../types";
+import type { GoogleAccount, GoogleEvent, GoogleReply } from "../types";
+import { DrivePane } from "./GoogleDrive";
+import { MailPane } from "./GoogleMail";
 import { openExternal } from "./Markdown";
 import { BUTTON, Empty, FIELD, Labeled, LoadError, OutcomeText, PRIMARY, useJob } from "./SettingsParts";
 
@@ -30,12 +31,6 @@ const DAYS = [
   [30, "30일"],
 ] as const;
 
-const MAIL_FILTERS = [
-  { id: "unread", label: "안 읽은 메일", query: undefined },
-  { id: "inbox", label: "받은편지함", query: "in:inbox" },
-  { id: "recent", label: "최근 7일", query: "newer_than:7d" },
-] as const;
-
 const dayFormat = new Intl.DateTimeFormat("ko", {
   month: "long",
   day: "numeric",
@@ -47,6 +42,27 @@ function formatEventDay(day: string): string {
   const ms = Date.parse(day);
   return Number.isNaN(ms) ? day : dayFormat.format(new Date(ms));
 }
+
+const VIEW_KEY = "kame-google-calendar-view";
+type CalendarView = "calendar" | "list";
+
+const VIEWS: readonly { id: CalendarView; label: string }[] = [
+  { id: "calendar", label: "달력" },
+  { id: "list", label: "목록" },
+];
+
+const loadView = (): CalendarView => {
+  try {
+    return localStorage.getItem(VIEW_KEY) === "list" ? "list" : "calendar";
+  } catch {
+    return "calendar";
+  }
+};
+
+const WEEKDAYS = ["일", "월", "화", "수", "목", "금", "토"];
+const PILLS_PER_DAY = 3;
+
+const eventKey = (event: GoogleEvent) => `${event.calendar}/${event.id}`;
 
 interface Props {
   online: boolean;
@@ -172,6 +188,14 @@ export function GoogleView({ online, onBack, onOpenGoogleSettings }: Props) {
 }
 
 function CalendarPane({ online }: { online: boolean }) {
+  const [view, setView] = useState(loadView);
+  const [selectedDay, setSelectedDay] = useState(() => localIsoDate());
+  const [month, setMonth] = useState(() => {
+    const now = new Date();
+    return { year: now.getFullYear(), index: now.getMonth() };
+  });
+  const today = localIsoDate();
+  const grid = useMemo(() => buildMonthGrid(month.year, month.index, today), [month, today]);
   const [days, setDays] = useState(7);
   const [queryInput, setQueryInput] = useState("");
   const [query, setQuery] = useState("");
@@ -185,17 +209,28 @@ function CalendarPane({ online }: { online: boolean }) {
   const [revision, setRevision] = useState(0);
   const { working, outcome, run, clear } = useJob<"save" | "delete">();
   const reload = () => setRevision((n) => n + 1);
+  const editorForm = useRef<HTMLFormElement>(null);
+
+  // The list starts today, which is what a request without `from` does.
+  const from = view === "calendar" ? grid[0]!.isoDate : undefined;
+  const lastDay = new Date();
+  lastDay.setDate(lastDay.getDate() + days - 1);
+  const to = view === "calendar" ? grid.at(-1)!.isoDate : localIsoDate(lastDay);
+
+  // It is above the calendar, which may be scrolled.
+  useEffect(() => {
+    if (editor) editorForm.current?.scrollIntoView({ block: "nearest" });
+  }, [editor]);
 
   useEffect(() => {
     if (!online) return;
     let current = true;
     setLoading(true);
-    const last = new Date();
-    last.setDate(last.getDate() + days - 1);
     api
       .google({
         action: "events",
-        to: localIsoDate(last),
+        ...(from && { from }),
+        to,
         ...(query && { query }),
       })
       .then(
@@ -214,12 +249,30 @@ function CalendarPane({ online }: { online: boolean }) {
     return () => {
       current = false;
     };
-  }, [online, days, query, revision]);
+  }, [online, from, to, query, revision]);
 
-  const openCreate = () => {
+  const chooseView = (next: CalendarView) => {
+    if (next === view) return;
+    setFound(undefined);
+    setView(next);
+    try {
+      localStorage.setItem(VIEW_KEY, next);
+    } catch {
+      // Without storage it lasts until the view closes.
+    }
+  };
+
+  const showMonth = (year: number, monthIndex: number) => {
+    const first = new Date(year, monthIndex, 1);
+    const firstDay = localIsoDate(first);
+    setMonth({ year: first.getFullYear(), index: first.getMonth() });
+    setSelectedDay(today.slice(0, 7) === firstDay.slice(0, 7) ? today : firstDay);
+  };
+
+  const openCreate = (day?: string) => {
     clear();
     setFormError("");
-    setForm(eventFormDefaults());
+    setForm(eventFormDefaults(undefined, day));
     setEditor({ mode: "create" });
   };
 
@@ -258,22 +311,89 @@ function CalendarPane({ online }: { online: boolean }) {
 
   const events = found?.events ?? [];
 
+  const eventActions = (event: GoogleEvent) => {
+    if (!event.writable) return null;
+    const key = eventKey(event);
+    return (
+      <div className="flex shrink-0 items-center gap-2 pt-0.5 text-xs">
+        <button
+          type="button"
+          disabled={!online || working !== undefined}
+          onClick={() => openEdit(event)}
+          className="text-muted hover:text-text disabled:opacity-40"
+        >
+          수정
+        </button>
+        <button
+          type="button"
+          disabled={!online || working !== undefined}
+          onClick={() => (doomed === key ? remove(event) : setDoomed(key))}
+          onBlur={() => setDoomed(undefined)}
+          className={`disabled:opacity-40 ${
+            doomed === key ? "text-danger" : "text-muted hover:text-danger"
+          }`}
+        >
+          {doomed === key ? "정말 삭제" : "삭제"}
+        </button>
+      </div>
+    );
+  };
+
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex flex-wrap items-center gap-2 border-b border-line bg-panel px-4 py-2.5">
-        <div className="flex gap-1.5">
-          {DAYS.map(([n, label]) => (
+        <div role="group" aria-label="보기" className="flex gap-0.5 rounded-lg border border-line bg-ink p-0.5 text-xs">
+          {VIEWS.map((item) => (
             <button
-              key={n}
+              key={item.id}
               type="button"
-              aria-pressed={days === n}
-              onClick={() => setDays(n)}
-              className={`${BUTTON} ${days === n ? "border-shell/70 text-shell" : ""}`}
+              aria-pressed={view === item.id}
+              onClick={() => chooseView(item.id)}
+              className={`rounded-md px-2.5 py-0.5 ${
+                view === item.id ? "bg-shell-deep/60 font-medium text-text" : "text-muted hover:text-text"
+              }`}
             >
-              {label}
+              {item.label}
             </button>
           ))}
         </div>
+        {view === "calendar" ? (
+          <div className="flex items-center gap-1.5">
+            <button type="button" onClick={() => showMonth(month.year, month.index - 1)} className={BUTTON}>
+              &lt; 이전
+            </button>
+            <h2 aria-live="polite" className="min-w-24 text-center text-sm font-semibold tabular-nums">
+              {month.year}년 {month.index + 1}월
+            </h2>
+            <button type="button" onClick={() => showMonth(month.year, month.index + 1)} className={BUTTON}>
+              다음 &gt;
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const now = new Date();
+                showMonth(now.getFullYear(), now.getMonth());
+              }}
+              className={BUTTON}
+            >
+              오늘
+            </button>
+          </div>
+        ) : (
+          <div className="flex gap-1.5">
+            {DAYS.map(([n, label]) => (
+              <button
+                key={n}
+                type="button"
+                aria-pressed={days === n}
+                onClick={() => setDays(n)}
+                className={`${BUTTON} ${days === n ? "border-shell/70 text-shell" : ""}`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
         <form
           className="flex min-w-48 flex-1 items-center gap-1.5 sm:max-w-xs"
           onSubmit={(e) => {
@@ -300,18 +420,19 @@ function CalendarPane({ online }: { online: boolean }) {
           <button type="button" disabled={!online || loading} onClick={reload} className={BUTTON}>
             {loading ? "불러오는 중…" : "새로고침"}
           </button>
-          <button type="button" disabled={!online} onClick={openCreate} className={PRIMARY}>
+          <button type="button" disabled={!online} onClick={() => openCreate(view === "calendar" ? selectedDay : undefined)} className={PRIMARY}>
             + 일정 추가
           </button>
         </div>
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto p-4">
-        <div className="mx-auto max-w-4xl space-y-4">
+        <div className={`mx-auto space-y-4 ${view === "calendar" ? "max-w-7xl" : "max-w-4xl"}`}>
           {outcome && <OutcomeText outcome={outcome} />}
 
           {editor && (
             <form
+              ref={editorForm}
               onSubmit={submitForm}
               className="space-y-3 rounded-xl border border-shell/40 bg-panel p-4"
             >
@@ -443,15 +564,31 @@ function CalendarPane({ online }: { online: boolean }) {
             <LoadError what="일정을" error={error} onRetry={reload} />
           ) : !found ? (
             <Empty>{online ? "불러오는 중…" : "서버에 연결되면 표시됩니다."}</Empty>
+          ) : view === "calendar" ? (
+            <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_18rem]">
+              <MonthGrid
+                grid={grid}
+                events={events}
+                selectedDay={selectedDay}
+                onSelect={setSelectedDay}
+                onCreate={(day) => online && openCreate(day)}
+              />
+              <DayPanel
+                day={selectedDay}
+                events={eventsForDay(events, selectedDay)}
+                online={online}
+                onCreate={() => openCreate(selectedDay)}
+                actions={eventActions}
+              />
+            </div>
           ) : events.length === 0 ? (
             <Empty>{query ? "검색된 일정이 없습니다." : "이 기간에 일정이 없습니다."}</Empty>
           ) : (
             <div className="divide-y divide-line rounded-xl border border-line bg-panel">
               {events.map((event, i) => {
-                const key = `${event.calendar}/${event.id}`;
                 const showDay = i === 0 || eventDay(events[i - 1]!) !== eventDay(event);
                 return (
-                  <div key={key} className="flex items-start gap-4 px-4 py-3">
+                  <div key={eventKey(event)} className="flex items-start gap-4 px-4 py-3">
                     <span className="w-28 shrink-0 pt-0.5 text-xs font-medium text-muted">
                       {showDay && formatEventDay(eventDay(event))}
                     </span>
@@ -478,29 +615,7 @@ function CalendarPane({ online }: { online: boolean }) {
                         </p>
                       )}
                     </div>
-                    {event.writable && (
-                      <div className="flex shrink-0 items-center gap-2 pt-0.5 text-xs">
-                        <button
-                          type="button"
-                          disabled={!online || working !== undefined}
-                          onClick={() => openEdit(event)}
-                          className="text-muted hover:text-text disabled:opacity-40"
-                        >
-                          수정
-                        </button>
-                        <button
-                          type="button"
-                          disabled={!online || working !== undefined}
-                          onClick={() => (doomed === key ? remove(event) : setDoomed(key))}
-                          onBlur={() => setDoomed(undefined)}
-                          className={`disabled:opacity-40 ${
-                            doomed === key ? "text-danger" : "text-muted hover:text-danger"
-                          }`}
-                        >
-                          {doomed === key ? "정말 삭제" : "삭제"}
-                        </button>
-                      </div>
-                    )}
+                    {eventActions(event)}
                   </div>
                 );
               })}
@@ -512,431 +627,134 @@ function CalendarPane({ online }: { online: boolean }) {
   );
 }
 
-function MailPane({ online }: { online: boolean }) {
-  const [preset, setPreset] = useState<(typeof MAIL_FILTERS)[number]["id"] | "custom">("unread");
-  const [searchInput, setSearchInput] = useState("");
-  const [customQuery, setCustomQuery] = useState("");
-  const [mails, setMails] = useState<GoogleMail[]>();
-  const [listLoading, setListLoading] = useState(false);
-  const [listError, setListError] = useState("");
-  const [selectedId, setSelectedId] = useState<string>();
-  const [detail, setDetail] = useState<{ mail: GoogleMail; fallbackText: string }>();
-  const [detailLoading, setDetailLoading] = useState(false);
-  const [detailError, setDetailError] = useState("");
-  const [revision, setRevision] = useState(0);
-  const detailSeq = useRef(0);
-  const reload = () => setRevision((n) => n + 1);
+interface MonthGridProps {
+  grid: MonthDay[];
+  events: GoogleEvent[];
+  selectedDay: string;
+  onSelect: (day: string) => void;
+  onCreate: (day: string) => void;
+}
 
-  const activeQuery =
-    preset === "custom"
-      ? customQuery
-      : MAIL_FILTERS.find((f) => f.id === preset)?.query;
-
-  useEffect(() => {
-    if (!online) return;
-    let current = true;
-    setListLoading(true);
-    api
-      .google({
-        action: "mail",
-        limit: 25,
-        ...(activeQuery !== undefined && { query: activeQuery }),
-      })
-      .then(
-        (reply) => {
-          if (!current) return;
-          setMails(reply.mails ?? []);
-          setListError("");
-        },
-        (e: Error) => {
-          if (current) setListError(e.message);
-        },
-      )
-      .finally(() => {
-        if (current) setListLoading(false);
-      });
-    return () => {
-      current = false;
-    };
-  }, [online, activeQuery, revision]);
-
-  const openMail = (mail: GoogleMail) => {
-    setSelectedId(mail.id);
-    setDetailError("");
-    setDetailLoading(true);
-    const seq = ++detailSeq.current;
-    api
-      .google({ action: "read_mail", id: mail.id })
-      .then(
-        (reply) => {
-          if (detailSeq.current !== seq) return;
-          const loaded = reply.mails?.[0] ?? mail;
-          setDetail({ mail: loaded, fallbackText: stripAiWarning(reply.text) });
-        },
-        (e: Error) => {
-          if (detailSeq.current === seq) setDetailError(e.message);
-        },
-      )
-      .finally(() => {
-        if (detailSeq.current === seq) setDetailLoading(false);
-      });
-  };
-
+function MonthGrid({ grid, events, selectedDay, onSelect, onCreate }: MonthGridProps) {
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex flex-wrap items-center gap-2 border-b border-line bg-panel px-4 py-2.5">
-        <div className="flex gap-1.5">
-          {MAIL_FILTERS.map((f) => (
+    <div className="overflow-hidden rounded-xl border border-line bg-panel">
+      <div className="grid grid-cols-7 border-b border-line text-center text-xs text-muted">
+        {WEEKDAYS.map((label, i) => (
+          <span key={label} className={`py-1.5 ${i === 0 ? "text-danger" : ""}`}>
+            {label}
+          </span>
+        ))}
+      </div>
+      <div className="grid grid-cols-7 gap-px bg-line">
+        {grid.map((cell) => {
+          const found = eventsForDay(events, cell.isoDate);
+          const selected = cell.isoDate === selectedDay;
+          return (
             <button
-              key={f.id}
+              key={cell.isoDate}
               type="button"
-              aria-pressed={preset === f.id}
-              onClick={() => {
-                setPreset(f.id);
-                setSearchInput("");
-                setCustomQuery("");
-              }}
-              className={`${BUTTON} ${preset === f.id ? "border-shell/70 text-shell" : ""}`}
+              aria-pressed={selected}
+              aria-current={cell.isToday ? "date" : undefined}
+              aria-label={`${formatEventDay(cell.isoDate)}, 일정 ${found.length}개`}
+              title="더블클릭하면 일정 추가"
+              onClick={() => onSelect(cell.isoDate)}
+              onDoubleClick={() => onCreate(cell.isoDate)}
+              className={`flex min-h-24 min-w-0 flex-col gap-0.5 p-1 text-left select-none ${
+                selected ? "bg-raised ring-1 ring-shell ring-inset" : "bg-panel hover:bg-raised"
+              }`}
             >
-              {f.label}
+              <span
+                className={`flex size-5 items-center justify-center rounded-full text-[11px] tabular-nums ${
+                  cell.isToday
+                    ? "bg-shell-deep font-semibold text-text"
+                    : `${cell.weekday === 0 ? "text-danger" : "text-text"} ${cell.inMonth ? "" : "opacity-40"}`
+                }`}
+              >
+                {cell.day}
+              </span>
+              {found.slice(0, PILLS_PER_DAY).map((event) => (
+                <span
+                  key={eventKey(event)}
+                  className={`w-full truncate rounded px-1 text-[11px] leading-4 ${
+                    event.all_day ? "bg-shell-deep/60 text-text" : "bg-line/60 text-text"
+                  } ${cell.inMonth ? "" : "opacity-50"}`}
+                >
+                  {pillTime(event, cell.isoDate)} {event.title}
+                </span>
+              ))}
+              {found.length > PILLS_PER_DAY && (
+                <span className="px-1 text-[11px] leading-4 text-muted">+{found.length - PILLS_PER_DAY}개 더</span>
+              )}
             </button>
-          ))}
-        </div>
-        <form
-          className="flex min-w-52 flex-1 items-center gap-1.5 sm:max-w-sm"
-          onSubmit={(e) => {
-            e.preventDefault();
-            const q = searchInput.trim();
-            if (!q) {
-              setPreset("unread");
-              setCustomQuery("");
-              return;
-            }
-            setCustomQuery(q);
-            setPreset("custom");
-          }}
-        >
-          <input
-            type="search"
-            value={searchInput}
-            onChange={(e) => {
-              setSearchInput(e.target.value);
-              if (e.target.value === "" && preset === "custom") {
-                setCustomQuery("");
-                setPreset("unread");
-              }
-            }}
-            placeholder="메일 검색 (예: from:kim, 제목)"
-            aria-label="메일 검색"
-            className="min-w-0 flex-1 rounded-md border border-line bg-ink px-2.5 py-1 text-xs placeholder:text-muted"
-          />
-          <button type="submit" disabled={!online} className={BUTTON}>
-            검색
-          </button>
-        </form>
-        <button
-          type="button"
-          disabled={!online || listLoading}
-          onClick={reload}
-          className={`${BUTTON} ml-auto`}
-        >
-          {listLoading ? "불러오는 중…" : "새로고침"}
-        </button>
-      </div>
-
-      <div className="grid min-h-0 flex-1 grid-cols-1 md:grid-cols-[minmax(280px,380px)_1fr]">
-        <div className="min-h-0 overflow-y-auto border-b border-line md:border-r md:border-b-0">
-          {listError ? (
-            <div className="p-3">
-              <LoadError what="메일을" error={listError} onRetry={reload} />
-            </div>
-          ) : !mails ? (
-            <div className="p-6">
-              <Empty>{online ? "불러오는 중…" : "서버에 연결되면 표시됩니다."}</Empty>
-            </div>
-          ) : mails.length === 0 ? (
-            <div className="p-6">
-              <Empty>메일이 없습니다.</Empty>
-            </div>
-          ) : (
-            <ul className="divide-y divide-line">
-              {mails.map((mail) => {
-                const sender = formatSender(mail.from);
-                const selected = selectedId === mail.id;
-                return (
-                  <li key={mail.id}>
-                    <button
-                      type="button"
-                      onClick={() => openMail(mail)}
-                      className={`w-full px-3.5 py-2.5 text-left transition-colors ${
-                        selected ? "bg-shell-deep/35" : "hover:bg-raised"
-                      }`}
-                    >
-                      <div className="flex items-center gap-2">
-                        <span
-                          aria-label={mail.unread ? "안 읽음" : undefined}
-                          className={`size-1.5 shrink-0 rounded-full ${
-                            mail.unread ? "bg-shell" : "bg-transparent"
-                          }`}
-                        />
-                        <span className={`min-w-0 flex-1 truncate text-xs ${mail.unread ? "font-semibold text-text" : "text-muted"}`}>
-                          {sender.name}
-                        </span>
-                        <span className="shrink-0 text-[11px] text-muted tabular-nums">
-                          {formatMailDate(mail.date)}
-                        </span>
-                      </div>
-                      <p className={`mt-0.5 truncate pl-3.5 text-xs ${mail.unread ? "font-semibold text-text" : "text-text/90"}`}>
-                        {mail.subject}
-                      </p>
-                      <p className="mt-0.5 line-clamp-1 pl-3.5 text-[11px] text-muted">
-                        {mail.snippet}
-                      </p>
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </div>
-
-        <div className="min-h-0 overflow-y-auto bg-panel/40 p-5">
-          {detailLoading ? (
-            <Empty>메일 본문을 불러오는 중…</Empty>
-          ) : detailError ? (
-            <LoadError
-              what="메일 본문을"
-              error={detailError}
-              onRetry={() => {
-                const target = mails?.find((m) => m.id === selectedId);
-                if (target) openMail(target);
-              }}
-            />
-          ) : !detail ? (
-            <Empty>목록에서 메일을 선택하면 본문이 표시됩니다.</Empty>
-          ) : (
-            <article className="mx-auto max-w-3xl space-y-4">
-              <header className="space-y-2 border-b border-line pb-4">
-                <h2 className="selectable text-base font-semibold">{detail.mail.subject}</h2>
-                <dl className="space-y-1 text-xs text-muted">
-                  <div className="flex gap-2">
-                    <dt className="w-14 shrink-0">보낸 사람</dt>
-                    <dd className="selectable min-w-0 break-all text-text">{detail.mail.from}</dd>
-                  </div>
-                  {detail.mail.to && (
-                    <div className="flex gap-2">
-                      <dt className="w-14 shrink-0">받는 사람</dt>
-                      <dd className="selectable min-w-0 break-all text-text">{detail.mail.to}</dd>
-                    </div>
-                  )}
-                  <div className="flex gap-2">
-                    <dt className="w-14 shrink-0">날짜</dt>
-                    <dd className="selectable">{detail.mail.date}</dd>
-                  </div>
-                </dl>
-                {detail.mail.attachments && detail.mail.attachments.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5 pt-1">
-                    {detail.mail.attachments.map((name, idx) => (
-                      <span
-                        key={`${name}-${idx}`}
-                        className="rounded-md border border-line bg-ink px-2 py-0.5 text-[11px] text-muted"
-                      >
-                        첨부: {name}
-                      </span>
-                    ))}
-                  </div>
-                )}
-              </header>
-              <div className="selectable whitespace-pre-wrap break-words text-xs leading-6 text-text">
-                {detail.mail.body ?? detail.fallbackText}
-              </div>
-            </article>
-          )}
-        </div>
+          );
+        })}
       </div>
     </div>
   );
 }
 
-function DrivePane({ online }: { online: boolean }) {
-  const [searchInput, setSearchInput] = useState("");
-  const [query, setQuery] = useState("");
-  const [files, setFiles] = useState<GoogleFile[]>();
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
-  const [selectedId, setSelectedId] = useState<string>();
-  const [preview, setPreview] = useState<{ file: GoogleFile; text: string }>();
-  const [previewLoading, setPreviewLoading] = useState(false);
-  const [previewError, setPreviewError] = useState("");
-  const [revision, setRevision] = useState(0);
-  const previewSeq = useRef(0);
-  const reload = () => setRevision((n) => n + 1);
+function pillTime(event: GoogleEvent, day: string): string {
+  if (event.all_day) return "종일";
+  return eventDay(event) === day ? event.start.slice(11, 16) : "계속";
+}
 
-  useEffect(() => {
-    if (!online) return;
-    let current = true;
-    setLoading(true);
-    api
-      .google({
-        action: "drive",
-        limit: 25,
-        ...(query && { query }),
-      })
-      .then(
-        (reply) => {
-          if (!current) return;
-          setFiles(reply.files ?? []);
-          setError("");
-        },
-        (e: Error) => {
-          if (current) setError(e.message);
-        },
-      )
-      .finally(() => {
-        if (current) setLoading(false);
-      });
-    return () => {
-      current = false;
-    };
-  }, [online, query, revision]);
+interface DayPanelProps {
+  day: string;
+  events: GoogleEvent[];
+  online: boolean;
+  onCreate: () => void;
+  actions: (event: GoogleEvent) => ReactNode;
+}
 
-  const openFile = (file: GoogleFile) => {
-    setSelectedId(file.id);
-    setPreviewError("");
-    setPreviewLoading(true);
-    const seq = ++previewSeq.current;
-    api
-      .google({ action: "read_file", id: file.id })
-      .then(
-        (reply) => {
-          if (previewSeq.current !== seq) return;
-          const loaded = reply.files?.[0] ?? file;
-          setPreview({
-            file: loaded,
-            text: loaded.content ?? stripAiWarning(reply.text),
-          });
-        },
-        (e: Error) => {
-          if (previewSeq.current === seq) setPreviewError(e.message);
-        },
-      )
-      .finally(() => {
-        if (previewSeq.current === seq) setPreviewLoading(false);
-      });
-  };
-
+function DayPanel({ day, events, online, onCreate, actions }: DayPanelProps) {
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex flex-wrap items-center gap-2 border-b border-line bg-panel px-4 py-2.5">
-        <form
-          className="flex min-w-52 flex-1 items-center gap-1.5 sm:max-w-sm"
-          onSubmit={(e) => {
-            e.preventDefault();
-            setQuery(searchInput.trim());
-          }}
-        >
-          <input
-            type="search"
-            value={searchInput}
-            onChange={(e) => {
-              setSearchInput(e.target.value);
-              if (e.target.value === "") setQuery("");
-            }}
-            placeholder="드라이브 파일 검색"
-            aria-label="드라이브 파일 검색"
-            className="min-w-0 flex-1 rounded-md border border-line bg-ink px-2.5 py-1 text-xs placeholder:text-muted"
-          />
-          <button type="submit" disabled={!online} className={BUTTON}>
-            검색
-          </button>
-        </form>
+    <section aria-label="선택한 날의 일정" className="rounded-xl border border-line bg-panel">
+      <header className="flex items-center justify-between gap-2 border-b border-line px-4 py-2">
+        <h3 className="text-sm font-semibold">{formatEventDay(day)}</h3>
         <button
           type="button"
-          disabled={!online || loading}
-          onClick={reload}
-          className={`${BUTTON} ml-auto`}
+          disabled={!online}
+          onClick={onCreate}
+          aria-label="이 날에 일정 추가"
+          title="이 날에 일정 추가"
+          className={BUTTON}
         >
-          {loading ? "불러오는 중…" : "새로고침"}
+          +
         </button>
-      </div>
-
-      <div className="grid min-h-0 flex-1 grid-cols-1 md:grid-cols-[minmax(280px,380px)_1fr]">
-        <div className="min-h-0 overflow-y-auto border-b border-line md:border-r md:border-b-0">
-          {error ? (
-            <div className="p-3">
-              <LoadError what="파일 목록을" error={error} onRetry={reload} />
-            </div>
-          ) : !files ? (
-            <div className="p-6">
-              <Empty>{online ? "불러오는 중…" : "서버에 연결되면 표시됩니다."}</Empty>
-            </div>
-          ) : files.length === 0 ? (
-            <div className="p-6">
-              <Empty>파일이 없습니다.</Empty>
-            </div>
-          ) : (
-            <ul className="divide-y divide-line">
-              {files.map((file) => (
-                <li key={file.id}>
-                  <button
-                    type="button"
-                    onClick={() => openFile(file)}
-                    className={`w-full px-3.5 py-2.5 text-left transition-colors ${
-                      selectedId === file.id ? "bg-shell-deep/35" : "hover:bg-raised"
-                    }`}
-                  >
-                    <p className="truncate text-xs font-medium text-text">{file.name}</p>
-                    <p className="mt-0.5 flex items-center justify-between text-[11px] text-muted">
-                      <span className="truncate">{driveKindLabel(file.mime_type)}</span>
-                      <span className="shrink-0 tabular-nums">{file.modified_at.slice(0, 10)}</span>
-                    </p>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
+      </header>
+      {events.length === 0 ? (
+        <div className="p-4">
+          <Empty>일정이 없습니다.</Empty>
         </div>
-
-        <div className="min-h-0 overflow-y-auto bg-panel/40 p-5">
-          {previewLoading ? (
-            <Empty>파일 내용을 불러오는 중…</Empty>
-          ) : previewError ? (
-            <LoadError
-              what="파일 내용을"
-              error={previewError}
-              onRetry={() => {
-                const target = files?.find((f) => f.id === selectedId);
-                if (target) openFile(target);
-              }}
-            />
-          ) : !preview ? (
-            <Empty>목록에서 파일을 선택하면 텍스트 미리보기가 표시됩니다.</Empty>
-          ) : (
-            <article className="mx-auto max-w-3xl space-y-4">
-              <header className="flex flex-wrap items-center justify-between gap-2 border-b border-line pb-3">
-                <div className="min-w-0">
-                  <h2 className="selectable truncate text-base font-semibold">{preview.file.name}</h2>
-                  <p className="text-xs text-muted">
-                    {driveKindLabel(preview.file.mime_type)} · 수정 {preview.file.modified_at.slice(0, 10)}
-                  </p>
-                </div>
-                {preview.file.link && (
+      ) : (
+        <ul className="divide-y divide-line">
+          {events.map((event) => (
+            <li key={eventKey(event)} className="space-y-1 px-4 py-3 text-xs text-muted">
+              <p className="tabular-nums">{formatEventTime(event)}</p>
+              <p className="selectable text-sm font-medium break-words text-text">{event.title}</p>
+              {event.location && <p className="selectable break-words">{event.location}</p>}
+              <p>{event.calendar_name}</p>
+              {event.description && (
+                <p className="selectable max-h-40 overflow-y-auto break-words whitespace-pre-wrap">
+                  {event.description}
+                </p>
+              )}
+              <div className="flex items-center gap-3 pt-1">
+                {event.link && (
                   <button
                     type="button"
-                    onClick={() => preview.file.link && openExternal(preview.file.link)}
-                    className={BUTTON}
+                    onClick={() => event.link && openExternal(event.link)}
+                    className="hover:text-text"
                   >
-                    브라우저에서 열기
+                    Google에서 열기
                   </button>
                 )}
-              </header>
-              <div className="selectable whitespace-pre-wrap break-words text-xs leading-6 text-text">
-                {preview.text}
+                {actions(event)}
               </div>
-            </article>
-          )}
-        </div>
-      </div>
-    </div>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
   );
 }

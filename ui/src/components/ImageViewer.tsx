@@ -36,6 +36,7 @@ export function ZoomableImage({
   variant = "pane",
 }: ZoomableImageProps) {
   const stageRef = useRef<HTMLDivElement>(null);
+  const imgRef = useRef<HTMLImageElement>(null);
   const [stage, setStage] = useState({ w: 0, h: 0 });
   const [natural, setNatural] = useState<{ w: number; h: number } | null>(null);
   const [mode, setMode] = useState<"fit" | "custom">("fit");
@@ -55,7 +56,9 @@ export function ZoomableImage({
 
   // Reset view when image source changes.
   useEffect(() => {
-    setNatural(null);
+    // One that is already here may have loaded before this runs.
+    const img = imgRef.current;
+    setNatural(img?.complete && img.naturalWidth > 0 ? { w: img.naturalWidth, h: img.naturalHeight } : null);
     setMode("fit");
     setCustomScale(1);
     setOffset({ x: 0, y: 0 });
@@ -340,6 +343,7 @@ export function ZoomableImage({
         } ${dragging ? "cursor-grabbing" : canPan ? "cursor-grab" : ""}`}
       >
         <img
+          ref={imgRef}
           src={src}
           alt={alt}
           decoding="async"

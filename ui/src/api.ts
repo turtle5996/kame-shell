@@ -438,6 +438,25 @@ async function browserCall<T>(nodeId: string | undefined, method: string, action
   }
 }
 
+/** Reads binary data. Without a `mimeType`, the type is what the server says. */
+async function fetchBlob(path: string, mimeType?: string, signal?: AbortSignal): Promise<Blob> {
+  const { url, token } = await connect();
+  const response = await fetch(`${url}/api/v1${path}`, {
+    method: "GET",
+    headers: { Authorization: `Bearer ${token}` },
+    signal,
+  });
+  if (!response.ok) {
+    const detail = await response.json().catch(() => null);
+    const error = new Error(detail?.error ?? `HTTP ${response.status}`) as Error & { status?: number };
+    error.status = response.status;
+    throw error;
+  }
+  return new Blob([await response.arrayBuffer()], {
+    type: mimeType ?? response.headers.get("content-type") ?? "application/octet-stream",
+  });
+}
+
 export const api = {
   browserState: (nodeId?: string) => browserCall<BrowserState>(nodeId, "GET", "state"),
   browserOpen: (nodeId: string | undefined, url: string, viewport: BrowserViewport) =>
@@ -651,27 +670,13 @@ export const api = {
     call<{ entries: FileEntry[] }>("GET", fileUrl(project, "files/tree", path, worktreeId)),
   readFile: (project: Project, path: string, worktreeId?: string | null) =>
     call<{ content: string }>("GET", fileUrl(project, "files/content", path, worktreeId)),
-  readFileBlob: async (
+  readFileBlob: (
     project: Project,
     path: string,
     mimeType: string,
     worktreeId?: string | null,
     signal?: AbortSignal,
-  ): Promise<Blob> => {
-    const { url, token } = await connect();
-    const response = await fetch(`${url}/api/v1${fileUrl(project, "files/download", path, worktreeId)}`, {
-      method: "GET",
-      headers: { Authorization: `Bearer ${token}` },
-      signal,
-    });
-    if (!response.ok) {
-      const detail = await response.json().catch(() => null);
-      const error = new Error(detail?.error ?? `HTTP ${response.status}`) as Error & { status?: number };
-      error.status = response.status;
-      throw error;
-    }
-    return new Blob([await response.arrayBuffer()], { type: mimeType });
-  },
+  ): Promise<Blob> => fetchBlob(fileUrl(project, "files/download", path, worktreeId), mimeType, signal),
   writeFile: (project: Project, path: string, content: string, worktreeId?: string | null) =>
     call<unknown>("PUT", fileUrl(project, "files/content", path, worktreeId), { content }),
   /** Like the two below, answers with the path of what it made. */
@@ -759,6 +764,21 @@ export const api = {
   finishGoogle: (url: string) => call<GoogleAccount>("POST", "/integrations/google/callback", { url }),
   disconnectGoogle: () => call<GoogleAccount>("DELETE", "/integrations/google"),
   google: (request: GoogleRequest) => call<GoogleReply>("POST", "/google", request),
+  googleDriveMediaBlob: (fileId: string, signal?: AbortSignal): Promise<Blob> =>
+    fetchBlob(`/google/drive/${encodeURIComponent(fileId)}/media`, undefined, signal),
+  googleMailAttachmentBlob: (
+    mailId: string,
+    attachmentId: string,
+    mimeType?: string,
+    signal?: AbortSignal,
+  ): Promise<Blob> =>
+    fetchBlob(
+      `/google/mail/${encodeURIComponent(mailId)}/attachments/${encodeURIComponent(attachmentId)}${
+        mimeType ? `?mime=${encodeURIComponent(mimeType)}` : ""
+      }`,
+      mimeType,
+      signal,
+    ),
   discordVoiceStatus: (nodeId: string) =>
     call<DiscordVoiceStatus>("GET", `${discordVoiceUrl(nodeId)}/status`),
   discordVoiceChannels: (nodeId: string) =>

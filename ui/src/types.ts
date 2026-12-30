@@ -560,7 +560,7 @@ export type GoogleRequest =
   | { action: "delete_event"; id: string; calendar?: string }
   | { action: "mail"; query?: string; limit?: number }
   | { action: "read_mail"; id: string }
-  | { action: "drive"; query?: string; limit?: number }
+  | { action: "drive"; query?: string; limit?: number; folder_id?: string; page_token?: string }
   | { action: "read_file"; id: string };
 
 export interface GoogleEvent {
@@ -579,6 +579,16 @@ export interface GoogleEvent {
   link?: string | null;
 }
 
+export interface GoogleMailAttachment {
+  id: string;
+  /** Empty when the sender gave none. */
+  filename: string;
+  mime_type: string;
+  size?: number | null;
+  content_id?: string | null;
+  inline: boolean;
+}
+
 export interface GoogleMail {
   id: string;
   from: string;
@@ -589,6 +599,9 @@ export interface GoogleMail {
   to?: string | null;
   body?: string | null;
   attachments?: string[];
+  /** As it was sent, with its inline images in it: to be sanitized. */
+  html_body?: string | null;
+  attachment_items?: GoogleMailAttachment[];
 }
 
 export interface GoogleFile {
@@ -598,6 +611,8 @@ export interface GoogleFile {
   modified_at: string;
   link?: string | null;
   content?: string | null;
+  size?: number | null;
+  parents?: string[];
 }
 
 export interface GoogleReply {
@@ -605,6 +620,7 @@ export interface GoogleReply {
   events: GoogleEvent[];
   mails?: GoogleMail[];
   files?: GoogleFile[];
+  next_page_token?: string | null;
 }
 
 export interface IntegrationTestResult {
