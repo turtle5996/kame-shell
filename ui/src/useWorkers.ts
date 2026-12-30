@@ -83,8 +83,11 @@ export function applyDecision(
   return all.map((r) => (r.id === id && r.status === "pending" ? { ...r, status: DECIDED[decision] } : r));
 }
 
-export const pendingPermissions = (all: PermissionRequest[], sessionId: string | undefined) =>
-  all.filter((r) => r.status === "pending" && r.session_id === sessionId);
+export const pendingPermissions = (all: PermissionRequest[], sessionIds: string | readonly string[] | undefined) => {
+  if (!sessionIds) return [];
+  const allowed = typeof sessionIds === "string" ? new Set([sessionIds]) : new Set(sessionIds);
+  return all.filter((r) => r.status === "pending" && allowed.has(r.session_id));
+};
 
 type Change<T> = (all: T[]) => T[];
 
@@ -255,6 +258,7 @@ export function useWorkerChecks(replying: boolean) {
 
 interface PermissionTarget {
   sessionId: string | undefined;
+  extraSessionIds?: readonly string[];
   /** A message cannot be sent right now. */
   blocked: boolean;
   send: (prompt: string) => Promise<Message | null>;
@@ -263,19 +267,25 @@ interface PermissionTarget {
 const without = <T,>(all: ReadonlySet<T>, item: T) => new Set([...all].filter((other) => other !== item));
 
 /** What the AI of a conversation waits to be allowed. An allowed request is sent again by itself. */
-export function usePermissions({ sessionId, blocked, send }: PermissionTarget) {
+export function usePermissions({ sessionId, extraSessionIds = [], blocked, send }: PermissionTarget) {
   const [all, setAll] = useState<PermissionRequest[]>([]);
   const [deciding, setDeciding] = useState<ReadonlySet<string>>(new Set());
   const [errors, setErrors] = useState<Record<string, string>>({});
   /** Prompts to send once the conversation is free. */
   const [retries, setRetries] = useState<{ sessionId: string; prompt: string }[]>([]);
   const requests = useRef<ReturnType<typeof syncedList<PermissionRequest>>>(null);
+  const watchedIds = [...new Set([sessionId, ...extraSessionIds].filter((id): id is string => Boolean(id)))];
+  const watchedKey = watchedIds.join("\n");
 
   useEffect(() => {
-    if (!sessionId) return;
+    if (watchedIds.length === 0) {
+      setAll([]);
+      return;
+    }
+    const watched = new Set(watchedIds);
     let closed = false;
     const synced = syncedList<PermissionRequest>(
-      () => api.listSessionPermissions(sessionId),
+      async () => (await Promise.all(watchedIds.map((id) => api.listSessionPermissions(id)))).flat(),
       (next) => {
         if (!closed) setAll(next);
       },
@@ -283,11 +293,11 @@ export function usePermissions({ sessionId, blocked, send }: PermissionTarget) {
     requests.current = synced;
     const load = () => void synced.load();
     const stopEvents = onEvent((event) => {
-      if (event.type === "permission.requested" && event.data.session_id === sessionId) {
+      if (event.type === "permission.requested" && watched.has(event.data.session_id)) {
         synced.change((rows) => upsertById(rows, event.data));
-      } else if (event.type === "permission.decided" && event.data.session_id === sessionId) {
+      } else if (event.type === "permission.decided" && watched.has(event.data.session_id)) {
         synced.change((rows) => applyDecision(rows, event.data.id, event.data.decision));
-      } else if (event.type === "local.turn" && !event.data.active && event.data.session_id === sessionId) {
+      } else if (event.type === "local.turn" && !event.data.active && watched.has(event.data.session_id)) {
         load();
       }
     });
@@ -299,16 +309,20 @@ export function usePermissions({ sessionId, blocked, send }: PermissionTarget) {
       stopEvents();
       window.removeEventListener("focus", load);
     };
-  }, [sessionId]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [watchedKey]);
 
   const next = retries[0];
   useEffect(() => {
     if (!next) return;
-    // Meant for a conversation that has been left.
-    const stale = next.sessionId !== sessionId;
-    if (blocked && !stale) return;
+    if (next.sessionId !== sessionId) {
+      setRetries((queue) => queue.filter((r) => r !== next));
+      void api.sendMessage(next.sessionId, next.prompt, []);
+      return;
+    }
+    if (blocked) return;
     setRetries((queue) => queue.filter((r) => r !== next));
-    if (!stale) void send(next.prompt);
+    void send(next.prompt);
   }, [next, blocked, sessionId, send]);
 
   const decide = async (request: PermissionRequest, decision: PermissionDecision) => {
@@ -336,5 +350,5 @@ export function usePermissions({ sessionId, blocked, send }: PermissionTarget) {
     }
   };
 
-  return { pending: pendingPermissions(all, sessionId), deciding, errors, decide };
+  return { pending: pendingPermissions(all, watchedIds), deciding, errors, decide };
 }

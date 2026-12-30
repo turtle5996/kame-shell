@@ -6,18 +6,18 @@ import {
   useState,
   type MouseEvent,
 } from "react";
+import { api } from "../api";
 import { splitMarkers } from "../imagePills";
 import type { Attachment, Message } from "../types";
-import { replyDuration, type Chat } from "../useChat";
+import { replyDuration, useSessionTurns, type Chat } from "../useChat";
 import { isImage } from "../useAttachments";
-import { useDispatches } from "../useDispatches";
+import { formatDispatchPrompt, mergeChatTimeline, useDispatches, type Dispatch } from "../useDispatches";
 import { useLiveVoiceContext } from "../useLiveVoice";
 import { useVoiceContext } from "../useVoice";
 import { formatElapsed, usePermissions, useWorkerChecks } from "../useWorkers";
 import { ImageLightbox, MessageFiles } from "./Attachments";
 import { composers } from "./ChatComposer";
 import { allowsNativeMenu, ContextMenu, type ContextMenuItem } from "./ContextMenu";
-import { DispatchCard } from "./DispatchCard";
 import { CopyIcon, GlobeIcon, PencilIcon, RefreshIcon, VolumeIcon } from "./Icons";
 import { Markdown, openExternal } from "./Markdown";
 import { copyText } from "./PairCode";
@@ -221,21 +221,27 @@ export function MessageLog(props: LogProps) {
   const log = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
 
-  const permissions = usePermissions({
-    sessionId: chat.session?.id,
-    blocked: busy || chat.compacting || !ready,
-    send: chat.send,
-  });
   /** Remembered, so that a new conversation still shows them before it has its session. */
   const [sessionProject, setSessionProject] = useState<string | null>();
   if (chat.session && chat.session.project_id !== sessionProject) setSessionProject(chat.session.project_id);
   const workersOf = projectId === undefined ? sessionProject : projectId;
-  useWorkerChecks(busy && workersOf !== undefined);
-  const { dispatches, remove: removeDispatch, clearAll: clearDispatches } = useDispatches(
+  const { dispatches, remove: removeDispatch } = useDispatches(
     workersOf ?? null,
     nodeId ?? chat.session?.node_id,
     visible,
+    chat.clearedAt,
   );
+  const dispatchSessionIds = [...new Set(dispatches.map((d) => d.sessionId))];
+  const dispatchTurns = useSessionTurns(dispatchSessionIds);
+  const anyDispatchBusy = dispatches.some((d) => d.busy || (d.latestUnanswered && dispatchTurns[d.sessionId]?.running));
+  useWorkerChecks((busy || anyDispatchBusy) && workersOf !== undefined);
+
+  const permissions = usePermissions({
+    sessionId: chat.session?.id,
+    extraSessionIds: dispatchSessionIds,
+    blocked: busy || chat.compacting || !ready,
+    send: chat.send,
+  });
 
   /** The oldest message shown; those before it wait for the reader to ask. */
   const [firstId, setFirstId] = useState<string>();
@@ -244,6 +250,15 @@ export function MessageLog(props: LogProps) {
     first = Math.max(0, messages.length - HISTORY_PAGE);
     if (messages[first]) setFirstId(messages[first]!.id);
   }
+  const pagedMessages = messages.slice(first);
+  const pageStart = first > 0 ? Date.parse(pagedMessages[0]?.created_at ?? "") : NaN;
+  const visibleDispatches = Number.isFinite(pageStart)
+    ? dispatches.filter((d) => d.busy || !d.createdAt || (Date.parse(d.createdAt) || 0) >= pageStart)
+    : dispatches;
+  const timeline = mergeChatTimeline(pagedMessages, visibleDispatches);
+  const liveDispatchText = dispatches
+    .map((d) => (d.latestUnanswered ? dispatchTurns[d.sessionId]?.text ?? "" : ""))
+    .join("");
   /** Distance to the end while older messages are added above, so the reader stays in place. */
   const fromEnd = useRef<number>(undefined);
   const showOlder = () => {
@@ -266,7 +281,7 @@ export function MessageLog(props: LogProps) {
     const el = log.current;
     if (el && following.current) el.scrollTop = el.scrollHeight;
   };
-  useLayoutEffect(follow, [messages, partial, busy, error, chat.compacting, visible]);
+  useLayoutEffect(follow, [messages, partial, busy, error, chat.compacting, visible, dispatches, liveDispatchText]);
   // Cards at the end come, go and unfold on their own.
   useEffect(() => {
     if (!content.current) return;
@@ -277,6 +292,21 @@ export function MessageLog(props: LogProps) {
 
   const [menu, setMenu] = useState<MenuState>();
   const [copyFailed, setCopyFailed] = useState(false);
+  const [cancellingDispatches, setCancellingDispatches] = useState<ReadonlySet<string>>(new Set());
+  const lookupMessage = (id: string | undefined): MenuMessage | undefined => {
+    if (!id) return undefined;
+    if (id === PARTIAL) return { role: "assistant", content: partial };
+    const found = messages.find((m) => m.id === id);
+    if (found) return found;
+    for (const d of dispatches) {
+      if (d.id === id) return { role: "user", content: formatDispatchPrompt(d.source, d.prompt).body };
+      if (d.replyId === id && d.reply) return { role: "assistant", content: d.reply };
+      if (id === `${PARTIAL}:${d.sessionId}` && d.latestUnanswered) {
+        return { role: "assistant", content: dispatchTurns[d.sessionId]?.text ?? "" };
+      }
+    }
+    return undefined;
+  };
   const openMenu = (e: MouseEvent<HTMLDivElement>) => {
     const target = e.target as Element;
     // Text fields keep the menu of the system, and an enlarged image covers the conversation.
@@ -286,10 +316,23 @@ export function MessageLog(props: LogProps) {
     setMenu({
       x: e.clientX,
       y: e.clientY,
-      message: id === PARTIAL ? { role: "assistant", content: partial } : messages.find((m) => m.id === id),
+      message: lookupMessage(id),
       href: target.closest('a[target="_blank"]')?.getAttribute("href") ?? undefined,
       selection: selectionWithin(e.currentTarget),
     });
+  };
+  const cancelDispatch = async (sessionId: string) => {
+    if (cancellingDispatches.has(sessionId)) return;
+    setCancellingDispatches((prev) => new Set(prev).add(sessionId));
+    try {
+      await api.cancelSession(sessionId);
+    } finally {
+      setCancellingDispatches((prev) => {
+        const next = new Set(prev);
+        next.delete(sessionId);
+        return next;
+      });
+    }
   };
   const copy = (text: string) => {
     setCopyFailed(false);
@@ -312,7 +355,7 @@ export function MessageLog(props: LogProps) {
         }}
       >
         <div ref={content} className={`flex flex-col ${className}`}>
-          {ready && messages.length === 0 && !error && <p className="text-muted">{intro}</p>}
+          {ready && timeline.length === 0 && !error && <p className="text-muted">{intro}</p>}
           {first > 0 && (
             <button
               type="button"
@@ -322,17 +365,49 @@ export function MessageLog(props: LogProps) {
               이전 메시지 더 보기
             </button>
           )}
-          {messages.slice(first).map((m) => (
-            <Bubble
-              key={m.id}
-              id={m.id}
-              role={m.role}
-              content={m.content}
-              files={m.attachments}
-              color={color}
-              duration={replyDuration(durations[m.id])}
-            />
-          ))}
+          {timeline.map((item) => {
+            if (item.kind === "message") {
+              const m = item.message;
+              return (
+                <Bubble
+                  key={item.key}
+                  id={m.id}
+                  role={m.role}
+                  content={m.content}
+                  files={m.attachments}
+                  color={color}
+                  duration={replyDuration(durations[m.id])}
+                />
+              );
+            }
+            const d = item.dispatch;
+            const turn = d.latestUnanswered ? dispatchTurns[d.sessionId] : undefined;
+            const dispatchBusy = d.busy || Boolean(turn?.running);
+            const dispatchPartial = dispatchBusy ? (turn?.text ?? "") : "";
+            const dispatchStartedAt = dispatchBusy
+              ? (turn?.startedAt ?? (d.busySince ? Date.parse(d.busySince) || Date.now() : Date.now()))
+              : null;
+            const dispatchError = !dispatchBusy && !d.reply ? turn?.error : undefined;
+            const dispatchDuration =
+              d.reply && d.createdAt && d.replyCreatedAt
+                ? replyDuration(Date.parse(d.replyCreatedAt) - Date.parse(d.createdAt))
+                : undefined;
+            return (
+              <DispatchExchange
+                key={item.key}
+                dispatch={d}
+                color={color}
+                busy={dispatchBusy}
+                cancelling={cancellingDispatches.has(d.sessionId)}
+                partial={dispatchPartial}
+                startedAt={dispatchStartedAt}
+                error={dispatchError}
+                duration={dispatchDuration}
+                onCancel={() => void cancelDispatch(d.sessionId)}
+                onDelete={() => void removeDispatch(d)}
+              />
+            );
+          })}
           {partial && <Bubble id={PARTIAL} role="assistant" content={partial} color={color} />}
           {(busy || chat.compacting) && (
             <p
@@ -351,11 +426,6 @@ export function MessageLog(props: LogProps) {
               {error}
             </p>
           )}
-          <DispatchCard
-            dispatches={dispatches}
-            onDelete={(d) => void removeDispatch(d)}
-            onClearAll={() => void clearDispatches()}
-          />
           {workersOf !== undefined && <WorkerProgressCard projectId={workersOf} />}
           {permissions.pending.map((request) => (
             <PermissionCard
@@ -437,6 +507,102 @@ export function UserText({ content, files = [], onOpen }: UserTextProps) {
       </button>
     );
   });
+}
+
+interface DispatchExchangeProps {
+  dispatch: Dispatch;
+  color: string;
+  busy: boolean;
+  cancelling: boolean;
+  partial: string;
+  startedAt: number | null;
+  error?: string;
+  duration?: string;
+  onCancel: () => void;
+  onDelete: () => void;
+}
+
+/** Renders an external (`kame ask`) or voice (`Clover`) instruction and its live/completed reply inline in the chat log. */
+export function DispatchExchange({
+  dispatch,
+  color,
+  busy,
+  cancelling,
+  partial,
+  startedAt,
+  error,
+  duration,
+  onCancel,
+  onDelete,
+}: DispatchExchangeProps) {
+  const { label, body } = formatDispatchPrompt(dispatch.source, dispatch.prompt);
+  const isVoice = dispatch.source === "voice";
+  return (
+    <>
+      <div
+        data-message={dispatch.id}
+        className={`group message flex max-w-[85%] flex-col gap-1.5 self-end rounded-lg border bg-raised px-3 py-2 ${isVoice ? "border-shell/30" : "border-line"}`}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <span
+            className={`rounded-full border px-1.5 py-0.5 text-[10px] leading-none font-medium ${isVoice ? "border-shell/40 text-shell" : "border-line text-muted"}`}
+          >
+            {label}
+          </span>
+          {!busy && (
+            <button
+              type="button"
+              aria-label="지시 삭제"
+              title="삭제"
+              onClick={onDelete}
+              className="shrink-0 rounded px-1 text-[11px] text-muted opacity-0 transition-opacity hover:text-danger focus:opacity-100 group-hover:opacity-100"
+            >
+              ✕
+            </button>
+          )}
+        </div>
+        <div className="break-words whitespace-pre-wrap">{body}</div>
+      </div>
+      {dispatch.reply && (
+        <Bubble
+          id={dispatch.replyId ?? `${dispatch.id}:reply`}
+          role="assistant"
+          content={dispatch.reply}
+          color={color}
+          duration={duration}
+        />
+      )}
+      {!dispatch.reply && partial && (
+        <Bubble id={`${PARTIAL}:${dispatch.sessionId}`} role="assistant" content={partial} color={color} />
+      )}
+      {!dispatch.reply && busy && (
+        <div
+          role="status"
+          className="flex items-center gap-2 self-start rounded-full border border-line bg-raised px-3 py-0.5 text-xs text-muted"
+        >
+          <Spinner color={color} />
+          <span>
+            {cancelling ? "중단하는 중" : "응답 생성 중"}
+            {startedAt !== null && <Elapsed since={startedAt} />}
+          </span>
+          {!cancelling && (
+            <button
+              type="button"
+              onClick={onCancel}
+              className="ml-1 rounded px-1 text-[11px] text-muted hover:bg-line hover:text-text"
+            >
+              중단
+            </button>
+          )}
+        </div>
+      )}
+      {!dispatch.reply && !busy && error && (
+        <p role="alert" className="break-words text-danger">
+          {error}
+        </p>
+      )}
+    </>
+  );
 }
 
 const Bubble = memo(function Bubble({ id, role, content, files, color, duration }: BubbleProps) {

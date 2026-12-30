@@ -25,6 +25,8 @@ export interface Turn {
   startedAt: number;
   /** What was written so far. */
   text: string;
+  /** Error message when the turn ended in failure. */
+  error?: string;
   /** Grows with every event, over all sessions. */
   seq: number;
 }
@@ -41,7 +43,14 @@ export function nextTurn(turn: Turn | undefined, event: ClientEvent, seq: number
     // A new turn, even if the end of the one before was missed.
     return { running: true, startedAt: since(event.data.started_at, now), text: "", seq };
   }
-  if (event.type === "turn.state" || event.type === "message.done" || event.type === "message.failed") {
+  if (event.type === "message.failed") {
+    return { ...started, running: false, text: "", error: event.data.error, seq };
+  }
+  if (event.type === "turn.state") {
+    const error = event.data.status === "error" ? (event.data.error ?? turn?.error) : undefined;
+    return error ? { ...started, running: false, text: "", error, seq } : { ...started, running: false, text: "", seq };
+  }
+  if (event.type === "message.done") {
     return { ...started, running: false, text: "", seq };
   }
   return turn;
@@ -68,7 +77,67 @@ export function resumeTurn(
 /** By session id. Workspaces are unmounted when another one is opened, but their replies go on. */
 const MAX_TURNS = 100;
 const turns = new Map<string, Turn>();
+const turnListeners = new Map<string, Set<(delta: boolean) => void>>();
 let lastSeq = 0;
+
+export const getLiveTurn = (sessionId: string): Turn | undefined => turns.get(sessionId);
+
+function subscribeTurn(sessionId: string, listener: (delta: boolean) => void) {
+  let set = turnListeners.get(sessionId);
+  if (!set) {
+    set = new Set();
+    turnListeners.set(sessionId, set);
+  }
+  set.add(listener);
+  return () => {
+    set?.delete(listener);
+    if (set?.size === 0) turnListeners.delete(sessionId);
+  };
+}
+
+/** Live turn states for a set of sessions (such as active voice/external dispatches), throttled per frame on deltas. */
+export function useSessionTurns(sessionIds: readonly string[]): Readonly<Record<string, Turn>> {
+  const key = sessionIds.join("\n");
+  const snapshot = () => {
+    const out: Record<string, Turn> = {};
+    for (const id of sessionIds) {
+      const t = turns.get(id);
+      if (t) out[id] = t;
+    }
+    return out;
+  };
+  const [state, setState] = useState<Readonly<Record<string, Turn>>>(snapshot);
+
+  useEffect(() => {
+    setState(snapshot());
+    if (sessionIds.length === 0) return;
+    let frame = 0;
+    const flush = () => {
+      frame = 0;
+      setState(snapshot());
+    };
+    const onChange = (delta: boolean) => {
+      if (delta) {
+        frame ||= requestAnimationFrame(flush);
+      } else {
+        if (frame) {
+          cancelAnimationFrame(frame);
+          frame = 0;
+        }
+        setState(snapshot());
+      }
+    };
+    const unsubs = sessionIds.map((id) => subscribeTurn(id, onChange));
+    return () => {
+      unsubs.forEach((u) => u());
+      if (frame) cancelAnimationFrame(frame);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key]);
+
+  return state;
+}
+
 // Added before any chat, so a chat finds its turn up to date when it hears of an event.
 onEvent((event) => {
   if (
@@ -88,6 +157,8 @@ onEvent((event) => {
           if (!entry.running) turns.delete(key);
         }
       }
+      const delta = event.type === "message.delta";
+      turnListeners.get(id)?.forEach((listener) => listener(delta));
     }
   }
 });
@@ -257,6 +328,7 @@ export interface Queued {
 
 /** By AI and workspace, so that they outlive the chat when another workspace is opened. */
 const queues = new Map<string, Queued[]>();
+const clearedAts = new Map<string, string>();
 let queuedSeq = 0;
 
 export const queueKey = (profileId: string, projectId: string | null, worktreeId: string | null) =>
@@ -314,10 +386,20 @@ export function useChat(
   const loadedSeq = useRef(0);
   const creating = useRef<Promise<Session> | null>(null);
   const sessionId = session?.id;
+  const key = queueKey(profileId, projectId, worktreeId);
+  const [clearedAt, setClearedAt] = useState<string | undefined>(() => clearedAts.get(key));
+
+  useEffect(() => {
+    setClearedAt(clearedAts.get(key));
+  }, [key]);
 
   const adopt = (next: Session | null) => {
     current.current = next;
     setSession(next);
+    if (next) {
+      clearedAts.delete(key);
+      setClearedAt(undefined);
+    }
   };
 
   /** Only the first to tell counts: the event of a reply, or the answer to its request. */
@@ -501,6 +583,7 @@ export function useChat(
       role: "user",
       content,
       attachments: files,
+      created_at: new Date().toISOString(),
     };
     const start = Date.now();
     sending.current = true;
@@ -587,7 +670,6 @@ export function useChat(
   };
 
   // ---- messages waiting for the reply under way ----
-  const key = queueKey(profileId, projectId, worktreeId);
   const [queue, setQueue] = useState<Queued[]>(() => queues.get(key) ?? []);
   /** The user stopped the reply, or one failed: what waits is not sent by itself. */
   const [held, setHeld] = useState(false);
@@ -657,6 +739,9 @@ export function useChat(
   };
 
   const restart = () => {
+    const at = new Date().toISOString();
+    clearedAts.set(key, at);
+    setClearedAt(at);
     adopt(null);
     setMessages([]);
     setPartial("");
@@ -667,6 +752,7 @@ export function useChat(
     /** The AI of the conversation, also before it has a session. */
     profileId: session?.ai_profile_id ?? profileId,
     session,
+    clearedAt,
     effort: effortOf(session) ?? null,
     ready,
     messages,

@@ -281,6 +281,7 @@ export function Workspace(props: Props) {
         <MessageLog
           chat={chat}
           projectId={project?.id}
+          nodeId={node?.id}
           color={profile.color}
           visible={chatShown}
           intro={

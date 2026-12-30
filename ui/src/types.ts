@@ -232,6 +232,7 @@ export interface Session {
   busy_since?: string | null;
   /** Who started it: `ui`, `ask` (the CLI), `voice` (a live call), `discord`, … */
   source?: string;
+  created_at?: string;
   updated_at?: string;
 }
 
@@ -260,6 +261,7 @@ export interface Message {
   role: "user" | "assistant" | "tool" | "system";
   content: string;
   attachments?: Attachment[];
+  created_at?: string;
 }
 
 export interface Usage {
