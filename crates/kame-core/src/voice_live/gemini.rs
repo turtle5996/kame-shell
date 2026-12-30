@@ -1,7 +1,7 @@
 //! Gemini's Live API: <https://ai.google.dev/api/live>.
 
 use super::{
-    socket_url, speaker::Splitter, speech, transcript, Action, Dialect, ToolCall, ToolResult,
+    socket_url, speaker::Splitter, speech, transcript, Action, Dialect, Tool, ToolCall, ToolResult,
     SET_EXPRESSION, SILENT_TOOLS, SLOW_TOOLS, TOOLS,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -207,8 +207,17 @@ pub struct Gemini {
     said_aloud: bool,
     /// Calls whose result is no longer wanted, as the user spoke meanwhile.
     canceled: HashSet<String>,
-    /// Strips leaked `<tool_code>...</tool_code>` tags from streamed transcripts.
+    /// Strips tool calls that were written out instead of made from transcripts.
     tool_code: ToolCodeFilter,
+    /// Calls of this turn, so that one that was also written out runs once.
+    called: Vec<LeakedCall>,
+    /// Written-out calls, run at the end of the turn unless a real one comes.
+    recovered: Vec<ToolCall>,
+    leaked_count: u64,
+    /// What the latest session can be resumed with on a new connection.
+    handle: Option<String>,
+    /// Unset while resuming would lose part of what is going on.
+    resumable: bool,
 }
 
 impl Gemini {
@@ -224,6 +233,11 @@ impl Gemini {
             said_aloud: false,
             canceled: HashSet::new(),
             tool_code: ToolCodeFilter::default(),
+            called: Vec::new(),
+            recovered: Vec::new(),
+            leaked_count: 0,
+            handle: None,
+            resumable: true,
         }
     }
 
@@ -273,17 +287,46 @@ impl Gemini {
         SILENT_TOOLS.contains(&tool) && talks_during_tools(&self.model)
     }
 
-    fn emit_leaked_expressions(&self, codes: Vec<String>, actions: &mut Vec<Action>) {
-        for code in codes {
-            if let Some(expression) = extract_leaked_expression(&code) {
-                actions.push(Action::Expression(expression));
+    fn recover(&mut self, calls: Vec<LeakedCall>, actions: &mut Vec<Action>) {
+        for (name, arguments) in calls {
+            if name == SET_EXPRESSION {
+                let expression = arguments["expression"].as_str().unwrap_or_default();
+                actions.push(Action::Expression(expression.to_owned()));
+                continue;
             }
+            let call = (name, arguments);
+            if self.called.contains(&call) {
+                continue;
+            }
+            self.called.push(call.clone());
+            self.leaked_count += 1;
+            self.recovered.push(ToolCall {
+                id: format!("leaked-{}", self.leaked_count),
+                name: call.0.to_owned(),
+                arguments: call.1,
+            });
+        }
+    }
+
+    fn run_recovered(&mut self, actions: &mut Vec<Action>) {
+        actions.extend(self.recovered.drain(..).map(Action::RecoveredCall));
+    }
+
+    /// Notes calls that were really made, which replace written-out ones.
+    fn made(&mut self, calls: &[Value]) {
+        for call in calls {
+            let Some(tool) = TOOLS.iter().find(|t| call["name"] == t.name) else { continue };
+            let empty = serde_json::Map::new();
+            let arguments = call["args"].as_object().unwrap_or(&empty);
+            let made = (tool.name, normalize(tool, arguments));
+            self.recovered.retain(|c| c.name != made.0 || c.arguments != made.1);
+            self.called.push(made);
         }
     }
 
     fn flush_tool_code(&mut self, actions: &mut Vec<Action>, speak: bool) {
-        let (rest, codes) = self.tool_code.flush();
-        self.emit_leaked_expressions(codes, actions);
+        let (rest, calls) = self.tool_code.flush();
+        self.recover(calls, actions);
         if !rest.is_empty() {
             self.spoken.push_str(&rest);
             if speak {
@@ -311,6 +354,7 @@ impl Gemini {
             self.interrupt(actions);
             // What is heard from here on belongs to the next turn.
             actions.extend(self.take_spoken());
+            self.run_recovered(actions);
             self.answering = false;
         }
         let heard = piece("inputTranscription");
@@ -330,8 +374,8 @@ impl Gemini {
             self.answering = true;
             actions.extend(self.take_heard());
         }
-        let (clean, codes) = self.tool_code.push(said);
-        self.emit_leaked_expressions(codes, actions);
+        let (clean, calls) = self.tool_code.push(said);
+        self.recover(calls, actions);
         if !clean.is_empty() {
             self.spoken.push_str(&clean);
             if let Some(sentences) = &mut self.sentences {
@@ -350,8 +394,10 @@ impl Gemini {
             self.say_rest(actions);
             actions.extend(self.take_heard());
             actions.extend(self.take_spoken());
+            self.run_recovered(actions);
         }
         if is("turnComplete") {
+            self.called.clear();
             self.answering = false;
         }
     }
@@ -397,8 +443,14 @@ impl Dialect for Gemini {
         if let Some(language) = self.language {
             generation["speechConfig"]["languageCode"] = json!(language);
         }
+        let resumption = match &self.handle {
+            Some(handle) => json!({"handle": handle}),
+            None => json!({}),
+        };
         json!({"setup": {
             "model": self.model,
+            // Lets the call go on when the connection reaches its time limit.
+            "sessionResumption": resumption,
             "generationConfig": generation,
             // Give the user room to pause mid-sentence without prematurely cutting the turn.
             "realtimeInputConfig": {
@@ -434,7 +486,8 @@ impl Dialect for Gemini {
             LiveClientMsg::EndTurn => json!({"audioStreamEnd": true}),
             LiveClientMsg::VideoFrame { mime_type, data } => {
                 STANDARD.decode(&data).map_err(|_| "video data is not valid Base64")?;
-                let mime = if mime_type.trim().is_empty() { "image/jpeg" } else { mime_type.trim() };
+                let mime =
+                    if mime_type.trim().is_empty() { "image/jpeg" } else { mime_type.trim() };
                 json!({"video": {"mimeType": mime, "data": data}})
             }
             LiveClientMsg::ScreenStream { .. } | LiveClientMsg::AvatarInteraction { .. } => {
@@ -449,6 +502,16 @@ impl Dialect for Gemini {
         if event["setupComplete"].is_object() {
             actions.push(Action::Ready);
         }
+        let update = &event["sessionResumptionUpdate"];
+        if update.is_object() {
+            self.resumable = update["resumable"] != false;
+            if let Some(handle) = update["newHandle"].as_str().filter(|h| !h.is_empty()) {
+                self.handle = Some(handle.to_owned());
+            }
+        }
+        if event["goAway"].is_object() {
+            actions.push(Action::GoAway(event["goAway"]["timeLeft"].as_str().and_then(seconds)));
+        }
         if event["serverContent"].is_object() {
             self.content(&event["serverContent"], &mut actions);
         }
@@ -456,6 +519,7 @@ impl Dialect for Gemini {
         if calls.is_some() {
             actions.extend(self.take_heard());
             self.flush_tool_code(&mut actions, true);
+            self.made(calls.map_or(&[][..], Vec::as_slice));
             self.say_rest(&mut actions);
         }
         actions.extend(calls.into_iter().flatten().map(|call| {
@@ -469,8 +533,7 @@ impl Dialect for Gemini {
             if self.canceled.len() + canceled.len() > 256 {
                 self.canceled.clear();
             }
-            self.canceled
-                .extend(canceled.iter().filter_map(|id| id.as_str()).map(Into::into));
+            self.canceled.extend(canceled.iter().filter_map(|id| id.as_str()).map(Into::into));
         }
         actions
     }
@@ -493,64 +556,402 @@ impl Dialect for Gemini {
         }
         vec![json!({"toolResponse": {"functionResponses": [answer]}})]
     }
+
+    fn can_resume(&self) -> bool {
+        self.handle.is_some()
+    }
+
+    fn safe_to_resume(&self) -> bool {
+        self.resumable && !self.answering
+    }
+
+    fn reset(&mut self) -> Vec<Action> {
+        // Calls written out in the cut turn are dropped with it.
+        let (rest, _) = self.tool_code.flush();
+        self.spoken.push_str(&rest);
+        let transcripts = [self.take_heard(), self.take_spoken()].into_iter().flatten().collect();
+        if let Some(sentences) = &mut self.sentences {
+            sentences.clear();
+        }
+        self.answering = false;
+        self.resumable = true;
+        self.canceled.clear();
+        self.called.clear();
+        self.recovered.clear();
+        transcripts
+    }
 }
 
-const TOOL_CODE_OPEN: &str = "<tool_code>";
-const TOOL_CODE_CLOSE: &str = "</tool_code>";
+/// A duration as protobuf writes it in JSON, such as `9.5s`.
+fn seconds(text: &str) -> Option<Duration> {
+    Duration::try_from_secs_f64(text.strip_suffix('s')?.parse().ok()?).ok()
+}
 
-/// Strips leaked `<tool_code>...</tool_code>` blocks from streamed transcripts
-/// and returns their bodies so safe calls like `kame_set_expression` can be recovered.
+const TAGS: [(&str, &str); 2] = [("<tool_code>", "</tool_code>"), ("<tool_call>", "</tool_call>")];
+const FENCE: &str = "```";
+/// What a written-out call may be dressed in.
+const WRAPPERS: [&str; 4] = ["**", "`", "call:", "default_api."];
+
+/// A known tool and its arguments, taken from text.
+type LeakedCall = (&'static str, Value);
+
+/// What the text begins with.
+enum Found {
+    Nothing,
+    /// It may become a call once more of it is here.
+    Partial,
+    /// A block of this length to be passed on as it is.
+    Verbatim(usize),
+    /// Something of this length to be removed, with the calls in it.
+    Leak(usize, Vec<LeakedCall>),
+}
+
+/// Strips tool calls that leaked into streamed transcripts, as tags, markdown or
+/// plain code, and returns those that are complete and valid.
 #[derive(Default)]
 struct ToolCodeFilter {
     buf: String,
-    in_tag: bool,
+    /// The last character passed on.
+    last: Option<char>,
+    /// Something was just removed, which may leave blank lines behind.
+    removed: bool,
 }
 
 impl ToolCodeFilter {
-    fn push(&mut self, chunk: &str) -> (String, Vec<String>) {
-        if chunk.is_empty() {
-            return (String::new(), Vec::new());
-        }
+    fn push(&mut self, chunk: &str) -> (String, Vec<LeakedCall>) {
         self.buf.push_str(chunk);
-        let mut visible = String::new();
-        let mut codes = Vec::new();
-        loop {
-            if self.in_tag {
-                let Some(end) = find_ascii_ci(&self.buf, TOOL_CODE_CLOSE) else { break };
-                let body = self.buf[..end].trim();
-                if !body.is_empty() {
-                    codes.push(body.to_owned());
-                }
-                self.buf.drain(..end + TOOL_CODE_CLOSE.len());
-                self.in_tag = false;
-            } else if let Some(start) = find_ascii_ci(&self.buf, TOOL_CODE_OPEN) {
-                visible.push_str(&self.buf[..start]);
-                self.buf.drain(..start + TOOL_CODE_OPEN.len());
-                self.in_tag = true;
-            } else {
-                let keep = trailing_tag_prefix_len(&self.buf, TOOL_CODE_OPEN);
-                let emit = self.buf.len() - keep;
-                if emit > 0 {
-                    visible.push_str(&self.buf[..emit]);
-                    self.buf.drain(..emit);
-                }
-                break;
-            }
-        }
-        (visible, codes)
+        self.scan(false)
     }
 
-    fn flush(&mut self) -> (String, Vec<String>) {
-        let rest = std::mem::take(&mut self.buf);
-        if self.in_tag {
-            self.in_tag = false;
-            let body = rest.trim();
-            let codes = if body.is_empty() { Vec::new() } else { vec![body.to_owned()] };
-            (String::new(), codes)
-        } else {
-            (rest, Vec::new())
+    fn flush(&mut self) -> (String, Vec<LeakedCall>) {
+        let flushed = self.scan(true);
+        *self = Self::default();
+        flushed
+    }
+
+    fn scan(&mut self, end: bool) -> (String, Vec<LeakedCall>) {
+        let mut visible = String::new();
+        let mut calls = Vec::new();
+        loop {
+            let mut previous = self.last;
+            let found = self.buf.char_indices().find_map(|(at, c)| {
+                let in_word = previous.is_some_and(is_word);
+                previous = Some(c);
+                if !(matches!(c, '<' | '`' | '*') || matches!(c, 'c' | 'd' | 'k') && !in_word) {
+                    return None;
+                }
+                match match_leak(&self.buf[at..], end) {
+                    Found::Nothing => None,
+                    found => Some((at, found)),
+                }
+            });
+            let Some((at, found)) = found else {
+                self.pass(self.buf.len(), &mut visible);
+                break;
+            };
+            self.pass(at, &mut visible);
+            match found {
+                Found::Nothing | Found::Partial => break,
+                Found::Verbatim(len) => self.pass(len, &mut visible),
+                Found::Leak(len, leaked) => {
+                    self.buf.drain(..len);
+                    self.removed = true;
+                    calls.extend(leaked);
+                }
+            }
+        }
+        (visible, calls)
+    }
+
+    fn pass(&mut self, len: usize, visible: &mut String) {
+        let mut piece = &self.buf[..len];
+        if self.removed && matches!(self.last, None | Some('\n')) {
+            piece = piece.trim_start_matches('\n');
+        }
+        if let Some(last) = piece.chars().next_back() {
+            self.last = Some(last);
+            self.removed = false;
+            visible.push_str(piece);
+        }
+        self.buf.drain(..len);
+    }
+}
+
+/// Removes written-out tool calls from a whole text, such as an old transcript.
+pub(crate) fn strip_leaked_calls(text: &str) -> String {
+    let mut filter = ToolCodeFilter::default();
+    let (mut clean, _) = filter.push(text);
+    clean.push_str(&filter.flush().0);
+    clean.trim().to_owned()
+}
+
+fn is_word(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// `end` is set if nothing more will come.
+fn match_leak(text: &str, end: bool) -> Found {
+    let bytes = text.as_bytes();
+    for (open, close) in TAGS {
+        let len = bytes.len().min(open.len());
+        if !bytes[..len].eq_ignore_ascii_case(&open.as_bytes()[..len]) {
+            continue;
+        }
+        if len < open.len() {
+            return if end { Found::Nothing } else { Found::Partial };
+        }
+        return match find_ascii_ci(&text[len..], close) {
+            Some(at) => {
+                let calls = calls_within(&text[len..len + at]).unwrap_or_default();
+                Found::Leak(len + at + close.len(), calls)
+            }
+            None if end => Found::Leak(text.len(), calls_within(&text[len..]).unwrap_or_default()),
+            None => Found::Partial,
+        };
+    }
+    if let Some(body) = text.strip_prefix(FENCE) {
+        let (body, len) = match body.find(FENCE) {
+            Some(at) => (&body[..at], at + 2 * FENCE.len()),
+            None if end => (body, text.len()),
+            None => return Found::Partial,
+        };
+        return match calls_within(body) {
+            Some(calls) => Found::Leak(len, calls),
+            None => Found::Verbatim(len),
+        };
+    }
+    if !end && FENCE.starts_with(text) {
+        return Found::Partial;
+    }
+    match match_call(text, end) {
+        Found::Partial if end => Found::Nothing,
+        found => found,
+    }
+}
+
+/// The calls in the body of a tag or a code block; `None` if it has no call.
+fn calls_within(body: &str) -> Option<Vec<LeakedCall>> {
+    if let Ok(json) = serde_json::from_str::<Value>(body.trim()) {
+        if let Some(tool) = TOOLS.iter().find(|t| json["name"] == t.name) {
+            let arguments = json.get("arguments").or_else(|| json.get("args"));
+            let empty = serde_json::Map::new();
+            let arguments = arguments.and_then(Value::as_object).unwrap_or(&empty);
+            return Some(valid(tool, normalize(tool, arguments)).into_iter().collect());
         }
     }
+    let mut found = None;
+    let mut done = 0;
+    for (at, _) in body.match_indices("kame_") {
+        if at < done || body[..at].chars().next_back().is_some_and(is_word) {
+            continue;
+        }
+        if let Found::Leak(len, calls) = match_call(&body[at..], true) {
+            found.get_or_insert_with(Vec::new).extend(calls);
+            done = at + len;
+        }
+    }
+    found
+}
+
+/// A call such as `**kame_x**({...})`, `` `kame_x(a="b")` `` or `call:kame_x{...}`.
+fn match_call(text: &str, end: bool) -> Found {
+    let mut rest = text;
+    let mut open = Vec::new();
+    while let Some(wrapper) = WRAPPERS.iter().find(|w| rest.starts_with(**w)) {
+        rest = &rest[wrapper.len()..];
+        if matches!(*wrapper, "**" | "`") {
+            open.push(*wrapper);
+        }
+    }
+    if !rest.is_empty() && WRAPPERS.iter().any(|w| w.starts_with(rest)) {
+        return Found::Partial;
+    }
+    let name_len = rest.find(|c| !is_word(c)).unwrap_or(rest.len());
+    let (name, after) = rest.split_at(name_len);
+    if after.is_empty() && TOOLS.iter().any(|t| t.name.starts_with(name)) {
+        return Found::Partial;
+    }
+    let Some(tool) = TOOLS.iter().find(|t| t.name == name) else { return Found::Nothing };
+    rest = after.trim_start_matches([' ', '\t']);
+    while let Some(wrapper) = open.last() {
+        let Some(after) = rest.strip_prefix(wrapper) else { break };
+        rest = after.trim_start_matches([' ', '\t']);
+        open.pop();
+    }
+    if !rest.starts_with(['(', '{']) {
+        let may_follow = rest.is_empty() || open.last().is_some_and(|w| w.starts_with(rest));
+        return if may_follow { Found::Partial } else { Found::Nothing };
+    }
+    let Some(close) = closing_bracket(rest) else {
+        return match end {
+            false => Found::Partial,
+            true if looks_like_arguments(&rest[1..]) => Found::Leak(text.len(), Vec::new()),
+            true => Found::Nothing,
+        };
+    };
+    let inner = &rest[1..close];
+    let arguments = parse_arguments(tool, inner);
+    if arguments.is_none() && !looks_like_arguments(inner) {
+        return Found::Nothing;
+    }
+    rest = &rest[close + 1..];
+    while let Some(wrapper) = open.pop() {
+        match rest.strip_prefix(wrapper) {
+            Some(after) => rest = after,
+            None if !end && wrapper.starts_with(rest) => return Found::Partial,
+            None => {}
+        }
+    }
+    let calls = arguments.and_then(|arguments| valid(tool, arguments));
+    Found::Leak(text.len() - rest.len(), calls.into_iter().collect())
+}
+
+/// Where the bracket that `text` begins with is closed.
+fn closing_bracket(text: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+    let mut previous = ' ';
+    for (at, c) in text.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+                previous = c;
+            }
+            continue;
+        }
+        match c {
+            // Not an apostrophe in the middle of words.
+            '"' | '\'' if "({[,:=".contains(previous) => quote = Some(c),
+            '(' | '{' | '[' => depth += 1,
+            ')' | '}' | ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+            _ => {}
+        }
+        if !c.is_whitespace() {
+            previous = c;
+        }
+    }
+    None
+}
+
+/// Tells a broken call from words in brackets after the name of a tool.
+fn looks_like_arguments(inner: &str) -> bool {
+    let inner = inner.trim_start();
+    let after_key = inner.trim_start_matches(is_word);
+    inner.contains(['"', '=', '{'])
+        || inner.starts_with('\'')
+        || after_key.len() < inner.len() && after_key.starts_with(':')
+}
+
+/// Takes JSON, object literals of JavaScript and keyword arguments of Python.
+fn parse_arguments(tool: &Tool, inner: &str) -> Option<Value> {
+    let mut text = inner.trim();
+    if let Some(object) = text.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
+        text = object.trim();
+    }
+    if let Ok(map) = serde_json::from_str(&format!("{{{text}}}")) {
+        return Some(normalize(tool, &map));
+    }
+    if tool.name == SET_EXPRESSION {
+        if let Some((value, rest)) = quoted(text) {
+            if rest.trim_matches([' ', ',']).is_empty() {
+                return Some(json!({"expression": value}));
+            }
+        }
+    }
+    let mut map = serde_json::Map::new();
+    loop {
+        text = text.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        if text.is_empty() {
+            return Some(normalize(tool, &map));
+        }
+        let (key, rest) = quoted(text).unwrap_or_else(|| {
+            let (key, rest) = text.split_at(text.find(|c| !is_word(c)).unwrap_or(text.len()));
+            (key.to_owned(), rest)
+        });
+        let rest = rest.trim_start().strip_prefix([':', '='])?.trim_start();
+        if key.is_empty() {
+            return None;
+        }
+        let (value, rest) = match quoted(rest) {
+            Some((value, rest)) => (Value::String(value), rest),
+            None => {
+                let (bare, rest) = rest.split_at(rest.find(',').unwrap_or(rest.len()));
+                let bare = bare.trim();
+                if bare.is_empty() || bare.starts_with(['"', '\'', '{', '[']) {
+                    return None;
+                }
+                let value = match bare {
+                    "null" | "None" => Value::Null,
+                    bare => Value::String(bare.to_owned()),
+                };
+                (value, rest)
+            }
+        };
+        let rest = rest.trim_start();
+        if !rest.is_empty() && !rest.starts_with(',') {
+            return None;
+        }
+        map.insert(key, value);
+        text = rest;
+    }
+}
+
+/// The string that `text` begins with, in either kind of quotes, and what follows it.
+fn quoted(text: &str) -> Option<(String, &str)> {
+    let mut chars = text.char_indices();
+    let (_, quote) = chars.next().filter(|&(_, c)| c == '"' || c == '\'')?;
+    let mut value = String::new();
+    while let Some((at, c)) = chars.next() {
+        if c == quote {
+            return Some((value, &text[at + 1..]));
+        }
+        if c != '\\' {
+            value.push(c);
+            continue;
+        }
+        match chars.next()?.1 {
+            'n' => value.push('\n'),
+            't' => value.push('\t'),
+            'r' => value.push('\r'),
+            'u' => {
+                let hex: String = chars.by_ref().take(4).map(|(_, c)| c).collect();
+                value.push(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)?);
+            }
+            other => value.push(other),
+        }
+    }
+    None
+}
+
+/// Only the parameters of the tool, all as text like its schema says.
+fn normalize(tool: &Tool, arguments: &serde_json::Map<String, Value>) -> Value {
+    let known = tool.parameters.iter().filter_map(|(name, ..)| {
+        let value = match arguments.get(*name)? {
+            Value::String(text) => text.clone(),
+            value @ (Value::Number(_) | Value::Bool(_)) => value.to_string(),
+            _ => return None,
+        };
+        Some(((*name).to_owned(), Value::String(value)))
+    });
+    Value::Object(known.collect())
+}
+
+fn valid(tool: &Tool, arguments: Value) -> Option<LeakedCall> {
+    let complete =
+        tool.parameters.iter().filter(|(.., required)| *required).all(|(name, ..)| {
+            arguments[*name].as_str().is_some_and(|value| !value.trim().is_empty())
+        });
+    complete.then_some((tool.name, arguments))
 }
 
 fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
@@ -560,36 +961,4 @@ fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
         return None;
     }
     h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
-}
-
-fn trailing_tag_prefix_len(text: &str, tag: &str) -> usize {
-    let bytes = text.as_bytes();
-    let tag_bytes = tag.as_bytes();
-    let max = bytes.len().min(tag_bytes.len().saturating_sub(1));
-    for len in (1..=max).rev() {
-        if bytes[bytes.len() - len..].eq_ignore_ascii_case(&tag_bytes[..len]) {
-            return len;
-        }
-    }
-    0
-}
-
-fn extract_leaked_expression(code: &str) -> Option<String> {
-    let idx = code.find(SET_EXPRESSION)?;
-    let after = &code[idx + SET_EXPRESSION.len()..];
-    let open = after.find('(')?;
-    let args = &after[open + 1..];
-    let close = args.find(')')?;
-    let mut inner = args[..close].trim();
-    if let Some(rest) = inner.strip_prefix("expression") {
-        let rest = rest.trim_start();
-        if let Some(after_eq) = rest.strip_prefix('=') {
-            inner = after_eq.trim_start();
-        }
-    }
-    let quote = inner.chars().next().filter(|&c| c == '"' || c == '\'')?;
-    let rest = &inner[quote.len_utf8()..];
-    let end = rest.find(quote)?;
-    let value = rest[..end].trim();
-    (!value.is_empty()).then(|| value.to_owned())
 }

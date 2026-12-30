@@ -4,6 +4,7 @@ use crate::{
     discord::shorten,
     error::{AppError, Result},
     store::{new_id, now, timestamp},
+    voice_live::gemini::strip_leaked_calls,
     AppState,
 };
 use axum::{
@@ -294,7 +295,7 @@ pub(crate) async fn recent_transcript(
         }
         for row in rows {
             let role: Option<String> = row.try_get("role")?;
-            let text: String = row.try_get("text")?;
+            let text = said(role.as_deref(), row.try_get("text")?);
             let text = text.trim();
             if text.is_empty() {
                 continue;
@@ -337,6 +338,14 @@ pub(crate) async fn recent_transcript(
         Ok(format!("(이전 내용 생략)\n{body}"))
     } else {
         Ok(body)
+    }
+}
+
+/// Old answers may have tool calls written out, which the model would imitate.
+fn said(role: Option<&str>, text: String) -> String {
+    match role {
+        Some("assistant") => strip_leaked_calls(&text),
+        _ => text,
     }
 }
 
@@ -432,7 +441,7 @@ pub(crate) async fn search_transcript(
     let mut used = 0usize;
     for row in rows {
         let role: Option<String> = row.try_get("role")?;
-        let text: String = row.try_get("text")?;
+        let text = said(role.as_deref(), row.try_get("text")?);
         let created_at: String = row.try_get("created_at")?;
         let text = text.trim();
         if text.is_empty() {

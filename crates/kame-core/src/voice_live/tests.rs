@@ -116,10 +116,8 @@ async fn gemini_lists_korean_and_japanese_voices() {
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let voices = gemini::list_library_voices(Some(&base), "k").await.unwrap();
-    let voices: Vec<_> = voices
-        .iter()
-        .map(|v| (v.id.as_str(), v.name.as_str(), v.language.as_deref()))
-        .collect();
+    let voices: Vec<_> =
+        voices.iter().map(|v| (v.id.as_str(), v.name.as_str(), v.language.as_deref())).collect();
     assert_eq!(
         voices,
         [("a", "Ara", Some("ko-KR")), ("b", "b", Some("ko-kr")), ("j1", "Yuki", Some("ja-JP"))]
@@ -264,12 +262,15 @@ fn gemini_talks_during_slow_tools() {
     // It refuses both fields.
     let old = "models/gemini-3.1-flash-live-preview";
     assert!(background(old).is_empty());
-    let answer = Gemini::new(old, None).tool_result(&call("1", WEB_SEARCH, json!({})), &Ok("x".into()));
+    let answer =
+        Gemini::new(old, None).tool_result(&call("1", WEB_SEARCH, json!({})), &Ok("x".into()));
     assert!(answer[0]["toolResponse"]["functionResponses"][0]["scheduling"].is_null());
-    let answer = Gemini::new(old, None).tool_result(&call("1", SET_EXPRESSION, json!({})), &Ok("x".into()));
+    let answer =
+        Gemini::new(old, None).tool_result(&call("1", SET_EXPRESSION, json!({})), &Ok("x".into()));
     assert!(answer[0]["toolResponse"]["functionResponses"][0]["scheduling"].is_null());
     // Quick ones are answered as before.
-    let answer = Gemini::new("m", None).tool_result(&call("1", WORKER_STATUS, json!({})), &Ok("x".into()));
+    let answer =
+        Gemini::new("m", None).tool_result(&call("1", WORKER_STATUS, json!({})), &Ok("x".into()));
     assert!(answer[0]["toolResponse"]["functionResponses"][0]["scheduling"].is_null());
 }
 
@@ -336,7 +337,10 @@ async fn ask_node_routes_to_matching_project() {
     .await
     .unwrap();
     assert!(persona_text.contains("이름: 카메"), "{persona_text}");
-    assert!(persona_text.contains("성격 및 말투: 항상 반말로 유쾌하게 대답한다."), "{persona_text}");
+    assert!(
+        persona_text.contains("성격 및 말투: 항상 반말로 유쾌하게 대답한다."),
+        "{persona_text}"
+    );
 
     let answer = run_tool(
         &server.core,
@@ -357,10 +361,8 @@ async fn ask_node_routes_to_matching_project() {
     assert_eq!(in_project[0].project_id.as_deref(), Some(project.id.as_str()));
 
     let all = server.core.store.sessions(None, None).await.unwrap();
-    let node_only: Vec<_> = all
-        .iter()
-        .filter(|s| s.source == SESSION_SOURCE && s.project_id.is_none())
-        .collect();
+    let node_only: Vec<_> =
+        all.iter().filter(|s| s.source == SESSION_SOURCE && s.project_id.is_none()).collect();
     assert!(node_only.is_empty(), "{node_only:?}");
 }
 
@@ -372,8 +374,8 @@ async fn web_search_uses_local_ai() {
         &call("1", WEB_SEARCH, json!({"query": "오늘 날씨"})),
         &LiveContext::default(),
     )
-        .await
-        .unwrap();
+    .await
+    .unwrap();
     assert!(!answer.trim().is_empty());
 }
 
@@ -434,13 +436,10 @@ async fn web_search_allows_web_tools_and_reports_denials() {
     let dir = tempfile::tempdir().unwrap();
     let factory = InspectFactory { seen_tools: seen_tools.clone(), deny: true };
     let core = Core::open(dir.path(), "t".into(), Box::new(factory)).await.unwrap();
-    let err = run_tool(
-        &core,
-        &call("1", WEB_SEARCH, json!({"query": "test"})),
-        &LiveContext::default(),
-    )
-        .await
-        .unwrap_err();
+    let err =
+        run_tool(&core, &call("1", WEB_SEARCH, json!({"query": "test"})), &LiveContext::default())
+            .await
+            .unwrap_err();
     assert!(err.message.contains("WebSearch"), "{}", err.message);
     let tools = seen_tools.lock().unwrap().clone();
     assert!(tools.iter().any(|t| t == "WebSearch"), "{tools:?}");
@@ -582,7 +581,9 @@ fn unnamed_nodes_default_to_the_device_then_the_ui_then_the_main_host() {
         active_node_id: active.map(Into::into),
         ..Default::default()
     };
-    let pick = |ctx: &LiveContext, name: Option<&str>| computer_node(&nodes, ctx, name).unwrap().id.clone();
+    let pick = |ctx: &LiveContext, name: Option<&str>| {
+        computer_node(&nodes, ctx, name).unwrap().id.clone()
+    };
     assert_eq!(pick(&ctx(Some("mac"), Some("nas")), None), "mac");
     assert_eq!(pick(&ctx(None, Some("nas")), None), "nas");
     assert_eq!(pick(&ctx(Some("gone"), None), None), "host");
@@ -928,7 +929,10 @@ async fn ai_can_end_the_call() {
     let mut client = server.open().await;
     assert_eq!(client.next().await.unwrap()["type"], "ready");
     let status = client.next().await.unwrap();
-    assert_eq!((&status["type"], &status["name"], &status["status"]), (&json!("tool_status"), &json!(END_CALL), &json!("done")));
+    assert_eq!(
+        (&status["type"], &status["name"], &status["status"]),
+        (&json!("tool_status"), &json!(END_CALL), &json!("done"))
+    );
     assert_eq!(client.next().await.unwrap()["type"], "ended");
     assert_eq!(client.next().await, None);
     let calls = crate::voice_live_log::list(&server.core.store.db, 50).await.unwrap();
@@ -941,7 +945,9 @@ async fn workers_are_described() {
     let server = Server::start().await;
     let status = |arguments| {
         let core = server.core.clone();
-        async move { run_tool(&core, &call("1", WORKER_STATUS, arguments), &LiveContext::default()).await }
+        async move {
+            run_tool(&core, &call("1", WORKER_STATUS, arguments), &LiveContext::default()).await
+        }
     };
     assert_eq!(status(json!({})).await.unwrap(), "워커가 없습니다.");
     for (id, title, state, output, started) in [
@@ -1023,9 +1029,12 @@ async fn tools_take_an_ai_model_and_effort() {
     assert!(line.contains(&format!("{}(ID {}, 기본 모델 ", other.name, other.id)), "{line}");
     assert_eq!(line.matches("메인 AI").count(), 1, "{line}");
 
-    run(ASK_NODE, json!({"node": node.name, "message": "hi", "ai": other.id, "model": "m", "effort": "High"}))
-        .await
-        .unwrap();
+    run(
+        ASK_NODE,
+        json!({"node": node.name, "message": "hi", "ai": other.id, "model": "m", "effort": "High"}),
+    )
+    .await
+    .unwrap();
     run(COMPUTER_TASK, json!({"goal": "hi", "ai": other.id, "effort": "low"})).await.unwrap();
     run(COMPUTER_TASK, json!({"goal": "hi"})).await.unwrap();
     let started = run(
@@ -1285,27 +1294,37 @@ async fn search_calls_tool_finds_matching_transcripts_and_skips_tools() {
     add(db, &first, "transcript", Some("user"), None, "맥북 배포 일정 알려줘").await.unwrap();
     add(db, &first, "tool", Some("call"), Some(ASK_NODE), "맥북 tool payload").await.unwrap();
     let second = start(db, "gemini_live", "m").await.unwrap();
-    add(db, &second, "transcript", Some("assistant"), None, "맥북 릴리스 100% 완료")
-        .await
-        .unwrap();
+    add(db, &second, "transcript", Some("assistant"), None, "맥북 릴리스 100% 완료").await.unwrap();
 
-    let found = run_tool(&server.core, &call("1", SEARCH_CALLS, json!({"query": "맥북"})), &LiveContext::default())
-        .await
-        .unwrap();
+    let found = run_tool(
+        &server.core,
+        &call("1", SEARCH_CALLS, json!({"query": "맥북"})),
+        &LiveContext::default(),
+    )
+    .await
+    .unwrap();
     assert!(!found.contains("tool payload"), "{found}");
     let newest = found.find("맥북 릴리스 100% 완료").expect(&found);
     let older = found.find("맥북 배포 일정 알려줘").expect(&found);
     assert!(newest < older, "{found}");
 
-    let literal = run_tool(&server.core, &call("2", SEARCH_CALLS, json!({"query": "100%"})), &LiveContext::default())
-        .await
-        .unwrap();
+    let literal = run_tool(
+        &server.core,
+        &call("2", SEARCH_CALLS, json!({"query": "100%"})),
+        &LiveContext::default(),
+    )
+    .await
+    .unwrap();
     assert!(literal.contains("100% 완료"), "{literal}");
     assert!(!literal.contains("배포 일정"), "{literal}");
 
-    let missing = run_tool(&server.core, &call("3", SEARCH_CALLS, json!({"query": "없는키워드"})), &LiveContext::default())
-        .await
-        .unwrap();
+    let missing = run_tool(
+        &server.core,
+        &call("3", SEARCH_CALLS, json!({"query": "없는키워드"})),
+        &LiveContext::default(),
+    )
+    .await
+    .unwrap();
     assert!(missing.contains("찾지 못했습니다"), "{missing}");
 }
 
@@ -1389,10 +1408,8 @@ async fn tts_says_the_sentences_in_order() {
 async fn nothing_old_is_said_after_an_interruption() {
     let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("finished");
-    let script = format!(
-        r#"case "$KAME_TTS_TEXT" in 느린*) sleep 1; touch "{}";; esac"#,
-        marker.display()
-    );
+    let script =
+        format!(r#"case "$KAME_TTS_TEXT" in 느린*) sleep 1; touch "{}";; esac"#, marker.display());
     let server = speaking(
         &script,
         vec![
@@ -1455,7 +1472,11 @@ async fn clients_that_do_not_ask_for_speech_keep_the_voice_of_the_model() {
             setup(),
             (
                 r#""data":"AAA=""#,
-                vec![json!({"serverContent": {"modelTurn": {"parts": [part]}}}), words("네."), complete()],
+                vec![
+                    json!({"serverContent": {"modelTurn": {"parts": [part]}}}),
+                    words("네."),
+                    complete(),
+                ],
             ),
             ("never", vec![]),
         ],
@@ -1493,7 +1514,8 @@ async fn instructions_list_model_expressions_when_provided() {
     let text = instructions(&server.core, &ctx, None, None, None).await.unwrap();
     assert!(text.contains("neutral, Blush, 하트눈, glasses"), "{text}");
 
-    let default_text = instructions(&server.core, &LiveContext::default(), None, None, None).await.unwrap();
+    let default_text =
+        instructions(&server.core, &LiveContext::default(), None, None, None).await.unwrap();
     assert!(default_text.contains("사용 가능한 기본 표정: neutral, happy"), "{default_text}");
 }
 
@@ -1520,7 +1542,9 @@ async fn set_expression_passes_through_custom_model_expressions() {
     );
     server.save_key(Provider::Google, base.await).await;
 
-    let mut client = server.open_with("&expressions=%5B%22Blush%22%2C%22%ED%95%98%ED%8A%B8%EB%88%88%22%5D").await;
+    let mut client = server
+        .open_with("&expressions=%5B%22Blush%22%2C%22%ED%95%98%ED%8A%B8%EB%88%88%22%5D")
+        .await;
     assert_eq!(client.next().await.unwrap()["type"], "ready");
     client.expect(json!({"type": "expression", "expression": "Blush"})).await;
     client.expect(json!({"type": "expression", "expression": "하트눈"})).await;
@@ -1574,7 +1598,8 @@ async fn the_screen_is_shared_only_while_asked_for() {
 
     let mut client = server.open().await;
     assert_eq!(client.next().await.unwrap()["type"], "ready");
-    let frame = |data: &str| json!({"type": "video_frame", "mime_type": "image/jpeg", "data": data});
+    let frame =
+        |data: &str| json!({"type": "video_frame", "mime_type": "image/jpeg", "data": data});
     client.send(frame("AAA=")).await;
     client.send(json!({"type": "text", "text": "go"})).await;
     client.expect(json!({"type": "screen_stream", "active": true})).await;
@@ -1620,10 +1645,7 @@ async fn only_gemini_shares_the_screen() {
     let base = backend(
         "/v1/realtime",
         vec![
-            (
-                r#""type":"session.update""#,
-                vec![json!({"type": "session.updated"}), start],
-            ),
+            (r#""type":"session.update""#, vec![json!({"type": "session.updated"}), start]),
             ("Gemini Live", vec![]),
             ("never", vec![]),
         ],
@@ -1840,14 +1862,17 @@ fn scripted_gemini(replies: Vec<(u16, Value)>) -> (Router, Asked) {
     let replies = Arc::new(std::sync::Mutex::new(replies.into_iter()));
     let app = Router::new().route(
         "/v1beta/models/{call}",
-        any(move |axum::extract::Path(call): axum::extract::Path<String>, axum::Json(body): axum::Json<Value>| async move {
-            let model = call.trim_end_matches(":generateContent").to_owned();
-            requests.lock().unwrap().push((model, body));
-            let (status, parts) = replies.lock().unwrap().next().expect("one request too many");
-            let status = axum::http::StatusCode::from_u16(status).unwrap();
-            let content = json!({"role": "model", "parts": parts});
-            (status, axum::Json(json!({"candidates": [{"content": content}]})))
-        }),
+        any(
+            move |axum::extract::Path(call): axum::extract::Path<String>,
+                  axum::Json(body): axum::Json<Value>| async move {
+                let model = call.trim_end_matches(":generateContent").to_owned();
+                requests.lock().unwrap().push((model, body));
+                let (status, parts) = replies.lock().unwrap().next().expect("one request too many");
+                let status = axum::http::StatusCode::from_u16(status).unwrap();
+                let content = json!({"role": "model", "parts": parts});
+                (status, axum::Json(json!({"candidates": [{"content": content}]})))
+            },
+        ),
     );
     (app, asked)
 }
@@ -1869,7 +1894,13 @@ async fn flash_actions_are_followed_by_one_screenshot() {
             ]),
         ),
         // Its own screenshot is enough, and one is not taken after a failure.
-        (200, json!([flash_call("hotkey", json!({"keys": "enter"})), flash_call("screenshot", json!({}))])),
+        (
+            200,
+            json!([
+                flash_call("hotkey", json!({"keys": "enter"})),
+                flash_call("screenshot", json!({}))
+            ]),
+        ),
         (200, json!([flash_call("scroll", json!({"x": "1", "y": "1"}))])),
         (200, json!([{"text": "끝"}])),
     ]);
@@ -2047,7 +2078,8 @@ impl Running {
     async fn confirmation(&mut self) -> String {
         loop {
             let event = timeout(Duration::from_secs(10), self.events.recv()).await.unwrap();
-            if let ClientEvent::ComputerStatus { confirm_prompt: Some(prompt), .. } = event.unwrap() {
+            if let ClientEvent::ComputerStatus { confirm_prompt: Some(prompt), .. } = event.unwrap()
+            {
                 return prompt;
             }
         }
@@ -2267,7 +2299,9 @@ fn gemini_strips_leaked_tool_code_and_recovers_expression() {
     let spoken: Vec<_> = actions
         .iter()
         .filter_map(|a| match a {
-            Action::Tell(LiveServerMsg::Transcript { role: Role::Assistant, text }) => Some(text.as_str()),
+            Action::Tell(LiveServerMsg::Transcript { role: Role::Assistant, text }) => {
+                Some(text.as_str())
+            }
             _ => None,
         })
         .collect();
@@ -2279,7 +2313,10 @@ fn gemini_strips_leaked_tool_code_and_recovers_expression() {
             _ => None,
         })
         .collect();
-    assert!(tts.iter().all(|s| !s.contains("tool_code") && !s.contains("kame_set_expression")), "{tts:?}");
+    assert!(
+        tts.iter().all(|s| !s.contains("tool_code") && !s.contains("kame_set_expression")),
+        "{tts:?}"
+    );
 }
 
 #[test]
@@ -2336,7 +2373,9 @@ async fn projects_are_created_by_voice() {
     let git = tempfile::tempdir().unwrap();
     let plain = tempfile::tempdir().unwrap();
     run(json!({"name": "git", "path": git.path().to_str()})).await.unwrap();
-    run(json!({"name": "plain", "path": plain.path().to_str(), "init_git": "false"})).await.unwrap();
+    run(json!({"name": "plain", "path": plain.path().to_str(), "init_git": "false"}))
+        .await
+        .unwrap();
     assert!(git.path().join(".git").is_dir());
     assert!(!plain.path().join(".git").exists());
     let mut names: Vec<_> =
@@ -2366,7 +2405,11 @@ async fn automations_are_created_by_voice() {
 
     // Must specify either cron or once, not both or neither.
     assert!(run(json!({"name": "a", "prompt": "p"})).await.is_err());
-    assert!(run(json!({"name": "a", "prompt": "p", "cron": "@daily", "once": "2099-01-01T00:00:00Z"})).await.is_err());
+    assert!(run(
+        json!({"name": "a", "prompt": "p", "cron": "@daily", "once": "2099-01-01T00:00:00Z"})
+    )
+    .await
+    .is_err());
 
     let reply = run(json!({
         "name": "시험 일정 확인",
@@ -2386,7 +2429,10 @@ async fn automations_are_created_by_voice() {
             .unwrap();
     assert_eq!(rows.len(), 1);
     let (id, name, schedule, notify_discord) = &rows[0];
-    assert_eq!((name.as_str(), schedule.as_str(), *notify_discord), ("시험 일정 확인", "0 13 * * 1,3,5", true));
+    assert_eq!(
+        (name.as_str(), schedule.as_str(), *notify_discord),
+        ("시험 일정 확인", "0 13 * * 1,3,5", true)
+    );
     assert!(reply.contains(id));
 
     let listed = run_tool(&core, &call("2", LIST_AUTOMATIONS, json!({})), &ctx).await.unwrap();
@@ -2395,11 +2441,12 @@ async fn automations_are_created_by_voice() {
     assert!(listed.contains("0 13 * * 1,3,5"));
 
     assert!(run_tool(&core, &call("3", DELETE_AUTOMATION, json!({})), &ctx).await.is_err());
-    assert!(run_tool(&core, &call("4", DELETE_AUTOMATION, json!({"id": "missing"})), &ctx).await.is_err());
-
-    let deleted = run_tool(&core, &call("5", DELETE_AUTOMATION, json!({"id": id})), &ctx)
+    assert!(run_tool(&core, &call("4", DELETE_AUTOMATION, json!({"id": "missing"})), &ctx)
         .await
-        .unwrap();
+        .is_err());
+
+    let deleted =
+        run_tool(&core, &call("5", DELETE_AUTOMATION, json!({"id": id})), &ctx).await.unwrap();
     assert!(deleted.contains("시험 일정 확인"));
     assert!(deleted.contains(id));
 
@@ -2507,7 +2554,11 @@ async fn google_tools_and_instructions_reflect_connection() {
 
     let created = run_tool(
         &server.core,
-        &call("2", GOOGLE_EVENT, json!({"action": "create", "title": "치과", "start": "2026-02-01T10:00"})),
+        &call(
+            "2",
+            GOOGLE_EVENT,
+            json!({"action": "create", "title": "치과", "start": "2026-02-01T10:00"}),
+        ),
         &ctx,
     )
     .await
@@ -2531,13 +2582,369 @@ async fn google_tools_and_instructions_reflect_connection() {
     .await;
     assert!(gone.is_err());
 
-    let emptied = run_tool(&server.core, &call("5", GOOGLE_MAIL, json!({"action": "empty_trash"})), &ctx)
-        .await
-        .unwrap();
+    let emptied =
+        run_tool(&server.core, &call("5", GOOGLE_MAIL, json!({"action": "empty_trash"})), &ctx)
+            .await
+            .unwrap();
     assert!(emptied.contains("1건"), "{emptied}");
 
     let ops = seen_mail_ops.lock().unwrap().clone();
     assert!(ops.contains(&"trash:m1".to_owned()), "{ops:?}");
     assert!(ops.contains(&"trash:m2".to_owned()), "{ops:?}");
     assert!(ops.contains(&r#"batchDelete:{"ids":["m3"]}"#.to_owned()), "{ops:?}");
+}
+
+/// The actions of one turn whose transcript comes in these pieces.
+fn turn(gemini: &mut Gemini, chunks: &[&str]) -> Vec<Action> {
+    let mut actions = Vec::new();
+    for chunk in chunks {
+        actions.extend(gemini.on_server(&json!({
+            "serverContent": {"outputTranscription": {"text": chunk}}
+        })));
+    }
+    actions.extend(gemini.on_server(&json!({"serverContent": {"turnComplete": true}})));
+    actions
+}
+
+fn heard_and_recovered(actions: &[Action]) -> (String, String, Vec<(&str, Value)>) {
+    let (mut shown, mut spoken, mut calls) = (String::new(), String::new(), Vec::new());
+    for action in actions {
+        match action {
+            Action::Tell(LiveServerMsg::Transcript { text, .. }) => shown.push_str(text),
+            Action::Say(text) => spoken.push_str(text),
+            Action::RecoveredCall(call) => {
+                calls.push((call.name.as_str(), call.arguments.clone()));
+            }
+            _ => {}
+        }
+    }
+    (shown, spoken, calls)
+}
+
+#[test]
+fn a_written_out_call_is_recovered_at_any_chunk_boundary() {
+    let text = "네, 시작할게요.\n\n**kame_spawn_worker**({ai: \"claude\", project: \
+                \"bicycle-factory\", prompt: \"fix (the) bug\"})";
+    let wanted = json!({"ai": "claude", "project": "bicycle-factory", "prompt": "fix (the) bug"});
+    for at in text.char_indices().map(|(at, _)| at) {
+        let mut gemini = Gemini::new("models/gemini-4-live", None).through_tts();
+        let actions = turn(&mut gemini, &[&text[..at], &text[at..]]);
+        let (shown, spoken, calls) = heard_and_recovered(&actions);
+        assert_eq!(shown, "네, 시작할게요.", "split at {at}");
+        assert!(!spoken.contains('*') && !spoken.contains("kame"), "split at {at}: {spoken}");
+        assert_eq!(calls, [(SPAWN_WORKER, wanted.clone())], "split at {at}");
+    }
+}
+
+#[test]
+fn every_form_of_a_written_out_call_is_recovered() {
+    for text in [
+        r#"**kame_spawn_worker({"prompt": "hi"})**"#,
+        r#"`kame_spawn_worker({prompt: 'hi',})`"#,
+        r#"`kame_spawn_worker`({"prompt": "hi"})"#,
+        r#"call:kame_spawn_worker{prompt:"hi"}"#,
+        r#"kame_spawn_worker(prompt="hi")"#,
+        r#"kame_spawn_worker(prompt: "hi")"#,
+        "```python\nprint(default_api.kame_spawn_worker(prompt='hi'))\n```",
+        r#"<tool_code>kame_spawn_worker(prompt="hi")</tool_code>"#,
+        r#"<tool_call>{"name": "kame_spawn_worker", "arguments": {"prompt": "hi"}}</tool_call>"#,
+    ] {
+        let actions = turn(&mut Gemini::new("models/gemini-4-live", None), &[text]);
+        let (shown, _, calls) = heard_and_recovered(&actions);
+        assert_eq!(shown, "", "{text}");
+        assert_eq!(calls, [(SPAWN_WORKER, json!({"prompt": "hi"}))], "{text}");
+    }
+
+    let mut gemini = Gemini::new("models/gemini-4-live", None);
+    let actions = turn(&mut gemini, &["kame_end_call() kame_set_expression('Smile')"]);
+    assert_eq!(heard_and_recovered(&actions).2, [(END_CALL, json!({}))]);
+    assert!(actions.contains(&Action::Expression("Smile".into())), "{actions:?}");
+    let actions = turn(&mut gemini, &["kame_project_status{limit: 3}"]);
+    assert_eq!(heard_and_recovered(&actions).2, [(PROJECT_STATUS, json!({"limit": "3"}))]);
+    // Without what it needs it is only removed.
+    let actions = turn(&mut gemini, &["kame_spawn_worker(ai=\"claude\")"]);
+    assert!(actions.is_empty(), "{actions:?}");
+}
+
+#[test]
+fn prose_about_tools_is_left_alone() {
+    for text in [
+        "kame_spawn_worker 도구로 할 수 있어요.",
+        "**kame_web_search** 도구와 `kame_ask_node`가 있어요.",
+        "kame_web_search (검색 도구)를 쓸게요. a < b",
+        "**중요**: ```ls -l``` 그리고 call: 010",
+        "I can't do mykame_end_call()",
+    ] {
+        let actions = turn(&mut Gemini::new("models/gemini-4-live", None), &[text]);
+        let (shown, _, calls) = heard_and_recovered(&actions);
+        assert_eq!(shown, text);
+        assert!(calls.is_empty(), "{calls:?}");
+    }
+}
+
+#[test]
+fn a_call_that_is_also_made_is_not_run_twice() {
+    let mut gemini = Gemini::new("models/gemini-4-live", None);
+    let written = json!({"serverContent": {
+        "outputTranscription": {"text": "kame_spawn_worker(prompt=\"hi\")"}
+    }});
+    let made = json!({"toolCall": {"functionCalls": [
+        {"id": "1", "name": SPAWN_WORKER, "args": {"prompt": "hi"}},
+    ]}});
+    let complete = json!({"serverContent": {"turnComplete": true}});
+    for events in [[&written, &made], [&made, &written]] {
+        let mut actions: Vec<_> = events.iter().flat_map(|e| gemini.on_server(e)).collect();
+        actions.extend(gemini.on_server(&complete));
+        assert_eq!(actions, [Action::Call(call("1", SPAWN_WORKER, json!({"prompt": "hi"})))]);
+    }
+}
+
+#[tokio::test]
+async fn a_written_out_call_runs_without_a_tool_response() {
+    let server = Server::start().await;
+    server.configure("gemini_live").await;
+    let base = backend(
+        "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+        vec![
+            (
+                "functionDeclarations",
+                vec![
+                    json!({"setupComplete": {}}),
+                    json!({"serverContent": {
+                        "outputTranscription": {"text": "확인할게요. **kame_worker_status**({})"},
+                        "turnComplete": true,
+                    }}),
+                ],
+            ),
+            // The next message is the result as text; a tool response would fail here.
+            (r#""realtimeInput":{"text""#, vec![]),
+        ],
+    );
+    server.save_key(Provider::Google, base.await).await;
+
+    let mut client = server.open().await;
+    assert_eq!(client.next().await.unwrap()["type"], "ready");
+    client.expect(json!({"type": "transcript", "role": "assistant", "text": "확인할게요."})).await;
+    client.expect(json!({"type": "tool_status", "name": WORKER_STATUS, "status": "running"})).await;
+    client
+        .expect(json!({"type": "tool_status", "name": WORKER_STATUS, "status": "done",
+            "summary": "워커가 없습니다."}))
+        .await;
+    let end = client.next().await.unwrap();
+    assert!(end["message"].as_str().unwrap().contains("script over"), "{end}");
+}
+
+#[tokio::test]
+async fn old_transcripts_lose_written_out_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::db::open(&dir.path().join("kame.db")).await.unwrap();
+    let id = crate::voice_live_log::start(&db, "gemini_live", "m").await.unwrap();
+    for (role, text) in [
+        ("assistant", "**kame_spawn_worker**({prompt: \"워커\"})"),
+        ("assistant", "워커를 시작할게요. `kame_end_call()`"),
+        ("user", "kame_end_call() 워커"),
+    ] {
+        crate::voice_live_log::add(&db, &id, "transcript", Some(role), None, text).await.unwrap();
+    }
+    let recent = crate::voice_live_log::recent_transcript(&db, 1, 1000).await.unwrap();
+    assert_eq!(recent, "비서: 워커를 시작할게요.\n사용자: kame_end_call() 워커");
+    let found = crate::voice_live_log::search_transcript(&db, "워커", 10, 1000).await.unwrap();
+    assert!(!found.contains("spawn") && found.matches("kame_").count() == 1, "{found}");
+}
+
+// ---- resuming Gemini sessions ----
+
+const GEMINI_PATH: &str =
+    "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+
+#[test]
+fn gemini_keeps_the_resumption_handle() {
+    let mut gemini = gemini::Gemini::new("models/gemini-live-1", None);
+    assert_eq!(gemini.setup("")["setup"]["sessionResumption"], json!({}));
+    assert!(!gemini.can_resume());
+    let update = |update: Value| json!({ "sessionResumptionUpdate": update });
+    gemini.on_server(&update(json!({"newHandle": "h1"})));
+    assert!(gemini.can_resume() && gemini.safe_to_resume());
+    // An empty handle does not take the place of the last one.
+    gemini.on_server(&update(json!({"newHandle": "", "resumable": false})));
+    assert!(gemini.can_resume() && !gemini.safe_to_resume());
+    gemini.on_server(&json!({"serverContent": {"inputTranscription": {"text": "hi"}}}));
+    assert_eq!(gemini.reset(), [said(Role::User, "hi")]);
+    assert!(gemini.safe_to_resume());
+    assert_eq!(gemini.setup("")["setup"]["sessionResumption"], json!({"handle": "h1"}));
+    assert_eq!(
+        gemini.on_server(&json!({"goAway": {"timeLeft": "9.5s"}})),
+        [Action::GoAway(Some(Duration::from_millis(9500)))]
+    );
+}
+
+/// What one connection to a resumable backend does: what the setup has to hold,
+/// then the steps of `backend`. `None` refuses the connection.
+type Connection = Option<(&'static str, Vec<(&'static str, Vec<Value>)>)>;
+
+/// Like `backend`, with a script for each connection in turn. The last one stays
+/// open if `stays` is set. Also counts the connections.
+async fn resumable_backend(
+    connections: Vec<Connection>,
+    stays: bool,
+) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    let app = Router::new().route(
+        GEMINI_PATH,
+        any(move |upgrade: WebSocketUpgrade| {
+            let at = seen.fetch_add(1, Ordering::SeqCst);
+            let script = connections.get(at).cloned().flatten();
+            let stays = stays && at + 1 == connections.len();
+            async move {
+                let Some((setup, steps)) = script else {
+                    return axum::response::IntoResponse::into_response(
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    );
+                };
+                upgrade.on_upgrade(move |mut socket| async move {
+                    let first = (setup, vec![json!({"setupComplete": {}})]);
+                    for (step, (wanted, events)) in std::iter::once(first).chain(steps).enumerate()
+                    {
+                        let Some(Ok(ClientFrame::Text(got))) = socket.recv().await else { return };
+                        if !got.contains(wanted) {
+                            panic!("connection {at}, step {step}: wanted {wanted}, got {got}");
+                        }
+                        for event in events {
+                            let frame = ClientFrame::Binary(event.to_string().into());
+                            let _ = socket.send(frame).await;
+                        }
+                    }
+                    if stays {
+                        while socket.recv().await.is_some() {}
+                        return;
+                    }
+                    let _ = socket
+                        .send(ClientFrame::Close(Some(axum::extract::ws::CloseFrame {
+                            code: 1000,
+                            reason: "script over".into(),
+                        })))
+                        .await;
+                })
+            }
+        }),
+    );
+    (format!("http://{}", serve(app).await), count)
+}
+
+async fn resuming(base: String) -> (Server, Client) {
+    let server = Server::start().await;
+    server.configure("gemini_live").await;
+    server.save_key(Provider::Google, base).await;
+    let mut client = server.open().await;
+    assert_eq!(client.next().await.unwrap()["type"], "ready");
+    (server, client)
+}
+
+fn handle(handle: &str) -> Value {
+    json!({"sessionResumptionUpdate": {"newHandle": handle, "resumable": true}})
+}
+
+fn answer_audio(data: &str) -> Value {
+    json!({"serverContent": {"modelTurn": {"parts": [
+        {"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": data}},
+    ]}, "turnComplete": true}})
+}
+
+const FIRST: &str = r#""sessionResumption":{}"#;
+
+#[tokio::test]
+async fn a_closed_session_is_resumed() {
+    let (base, connections) = resumable_backend(
+        vec![
+            Some((FIRST, vec![(r#""text":"one""#, vec![handle("h1"), answer_audio("AQI=")])])),
+            Some((
+                r#""sessionResumption":{"handle":"h1"}"#,
+                vec![(r#""text":"two""#, vec![answer_audio("AwQ=")])],
+            )),
+        ],
+        true,
+    )
+    .await;
+    let (server, mut client) = resuming(base).await;
+    client.send(json!({"type": "text", "text": "one"})).await;
+    client.expect(json!({"type": "audio", "data": "AQI=", "sample_rate": 24000})).await;
+    while connections.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    client.send(json!({"type": "text", "text": "two"})).await;
+    // Neither an error nor a second `ready` comes first.
+    client.expect(json!({"type": "audio", "data": "AwQ=", "sample_rate": 24000})).await;
+    let calls = crate::voice_live_log::list(&server.core.store.db, 50).await.unwrap();
+    assert_eq!(calls.len(), 1);
+}
+
+#[tokio::test]
+async fn go_away_resumes_ahead_of_time() {
+    let (base, connections) = resumable_backend(
+        vec![
+            // Stays open: only `goAway` makes the server leave it.
+            Some((
+                FIRST,
+                vec![
+                    (r#""text":"one""#, vec![handle("h1"), json!({"goAway": {}})]),
+                    ("never", vec![]),
+                ],
+            )),
+            Some((r#""handle":"h1""#, vec![("\"text\":\"two\"", vec![answer_audio("AwQ=")])])),
+        ],
+        true,
+    )
+    .await;
+    let (_server, mut client) = resuming(base).await;
+    client.send(json!({"type": "text", "text": "one"})).await;
+    while connections.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    client.send(json!({"type": "text", "text": "two"})).await;
+    client.expect(json!({"type": "audio", "data": "AwQ=", "sample_rate": 24000})).await;
+}
+
+#[tokio::test]
+async fn resuming_gives_up() {
+    let dies = || Some((r#""handle":"h1""#, Vec::new()));
+    let first = || Some((FIRST, vec![(r#""text":"one""#, vec![handle("h1")])]));
+    // Refused every time, and closed right after every setup.
+    for (rest, error) in
+        [(vec![None, None, None], "503"), (vec![dies(), dies(), dies()], "script over")]
+    {
+        let connections = std::iter::once(first()).chain(rest).collect();
+        let (base, count) = resumable_backend(connections, false).await;
+        let (_server, mut client) = resuming(base).await;
+        client.send(json!({"type": "text", "text": "one"})).await;
+        let end = client.next().await.unwrap();
+        assert!(end["message"].as_str().unwrap().contains(error), "{end}");
+        assert_eq!(client.next().await, None);
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_resumed_without_a_handle_or_when_hanging_up() {
+    let end_call =
+        json!({"toolCall": {"functionCalls": [{"id": "c", "name": END_CALL, "args": {}}]}});
+    for (events, hanging_up) in
+        [(vec![json!({"goAway": {}})], false), (vec![handle("h1"), end_call], true)]
+    {
+        let (base, count) =
+            resumable_backend(vec![Some((FIRST, vec![(r#""text":"one""#, events)]))], false).await;
+        let (_server, mut client) = resuming(base).await;
+        client.send(json!({"type": "text", "text": "one"})).await;
+        let mut end = client.next().await.unwrap();
+        if hanging_up {
+            assert_eq!(end["type"], "tool_status");
+            end = client.next().await.unwrap();
+            assert_eq!(end["type"], "ended");
+        } else {
+            assert!(end["message"].as_str().unwrap().contains("script over"), "{end}");
+        }
+        assert_eq!(client.next().await, None);
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 }

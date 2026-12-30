@@ -704,7 +704,7 @@ pub(super) async fn report_worker_done(
     log: &mut CallLog,
     client: &mut WebSocket,
     dialect: &mut dyn Dialect,
-    upstream: &mut Upstream,
+    upstream: &mut Link,
     service: &str,
 ) -> Result<bool, String> {
     let result = worker_report(core, worker).await;
@@ -722,7 +722,7 @@ pub(super) async fn report_worker_done(
     match dialect.on_client(LiveClientMsg::Text { text: note }) {
         Ok(events) => {
             for event in events {
-                send(upstream, service, event).await?;
+                upstream.send(service, event).await;
             }
         }
         Err(error) => tracing::warn!(%error, "could not send worker result to live session"),
