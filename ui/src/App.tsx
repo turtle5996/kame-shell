@@ -4,6 +4,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import { HostChat } from "./components/HostChat";
 import { Hub } from "./components/Hub";
 import { LiveCallBar } from "./components/LiveCallBar";
+import { LiveFileDrawer } from "./components/LiveFileDrawer";
 import { PermissionsOnboarding } from "./components/PermissionsOnboarding";
 import { ProjectModal } from "./components/ProjectModal";
 import { RightPanel } from "./components/RightPanel";
@@ -109,6 +110,10 @@ export function App() {
     cancelListening();
   }, [live.active, phase, endLoop, cancelListening]);
   const [chatOpen, setChatOpen] = useState(false);
+  /** The drawer is a modal dialog, so it takes Escape before this window does. */
+  const [liveFilesOpen, setLiveFilesOpen] = useState(false);
+  const openLiveFiles = useCallback(() => setLiveFilesOpen(true), []);
+  const closeLiveFiles = useCallback(() => setLiveFilesOpen(false), []);
   const openTabs = useOpenTabs();
   const hostInput = useRef<HTMLDivElement>(null);
   const remoteInput = useRef<HTMLDivElement>(null);
@@ -560,6 +565,7 @@ export function App() {
           onProviderSettings={openProviders}
           outdatedCount={outdatedCount(clusterUpdate.status)}
           onOpenUpdateSettings={openUpdates}
+          onOpenLiveFiles={openLiveFiles}
         />
       </div>
       {settings && (
@@ -603,7 +609,15 @@ export function App() {
         />
       )}
       <PermissionsOnboarding />
-      <LiveCallBar live={live} />
+      <LiveCallBar live={live} onOpenFiles={openLiveFiles} />
+      <LiveFileDrawer
+        key={core.generation}
+        open={liveFilesOpen}
+        onClose={closeLiveFiles}
+        live={live}
+        projects={core.projects}
+        nodes={nodes}
+      />
     </div>
     </LiveVoiceContext>
     </VoiceContext>

@@ -22,9 +22,11 @@ import {
 } from "./liveAudio";
 import { getPreferences, usePreferences } from "./preferences";
 import { loadLive2DExpressions } from "./characterStore";
+import { liveFileNotice } from "./liveFiles";
 import { shareScreen } from "./screenShare";
 import { setLiveCallActive } from "./sound";
 import type { AvatarInteraction, OverlayAttachment } from "./overlayProtocol";
+import type { LiveFileItem } from "./types";
 
 export type LiveStatus = "idle" | "connecting" | "live" | "error";
 
@@ -527,6 +529,10 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
   const [noteRecording, setNoteRecording] = useState(false);
   /** The project or node the note is for, if that is known yet. */
   const [noteTarget, setNoteTarget] = useState<string | null>(null);
+  /** Files that came in since the live box was last looked at; they outlive the call. */
+  const [unreadFiles, setUnreadFiles] = useState(0);
+  const [latestFile, setLatestFile] = useState<LiveFileItem | null>(null);
+  const clearUnreadFiles = useCallback(() => setUnreadFiles(0), []);
   const call = useRef<Call | null>(null);
 
   const clearNote = useCallback(() => {
@@ -620,6 +626,10 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
               setNoteRecording(event.active);
               setNoteTarget(event.active ? (event.target ?? null) : null);
               break;
+            case "file_added":
+              setLatestFile(event.file);
+              setUnreadFiles((count) => count + 1);
+              break;
             case "error":
               setError(event.message);
               break;
@@ -660,6 +670,28 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
     return true;
   }, []);
 
+  /** Shows a file of the live box to the AI: the picture itself, or a message about the file. */
+  const sendLiveFile = useCallback(
+    (file: LiveFileItem, opts: { text?: string | null; imageBase64?: string; mimeType?: string } = {}): boolean => {
+      if (opts.imageBase64) {
+        return sendText("", [
+          {
+            kind: "image",
+            name: file.name,
+            mimeType: opts.mimeType ?? file.mime_type,
+            data: opts.imageBase64,
+            size: file.size_bytes,
+          },
+        ]);
+      }
+      if (!call.current?.sendText(liveFileNotice(file, opts.text))) return false;
+      // The whole text would bury the talk.
+      setLog((lines) => [...lines, { kind: "transcript", role: "user", text: `[첨부: ${file.name}]` }]);
+      return true;
+    },
+    [sendText],
+  );
+
   useEffect(() => {
     call.current?.setMicVolume(micVolume);
   }, [micVolume]);
@@ -682,8 +714,8 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
     return () => setLiveCallActive(false);
   }, [active]);
   return useMemo(
-    () => ({ status, reconnecting, active, muted, backend, transcript, log, toolStatus, error, expression, level, levels, start, stop, toggleMute, sendText, sendInteraction, screenSharing, stopScreenShare, noteRecording, noteTarget }),
-    [status, reconnecting, active, muted, backend, transcript, log, toolStatus, error, expression, level, levels, start, stop, toggleMute, sendText, sendInteraction, screenSharing, stopScreenShare, noteRecording, noteTarget],
+    () => ({ status, reconnecting, active, muted, backend, transcript, log, toolStatus, error, expression, level, levels, start, stop, toggleMute, sendText, sendInteraction, screenSharing, stopScreenShare, noteRecording, noteTarget, unreadFiles, latestFile, clearUnreadFiles, sendLiveFile }),
+    [status, reconnecting, active, muted, backend, transcript, log, toolStatus, error, expression, level, levels, start, stop, toggleMute, sendText, sendInteraction, screenSharing, stopScreenShare, noteRecording, noteTarget, unreadFiles, latestFile, clearUnreadFiles, sendLiveFile],
   );
 }
 

@@ -47,6 +47,7 @@ mod transfer;
 mod update;
 mod voice;
 mod voice_live;
+mod voice_live_files;
 mod voice_live_log;
 mod wol;
 mod workers;

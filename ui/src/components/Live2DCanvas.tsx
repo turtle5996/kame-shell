@@ -1,7 +1,6 @@
 import { useEffect, useRef } from "react";
 import { matchLive2DExpression, type ExpressionEntry } from "../characterStore";
 import { useMotion } from "../preferences";
-import { type AvatarSnapshot, SNAPSHOT_PX, toJpeg } from "../avatarSnapshot";
 import type { OverlayFraming } from "../overlayProtocol";
 import type { OrbMood } from "./OrbCanvas";
 
@@ -207,33 +206,6 @@ function frameFull(m: Model, b: VisibleBounds, rawW: number, rawH: number, w: nu
   m.scale.set(scale);
   m.x = w / 2 - rawW * ((b.x0 + b.x1) / 2) * scale;
   m.y = h / 2 - rawH * ((b.y0 + b.y1) / 2) * scale;
-}
-
-/** Draws the whole character once, off the screen. */
-export async function captureLive2DSnapshot(src: string, coreUrl: string): Promise<AvatarSnapshot> {
-  await loadCore(coreUrl);
-  const PIXI = await import("pixi.js");
-  const { Live2DModel } = (await import("pixi-live2d-display/cubism4")) as unknown as Live2DModule;
-  Live2DModel.registerTicker(PIXI.Ticker);
-  const app = new PIXI.Application({
-    width: SNAPSHOT_PX,
-    height: SNAPSHOT_PX,
-    backgroundAlpha: 0,
-    antialias: true,
-    autoStart: false,
-    preserveDrawingBuffer: true,
-  });
-  try {
-    const m = await Live2DModel.from(src, { autoInteract: false });
-    fixRenderOrders(m);
-    const [rawW, rawH] = [m.width, m.height];
-    frameFull(m, findVisibleBounds(app, PIXI, m) ?? WHOLE, rawW, rawH, SNAPSHOT_PX, SNAPSHOT_PX);
-    app.stage.addChild(m as unknown as import("pixi.js").DisplayObject);
-    app.render();
-    return toJpeg(app.view, SNAPSHOT_PX, SNAPSHOT_PX);
-  } finally {
-    app.destroy(true, { children: true, texture: true, baseTexture: true });
-  }
 }
 
 /** How far outside the drawn pixels a click still counts, in CSS pixels. */

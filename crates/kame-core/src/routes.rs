@@ -7,7 +7,7 @@ use crate::{
     remote_exec::RemoteFile,
     settings, shared_memory, slack,
     store::non_empty,
-    tasks, telegram, terminal, transfer, update, voice, voice_live, voice_live_log, wol, workers,
+    tasks, telegram, terminal, transfer, update, voice, voice_live, voice_live_files, voice_live_log, wol, workers,
     worktrees, AppState,
     Core,
 };
@@ -113,6 +113,7 @@ pub fn router(core: AppState) -> Router {
         .merge(crate::project_copy::routes())
         .merge(voice::routes())
         .merge(voice_live_log::routes())
+        .merge(voice_live_files::routes())
         .merge(live_sync::routes())
         .route("/sessions", get(list_sessions).post(create_session))
         .route("/sessions/{id}", get(get_session).delete(delete_session))
@@ -170,6 +171,7 @@ async fn authenticate(
         && (path.starts_with("/ws/")
             || path == preview::PATH
             || path.starts_with("/api/v1/attachments/")
+            || (path.starts_with("/api/v1/voice/live/files/") && path.ends_with("/download"))
             || (path.starts_with("/api/v1/nodes/") && path.ends_with("/files/download"))))
     .then(|| Query::<TokenQuery>::try_from_uri(request.uri()).ok()?.0.token)
     .flatten();

@@ -269,6 +269,7 @@ pub(super) async fn run_tool(core: &AppState, call: &ToolCall, ctx: &LiveContext
             let request = GoogleRequest::ModifyMail { id, ids, starred, unread, archive, trash };
             Ok(google::ask(core, request).await?.text)
         }
+        LIVE_FILE => live_file(core, call, ctx).await,
         SEARCH_CALLS => {
             let query = argument("query")?;
             let found = voice_live_log::search_transcript(
@@ -587,6 +588,154 @@ pub(super) async fn web_search(core: &Core, query: &str) -> CoreResult<String> {
     Ok(kame_ai::truncate_middle(reply.trim().to_owned(), MAX_SEARCH_ANSWER_BYTES))
 }
 
+/// The voice chat of a project, or else of a node, with the given AI or its main one.
+pub(crate) async fn voice_session(
+    core: &Core,
+    node: &Node,
+    project: Option<&Project>,
+    ai: Option<String>,
+) -> CoreResult<kame_protocol::Session> {
+    let ai = ai
+        .or_else(|| project.and_then(|p| p.default_ai_profile_id.clone()))
+        .or_else(|| node.primary_ai_profile_id.clone())
+        .ok_or_else(|| AppError::conflict(format!("{} has no primary AI", node.name)))?;
+    let thread = match project {
+        Some(project) => format!("voice:{}:{}", node.id, project.id),
+        None => format!("voice:{}", node.id),
+    };
+    let project_id = project.map(|p| p.id.as_str());
+    core.store.thread_session_in_project(SESSION_SOURCE, &thread, &node.id, &ai, project_id).await
+}
+
+/// Lists, reads and adds to the files of the Live Box.
+async fn live_file(core: &AppState, call: &ToolCall, ctx: &LiveContext) -> CoreResult<String> {
+    let optional = |name: &str| {
+        let value = call.arguments[name].as_str().map(str::trim).filter(|v| !v.is_empty());
+        value.map(str::to_owned)
+    };
+    let required = |name: &str| {
+        optional(name).ok_or_else(|| AppError::bad_request(format!("{name} is required")))
+    };
+    let added = |item: LiveFileItem| {
+        let text = format!("라이브 박스에 {} 파일을 올렸습니다 (ID {}).", item.name, item.id);
+        ctx.shared_files.lock().unwrap().push(item);
+        text
+    };
+    match required("action")?.to_lowercase().as_str() {
+        "list" => {
+            let items = voice_live_files::list(core, LISTED_FILES).await?;
+            if items.is_empty() {
+                return Ok("라이브 박스가 비어 있습니다.".into());
+            }
+            let lines: Vec<_> = items.iter().map(describe_file).collect();
+            Ok(kame_ai::truncate_middle(lines.join("\n"), MAX_FILES_BYTES))
+        }
+        "read" => {
+            let wanted = optional("id")
+                .or_else(|| optional("name"))
+                .ok_or_else(|| AppError::bad_request("id or name is required"))?;
+            let LiveFileDetail { item, text } = find_file(core, &wanted).await?;
+            let about = describe_file(&item);
+            match text {
+                Some(text) => {
+                    Ok(format!("{about}\n\n{}", kame_ai::truncate_middle(text, MAX_FILE_TEXT_BYTES)))
+                }
+                None => Err(AppError::bad_request(format!(
+                    "텍스트가 아니거나 512KB보다 커서 내용을 읽을 수 없습니다: {about}"
+                ))),
+            }
+        }
+        "save" => {
+            let mut name = required("name")?;
+            if !name.contains('.') {
+                name.push_str(".md");
+            }
+            required("content")?;
+            let content = call.arguments["content"].as_str().unwrap_or_default();
+            if content.len() > voice_live_files::MAX_TEXT_BYTES {
+                return Err(AppError::bad_request("content must not be larger than 512 KB"));
+            }
+            let new = NewFile {
+                name,
+                mime_type: optional("mime_type").unwrap_or_default(),
+                title: optional("title"),
+                source: "ai",
+                ..Default::default()
+            };
+            if !new.is_text() {
+                return Err(AppError::bad_request(
+                    "save는 텍스트·마크다운 파일만 만들 수 있습니다. 이미 있는 파일은 share_path로 공유하세요.",
+                ));
+            }
+            voice_live_files::save(core, new, content.as_bytes().to_vec()).await.map(added)
+        }
+        "share_path" => {
+            let path = required("path")?;
+            let projects = core.store.projects().await?;
+            let wanted = optional("project")
+                .or_else(|| ctx.active_project_id.clone())
+                .ok_or_else(|| AppError::bad_request("project is required"))?;
+            let project = find_project(&projects, Some(&core.local_node_id), &wanted)?;
+            let node = core.store.node(&project.node_id).await?;
+            if node.id != core.local_node_id {
+                return Err(AppError::bad_request(format!(
+                    "{} 프로젝트는 다른 노드({})에 있어 파일을 바로 공유할 수 없습니다.",
+                    project.name, node.name
+                )));
+            }
+            let root = ProjectRoot::open(&project.root_path)?;
+            let bytes = root.read_bytes(&path, attachments::MAX_BYTES as u64).await?;
+            let new = NewFile {
+                name: path,
+                title: optional("title"),
+                source: "ai",
+                project: Some(project.name.clone()),
+                node: Some(node.name),
+                ..Default::default()
+            };
+            voice_live_files::save(core, new, bytes).await.map(added)
+        }
+        _ => Err(AppError::bad_request("action must be one of: list, read, save, share_path")),
+    }
+}
+
+fn describe_file(item: &LiveFileItem) -> String {
+    let mut about = vec![item.kind.clone(), item.source.clone(), size_text(item.size_bytes)];
+    about.extend(item.project.as_ref().map(|project| format!("프로젝트 {project}")));
+    about.push(format!("ID {}", item.id));
+    let title = item.title.as_ref().map(|title| format!(" \"{title}\"")).unwrap_or_default();
+    format!("{}{title} ({})", item.name, about.join(", "))
+}
+
+fn size_text(bytes: u64) -> String {
+    match bytes {
+        0..1024 => format!("{bytes} B"),
+        1024..1_048_576 => format!("{} KB", bytes / 1024),
+        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.0),
+    }
+}
+
+/// By id, or else the newest one with such a name or title.
+async fn find_file(core: &Core, wanted: &str) -> CoreResult<LiveFileDetail> {
+    if let Ok(found) = voice_live_files::detail(core, wanted).await {
+        return Ok(found);
+    }
+    let items = voice_live_files::list(core, usize::MAX).await?;
+    let key = plain_key(wanted);
+    let similar = |test: &dyn Fn(&str) -> bool| {
+        items.iter().find(|item| {
+            test(&plain_key(&item.name)) || item.title.as_deref().is_some_and(|t| test(&plain_key(t)))
+        })
+    };
+    let found = items
+        .iter()
+        .find(|item| item.name == wanted)
+        .or_else(|| similar(&|name| name == key))
+        .or_else(|| similar(&|name| !key.is_empty() && name.contains(&key)))
+        .ok_or_else(|| AppError::not_found("live file", wanted))?;
+    voice_live_files::detail(core, &found.id).await
+}
+
 /// Continues the voice chat with a node's main AI, or with the matching project's chat when
 /// `project_name` is given so the request shows up inside that project in the UI.
 pub(super) async fn ask_node(
@@ -598,30 +747,21 @@ pub(super) async fn ask_node(
 ) -> CoreResult<String> {
     let nodes = core.store.nodes().await?;
     let requested_node = find_node(&nodes, name)?;
-    let (node, project, thread) = if let Some(wanted) = project_name {
+    let (node, project) = if let Some(wanted) = project_name {
         let projects = core.store.projects().await?;
         let project = find_project(&projects, Some(&requested_node.id), &wanted)?.clone();
         let node = nodes.iter().find(|n| n.id == project.node_id).unwrap_or(requested_node);
-        let thread = format!("voice:{}:{}", node.id, project.id);
-        (node, Some(project), thread)
+        (node, Some(project))
     } else {
-        (requested_node, None, format!("voice:{}", requested_node.id))
+        (requested_node, None)
     };
     let ai = match choice.ai.as_deref() {
         Some(wanted) => {
-            workers::pick_ai(node, &core.store.profiles().await?, Some(wanted))?.id.clone()
+            Some(workers::pick_ai(node, &core.store.profiles().await?, Some(wanted))?.id.clone())
         }
-        None => project
-            .as_ref()
-            .and_then(|p| p.default_ai_profile_id.clone())
-            .or_else(|| node.primary_ai_profile_id.clone())
-            .ok_or_else(|| AppError::conflict(format!("{} has no primary AI", node.name)))?,
+        None => None,
     };
-    let project_id = project.as_ref().map(|p| p.id.as_str());
-    let session = core
-        .store
-        .thread_session_in_project(SESSION_SOURCE, &thread, &node.id, &ai, project_id)
-        .await?;
+    let session = voice_session(core, node, project.as_ref(), ai).await?;
     if choice.model.is_some() || choice.effort.is_some() {
         let change =
             SwitchModel { ai_profile_id: None, model: choice.model, effort: choice.effort };

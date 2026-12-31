@@ -5,10 +5,12 @@
 use super::*;
 use std::path::PathBuf;
 
-/// How much is kept of what was said while nothing was being recorded.
-const MAX_UNRECORDED_BYTES: usize = 64 * 1024;
 /// What the user has to hear once recording begins.
 pub(super) const NOTE_STARTED: &str = "네, md 파일로 기록 시작합니다.";
+/// Prefix used when a desktop/mobile client shares a Live Box file into the call.
+const FILE_SHARE_TAG: &str = "[라이브 보관함 파일 공유]";
+/// Cap how much of a note `status` hands back to the live model.
+const MAX_STATUS_BODY_BYTES: usize = 4000;
 
 /// The time and the words.
 type Line = (String, String);
@@ -111,25 +113,36 @@ pub(super) struct NoteOutcome {
     pub summary: String,
     /// Set if recording started, stopped or got another target.
     pub recording: Option<LiveServerMsg>,
+    /// The note, if it was written.
+    pub file: Option<LiveFileItem>,
     pub dispatch: Option<Dispatch>,
 }
 
 impl NoteOutcome {
     fn new(result: impl Into<String>, summary: impl Into<String>) -> Self {
-        Self { result: Ok(result.into()), summary: summary.into(), recording: None, dispatch: None }
+        Self {
+            result: Ok(result.into()),
+            summary: summary.into(),
+            recording: None,
+            file: None,
+            dispatch: None,
+        }
     }
 }
 
 #[derive(Default)]
 pub(super) struct VoiceNoteRecorder {
     active: Option<Note>,
-    /// What was said in this call without being recorded or sent, as the user may
-    /// only ask for it to be written down afterwards.
-    unrecorded_user_turns: VecDeque<Line>,
+    /// Stopped recording and kept intact for later `send` or `resume`.
+    paused: Option<Note>,
+    /// The last cancelled note kept in memory so `resume` can rescue an accidental `cancel`.
+    cancelled: Option<Note>,
     /// Notes that a chat has yet to answer, by the id of their call.
     sending: HashMap<String, Note>,
     /// The last note that could not be delivered, for another try.
     undelivered: Option<Note>,
+    /// The note that was written by the call being handled.
+    written: Option<PathBuf>,
 }
 
 impl VoiceNoteRecorder {
@@ -141,35 +154,36 @@ impl VoiceNoteRecorder {
 
     /// For a model that takes over the call.
     pub(super) fn reminder(&self) -> Option<String> {
-        let note = self.active.as_ref()?;
+        if let Some(note) = self.active.as_ref() {
+            let target = note.target().unwrap_or_else(|| "미정".into());
+            return Some(format!(
+                "\n\n[음성 메모 기록 중] 이어받는 지금 사용자의 말을 md 파일로 기록하고 있다(대상: {target}). \
+                 시작 안내를 반복하지 말고 짧게 맞장구치며 듣다가, 사용자가 잠시 멈추라고 하면 \
+                 {VOICE_NOTE}(action=\"pause\"), 보내라고 하면 {VOICE_NOTE}(action=\"send\")를 호출한다."
+            ));
+        }
+        let note = self.paused.as_ref()?;
         let target = note.target().unwrap_or_else(|| "미정".into());
         Some(format!(
-            "\n\n[음성 메모 기록 중] 이어받는 지금 사용자의 말을 md 파일로 기록하고 있다(대상: {target}). \
-             시작 안내를 반복하지 말고 짧게 맞장구치며 듣다가, 사용자가 보내라고 하면 \
-             {VOICE_NOTE}(action=\"send\")를 호출한다."
+            "\n\n[음성 메모 대기 중] 이전에 받아 적은 메모({}줄, 대상: {target})가 전송 대기 중이다. \
+             사용자가 이어 적으라고 하면 {VOICE_NOTE}(action=\"resume\"), 보내라고 하면 \
+             {VOICE_NOTE}(action=\"send\")를 호출한다.",
+            note.lines.len()
         ))
     }
 
-    /// Takes down something the user said or typed.
+    /// Takes down something the user said or typed while recording is active.
     pub(super) async fn heard(&mut self, text: &str) {
         let text = text.trim();
-        if text.is_empty() || text.starts_with(INTERACTION_TAG) {
+        if text.is_empty() || text.starts_with(INTERACTION_TAG) || text.starts_with(FILE_SHARE_TAG) {
             return;
         }
-        let line = (clock(), text.to_owned());
-        if let Some(note) = &mut self.active {
-            note.lines.push(line);
-            if let Err(error) = note.save().await {
-                tracing::warn!(%error, path = %note.path.display(), "could not write a voice note");
-            }
+        let Some(note) = &mut self.active else {
             return;
-        }
-        let turns = &mut self.unrecorded_user_turns;
-        turns.push_back(line);
-        while turns.len() > 1
-            && turns.iter().map(|(_, said)| said.len()).sum::<usize>() > MAX_UNRECORDED_BYTES
-        {
-            turns.pop_front();
+        };
+        note.lines.push((clock(), text.to_owned()));
+        if let Err(error) = note.save().await {
+            tracing::warn!(%error, path = %note.path.display(), "could not write a voice note");
         }
     }
 
@@ -193,17 +207,27 @@ impl VoiceNoteRecorder {
         };
         let outcome = match optional("action").map(|action| action.to_lowercase()).as_deref() {
             Some("start") => self.start(core, ctx, &optional).await,
+            Some("pause") => Ok(self.pause()),
+            Some("resume") => self.resume().await,
             Some("send") => self.send(core, ctx, &call.id, &optional).await,
             Some("cancel") => Ok(self.cancel().await),
             Some("status") => Ok(self.status()),
-            _ => Err(AppError::bad_request("action must be one of: start, send, cancel, status")),
+            _ => Err(AppError::bad_request(
+                "action must be one of: start, pause, resume, send, cancel, status",
+            )),
         };
-        outcome.unwrap_or_else(|AppError { message, .. }| NoteOutcome {
+        let mut outcome = outcome.unwrap_or_else(|AppError { message, .. }| NoteOutcome {
             result: Err(message.clone()),
-            summary: message,
-            recording: None,
-            dispatch: None,
-        })
+            ..NoteOutcome::new("", message)
+        });
+        // Also when it could not be sent afterwards.
+        if let Some(path) = self.written.take() {
+            match voice_live_files::inspect_note(core, &path).await {
+                Ok(file) => outcome.file = Some(file),
+                Err(error) => tracing::warn!(%error, "could not look at a voice note"),
+            }
+        }
+        outcome
     }
 
     async fn start(
@@ -236,10 +260,12 @@ impl VoiceNoteRecorder {
             add_extra(&mut note.lines, extra);
         }
         note.save().await.map_err(not_written)?;
+        self.written = Some(note.path.clone());
         let mut result = format!(
             "기록을 시작했습니다. 지금 바로 사용자에게 \"{NOTE_STARTED}\"라고 또렷이 말하세요. 그 뒤로는 \
              \"네, 계속 말씀하세요\"처럼 짧게만 맞장구치며 듣고, 내용을 요약하거나 다른 도구로 실행하지 \
-             마세요. 사용자가 보내라고 하면 {VOICE_NOTE}(action=\"send\")를 호출하세요."
+             마세요. 사용자가 잠시 멈추고 대기하라고 하면 {VOICE_NOTE}(action=\"pause\"), 보내라고 하면 \
+             {VOICE_NOTE}(action=\"send\")를 호출하세요."
         );
         if let Some(unknown) = unknown {
             result.push_str(&format!(
@@ -251,38 +277,118 @@ impl VoiceNoteRecorder {
             None => "md 기록 중".into(),
         };
         self.active = Some(note);
+        self.paused = None;
+        Ok(NoteOutcome { recording: self.recording(), ..NoteOutcome::new(result, summary) })
+    }
+
+    fn pause(&mut self) -> NoteOutcome {
+        if let Some(note) = self.active.take() {
+            let count = note.lines.len();
+            let file = note.file_name();
+            let target = note.target();
+            self.paused = Some(note);
+            let result = format!(
+                "기록을 잠시 멈추고 메모({count}줄, {file})를 보관해 두었습니다. 이제부터 하는 잡담은 \
+                 기록되지 않으며, 사용자가 이어 적으라고 하면 {VOICE_NOTE}(action=\"resume\"), 보내라고 하면 \
+                 {VOICE_NOTE}(action=\"send\")를 호출하세요."
+            );
+            let summary = match target {
+                Some(target) => format!("md 기록 대기 ({count}줄) → {target}"),
+                None => format!("md 기록 대기 ({count}줄)"),
+            };
+            return NoteOutcome { recording: Some(stopped()), ..NoteOutcome::new(result, summary) };
+        }
+        if let Some(note) = &self.paused {
+            let text = format!("이미 기록을 멈추고 메모({}줄)를 보관 중입니다.", note.lines.len());
+            return NoteOutcome::new(text.clone(), text);
+        }
+        let text = "기록 중인 메모가 없습니다.";
+        NoteOutcome::new(text, text)
+    }
+
+    async fn resume(&mut self) -> CoreResult<NoteOutcome> {
+        if let Some(note) = &self.active {
+            let text = format!("이미 기록 중입니다({}줄).", note.lines.len());
+            return Ok(NoteOutcome::new(text.clone(), text));
+        }
+        let (note, restored) = if let Some(note) = self.paused.take() {
+            (note, false)
+        } else if let Some(note) = self.cancelled.take() {
+            (note, true)
+        } else {
+            return Err(AppError::bad_request(
+                "이어 적거나 복구할 메모가 없습니다. 새로 기록하려면 start를 호출하세요.",
+            ));
+        };
+        if restored {
+            note.save().await.map_err(not_written)?;
+            self.written = Some(note.path.clone());
+        }
+        let count = note.lines.len();
+        let target = note.target();
+        let summary = match &target {
+            Some(target) => format!("md 기록 재개 ({count}줄) → {target}"),
+            None => format!("md 기록 재개 ({count}줄)"),
+        };
+        let result = if restored {
+            format!("직전에 취소한 메모({count}줄)를 복구해 다시 기록을 이어 갑니다.")
+        } else {
+            format!("보관 중이던 메모({count}줄)에 이어서 기록을 시작합니다.")
+        };
+        self.active = Some(note);
         Ok(NoteOutcome { recording: self.recording(), ..NoteOutcome::new(result, summary) })
     }
 
     fn status(&self) -> NoteOutcome {
-        let text = match &self.active {
-            Some(note) => format!(
-                "기록 중입니다. 대상: {}, {}줄, 파일: {}",
-                note.target().unwrap_or_else(|| "미정".into()),
-                note.lines.len(),
-                note.file_name()
-            ),
-            None => format!(
-                "기록 중이 아닙니다. 기록하지 않은 이번 통화의 사용자 발화 {}개는 send로 바로 보낼 수 있습니다.",
-                self.unrecorded_user_turns.len()
-            ),
+        let (label, note) = match (&self.active, &self.paused, &self.undelivered) {
+            (Some(note), _, _) => ("기록 중입니다", Some(note)),
+            (None, Some(note), _) => ("기록을 멈추고 전송 대기 중입니다", Some(note)),
+            (None, None, Some(note)) => ("전송에 실패해 재전송 대기 중입니다", Some(note)),
+            (None, None, None) => ("기록 중이 아닙니다", None),
         };
-        NoteOutcome::new(text.clone(), text)
+        let Some(note) = note else {
+            let text = if self.cancelled.is_some() {
+                "기록 중이 아닙니다. 직전에 취소한 메모가 있어 resume으로 복구할 수 있습니다."
+            } else {
+                "기록 중이 아닙니다. 새로 받아 적으려면 start를 호출하세요."
+            };
+            return NoteOutcome::new(text, text);
+        };
+        let head = format!(
+            "{label}. 대상: {}, {}줄, 파일: {}",
+            note.target().unwrap_or_else(|| "미정".into()),
+            note.lines.len(),
+            note.file_name()
+        );
+        let body = format_lines(&note.lines, MAX_STATUS_BODY_BYTES);
+        let result = if body.is_empty() {
+            format!("{head}\n(아직 기록된 발화가 없습니다)")
+        } else {
+            format!("{head}\n\n기록된 내용:\n{body}")
+        };
+        NoteOutcome::new(result, head)
     }
 
     async fn cancel(&mut self) -> NoteOutcome {
-        let Some(note) = self.active.take() else {
-            let text = "기록 중이 아니어서 취소할 메모가 없습니다.";
+        let was_active = self.active.is_some();
+        let Some(note) = self.active.take().or_else(|| self.paused.take()) else {
+            let text = "기록 중이거나 대기 중인 메모가 없어 취소할 내용이 없습니다.";
             return NoteOutcome::new(text, text);
         };
-        let text = match tokio::fs::remove_file(&note.path).await {
+        let path = note.path.clone();
+        let file_name = note.file_name();
+        self.cancelled = Some(note);
+        let text = match tokio::fs::remove_file(&path).await {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                tracing::warn!(%error, path = %note.path.display(), "could not remove a voice note");
-                format!("기록을 멈췄지만 메모 파일 {}은 지우지 못했습니다.", note.file_name())
+                tracing::warn!(%error, path = %path.display(), "could not remove a voice note");
+                format!("기록을 멈췄지만 메모 파일 {file_name}은 지우지 못했습니다.")
             }
             _ => "기록을 취소하고 메모 파일을 지웠습니다.".into(),
         };
-        NoteOutcome { recording: Some(stopped()), ..NoteOutcome::new(text.clone(), text) }
+        NoteOutcome {
+            recording: was_active.then(stopped),
+            ..NoteOutcome::new(text.clone(), text)
+        }
     }
 
     /// Nothing is given up before the note has a place to go to.
@@ -298,18 +404,22 @@ impl VoiceNoteRecorder {
             Some("worker") => true,
             _ => return Err(AppError::bad_request("mode must be chat or worker")),
         };
-        let earlier = self.active.as_ref().or(self.undelivered.as_ref());
-        let (project, node) = wanted(optional, earlier);
+        let Some(earlier) =
+            self.active.as_ref().or(self.paused.as_ref()).or(self.undelivered.as_ref())
+        else {
+            return Err(AppError::bad_request(
+                "기록된 음성 메모가 없습니다. 시작 전의 대화는 자동으로 보내지 않습니다. \
+                 길게 받아 적으려면 먼저 start로 기록을 시작하고, 짧은 지시는 일반 전달 도구로 보내세요.",
+            ));
+        };
+        let (project, node) = wanted(optional, Some(earlier));
         let (node, project) = resolve(core, ctx, project.as_deref(), node.as_deref()).await?;
         let choice = AiChoice::of(optional);
         if choice.ai.is_some() {
             workers::pick_ai(&node, &core.store.profiles().await?, choice.ai.as_deref())?;
         }
 
-        let mut note = earlier.cloned().unwrap_or_else(|| Note::new(core));
-        if self.active.is_none() {
-            note.lines.extend(self.unrecorded_user_turns.iter().cloned());
-        }
+        let mut note = earlier.clone();
         if let Some(extra) = optional("extra") {
             add_extra(&mut note.lines, extra);
         }
@@ -324,11 +434,13 @@ impl VoiceNoteRecorder {
         note.project = project.as_ref().map(|p| p.name.clone());
         note.node = Some(node.name.clone());
         note.save().await.map_err(not_written)?;
+        self.written = Some(note.path.clone());
 
         let message = format!(
             "[라이브 음성 받아쓰기 메모]\n\
-             아래는 사용자가 라이브 음성 통화에서 말한 내용을 요약 없이 그대로 받아 적은 원문입니다. \
-             말버릇·반복·음성 인식 오류는 문맥에 맞게 바로잡아 요청 사항을 정리한 뒤 수행하세요.\n\
+             아래는 사용자가 라이브 음성 통화에서 기록 시작 이후에 말한 내용을 요약 없이 그대로 받아 적은 원문입니다. \
+             말버릇·반복·음성 인식 오류는 문맥에 맞게 바로잡고, 끝부분의 '이제 보내줘/전달해줘' 같은 전송 명령이나 \
+             기록 확인 발화가 섞여 있으면 무시한 뒤 실제 요청 사항만 정리해 수행하세요.\n\
              (원본 메모 파일: {})\n\n{}",
             note.path.display(),
             note.markdown()
@@ -382,10 +494,23 @@ impl VoiceNoteRecorder {
             }
         };
         outcome.recording = self.active.take().map(|_| stopped());
+        self.paused = None;
         self.undelivered = None;
-        self.unrecorded_user_turns.clear();
         Ok(outcome)
     }
+}
+
+fn format_lines(lines: &[Line], max_bytes: usize) -> String {
+    let mut out = String::new();
+    for (i, (time, said)) in lines.iter().enumerate() {
+        let entry = format!("{}. [{time}] {said}\n", i + 1);
+        if out.len() + entry.len() > max_bytes {
+            out.push_str("…(이하 생략)\n");
+            break;
+        }
+        out.push_str(&entry);
+    }
+    out.trim_end().to_owned()
 }
 
 fn clock() -> String {

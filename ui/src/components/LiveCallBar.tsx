@@ -6,6 +6,7 @@ import { MAX_AUDIO_GAIN, setPreferences, usePreferences } from "../preferences";
 import type { LiveVoice } from "../useLiveVoice";
 import { MicIcon, MicOffIcon, PhoneIcon } from "./Icons";
 import { NoteBadge } from "./NoteBadge";
+import { UnreadFiles } from "./UnreadFiles";
 import { CallLines } from "./LiveCallHistory";
 
 /** How far each bar follows the level: the middle ones move the most. */
@@ -250,7 +251,7 @@ function VolumeIcon({ muted }: { muted?: boolean }) {
 }
 
 /** Floats above everything, the settings too, for as long as a live call goes on. */
-export function LiveCallBar({ live }: { live: LiveVoice }) {
+export function LiveCallBar({ live, onOpenFiles }: { live: LiveVoice; onOpenFiles?: () => void }) {
   const { status, reconnecting, backend, muted, transcript, log, toolStatus, error, noteRecording, noteTarget } = live;
   const { micVolume, liveVoiceVolume, micShortcut, liveCallShortcutEnabled, liveCallShortcut } = usePreferences();
   const micPercent = Math.round(micVolume * 100);
@@ -532,6 +533,17 @@ export function LiveCallBar({ live }: { live: LiveVoice }) {
         >
           내역
         </button>
+        {onOpenFiles && (
+          <button
+            type="button"
+            title="라이브 보관함: 음성 메모와 파일"
+            onClick={onOpenFiles}
+            className="flex h-8 items-center gap-1.5 rounded-full border border-line px-2.5 hover:bg-line"
+          >
+            보관함
+            <UnreadFiles count={live.unreadFiles} />
+          </button>
+        )}
         {failed ? (
           <>
             {backend && (

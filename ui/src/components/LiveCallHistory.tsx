@@ -10,6 +10,8 @@ const TOOL_LABELS: Record<string, string> = {
   kame_ask_node: "서버 요청",
   kame_spawn_worker: "워커 시작",
   kame_worker_status: "워커 상태",
+  kame_voice_note: "음성 메모",
+  kame_live_file: "라이브 파일",
 };
 
 /** What was said and done in a call, in order. */

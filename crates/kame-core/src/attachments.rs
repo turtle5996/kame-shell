@@ -171,7 +171,7 @@ pub(crate) fn prompt_lines(attachments: &[Attachment], dir: Option<&Path>) -> St
 
 /// A file name that is valid everywhere and cannot be mistaken for anything else
 /// in a path or a prompt. Keeps letters of all languages, and the extension.
-fn safe_name(name: &str) -> String {
+pub(crate) fn safe_name(name: &str) -> String {
     let name = name.rsplit(['/', '\\']).next().unwrap_or_default().trim();
     let name: String = name
         .chars()
@@ -194,7 +194,7 @@ fn safe_name(name: &str) -> String {
 }
 
 /// `type/subtype` without parameters.
-fn clean_type(mime_type: &str) -> String {
+pub(crate) fn clean_type(mime_type: &str) -> String {
     let plain = mime_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
     let token = |part: &str| {
         !part.is_empty()

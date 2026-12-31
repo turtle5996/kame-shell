@@ -24,10 +24,6 @@ use sqlx::{sqlite::SqliteRow, Row};
 use std::path::PathBuf;
 
 const MAX_AUDIO_BODY: usize = 24 * 1024 * 1024;
-const MAX_AVATAR_BODY: usize = 8 * 1024 * 1024;
-const DESCRIBE_PROMPT: &str =
-    "이 이미지는 화면에 떠 있는 캐릭터다. 머리, 눈, 의상, 장신구, 전체적인 분위기를 중심으로 외형을 \
-     한국어 2~4문장으로 간결하게 묘사해라. 마크다운이나 서론 없이 묘사만 평문으로 쓰고, 배경은 언급하지 마라.";
 
 /// Relative to `/api/v1`.
 pub(crate) fn routes() -> Router<AppState> {
@@ -40,10 +36,6 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/voice/clone", post(clone_voice).layer(DefaultBodyLimit::max(MAX_AUDIO_BODY)))
         .route("/voice/voices/{id}", axum::routing::delete(delete_voice))
         .route("/voice/voices/{id}/preview", get(preview_voice))
-        .route(
-            "/voice/describe-avatar",
-            post(describe_avatar).layer(DefaultBodyLimit::max(MAX_AVATAR_BODY)),
-        )
         .route("/voice/live-voices", get(live_voices))
         .route("/voice/live-defaults", get(live_defaults))
         .route("/nodes/{id}/voice/settings", get(get_node_settings).put(put_node_settings))
@@ -268,31 +260,6 @@ async fn live_voices(State(core): State<AppState>) -> Result<Json<Vec<gemini::Li
     })?;
     let voices = gemini::list_library_voices(keys.google.base_url.as_deref(), &key).await;
     Ok(Json(voices.map_err(|e| AppError::new(StatusCode::BAD_GATEWAY, e))?))
-}
-
-/// What the on-screen character looks like, in words that a live call can use.
-async fn describe_avatar(
-    State(core): State<AppState>,
-    Json(body): Json<DescribeAvatarRequest>,
-) -> Result<Json<DescribeAvatarResponse>> {
-    let (mime_type, data) = (body.mime_type.trim(), body.data.trim());
-    if !mime_type.starts_with("image/") {
-        return Err(AppError::bad_request("mime_type must be an image type"));
-    }
-    if data.is_empty() || STANDARD.decode(data).is_err() {
-        return Err(AppError::bad_request("data is not valid Base64"));
-    }
-    let keys = live_api_keys(&core).await?;
-    let key = keys.google.key.ok_or_else(|| {
-        AppError::bad_request(
-            "캐릭터 외형을 분석하려면 Gemini API 키가 필요합니다. 설정 → 음성에서 키를 저장하세요.",
-        )
-    })?;
-    let description =
-        gemini::describe_image(keys.google.base_url.as_deref(), &key, mime_type, data, DESCRIBE_PROMPT)
-            .await
-            .map_err(|e| AppError::new(StatusCode::BAD_GATEWAY, e))?;
-    Ok(Json(DescribeAvatarResponse { description }))
 }
 
 async fn custom_url(core: &Core) -> Result<String> {
@@ -777,53 +744,6 @@ mod tests {
         assert_eq!(live.openai.base_url, None);
         // STT and TTS still use the provider's key.
         assert_eq!(api_keys(&api.1).await.unwrap().openai.key.as_deref(), Some("sk-provider"));
-    }
-
-    #[tokio::test]
-    async fn describes_the_avatar() {
-        let api = Api::start().await;
-        let path = "/voice/describe-avatar";
-        let image = json!({"mime_type": "image/jpeg", "data": "AAA="});
-        // Without a key, unless the environment of the test has one.
-        if live_api_keys(&api.1).await.unwrap().google.key.is_none() {
-            let (status, error) = api.call("POST", path, image.clone()).await;
-            assert_eq!(status, 400);
-            assert!(error["error"].as_str().unwrap().contains("API 키"), "{error}");
-        }
-
-        let app = Router::new().route(
-            "/v1beta/models/{call}",
-            post(|UrlPath(call): UrlPath<String>, headers: HeaderMap, Json(body): Json<Value>| async move {
-                assert_eq!(call, "gemini-flash-latest:generateContent");
-                assert_eq!(headers["x-goog-api-key"], "g-key");
-                let parts = &body["contents"][0]["parts"];
-                if parts[0]["inlineData"]["data"] == "AAAA" {
-                    let error = json!({"error": {"message": "quota"}});
-                    return (StatusCode::TOO_MANY_REQUESTS, Json(error));
-                }
-                assert_eq!(parts[0]["inlineData"], json!({"mimeType": "image/jpeg", "data": "AAA="}));
-                assert!(parts[1]["text"].as_str().unwrap().contains("외형"));
-                let parts = json!([{"text": " 은발에 "}, {"text": "파란 눈이다.\n"}]);
-                (StatusCode::OK, Json(json!({"candidates": [{"content": {"parts": parts}}]})))
-            }),
-        );
-        let provider = json!({"api_key": "g-key", "base_url": serve(app).await});
-        assert_eq!(api.call("PUT", "/settings/providers/google", provider).await.0, 200);
-        assert_eq!(
-            api.call("POST", path, image).await,
-            (200, json!({"description": "은발에 파란 눈이다."}))
-        );
-        let (status, error) =
-            api.call("POST", path, json!({"mime_type": "image/jpeg", "data": "AAAA"})).await;
-        assert_eq!(status, 502);
-        assert!(error["error"].as_str().unwrap().contains("quota"), "{error}");
-        for bad in [
-            json!({"mime_type": "text/html", "data": "AAA="}),
-            json!({"mime_type": "image/png", "data": "%"}),
-            json!({"mime_type": "image/png", "data": ""}),
-        ] {
-            assert_eq!(api.call("POST", path, bad).await.0, 400);
-        }
     }
 
     #[test]

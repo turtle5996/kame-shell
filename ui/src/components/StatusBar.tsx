@@ -10,10 +10,11 @@ import { isLiveBackend, LIVE_NAMES } from "../liveAudio";
 import type { LiveVoice } from "../useLiveVoice";
 import type { Voice } from "../useVoice";
 import { LoopPill } from "./Chat";
-import { MicIcon, MicOffIcon, PhoneIcon, SettingsIcon, VolumeIcon } from "./Icons";
+import { ArchiveIcon, MicIcon, MicOffIcon, PhoneIcon, SettingsIcon, VolumeIcon } from "./Icons";
 import { NoteBadge } from "./NoteBadge";
 import { ProviderLogo } from "./ProviderLogo";
 import { QuotaPopover } from "./QuotaPopover";
+import { UnreadFiles } from "./UnreadFiles";
 
 const LINK_TEXT: Record<Link, string> = {
   connecting: "연결 중",
@@ -53,6 +54,8 @@ interface Props extends HubStatusProps {
   outdatedCount: number;
   /** Opens the update section of the settings. */
   onOpenUpdateSettings: () => void;
+  /** Opens the voice notes and files of live calls. */
+  onOpenLiveFiles?: () => void;
 }
 
 export function StatusBar({
@@ -71,6 +74,7 @@ export function StatusBar({
   onProviderSettings,
   outdatedCount,
   onOpenUpdateSettings,
+  onOpenLiveFiles,
 }: Props) {
   return (
     <footer className="flex min-h-10 shrink-0 items-center gap-5 border-t border-line bg-panel px-4 py-2 text-xs text-muted">
@@ -90,6 +94,18 @@ export function StatusBar({
           online={link === "online"}
           onSettings={onVoiceSettings}
         />
+        {onOpenLiveFiles && (
+          <button
+            type="button"
+            title="라이브 보관함: 음성 메모와 파일"
+            onClick={onOpenLiveFiles}
+            className="flex items-center gap-1.5 rounded-full border border-line px-2.5 py-0.5 text-text hover:bg-raised"
+          >
+            <ArchiveIcon size={14} />
+            보관함
+            <UnreadFiles count={live.unreadFiles} />
+          </button>
+        )}
         {live.screenSharing && (
           <button
             type="button"

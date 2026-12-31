@@ -209,19 +209,6 @@ pub struct UpdateVoiceSettings {
     pub live_character_appearance: Option<String>,
 }
 
-/// A picture of the on-screen character to be put into words.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DescribeAvatarRequest {
-    pub mime_type: String,
-    /// Base64.
-    pub data: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DescribeAvatarResponse {
-    pub description: String,
-}
-
 /// A voice that can be chosen for a TTS backend.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VoiceOption {
@@ -367,10 +354,90 @@ pub enum LiveServerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<String>,
     },
+    /// A note was written to the Live Box, or the AI put a file there. A note that
+    /// is written again is announced again, with the same id.
+    FileAdded { file: LiveFileItem },
     /// The call was ended cleanly (for example, the AI hung up when asked).
     Ended,
     /// The connection is closed afterwards if it cannot go on.
     Error { message: String },
+}
+
+/// A dictated note or shared file in the Live Box.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveFileItem {
+    /// `note:<file name>` for a dictated note, or else a UUID.
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    /// `note` (Markdown) or `file`.
+    pub kind: String,
+    /// `dictation`, `ai` or `user`.
+    pub source: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    /// In RFC 3339.
+    pub created_at: String,
+    /// In RFC 3339.
+    pub updated_at: String,
+    /// The name of the project it is meant for or comes from.
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub node: Option<String>,
+    /// The start of a text.
+    #[serde(default)]
+    pub preview: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveFileDetail {
+    pub item: LiveFileItem,
+    /// `None` if it is not text or larger than 512 KB.
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UploadLiveFile {
+    pub name: String,
+    pub mime_type: String,
+    pub data_base64: String,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpdateLiveFile {
+    pub content: String,
+}
+
+/// Hands a file of the Live Box to an AI, by default the main one of this server.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DispatchLiveFileRequest {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    /// Defaults to the node of the project.
+    #[serde(default)]
+    pub node_id: Option<String>,
+    /// `chat` (the default) or `worker`.
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub instruction: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DispatchLiveFileResponse {
+    /// `chat` or `worker`.
+    pub mode: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub worker_id: Option<String>,
+    /// For the user.
+    pub message: String,
 }
 
 /// A live voice call that was recorded.
@@ -472,6 +539,23 @@ mod tests {
             json!({"type": "tool_status", "name": "t", "status": "running"})
         );
         assert_eq!(to_json(tool("done", Some("ok")))["summary"], "ok");
+    }
+
+    #[test]
+    fn added_files_are_tagged_and_optional_fields_may_be_missing() {
+        let file = json!({
+            "id": "note:a.md", "name": "a.md", "kind": "note", "source": "dictation",
+            "mime_type": "text/markdown", "size_bytes": 3,
+            "created_at": "2026-12-31T00:00:00Z", "updated_at": "2026-12-31T00:00:00Z",
+        });
+        let item: LiveFileItem = serde_json::from_value(file).unwrap();
+        assert_eq!((&item.title, &item.project, &item.preview), (&None, &None, &None));
+        let message = serde_json::to_value(LiveServerMsg::FileAdded { file: item.clone() }).unwrap();
+        assert_eq!((&message["type"], &message["file"]), (&json!("file_added"), &json!(item)));
+        assert_eq!(
+            serde_json::from_value::<DispatchLiveFileRequest>(json!({})).unwrap(),
+            DispatchLiveFileRequest::default()
+        );
     }
 
     #[test]

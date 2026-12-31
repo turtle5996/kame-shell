@@ -1,3 +1,5 @@
+import type { LiveFileItem } from "./types";
+
 /** What both live backends take from the microphone. */
 export const MIC_RATE = 16_000;
 /** What both of them answer with, unless the event says otherwise. */
@@ -194,6 +196,8 @@ export type LiveEvent =
   | { type: "screen_stream"; active: boolean }
   /** Whether what the user says is being written to a note, and for whom. */
   | { type: "note_recording"; active: boolean; target?: string }
+  /** A note or file was added to the live box. */
+  | { type: "file_added"; file: LiveFileItem }
   /** The call was ended cleanly (e.g. the AI hung up when asked). */
   | { type: "ended" }
   /** The connection closes afterwards if the call cannot go on. */
@@ -205,6 +209,7 @@ const TOOL_TEXT: Record<string, string> = {
   kame_end_call: "⚡ 통화 종료 중…",
   kame_live_stream: "⚡ 화면 공유 전환 중…",
   kame_voice_note: "⚡ 음성 메모 전달 중…",
+  kame_live_file: "⚡ 라이브 파일 처리 중…",
 };
 
 /** Tools can run at the same time, even the same one twice. */

@@ -4429,3 +4429,246 @@ async fn workers_tell_idle_chats_how_they_ended() {
     });
     assert_eq!(contents(&server, &busy).await, [prompt.as_str()]);
 }
+
+// ---- the Live Box ----
+
+const LIVE_FILES: &str = "/voice/live/files";
+
+impl Server {
+    async fn put_in_box(&self, name: &str, mime_type: &str, bytes: &[u8]) -> (StatusCode, Value) {
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let body = json!({"name": name, "mime_type": mime_type, "data_base64": data});
+        self.post(LIVE_FILES, body).await
+    }
+
+    fn write_note(&self, name: &str, text: &str) -> String {
+        let dir = self.dir.path().join("data/voice_notes");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name), text).unwrap();
+        format!("{LIVE_FILES}/note:{name}")
+    }
+
+    /// What was sent to the AI in a chat, once it is there.
+    async fn asked_in(&self, session: &Value) -> Value {
+        let path = format!("/sessions/{}/messages", session.as_str().unwrap());
+        for _ in 0..500 {
+            let (_, messages) = self.get(&path).await;
+            // With the answer, so that the chat is free again.
+            if messages.as_array().is_some_and(|m| m.len() > 1) {
+                return messages[0].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("nothing was sent");
+    }
+}
+
+#[tokio::test]
+async fn live_files_are_stored_edited_and_deleted() {
+    let server = Server::start().await;
+    assert_eq!(server.get(LIVE_FILES).await, (StatusCode::OK, json!([])));
+    let note = server.write_note("20261231-090000-abcdef12.md", "# 메모\n\n- 대상 프로젝트: app\n\n본문\n");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let (status, file) = server.put_in_box("../../내 문서.md", "", "# 제목\n내용".as_bytes()).await;
+    assert_eq!(status, StatusCode::CREATED, "{file}");
+    assert_eq!((&file["name"], &file["kind"]), (&json!("내_문서.md"), &json!("note")));
+    assert_eq!((&file["source"], &file["title"]), (&json!("user"), &json!("제목")));
+    assert_eq!((&file["preview"], &file["size_bytes"]), (&json!("내용"), &json!(15)));
+    let id = file["id"].as_str().unwrap();
+    let path = format!("{LIVE_FILES}/{id}");
+
+    let (_, listed) = server.get(LIVE_FILES).await;
+    assert_eq!(listed.as_array().unwrap().len(), 2);
+    assert_eq!(listed[0], file);
+    assert_eq!((&listed[1]["title"], &listed[1]["project"]), (&json!("메모"), &json!("app")));
+
+    // An edited file is the newest one.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let edit = json!({"content": "# 새 메모\n\n고침\n"});
+    let (status, edited) = server.call(Method::PUT, &note, edit).await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    assert_eq!(edited["text"], "# 새 메모\n\n고침\n");
+    assert_eq!((&edited["item"]["title"], &edited["item"]["preview"]), (&json!("새 메모"), &json!("고침")));
+    assert_eq!(server.get(&note).await.1, edited);
+    assert_eq!(server.get(LIVE_FILES).await.1[0]["name"], "20261231-090000-abcdef12.md");
+    let too_long = json!({"content": "x".repeat(512 * 1024 + 1)});
+    let refused = server.call(Method::PUT, &path, too_long).await;
+    assert_eq!(refused.0, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(server.get(&path).await.1["text"], "# 제목\n내용");
+
+    let (_, image) = server.put_in_box("a.png", "image/png", b"\x89PNG").await;
+    assert_eq!(image["kind"], "file");
+    let image = format!("{LIVE_FILES}/{}", image["id"].as_str().unwrap());
+    assert_eq!(server.get(&image).await.1["text"], Value::Null);
+    let refused = server.call(Method::PUT, &image, json!({"content": "x"})).await;
+    assert_eq!(refused.0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    for path in [&note, &path, &image] {
+        assert_eq!(server.call(Method::DELETE, path, Value::Null).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(server.get(path).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(server.call(Method::DELETE, path, Value::Null).await.0, StatusCode::NOT_FOUND);
+    }
+    for dir in ["voice_notes", "voice_files"] {
+        let dir = server.dir.path().join("data").join(dir);
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn live_files_have_limits() {
+    let server = Server::start().await;
+    const LIMIT: usize = 15 * 1024 * 1024;
+    assert_eq!(server.put_in_box("a", "", &vec![0; LIMIT]).await.0, StatusCode::CREATED);
+    let too_large = server.put_in_box("a", "", &vec![0; LIMIT + 1]).await;
+    assert_eq!(too_large.0, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(server.put_in_box("a", "", b"").await.0, StatusCode::BAD_REQUEST);
+    let body = json!({"name": "a", "mime_type": "", "data_base64": "?"});
+    assert_eq!(server.post(LIVE_FILES, body).await.0, StatusCode::BAD_REQUEST);
+
+    server.write_note("a.md", "x");
+    std::fs::write(server.dir.path().join("data/secret.md"), "x").unwrap();
+    for bad in ["note:..%2Fsecret.md", "note:%2Fetc%2Fpasswd", "note:..%5Csecret.md", "note:a%00.md"] {
+        for (method, end) in [(Method::GET, ""), (Method::DELETE, ""), (Method::GET, "/download")] {
+            let (status, _) = server.call(method, &format!("{LIVE_FILES}/{bad}{end}"), Value::Null).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}{end}");
+        }
+    }
+    for bad in ["..%2Fsecret", "*", "x"] {
+        let (status, _) = server.get(&format!("{LIVE_FILES}/{bad}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{bad}");
+    }
+    assert!(server.dir.path().join("data/secret.md").exists());
+
+    for n in 0..210 {
+        server.write_note(&format!("{n}.md"), "x");
+    }
+    assert_eq!(server.get(LIVE_FILES).await.1.as_array().unwrap().len(), 200);
+}
+
+#[tokio::test]
+async fn live_files_are_downloaded_with_a_token_in_the_url() {
+    let server = Server::start().await;
+    let (_, file) = server.put_in_box("page.html", "text/html", b"<p>hi</p>").await;
+    let path = format!("{LIVE_FILES}/{}", file["id"].as_str().unwrap());
+    let url = |path: &str| format!("http://{}/api/v1{path}", server.address);
+    let get = |url: String| server.client.get(url).send();
+
+    let shown = get(url(&format!("{path}/download?token={TOKEN}"))).await.unwrap();
+    assert_eq!(shown.status(), StatusCode::OK);
+    assert_eq!(shown.headers()["content-type"], "text/html; charset=utf-8");
+    assert_eq!(shown.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(shown.headers()["content-security-policy"], "sandbox");
+    assert_eq!(shown.headers()["content-disposition"], "inline; filename=\"page.html\"");
+    assert_eq!(shown.bytes().await.unwrap().as_ref(), b"<p>hi</p>");
+    let saved = get(url(&format!("{path}/download?download=1&token={TOKEN}"))).await.unwrap();
+    assert_eq!(saved.headers()["content-disposition"], "attachment; filename=\"page.html\"");
+
+    server.write_note("a.md", "x");
+    let note = get(url(&format!("{LIVE_FILES}/note%3Aa.md/download?token={TOKEN}"))).await.unwrap();
+    assert_eq!(note.status(), StatusCode::OK);
+
+    for refused in [
+        format!("{path}/download"),
+        format!("{path}/download?token=wrong"),
+        format!("{path}?token={TOKEN}"),
+        format!("{LIVE_FILES}?token={TOKEN}"),
+    ] {
+        assert_eq!(get(url(&refused)).await.unwrap().status(), StatusCode::UNAUTHORIZED, "{refused}");
+    }
+}
+
+#[tokio::test]
+async fn live_files_are_dispatched_to_a_chat() {
+    let server = Server::start().await;
+    let project = server.project().await;
+    let note = server.write_note("a.md", "# 메모\n\n버튼을 고쳐\n");
+    let body = json!({"project_id": project["id"], "instruction": "테스트도 돌려"});
+    let (status, sent) = server.post(&format!("{note}/dispatch"), body).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    assert_eq!((&sent["mode"], &sent["worker_id"]), (&json!("chat"), &Value::Null));
+    assert!(sent["message"].as_str().unwrap().contains("app 프로젝트"), "{sent}");
+    let asked = server.asked_in(&sent["session_id"]).await;
+    let text = asked["content"].as_str().unwrap();
+    for part in ["테스트도 돌려", "voice_notes/a.md", "버튼을 고쳐"] {
+        assert!(text.contains(part), "{text}");
+    }
+    let (_, sessions) = server.get("/sessions").await;
+    assert_eq!(sessions[0]["project_id"], project["id"]);
+
+    // Without a target it goes to this server's own AI, as an attachment.
+    let (_, image) = server.put_in_box("a.png", "image/png", b"\x89PNG").await;
+    let image = format!("{LIVE_FILES}/{}/dispatch", image["id"].as_str().unwrap());
+    let (status, sent) = server.post(&image, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let asked = server.asked_in(&sent["session_id"]).await;
+    assert_eq!(asked["attachments"][0]["name"], "a.png", "{asked}");
+
+    for (body, status) in [
+        (json!({"mode": "pigeon"}), StatusCode::BAD_REQUEST),
+        (json!({"project_id": "nowhere"}), StatusCode::NOT_FOUND),
+        (json!({"node_id": "nowhere"}), StatusCode::NOT_FOUND),
+    ] {
+        assert_eq!(server.post(&image, body.clone()).await.0, status, "{body}");
+    }
+    let gone = format!("{LIVE_FILES}/note:gone.md/dispatch");
+    assert_eq!(server.post(&gone, json!({})).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_dispatch_does_not_wait_for_the_answer_but_tells_of_a_busy_chat() {
+    let server = Server::start().await;
+    let note = server.write_note("a.md", "hi");
+    let path = format!("{note}/dispatch");
+    let (_, sent) = server.post(&path, json!({})).await;
+    server.asked_in(&sent["session_id"]).await;
+    // The chat may be told of its end a moment after the answer is stored.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let session = sent["session_id"].as_str().unwrap().to_owned();
+    let messages = format!("/sessions/{session}/messages");
+    let dropped = server.dir.path().join("dropped");
+    let forever = json!({"content": format!("forever {}", dropped.display())});
+    let request = server
+        .client
+        .post(format!("http://{}/api/v1{messages}", server.address))
+        .bearer_auth(TOKEN)
+        .json(&forever);
+    tokio::spawn(request.send());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(server.post(&path, json!({})).await.0, StatusCode::CONFLICT);
+    server.post(&format!("/sessions/{session}/cancel"), Value::Null).await;
+}
+
+#[tokio::test]
+async fn live_files_are_dispatched_to_a_worker() {
+    let server = Server::start().await;
+    let project = server.project().await;
+    let (_, image) = server.put_in_box("a.png", "image/png", b"\x89PNG").await;
+    let path = format!("{LIVE_FILES}/{}/dispatch", image["id"].as_str().unwrap());
+    let body = json!({"mode": "worker", "project_id": project["id"]});
+    let (status, sent) = server.post(&path, body).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    assert_eq!(sent["mode"], "worker");
+    let (_, workers) = server.get("/workers").await;
+    assert_eq!(workers[0]["id"], sent["worker_id"]);
+    assert_eq!(workers[0]["project_id"], project["id"]);
+    let asked = server.asked_in(&sent["session_id"]).await;
+    let text = asked["content"].as_str().unwrap();
+    let copy = text.lines().find_map(|line| line.strip_prefix("파일 경로: ")).unwrap();
+    assert_eq!(std::fs::read(copy).unwrap(), b"\x89PNG");
+}
+
+#[tokio::test]
+async fn live_files_follow_a_worker_to_another_server() {
+    let (a, b) = paired().await;
+    let (_, nodes) = a.get("/nodes").await;
+    let other = nodes.as_array().unwrap().iter().find(|n| n["is_main_host"] == false).unwrap();
+    let (_, image) = a.put_in_box("a.png", "image/png", b"\x89PNG").await;
+    let path = format!("{LIVE_FILES}/{}/dispatch", image["id"].as_str().unwrap());
+    let (status, sent) =
+        a.post(&path, json!({"mode": "worker", "node_id": other["id"]})).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let asked = a.asked_in(&sent["session_id"]).await;
+    let text = asked["content"].as_str().unwrap();
+    let copy = text.lines().find_map(|line| line.strip_prefix("파일 경로: ")).unwrap();
+    assert!(std::path::Path::new(copy).starts_with(b.attachments_dir()), "{copy}");
+}

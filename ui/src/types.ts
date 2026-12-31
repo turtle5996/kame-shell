@@ -845,6 +845,49 @@ export interface LiveCallDetail {
   entries: LiveCallEntry[];
 }
 
+/** A voice note or file kept for live calls; LiveFileItem in kame-protocol. */
+export interface LiveFileItem {
+  id: string;
+  name: string;
+  title?: string | null;
+  kind: "note" | "file" | string;
+  source: "dictation" | "ai" | "user" | string;
+  mime_type: string;
+  size_bytes: number;
+  created_at: string;
+  updated_at: string;
+  project?: string | null;
+  node?: string | null;
+  preview?: string | null;
+}
+
+export interface LiveFileDetail {
+  item: LiveFileItem;
+  /** Missing for what is not text. */
+  text?: string | null;
+}
+
+export interface UploadLiveFile {
+  name: string;
+  mime_type: string;
+  data_base64: string;
+  title?: string;
+}
+
+export interface DispatchLiveFileRequest {
+  project_id?: string;
+  node_id?: string;
+  mode?: "chat" | "worker";
+  instruction?: string;
+}
+
+export interface DispatchLiveFileResponse {
+  mode: string;
+  session_id?: string | null;
+  worker_id?: string | null;
+  message: string;
+}
+
 export interface TranscribeResponse {
   text: string;
   backend: string;

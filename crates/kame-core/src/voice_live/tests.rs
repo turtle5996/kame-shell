@@ -3591,6 +3591,12 @@ async fn dictation_is_written_down_and_sent_to_the_project() {
     client.send(json!({"type": "text", "text": "go"})).await;
     let recording = json!({"type": "note_recording", "active": true, "target": "kame-shell"});
     client.expect(recording.clone()).await;
+    let added = client.next().await.unwrap();
+    assert_eq!(added["type"], "file_added");
+    let file = &added["file"];
+    assert_eq!((&file["kind"], &file["source"]), (&json!("note"), &json!("dictation")));
+    assert_eq!(file["project"], "kame-shell");
+    let file_id = file["id"].clone();
     assert_eq!(client.next().await.unwrap()["status"], "done");
     assert_eq!(client.next().await.unwrap()["type"], "transcript");
     let files = note_files(&server.core);
@@ -3611,6 +3617,9 @@ async fn dictation_is_written_down_and_sent_to_the_project() {
     client.send(json!({"type": "avatar_interaction", "kind": "click"})).await;
     client.send(json!({"type": "text", "text": "typed"})).await;
     client.expect(json!({"type": "note_recording", "active": false})).await;
+    let added = client.next().await.unwrap();
+    assert_eq!((&added["type"], &added["file"]["id"]), (&json!("file_added"), &file_id));
+    assert_eq!(added["file"]["preview"], "로그인 버튼을 음... 파란색으로");
     client.expect(json!({"type": "tool_status", "name": VOICE_NOTE, "status": "running"})).await;
     let done = client.next().await.unwrap();
     assert_eq!((&done["name"], &done["status"]), (&json!(VOICE_NOTE), &json!("done")));
@@ -3640,6 +3649,7 @@ async fn a_model_that_takes_over_knows_of_the_recording() {
     client.started().await;
     client.send(json!({"type": "text", "text": "go"})).await;
     client.expect(json!({"type": "note_recording", "active": true})).await;
+    assert_eq!(client.next().await.unwrap()["type"], "file_added");
     assert_eq!(client.next().await.unwrap()["type"], "tool_status");
     client.send(json!({"type": "text", "text": "more"})).await;
     client.expect(ready("models/two")).await;
@@ -3693,35 +3703,62 @@ async fn sent_to_worker(core: &Core) -> String {
 }
 
 #[tokio::test]
-async fn what_was_said_can_be_sent_without_recording_first() {
+async fn pre_start_chatter_is_never_sent_and_pause_resume_work() {
     let server = Server::start().await;
     let (project, _dir) = add_project(&server, "kame-shell").await;
-    // The open project is meant if none is named.
     let ctx = LiveContext { active_project_id: Some(project.id.clone()), ..Default::default() };
     let mut notes = VoiceNoteRecorder::default();
+
+    // Utterances before `start` are ignored and `send` without `start` is rejected.
+    notes.heard("작업 언제 끝나려나").await;
+    notes.heard("이제 정리해 놔").await;
     let outcome = note(&mut notes, &server, &ctx, json!({"action": "send"})).await;
-    assert!(outcome.result.unwrap_err().contains("보낼 내용이 없습니다"));
+    assert!(outcome.result.unwrap_err().contains("기록된 음성 메모가 없습니다"));
     assert!(note_files(&server.core).is_empty());
 
-    notes.heard("첫 번째").await;
-    notes.heard("두 번째").await;
-    let args = json!({"action": "send", "extra": "테스트도 돌려"});
-    let outcome = note(&mut notes, &server, &ctx, args).await;
+    // Start records only what follows, skipping file-share system notices.
+    note(&mut notes, &server, &ctx, json!({"action": "start"})).await;
+    notes.heard("DB는 캐시로 저장").await;
+    notes.heard("[라이브 보관함 파일 공유] spec.md (id: f1, text/markdown, 10 bytes)\n\n내용").await;
+
+    // Pause stops recording while keeping the note intact; later chatter is excluded.
+    let paused = note(&mut notes, &server, &ctx, json!({"action": "pause"})).await;
+    assert_eq!(noted(paused.recording), json!({"type": "note_recording", "active": false}));
+    notes.heard("잠깐 마이크 꺼 줘").await;
+
+    // Status includes the actual recorded lines.
+    let status = note(&mut notes, &server, &ctx, json!({"action": "status"})).await;
+    let status_text = status.result.unwrap();
+    assert!(status_text.contains("DB는 캐시로 저장"), "{status_text}");
+    assert!(!status_text.contains("작업 언제 끝나려나"), "{status_text}");
+    assert!(!status_text.contains("잠깐 마이크 꺼 줘"), "{status_text}");
+
+    // Resume continues appending to the paused note.
+    let resumed = note(&mut notes, &server, &ctx, json!({"action": "resume"})).await;
+    assert_eq!(noted(resumed.recording), json!({"type": "note_recording", "active": true}));
+    notes.heard("데이터 안 지워지게 맞춰 줘").await;
+    note(&mut notes, &server, &ctx, json!({"action": "pause"})).await;
+    notes.heard("이제 전달해 줘").await;
+
+    let outcome = note(&mut notes, &server, &ctx, json!({"action": "send"})).await;
     assert!(outcome.recording.is_none());
     let (tx, mut rx) = mpsc::unbounded_channel();
     outcome.dispatch.unwrap().start(&server.core, call("n", VOICE_NOTE, json!({})), tx);
     assert!(rx.recv().await.unwrap().1.unwrap().starts_with("echo:"));
     let files = note_files(&server.core);
     assert_eq!(files.len(), 1);
-    for line in ["첫 번째", "두 번째", "테스트도 돌려"] {
-        assert!(files[0].1.contains(&format!("] {line}\n")), "{files:?}");
+    assert!(files[0].1.contains("] DB는 캐시로 저장\n"), "{files:?}");
+    assert!(files[0].1.contains("] 데이터 안 지워지게 맞춰 줘\n"), "{files:?}");
+    for excluded in ["작업 언제 끝나려나", "라이브 보관함 파일 공유", "잠깐 마이크 꺼 줘", "이제 전달해 줘"] {
+        assert!(!files[0].1.contains(excluded), "{files:?}");
     }
     assert!(sent(&server.core, &project).await.ends_with(&files[0].1));
 
-    // It is not sent twice, unless it did not get there.
+    // It is not sent twice, unless delivery failed.
     notes.finished("n", true);
     let again = json!({"action": "send"});
     assert!(note(&mut notes, &server, &ctx, again.clone()).await.result.is_err());
+    note(&mut notes, &server, &ctx, json!({"action": "start"})).await;
     notes.heard("세 번째").await;
     assert!(note(&mut notes, &server, &ctx, again.clone()).await.dispatch.is_some());
     notes.finished("n", false);
@@ -3760,11 +3797,12 @@ async fn an_unknown_target_does_not_lose_the_note() {
     let files = note_files(&server.core);
     assert_eq!(files.len(), 1);
     assert!(status.contains("kame-shell, 1줄") && status.contains(&files[0].0), "{status}");
+    assert!(status.contains("중요한 말"), "{status}");
     assert!(files[0].1.starts_with("# 로그인\n") && files[0].1.contains("중요한 말"), "{files:?}");
 }
 
 #[tokio::test]
-async fn a_canceled_note_is_deleted() {
+async fn a_canceled_note_is_deleted_but_can_be_rescued_by_resume() {
     let server = Server::start().await;
     let (ctx, mut notes) = (LiveContext::default(), VoiceNoteRecorder::default());
     note(&mut notes, &server, &ctx, json!({"action": "start", "extra": "버릴 말"})).await;
@@ -3775,6 +3813,12 @@ async fn a_canceled_note_is_deleted() {
     assert!(note_files(&server.core).is_empty());
     let again = note(&mut notes, &server, &ctx, json!({"action": "cancel"})).await;
     assert!(again.recording.is_none());
+
+    // Accidental cancel can be recovered with `resume`.
+    let rescued = note(&mut notes, &server, &ctx, json!({"action": "resume"})).await;
+    assert_eq!(noted(rescued.recording), json!({"type": "note_recording", "active": true}));
+    assert!(rescued.result.unwrap().contains("복구"));
+    assert!(note_files(&server.core)[0].1.ends_with("] 버릴 말\n"));
 }
 
 #[tokio::test]
@@ -3782,12 +3826,130 @@ async fn the_model_is_told_how_to_take_notes() {
     let server = Server::start().await;
     let text = instructions(&server.core, &LiveContext::default(), None, None, None).await.unwrap();
     assert!(text.contains(VOICE_NOTE) && text.contains(NOTE_STARTED), "{text}");
-    let mut notes = VoiceNoteRecorder::default();
-    for _ in 0..100 {
-        notes.heard(&"가".repeat(1000)).await;
-    }
-    // 64 KiB of what was said is kept: 21 turns of 3000 bytes.
+    assert!(text.contains("`pause`") && text.contains("`resume`"), "{text}");
+}
+
+// ---- the Live Box ----
+
+async fn live_file(server: &Server, ctx: &LiveContext, arguments: Value) -> ToolResult {
+    run_tool(&server.core, &call("1", LIVE_FILE, arguments), ctx).await.map_err(|e| e.message)
+}
+
+#[tokio::test]
+async fn the_model_uses_the_live_box() {
+    let server = Server::start().await;
     let ctx = LiveContext::default();
+    let list = json!({"action": "list"});
+    assert_eq!(live_file(&server, &ctx, list.clone()).await.unwrap(), "라이브 박스가 비어 있습니다.");
+
+    let args = json!({"action": "save", "name": "회의 정리", "content": "# 회의\n\n결론: 배포"});
+    live_file(&server, &ctx, args).await.unwrap();
+    let saved = ctx.shared_files.lock().unwrap().pop().unwrap();
+    assert_eq!((saved.name.as_str(), saved.kind.as_str()), ("회의_정리.md", "note"));
+    assert_eq!((saved.source.as_str(), saved.title.as_deref()), ("ai", Some("회의")));
+
+    let listed = live_file(&server, &ctx, list).await.unwrap();
+    assert!(listed.contains("회의_정리.md") && listed.contains(&saved.id), "{listed}");
+    for args in [json!({"id": saved.id}), json!({"name": "회의 정리.md"}), json!({"name": "회의"})] {
+        let mut args = args;
+        args["action"] = json!("read");
+        assert!(live_file(&server, &ctx, args).await.unwrap().contains("결론: 배포"));
+    }
+
+    let long = json!({"action": "save", "name": "long.txt", "content": "가".repeat(10_000)});
+    live_file(&server, &ctx, long).await.unwrap();
+    let text =
+        live_file(&server, &ctx, json!({"action": "read", "name": "long.txt"})).await.unwrap();
+    assert!(text.len() < MAX_FILE_TEXT_BYTES + 300, "{}", text.len());
+
+    ctx.shared_files.lock().unwrap().clear();
+    for wrong in [
+        json!({"action": "save", "name": "a.md"}),
+        json!({"action": "save", "name": "a.png", "content": "x"}),
+        json!({"action": "read"}),
+        json!({"action": "read", "name": "nothing like it"}),
+        json!({"action": "read", "id": "note:../../kame.db"}),
+        json!({"action": "sing"}),
+    ] {
+        assert!(live_file(&server, &ctx, wrong.clone()).await.is_err(), "{wrong}");
+    }
+    assert!(ctx.shared_files.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn project_files_are_shared_without_leaving_the_project() {
+    let server = Server::start().await;
+    let (project, dir) = add_project(&server, "kame-shell").await;
+    std::fs::create_dir(dir.path().join("docs")).unwrap();
+    std::fs::write(dir.path().join("docs/chart.png"), b"\x89PNG").unwrap();
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    let ctx = LiveContext { active_project_id: Some(project.id.clone()), ..Default::default() };
+    let args = json!({"action": "share_path", "project": "Kame Shell", "path": "docs/chart.png"});
+    live_file(&server, &ctx, args).await.unwrap();
+    let shared = ctx.shared_files.lock().unwrap().pop().unwrap();
+    assert_eq!((shared.name.as_str(), shared.mime_type.as_str()), ("chart.png", "image/png"));
+    assert_eq!((shared.source.as_str(), shared.project.as_deref()), ("ai", Some("kame-shell")));
+    let read = live_file(&server, &ctx, json!({"action": "read", "id": shared.id})).await;
+    assert!(read.unwrap_err().contains("chart.png"));
+
+    // The open project is meant if none is named.
+    let args = json!({"action": "share_path", "path": "docs/chart.png"});
+    assert!(live_file(&server, &ctx, args).await.is_ok());
+    ctx.shared_files.lock().unwrap().clear();
+    let name = outside.path().file_name().unwrap().to_str().unwrap();
+    for path in [format!("../{name}"), outside.path().display().to_string(), "docs".into(), "no".into()] {
+        let args = json!({"action": "share_path", "project": "kame-shell", "path": path});
+        assert!(live_file(&server, &ctx, args).await.is_err(), "{path}");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
+        std::fs::write(outside.path(), "secret").unwrap();
+        let args = json!({"action": "share_path", "path": "link"});
+        assert!(live_file(&server, &ctx, args).await.is_err());
+    }
+    assert!(ctx.shared_files.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_client_is_told_of_files_from_the_model() {
+    let mut script = accepting("h1");
+    let args = json!({"action": "save", "name": "plan.md", "content": "# Plan\nsecret words"});
+    script.push((
+        r#""text":"go""#,
+        vec![json!({"toolCall": {"functionCalls": [{"id": "1", "name": LIVE_FILE, "args": args}]}})],
+    ));
+    script.push(("plan.md", vec![]));
+    let (server, _) = resumable(vec![script]).await;
+    let mut client = server.open().await;
+    client.started().await;
+    client.send(json!({"type": "text", "text": "go"})).await;
+    client.expect(json!({"type": "tool_status", "name": LIVE_FILE, "status": "running"})).await;
+    let added = client.next().await.unwrap();
+    assert_eq!((&added["type"], &added["file"]["name"]), (&json!("file_added"), &json!("plan.md")));
+    assert_eq!((&added["file"]["source"], &added["file"]["title"]), (&json!("ai"), &json!("Plan")));
+    let done = client.next().await.unwrap();
+    assert_eq!((&done["type"], &done["status"]), (&json!("tool_status"), &json!("done")));
+    // The log of the call says which file, not what is in it.
+    let logged: Vec<String> = sqlx::query_scalar("SELECT text FROM live_call_entries")
+        .fetch_all(&server.core.store.db)
+        .await
+        .unwrap();
+    assert!(logged.iter().any(|text| text == "라이브 박스 save plan.md"), "{logged:?}");
+}
+
+#[tokio::test]
+async fn only_written_notes_are_announced() {
+    let server = Server::start().await;
+    let (ctx, mut notes) = (LiveContext::default(), VoiceNoteRecorder::default());
+    let started = note(&mut notes, &server, &ctx, json!({"action": "start"})).await;
+    let file = started.file.unwrap();
+    assert_eq!(file.id, format!("note:{}", note_files(&server.core)[0].0));
     let status = note(&mut notes, &server, &ctx, json!({"action": "status"})).await;
-    assert!(status.result.unwrap().contains("발화 21개"));
+    assert!(status.file.is_none());
+    let canceled = note(&mut notes, &server, &ctx, json!({"action": "cancel"})).await;
+    assert!(canceled.file.is_none());
+    assert!(TOOLS.iter().any(|tool| tool.name == LIVE_FILE));
+    let text = instructions(&server.core, &ctx, None, None, None).await.unwrap();
+    assert!(text.contains(LIVE_FILE), "{text}");
 }

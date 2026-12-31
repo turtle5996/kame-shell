@@ -72,7 +72,12 @@ import type {
   VoiceTestResult,
   LiveCallDetail,
   LiveCallSummary,
+  DispatchLiveFileRequest,
+  DispatchLiveFileResponse,
+  LiveFileDetail,
+  LiveFileItem,
   LiveSyncStatus,
+  UploadLiveFile,
   WorkerActivity,
   WorkerInfo,
   Worktree,
@@ -822,14 +827,25 @@ export const api = {
     if (!res.ok) throw new Error(`미리 듣기 실패 (HTTP ${res.status})`);
     return URL.createObjectURL(await res.blob());
   },
-  /** Puts a picture (base64, without the data: prefix) of the character into words. */
-  describeAvatar: (mime_type: string, data: string) =>
-    call<{ description: string }>("POST", "/voice/describe-avatar", { mime_type, data }),
   testVoice: () => call<VoiceTestResult>("POST", "/voice/test"),
   /** Past live voice calls, the newest first. */
   liveCalls: () => call<LiveCallSummary[]>("GET", "/voice/live/calls"),
   liveCall: (id: string) => call<LiveCallDetail>("GET", `/voice/live/calls/${encodeURIComponent(id)}`),
   deleteLiveCall: (id: string) => call<void>("DELETE", `/voice/live/calls/${encodeURIComponent(id)}`),
+  /** Voice notes and files of the live box. */
+  liveFiles: () => call<LiveFileItem[]>("GET", "/voice/live/files"),
+  liveFile: (id: string) => call<LiveFileDetail>("GET", `/voice/live/files/${encodeURIComponent(id)}`),
+  uploadLiveFile: (body: UploadLiveFile) => call<LiveFileItem>("POST", "/voice/live/files", body),
+  updateLiveFile: (id: string, content: string) =>
+    call<LiveFileDetail>("PUT", `/voice/live/files/${encodeURIComponent(id)}`, { content }),
+  deleteLiveFile: (id: string) => call<void>("DELETE", `/voice/live/files/${encodeURIComponent(id)}`),
+  dispatchLiveFile: (id: string, body: DispatchLiveFileRequest) =>
+    call<DispatchLiveFileResponse>("POST", `/voice/live/files/${encodeURIComponent(id)}/dispatch`, body),
+  /** For `<img src>` and downloads, which cannot send a header. */
+  liveFileDownloadUrl: (id: string, download = false): string =>
+    connected
+      ? `${connected.url}/api/v1/voice/live/files/${encodeURIComponent(id)}/download?token=${encodeURIComponent(connected.token)}${download ? "&download=1" : ""}`
+      : "",
   /** What this machine has of the hub for live calls. */
   liveSyncStatus: () => callLocal<LiveSyncStatus>("GET", "/voice/live/sync-status"),
   syncLive: () => callLocal<LiveSyncStatus>("POST", "/voice/live/sync"),

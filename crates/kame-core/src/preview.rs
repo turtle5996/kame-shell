@@ -34,7 +34,7 @@ struct PreviewQuery {
     download: Option<String>,
 }
 
-fn is_download(value: Option<&str>) -> bool {
+pub(crate) fn is_download(value: Option<&str>) -> bool {
     matches!(value, Some("1") | Some("true") | Some("yes"))
 }
 

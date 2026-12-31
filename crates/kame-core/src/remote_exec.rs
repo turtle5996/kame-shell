@@ -29,7 +29,7 @@ use tokio_tungstenite::{connect_async, tungstenite::Message as Frame};
 /// noticed much earlier, by the TCP keepalive.
 const CHAT_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 /// Enough for the largest attachment over a slow link.
-const UPLOAD_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+pub(crate) const UPLOAD_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// Longer than a remote screenshot may take.
 pub(crate) const ACTION_TIMEOUT: Duration = Duration::from_secs(45);
 /// Copying or deleting a large folder takes a while.
