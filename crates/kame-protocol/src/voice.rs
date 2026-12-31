@@ -32,6 +32,9 @@ pub struct VoiceSettings {
     /// A model of the live backend; `None` is its default.
     #[serde(default)]
     pub live_model: Option<String>,
+    /// Used by a live call once the primary model or key fails.
+    #[serde(default)]
+    pub live_fallback_model: Option<String>,
     /// A built-in voice of the live backend; `None` is its default.
     #[serde(default)]
     pub live_voice: Option<String>,
@@ -48,6 +51,12 @@ pub struct VoiceSettings {
     /// Whether a key only for OpenAI Realtime calls is saved; the key is never sent.
     #[serde(default)]
     pub live_openai_key_set: bool,
+    /// Whether a key is saved that Gemini Live calls fall back to; it is never sent.
+    #[serde(default)]
+    pub live_google_fallback_key_set: bool,
+    /// Whether a key is saved that OpenAI Realtime calls fall back to; it is never sent.
+    #[serde(default)]
+    pub live_openai_fallback_key_set: bool,
     /// Whether this node uses its own live settings rather than the Main Host's.
     #[serde(default)]
     pub live_override: bool,
@@ -80,6 +89,8 @@ pub struct SharedLiveSettings {
     #[serde(default)]
     pub live_model: Option<String>,
     #[serde(default)]
+    pub live_fallback_model: Option<String>,
+    #[serde(default)]
     pub live_voice: Option<String>,
     #[serde(default = "default_live_output")]
     pub live_output: String,
@@ -96,6 +107,7 @@ impl From<VoiceSettings> for SharedLiveSettings {
         Self {
             live_backend: settings.live_backend,
             live_model: settings.live_model,
+            live_fallback_model: settings.live_fallback_model,
             live_voice: settings.live_voice,
             live_output: settings.live_output,
             live_idle_minutes: settings.live_idle_minutes,
@@ -144,7 +156,8 @@ fn default_live_idle_minutes() -> u32 {
 }
 
 /// Fields left out are unchanged; an empty `voice_id`, `custom_tts_url`,
-/// `custom_tts_cmd`, `live_model`, `live_voice` or live API key clears it.
+/// `custom_tts_cmd`, `live_model`, `live_fallback_model`, `live_voice` or live API
+/// key clears it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UpdateVoiceSettings {
     pub stt_backend: Option<String>,
@@ -160,6 +173,8 @@ pub struct UpdateVoiceSettings {
     pub live_backend: Option<String>,
     pub live_model: Option<String>,
     #[serde(default)]
+    pub live_fallback_model: Option<String>,
+    #[serde(default)]
     pub live_voice: Option<String>,
     #[serde(default)]
     pub live_output: Option<String>,
@@ -172,6 +187,12 @@ pub struct UpdateVoiceSettings {
     /// Used by OpenAI Realtime calls before the key of the OpenAI provider.
     #[serde(default)]
     pub live_openai_api_key: Option<String>,
+    /// Used by a Gemini Live call once the primary key or model fails.
+    #[serde(default)]
+    pub live_google_fallback_api_key: Option<String>,
+    /// Used by an OpenAI Realtime call once the primary key or model fails.
+    #[serde(default)]
+    pub live_openai_fallback_api_key: Option<String>,
     #[serde(default)]
     pub live_override: Option<bool>,
     #[serde(default)]
@@ -451,6 +472,7 @@ mod tests {
         assert_eq!(settings.live_output, "model");
         assert_eq!(settings.live_character_appearance, None);
         assert!(!settings.live_google_key_set && !settings.live_openai_key_set);
+        assert!(!settings.live_google_fallback_key_set && !settings.live_openai_fallback_key_set);
         assert!(!settings.live_override);
     }
 }

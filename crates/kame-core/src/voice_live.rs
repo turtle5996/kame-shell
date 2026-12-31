@@ -39,7 +39,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use speaker::Speaker;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
+    hash::{DefaultHasher, Hash, Hasher},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -63,6 +64,8 @@ const WORKER_CHECK_INTERVAL: Duration = Duration::from_secs(3);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long Gemini takes a resumption handle.
 const RESUMPTION_TTL: Duration = Duration::from_secs(2 * 3600);
+/// How much of the talk a model that takes over is told.
+const MAX_CONTINUATION_BYTES: usize = 4000;
 /// Input is sent at least this often, so that a quiet session is not ended.
 const UPSTREAM_KEEPALIVE: Duration = Duration::from_secs(45);
 /// How long a call waits for a client that dropped to come back.
@@ -680,6 +683,8 @@ fn socket_url(base: &str, path: &str, query: (&str, &str)) -> Result<Url, String
 /// What a resumption handle belongs to.
 #[derive(Debug, Clone, PartialEq)]
 struct Fingerprint {
+    /// Of the API key, which is not to be kept here itself.
+    key_hash: u64,
     model: String,
     voice: Option<String>,
     language: String,
@@ -844,86 +849,284 @@ impl WebSocket {
 // ---- the session ----
 
 struct Session {
-    backend: &'static str,
     /// For people.
     service: &'static str,
+    /// How long a call may go on with nothing said; `None` is for ever.
+    idle: Option<Duration>,
+    models: Models,
+    current: Candidate,
+}
+
+/// What it takes to talk to one of the models.
+struct Candidate {
     model: String,
     request: Request,
     dialect: Box<dyn Dialect>,
-    /// How long a call may go on with nothing said; `None` is for ever.
-    idle: Option<Duration>,
     /// Set for backends whose sessions later calls can resume.
     fingerprint: Option<Fingerprint>,
     /// Whether the setup asks to go on with the session of an earlier call.
     used_cached_handle: bool,
 }
 
+/// Whom to call: a model, and the key and server to reach it with.
+#[derive(Clone, PartialEq)]
+struct Target {
+    key: String,
+    base_url: Option<String>,
+    model: String,
+}
+
+/// What a call falls back to, and what a candidate is made of.
+struct Models {
+    backend: &'static str,
+    voice: Option<String>,
+    language: String,
+    through_tts: bool,
+    primary_model: String,
+    /// Taken once the primary fails.
+    fallback: Option<Target>,
+}
+
+impl Models {
+    fn candidate(
+        &self,
+        target: Target,
+        use_cached_handle: bool,
+        cache: &LiveSessionStore,
+    ) -> Result<Candidate, String> {
+        let Target { key, base_url, model } = target;
+        if self.backend == openai::BACKEND {
+            let request = openai::request(base_url.as_deref(), &key, &model)?;
+            let dialect = Box::new(openai::OpenAi::new(&model, self.voice.as_deref()));
+            return Ok(Candidate {
+                model,
+                request,
+                dialect,
+                fingerprint: None,
+                used_cached_handle: false,
+            });
+        }
+        let voice = if model == self.primary_model {
+            self.voice.as_deref()
+        } else {
+            gemini::compatible_voice(&model, self.voice.as_deref())
+        };
+        let request = gemini::request(base_url.as_deref(), &key)?;
+        let mut dialect = gemini::Gemini::new(&model, voice).speaking(&self.language);
+        if self.through_tts {
+            dialect = dialect.through_tts();
+        }
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        let fingerprint = Fingerprint {
+            key_hash: hasher.finish(),
+            model: model.clone(),
+            voice: voice.map(str::to_owned),
+            language: self.language.clone(),
+            through_tts: self.through_tts,
+            base_url,
+        };
+        let handle = use_cached_handle.then(|| cache.handle(&fingerprint)).flatten();
+        let used_cached_handle = handle.is_some();
+        Ok(Candidate {
+            model,
+            request,
+            dialect: Box::new(dialect.with_handle(handle)),
+            fingerprint: Some(fingerprint),
+            used_cached_handle,
+        })
+    }
+
+    fn has_next(&self) -> bool {
+        self.fallback.is_some()
+    }
+
+    /// The fallback, or else `reason` as the error.
+    fn next(
+        &mut self,
+        reason: &str,
+        use_cached_handle: bool,
+        cache: &LiveSessionStore,
+    ) -> Result<Candidate, String> {
+        let target = self.fallback.take().ok_or_else(|| reason.to_owned())?;
+        tracing::warn!(to = %target.model, reason, "switching to the live fallback");
+        self.candidate(target, use_cached_handle, cache)
+    }
+
+    /// Gives up on `from` for the fallback.
+    fn switch(
+        &mut self,
+        from: &Candidate,
+        reason: &str,
+        use_cached_handle: bool,
+        cache: &LiveSessionStore,
+    ) -> Result<Candidate, String> {
+        cache.forget(from.dialect.resumption_handle());
+        self.next(reason, use_cached_handle, cache)
+    }
+
+    /// What to try after `current` failed before the call was ready: the same
+    /// without the handle of an earlier call, then the fallback.
+    fn after_failure(
+        &mut self,
+        current: &mut Candidate,
+        error: &str,
+        cache: &LiveSessionStore,
+    ) -> Result<(), String> {
+        let quota = is_quota_error(error) && self.has_next();
+        if current.used_cached_handle && !quota {
+            tracing::info!(reason = %error, "starting a new live session");
+            cache.forget(current.dialect.resumption_handle());
+            current.dialect.clear_resumption_handle();
+            current.used_cached_handle = false;
+        } else {
+            *current = self.switch(current, error, true, cache)?;
+        }
+        Ok(())
+    }
+}
+
 impl Session {
     fn new(
         settings: &VoiceSettings,
         keys: &kame_voice::ApiKeys,
+        fallback_keys: &kame_voice::ApiKeys,
         through_tts: bool,
         cache: &LiveSessionStore,
     ) -> Result<Self, String> {
-        let model = |default: &str| settings.live_model.clone().unwrap_or_else(|| default.into());
-        let key = |access: &ApiAccess, missing: &str| access.key.clone().ok_or(missing.to_owned());
         let idle = (settings.live_idle_minutes > 0).then(|| IDLE_UNIT * settings.live_idle_minutes);
-        match settings.live_backend.as_str() {
-            gemini::BACKEND => {
-                let key = key(
-                    &keys.google,
-                    "Gemini Live에는 API 키가 필요합니다. 설정 → 음성 → 실시간 네이티브 음성 통화에서 \
-                     Gemini Live API 키를 저장하거나 GEMINI_API_KEY를 지정하세요.",
-                )?;
-                let model = gemini::model_name(&model(gemini::DEFAULT_MODEL));
-                let request = gemini::request(keys.google.base_url.as_deref(), &key)?;
-                let mut dialect = gemini::Gemini::new(&model, settings.live_voice.as_deref())
-                    .speaking(&settings.language);
-                if through_tts {
-                    dialect = dialect.through_tts();
-                }
-                let fingerprint = Fingerprint {
-                    model: model.clone(),
-                    voice: settings.live_voice.clone(),
-                    language: settings.language.clone(),
-                    through_tts,
-                    base_url: keys.google.base_url.clone(),
-                };
-                let handle = cache.handle(&fingerprint);
-                let used_cached_handle = handle.is_some();
-                let dialect = Box::new(dialect.with_handle(handle));
-                Ok(Self {
-                    backend: gemini::BACKEND,
-                    service: "Gemini",
-                    model,
-                    request,
-                    dialect,
-                    idle,
-                    fingerprint: Some(fingerprint),
-                    used_cached_handle,
-                })
+        let (backend, service, access, fallback_access, missing, default) = match settings.live_backend.as_str() {
+            gemini::BACKEND => (
+                gemini::BACKEND,
+                "Gemini",
+                &keys.google,
+                &fallback_keys.google,
+                "Gemini Live에는 API 키가 필요합니다. 설정 → 음성 → 실시간 네이티브 음성 통화에서 \
+                 Gemini Live API 키를 저장하거나 GEMINI_API_KEY를 지정하세요.",
+                gemini::DEFAULT_MODEL,
+            ),
+            openai::BACKEND => (
+                openai::BACKEND,
+                "OpenAI",
+                &keys.openai,
+                &fallback_keys.openai,
+                "OpenAI Realtime에는 API 키가 필요합니다. 설정 → 음성 → 실시간 네이티브 음성 통화에서 \
+                 OpenAI Realtime API 키를 저장하거나 OPENAI_API_KEY를 지정하세요.",
+                openai::DEFAULT_MODEL,
+            ),
+            _ => return Err("실시간 음성 대화가 꺼져 있습니다. 설정에서 백엔드를 선택하세요.".into()),
+        };
+        let normalized = |model: &str| {
+            if backend == gemini::BACKEND {
+                gemini::model_name(model)
+            } else {
+                model.to_owned()
             }
-            openai::BACKEND => {
-                let key = key(
-                    &keys.openai,
-                    "OpenAI Realtime에는 API 키가 필요합니다. 설정 → 음성 → 실시간 네이티브 음성 통화에서 \
-                     OpenAI Realtime API 키를 저장하거나 OPENAI_API_KEY를 지정하세요.",
-                )?;
-                let model = model(openai::DEFAULT_MODEL);
-                let request = openai::request(keys.openai.base_url.as_deref(), &key, &model)?;
-                let dialect = Box::new(openai::OpenAi::new(&model, settings.live_voice.as_deref()));
-                Ok(Self {
-                    backend: openai::BACKEND,
-                    service: "OpenAI",
-                    model,
-                    request,
-                    dialect,
-                    idle,
-                    fingerprint: None,
-                    used_cached_handle: false,
-                })
+        };
+        let target = |access: &ApiAccess, model: &str| {
+            access.key.clone().map(|key| Target {
+                key,
+                base_url: access.base_url.clone(),
+                model: model.to_owned(),
+            })
+        };
+        let primary_model = normalized(settings.live_model.as_deref().unwrap_or(default));
+        let fallback_model = settings
+            .live_fallback_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map_or_else(|| primary_model.clone(), normalized);
+        let primary = target(access, &primary_model);
+        // Without a key of its own it uses the primary one, at the same server.
+        let fallback = target(fallback_access, &fallback_model)
+            .or_else(|| target(access, &fallback_model))
+            .filter(|fallback| Some(fallback) != primary.as_ref());
+        let mut models = Models {
+            backend,
+            voice: settings.live_voice.clone(),
+            language: settings.language.clone(),
+            through_tts,
+            primary_model,
+            fallback,
+        };
+        let first = primary
+            .ok_or_else(|| missing.to_owned())
+            .and_then(|primary| models.candidate(primary, true, cache));
+        let current = match first {
+            Ok(current) => current,
+            Err(error) => models.next(&error, true, cache)?,
+        };
+        Ok(Self { service, idle, models, current })
+    }
+}
+
+/// Whether a backend refused because of a rate or usage limit.
+fn is_quota_error(error: &str) -> bool {
+    let error = error.to_lowercase();
+    [
+        "429",
+        "too many requests",
+        "resource_exhausted",
+        "resource exhausted",
+        "quota",
+        "rate limit",
+        "rate_limit",
+        "ratelimit",
+        "daily limit",
+        "limit exceeded",
+        "usage limit",
+    ]
+    .iter()
+    .any(|sign| error.contains(sign))
+}
+
+/// The latest of what was said in this call, for a model that takes it over.
+#[derive(Default)]
+struct Turns(VecDeque<String>);
+
+impl Turns {
+    fn add(&mut self, role: Role, text: &str) {
+        let who = if role == Role::User { "사용자" } else { "AI" };
+        let mut line = format!("{who}: {text}");
+        if line.len() > MAX_CONTINUATION_BYTES {
+            let mut at = line.len() - MAX_CONTINUATION_BYTES;
+            while !line.is_char_boundary(at) {
+                at += 1;
             }
-            _ => Err("실시간 음성 대화가 꺼져 있습니다. 설정에서 백엔드를 선택하세요.".into()),
+            line.drain(..at);
+        }
+        self.0.push_back(line);
+        while self.0.len() > 1
+            && self.0.iter().map(|line| line.len() + 1).sum::<usize>() > MAX_CONTINUATION_BYTES
+        {
+            self.0.pop_front();
+        }
+    }
+
+    fn continuation(&self, instructions: &str) -> String {
+        if self.0.is_empty() {
+            return instructions.to_owned();
+        }
+        let said: Vec<_> = self.0.iter().map(String::as_str).collect();
+        format!(
+            "{instructions}\n\n[방금까지 이어지던 현재 통화 내용 (모델 자동 전환으로 이어받음)]\n{}",
+            said.join("\n")
+        )
+    }
+}
+
+/// Connects to the current candidate, or else to what is left to try.
+async fn open(
+    service: &str,
+    models: &mut Models,
+    current: &mut Candidate,
+    cache: &LiveSessionStore,
+) -> Result<Link, String> {
+    loop {
+        match Link::open(service, current.request.clone()).await {
+            Ok(link) => return Ok(link),
+            Err(error) => models.after_failure(current, &error, cache)?,
         }
     }
 }
@@ -998,7 +1201,8 @@ async fn run(
         && settings.live_output == "tts"
         && settings.live_backend == gemini::BACKEND
         && settings.tts_backend != "browser";
-    let session = Session::new(&settings, &keys, through_tts, &core.live_sessions)?;
+    let fallback_keys = voice::live_fallback_api_keys(core).await.map_err(text)?;
+    let session = Session::new(&settings, &keys, &fallback_keys, through_tts, &core.live_sessions)?;
     let speaker = if through_tts {
         // Those of the AI providers: the keys for live calls are only for those.
         let keys = voice::api_keys(core).await.map_err(text)?;
@@ -1294,21 +1498,17 @@ async fn converse(
     ctx: &LiveContext,
     log: &mut CallLog,
 ) -> Result<(), String> {
-    let Session {
-        backend,
-        service,
-        model,
-        request,
-        mut dialect,
-        idle,
-        fingerprint,
-        mut used_cached_handle,
-    } = session;
-    let mut deadline = Instant::now() + CONNECT_TIMEOUT;
+    let Session { service, idle, mut models, mut current } = session;
+    let backend = models.backend;
     let too_slow = || format!("{service}이(가) 제때 응답하지 않았습니다.");
-    let mut upstream = Link::open(service, request.clone()).await?;
-    upstream.send(service, dialect.setup(instructions)).await;
-    let keepalive = dialect.keepalive_event();
+    let mut upstream = open(service, &mut models, &mut current, &core.live_sessions).await?;
+    let mut deadline = Instant::now() + CONNECT_TIMEOUT;
+    // Those of the start of the call, until another model takes it over.
+    let base_instructions = instructions;
+    let mut instructions = base_instructions.to_owned();
+    let mut turns = Turns::default();
+    upstream.send(service, current.dialect.setup(&instructions)).await;
+    let mut keepalive = current.dialect.keepalive_event();
     // Set while the client is away: when the call is given up.
     let mut parked_until: Option<Instant> = None;
     let mut next_ping = Instant::now() + CLIENT_PING_INTERVAL;
@@ -1335,6 +1535,8 @@ async fn converse(
     // Reconnects since the session last got anywhere.
     let mut reconnects = 0u32;
     let mut connected_at = Instant::now();
+    // The backend said that the session cannot go on, so it is not resumed.
+    let mut failed = false;
     loop {
         if client.broken {
             if !(ready && hang_up_at.is_none() && seat.named) {
@@ -1347,8 +1549,8 @@ async fn converse(
         }
         if let Some(at) = go_away {
             let due = Instant::now() >= at;
-            if ready && hang_up_at.is_none() && dialect.can_resume() {
-                if due || (in_flight == 0 && dialect.safe_to_resume()) {
+            if ready && hang_up_at.is_none() && current.dialect.can_resume() {
+                if due || (in_flight == 0 && current.dialect.safe_to_resume()) {
                     upstream
                         .lost
                         .get_or_insert_with(|| format!("{service}이(가) 연결을 닫습니다."));
@@ -1362,26 +1564,26 @@ async fn converse(
                 let _ = tell(client, LiveServerMsg::Ended).await;
                 break;
             }
-            // The handle of the earlier call was not taken: a new session then.
-            if !ready && used_cached_handle {
-                tracing::info!(service, reason = %error, "starting a new live session");
-                core.live_sessions.forget(dialect.resumption_handle());
-                dialect.clear_resumption_handle();
-                used_cached_handle = false;
+            if !ready {
+                let cache = &core.live_sessions;
+                models.after_failure(&mut current, &error, cache)?;
+                upstream = open(service, &mut models, &mut current, cache).await?;
                 deadline = Instant::now() + CONNECT_TIMEOUT;
-                upstream = Link::open(service, request.clone()).await?;
-                upstream.send(service, dialect.setup(instructions)).await;
+                upstream.send(service, current.dialect.setup(&instructions)).await;
+                keepalive = current.dialect.keepalive_event();
                 continue;
             }
-            if !ready || !dialect.can_resume() {
+            let mut give_up = std::mem::take(&mut failed) || !current.dialect.can_resume();
+            if give_up && !models.has_next() {
                 return Err(error);
             }
             if connected_at.elapsed() >= STABLE_CONNECTION {
                 reconnects = 0;
             }
-            for action in dialect.reset() {
+            for action in current.dialect.reset() {
                 let Action::Tell(message) = action else { continue };
                 if let LiveServerMsg::Transcript { role, text } = &message {
+                    turns.add(*role, text);
                     log.add("transcript", Some(role.as_str()), None, text).await;
                 }
                 let _ = tell(client, message).await;
@@ -1391,18 +1593,27 @@ async fn converse(
             for id in &pending {
                 recovered_calls.entry(String::clone(id)).or_insert(false);
             }
+            let mut switched = false;
             upstream.socket = loop {
+                give_up |= is_quota_error(&error) || reconnects >= MAX_RECONNECTS;
+                if give_up && models.has_next() {
+                    current = models.switch(&current, &error, false, &core.live_sessions)?;
+                    instructions = turns.continuation(base_instructions);
+                    switched = true;
+                    reconnects = 0;
+                }
                 if reconnects >= MAX_RECONNECTS {
-                    core.live_sessions.forget(dialect.resumption_handle());
+                    core.live_sessions.forget(current.dialect.resumption_handle());
                     return Err(error);
                 }
                 reconnects += 1;
                 tracing::info!(service, attempt = reconnects, reason = %error, "resuming live session");
                 sleep(RECONNECT_BACKOFF * (reconnects - 1)).await;
                 let remember = |dialect: &dyn Dialect| {
-                    core.live_sessions.remember(fingerprint.as_ref(), dialect);
+                    core.live_sessions.remember(current.fingerprint.as_ref(), dialect);
                 };
-                match resume(service, request.clone(), &mut *dialect, instructions, remember).await {
+                let request = current.request.clone();
+                match resume(service, request, &mut *current.dialect, &instructions, remember).await {
                     Ok(socket) => break socket,
                     Err(failed) => {
                         tracing::warn!(service, attempt = reconnects, error = %failed, "could not resume live session");
@@ -1415,6 +1626,13 @@ async fn converse(
             connected_at = Instant::now();
             go_away = None;
             spoke = false;
+            if switched {
+                reconnects = 0;
+                keepalive = current.dialect.keepalive_event();
+                let (backend, model) = (backend.to_owned(), current.model.clone());
+                let message = LiveServerMsg::Ready { backend, model, sample_rate: OUTPUT_RATE };
+                let _ = tell(client, message).await;
+            }
         }
         let hang_up = hang_up_at.map(|at| speaker.done_by(at, at + HANG_UP_WAIT));
         tokio::select! {
@@ -1458,7 +1676,7 @@ async fn converse(
                     Ok(LiveClientMsg::VideoFrame { .. }) if screen_stream_until.is_none() => continue,
                     _ => {}
                 }
-                match message.and_then(|message| dialect.on_client(message)) {
+                match message.and_then(|message| current.dialect.on_client(message)) {
                     Ok(events) => for event in events {
                         upstream.send(service, event).await;
                     },
@@ -1479,8 +1697,8 @@ async fn converse(
                         continue;
                     }
                 };
-                let actions = dialect.on_server(&event);
-                core.live_sessions.remember(fingerprint.as_ref(), &*dialect);
+                let actions = current.dialect.on_server(&event);
+                core.live_sessions.remember(current.fingerprint.as_ref(), &*current.dialect);
                 for action in actions {
                     if is_activity(&action) {
                         last_activity = Instant::now();
@@ -1494,8 +1712,8 @@ async fn converse(
                         Action::Ready => {
                             ready = true;
                             next_ping = Instant::now() + CLIENT_PING_INTERVAL;
-                            log.start(backend, &model).await;
-                            let (backend, model) = (backend.to_owned(), model.clone());
+                            log.start(backend, &current.model).await;
+                            let (backend, model) = (backend.to_owned(), current.model.clone());
                             LiveServerMsg::Ready { backend, model, sample_rate: OUTPUT_RATE }
                         }
                         Action::Tell(message) => {
@@ -1507,6 +1725,7 @@ async fn converse(
                                     speaker.new_turn();
                                 }
                                 spoke = *role == Role::Assistant;
+                                turns.add(*role, text);
                                 log.add("transcript", Some(role.as_str()), None, text).await;
                             }
                             message
@@ -1525,7 +1744,7 @@ async fn converse(
                                 &ctx.avatar_expressions,
                             );
                             let ack = format!("표정을 {expression}(으)로 바꿨습니다.");
-                            for event in answer(&mut *dialect, &call, &Ok(ack), recovered) {
+                            for event in answer(&mut *current.dialect, &call, &Ok(ack), recovered) {
                                 upstream.send(service, event).await;
                             }
                             LiveServerMsg::Expression { expression }
@@ -1538,7 +1757,7 @@ async fn converse(
                             let summary = "통화를 종료합니다.".to_owned();
                             log.add("tool", Some("call"), Some(END_CALL), &asked(&call)).await;
                             log.add("tool", Some("result"), Some(END_CALL), &summary).await;
-                            for event in answer(&mut *dialect, &call, &Ok(summary.clone()), recovered) {
+                            for event in answer(&mut *current.dialect, &call, &Ok(summary.clone()), recovered) {
                                 upstream.send(service, event).await;
                             }
                             hang_up_at.get_or_insert_with(|| Instant::now() + HANG_UP_DELAY);
@@ -1570,7 +1789,7 @@ async fn converse(
                             };
                             let (Ok(text) | Err(text)) = &result;
                             log.add("tool", Some("result"), Some(LIVE_STREAM), text).await;
-                            for event in answer(&mut *dialect, &call, &result, recovered) {
+                            for event in answer(&mut *current.dialect, &call, &result, recovered) {
                                 upstream.send(service, event).await;
                             }
                             if let Ok(active) = wanted {
@@ -1588,7 +1807,7 @@ async fn converse(
                         Action::Call(call) if call.name == COMPUTER_TASK => {
                             log.add("tool", Some("call"), Some(COMPUTER_TASK), &asked(&call)).await;
                             let ack = "작업을 시작했고 아직 끝나지 않았습니다. 이미 한마디 했다면 덧붙이지 말고 결과를 기다리세요.".to_owned();
-                            for event in answer(&mut *dialect, &call, &Ok(ack), recovered) {
+                            for event in answer(&mut *current.dialect, &call, &Ok(ack), recovered) {
                                 upstream.send(service, event).await;
                             }
                             in_flight += 1;
@@ -1623,11 +1842,14 @@ async fn converse(
                         }
                         Action::Fail(message) => {
                             let error = format!("{service}: {message}");
-                            if ready || !used_cached_handle {
-                                return Err(error);
+                            if ready && !models.has_next() {
+                                // Over a limit with no fallback: the call goes on.
+                                LiveServerMsg::Error { message: error }
+                            } else {
+                                upstream.lost = Some(error);
+                                failed = ready;
+                                break;
                             }
-                            upstream.lost = Some(error);
-                            break;
                         }
                     };
                     let _ = tell(client, message).await;
@@ -1654,7 +1876,7 @@ async fn converse(
                         Some(background_result_message(&call.name, &result))
                     }
                     (None, _) => {
-                        for event in dialect.tool_result(&call, &result) {
+                        for event in current.dialect.tool_result(&call, &result) {
                             upstream.send(service, event).await;
                         }
                         None
@@ -1670,7 +1892,7 @@ async fn converse(
                         .then(|| background_result_message(&call.name, &result)),
                 };
                 if let Some(text) = note {
-                    match dialect.on_client(LiveClientMsg::Text { text }) {
+                    match current.dialect.on_client(LiveClientMsg::Text { text }) {
                         Ok(events) => for event in events {
                             upstream.send(service, event).await;
                         },
@@ -1694,7 +1916,7 @@ async fn converse(
                     }) if state == "confirming" => {
                         last_activity = Instant::now();
                         let text = confirmation_note(&node_id, &prompt);
-                        match dialect.on_client(LiveClientMsg::Text { text }) {
+                        match current.dialect.on_client(LiveClientMsg::Text { text }) {
                             Ok(events) => for event in events {
                                 upstream.send(service, event).await;
                             },
@@ -1707,7 +1929,7 @@ async fn converse(
                 for worker in done_workers {
                     last_activity = Instant::now();
                     report_worker_done(
-                        core, &worker, log, client, &mut *dialect, &mut upstream, service,
+                        core, &worker, log, client, &mut *current.dialect, &mut upstream, service,
                     )
                     .await?;
                 }
@@ -1719,7 +1941,7 @@ async fn converse(
                 for worker in collect_finished_workers(core, &ctx.started_workers).await {
                     last_activity = Instant::now();
                     report_worker_done(
-                        core, &worker, log, client, &mut *dialect, &mut upstream, service,
+                        core, &worker, log, client, &mut *current.dialect, &mut upstream, service,
                     )
                     .await?;
                 }
@@ -1738,7 +1960,7 @@ async fn converse(
                 next_ping = Instant::now() + CLIENT_PING_INTERVAL;
                 // Otherwise it is told when the backend is ready.
                 if ready {
-                    let (backend, model) = (backend.to_owned(), model.clone());
+                    let (backend, model) = (backend.to_owned(), current.model.clone());
                     let message = LiveServerMsg::Ready { backend, model, sample_rate: OUTPUT_RATE };
                     let _ = tell(client, message).await;
                 }
@@ -1757,7 +1979,7 @@ async fn converse(
                     upstream.send(service, event.clone()).await;
                 }
             }
-            () = sleep_until(deadline), if !ready => return Err(too_slow()),
+            () = sleep_until(deadline), if !ready => upstream.lost = Some(too_slow()),
             // Looked at again at the top of the loop.
             () = sleep_until(go_away.unwrap_or_else(Instant::now)), if go_away.is_some() && ready => {}
             () = sleep_until(screen_stream_until.unwrap_or_else(Instant::now)),

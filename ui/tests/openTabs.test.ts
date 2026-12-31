@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { diffGutters, diffRuns } from "../src/diff.ts";
 import { fileKind, mediaPreview } from "../src/fileKind.ts";
 import { insertMention } from "../src/mention.ts";
-import { BROWSER_TAB, closeTab, NO_TABS, openTab, TERMINAL_TAB } from "../src/openTabs.ts";
+import { BROWSER_TAB, closeTab, NO_TABS, openTab, TERMINAL_TAB, workerTab } from "../src/openTabs.ts";
 
 const file = (path: string) => ({ kind: "file" as const, path, label: path });
 
@@ -31,6 +31,16 @@ test("the browser has one tab, which the header button brings back", () => {
   assert.equal(state.activeId, "file:a");
   state = openTab(state, BROWSER_TAB);
   assert.deepEqual(state.tabs.map((t) => t.id), ["file:a", "terminal:", "browser:"]);
+});
+
+test("each worker has a tab of its own, named after it", () => {
+  const [one, two] = [{ id: "w1", title: "로그인 수정" }, { id: "w2", title: "로그인 수정" }].map(workerTab);
+  let state = [file("w1"), one!, two!, one!].reduce(openTab, NO_TABS);
+  assert.deepEqual(state.tabs.map((t) => t.id), ["file:w1", "worker:w1", "worker:w2"]);
+  assert.deepEqual(state.tabs[1], { id: "worker:w1", kind: "worker", path: "w1", label: "로그인 수정" });
+  assert.equal(state.activeId, "worker:w1");
+  state = closeTab(state, "worker:w1");
+  assert.equal(state.activeId, "worker:w2");
 });
 
 test("whole names win over extensions", () => {

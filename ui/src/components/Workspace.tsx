@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { FILE_MANAGER, joinProjectPath, revealInFinder } from "../finder";
-import { BROWSER_TAB, TERMINAL_TAB, type ProjectTabs, type TabTarget } from "../openTabs";
+import { BROWSER_TAB, TERMINAL_TAB, workerTab, type ProjectTabs, type TabTarget } from "../openTabs";
 import type { AiProfile, Node, Project, Worktree } from "../types";
 import type { Browser } from "../useBrowser";
 import { clearWorkspaceStatus, useChat, useWorkspaceStatus } from "../useChat";
@@ -16,6 +16,7 @@ import { BranchIcon } from "./Sidebar";
 import { ModelSwitcher } from "./ModelSwitcher";
 import { copyText } from "./PairCode";
 import { TabBar } from "./TabBar";
+import { WorkerTabView } from "./WorkerTabView";
 
 const TerminalView = lazy(() =>
   import("./TerminalView").then((m) => ({ default: m.TerminalView })),
@@ -51,7 +52,7 @@ interface Props {
   onPersona: (profileId: string) => void;
   /** The AI's Chromium, shown in a tab of its own. */
   browser: Browser;
-  /** The files, the diffs, the terminal and the browser open next to the chat. */
+  /** The files, the diffs, the terminal, the browser and the workers open next to the chat. */
   files: ProjectTabs;
   onOpenTab: (target: TabTarget) => void;
   /** Shows a tab; null for the chat. */
@@ -296,6 +297,7 @@ export function Workspace(props: Props) {
             void browser.open(url);
             onOpenTab(BROWSER_TAB);
           }}
+          onOpenWorker={(worker) => onOpenTab(workerTab(worker))}
         />
         <Composer
           chat={chat}
@@ -312,6 +314,15 @@ export function Workspace(props: Props) {
               <BrowserPanel browser={browser} visible={active && browserShown} />
             </Suspense>
           </div>
+        ) : tab.kind === "worker" ? (
+          <WorkerTabView
+            key={tab.id}
+            workerId={tab.path}
+            title={tab.label}
+            active={active && tab.id === files.activeId}
+            profiles={profiles}
+            nodes={nodes}
+          />
         ) : !project ? null : tab.kind === "terminal" ? (
           <Suspense key={tab.id} fallback={null}>
             <TerminalView

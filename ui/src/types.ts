@@ -712,6 +712,8 @@ export interface VoiceSettings {
   live_backend?: "off" | "gemini_live" | "openai_realtime";
   /** The backend's default one when empty. */
   live_model?: string | null;
+  /** Fallback model used automatically when the primary live model hits quota/rate limits. */
+  live_fallback_model?: string | null;
   /** Built-in voice name of the live backend; its default one when empty. */
   live_voice?: string | null;
   /** Whose voice Gemini Live calls are heard in. Servers that do not know it leave it out. */
@@ -722,6 +724,10 @@ export interface VoiceSettings {
   live_google_key_set?: boolean;
   /** Whether a key only for OpenAI Realtime calls is saved; the key itself is never sent. */
   live_openai_key_set?: boolean;
+  /** Whether a fallback API key for Gemini Live calls is saved; the key itself is never sent. */
+  live_google_fallback_key_set?: boolean;
+  /** Whether a fallback API key for OpenAI Realtime calls is saved; the key itself is never sent. */
+  live_openai_fallback_key_set?: boolean;
   /** On a non-hub node: whether its own live settings replace the hub's. */
   live_override?: boolean;
   /** Default AI profile id/name or provider used for live voice computer-use tasks. */
@@ -752,6 +758,7 @@ export interface LiveSyncStatus {
     VoiceSettings,
     | "live_backend"
     | "live_model"
+    | "live_fallback_model"
     | "live_voice"
     | "live_output"
     | "live_idle_minutes"
@@ -766,6 +773,8 @@ export interface LiveSyncStatus {
 export type VoiceSettingsChange = Partial<VoiceSettings> & {
   live_google_api_key?: string;
   live_openai_api_key?: string;
+  live_google_fallback_api_key?: string;
+  live_openai_fallback_api_key?: string;
 };
 
 /** A Korean or Japanese voice of Gemini's extended library. */
@@ -888,10 +897,20 @@ export interface WorkerInfo {
   ai_profile_id: string;
   project_id?: string | null;
   worktree_path?: string | null;
+  session_id?: string | null;
   output?: string | null;
   error?: string | null;
   started_at: string;
   finished_at?: string | null;
+}
+
+/** Live conversation log and state of a worker, for viewing it in its own tab. */
+export interface WorkerActivity {
+  worker: WorkerInfo;
+  messages: Message[];
+  /** Streamed output produced so far while the worker is still running. */
+  partial?: string | null;
+  permissions?: PermissionRequest[];
 }
 
 export type PermissionDecision = "allow" | "always_allow" | "deny";

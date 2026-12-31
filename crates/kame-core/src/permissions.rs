@@ -298,6 +298,15 @@ pub(crate) async fn close_stale(core: &Core, session_id: &str, prompt: &str) -> 
     Ok(())
 }
 
+/// What a session still waits to be allowed, oldest first.
+pub(crate) async fn pending(store: &Store, session_id: &str) -> Result<Vec<PermissionRequest>> {
+    let query = sqlx::query(
+        "SELECT * FROM permission_requests WHERE session_id = ? AND status = 'pending'
+         ORDER BY created_at, rowid",
+    );
+    Ok(query.bind(session_id).try_map(request_row).fetch_all(&store.db).await?)
+}
+
 // ---- handlers ----
 
 /// Newest first.

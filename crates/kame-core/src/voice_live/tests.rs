@@ -2963,6 +2963,8 @@ struct Seen {
     closed: Arc<AtomicUsize>,
     /// The setup of each connection.
     setups: Arc<Mutex<Vec<Value>>>,
+    /// The API key of each connection.
+    keys: Arc<Mutex<Vec<String>>>,
 }
 
 impl Seen {
@@ -2990,8 +2992,10 @@ async fn resumable(scripts: Vec<Script>) -> (Server, Seen) {
     let shared = seen.clone();
     let app = Router::new().route(
         "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
-        any(move |upgrade: WebSocketUpgrade| {
+        any(move |uri: axum::http::Uri, upgrade: WebSocketUpgrade| {
             let (seen, scripts) = (shared.clone(), scripts.clone());
+            let key = uri.query().unwrap_or_default().trim_start_matches("key=").to_owned();
+            seen.keys.lock().unwrap().push(key);
             async move {
                 upgrade.on_upgrade(move |mut socket| async move {
                     let number = seen.connections.fetch_add(1, Ordering::SeqCst);
@@ -3007,10 +3011,15 @@ async fn resumable(scripts: Vec<Script>) -> (Server, Seen) {
                             continue;
                         }
                         for event in step.take().unwrap().1 {
-                            let frame = if event == "close" {
+                            let refusal = match event.as_str() {
+                                Some("close") => Some("session not found"),
+                                Some("quota") => Some("You exceeded your current quota"),
+                                _ => None,
+                            };
+                            let frame = if let Some(reason) = refusal {
                                 ClientFrame::Close(Some(axum::extract::ws::CloseFrame {
                                     code: 1008,
-                                    reason: "session not found".into(),
+                                    reason: reason.into(),
                                 }))
                             } else {
                                 ClientFrame::Binary(event.to_string().into())
@@ -3156,4 +3165,354 @@ async fn a_new_call_ends_a_parked_one() {
     seen.closed(1).await;
     assert!(at.elapsed() < CLIENT_GRACE_PERIOD);
     assert_eq!(seen.resumption(1), json!({"handle": "h1"}));
+}
+
+// ---- the fallback ----
+
+#[test]
+fn quota_errors_are_told_apart() {
+    for error in [
+        "Gemini이(가) 연결을 거부했습니다: 429 Too Many Requests",
+        "RESOURCE_EXHAUSTED",
+        "Resource exhausted",
+        "You exceeded your current Quota",
+        "Rate limit reached",
+        "rate_limit_exceeded",
+        "RateLimitError",
+        "daily limit",
+        "Limit exceeded",
+        "usage limit",
+    ] {
+        assert!(is_quota_error(error), "{error}");
+    }
+    for error in ["session not found", "503 Service Unavailable", "the context is too long"] {
+        assert!(!is_quota_error(error), "{error}");
+    }
+}
+
+#[test]
+fn only_voices_a_model_knows_are_kept() {
+    let old = "models/gemini-2.5-flash-native-audio-preview-12-2025";
+    for voice in ["Puck", "charon", "Kore", "Fenrir", "Aoede", "Leda", "Orus", "ZEPHYR"] {
+        assert_eq!(gemini::compatible_voice(old, Some(voice)), Some(voice));
+    }
+    assert_eq!(gemini::compatible_voice(old, Some("library-voice")), None);
+    for model in ["models/gemini-live-1", "gemini-4-live"] {
+        assert_eq!(gemini::compatible_voice(model, Some("library-voice")), Some("library-voice"));
+    }
+    assert_eq!(gemini::compatible_voice(old, None), None);
+}
+
+#[test]
+fn openai_fails_on_a_limit_even_when_ready() {
+    let mut openai = OpenAi::new("m", None);
+    openai.on_server(&json!({"type": "session.updated"}));
+    let error = json!({"type": "error",
+        "error": {"code": "insufficient_quota", "message": "Check your plan."}});
+    assert_eq!(
+        openai.on_server(&error),
+        [Action::Fail("Check your plan. (insufficient_quota)".into())]
+    );
+}
+
+fn exhausted() -> Script {
+    vec![("functionDeclarations", vec![json!("quota")])]
+}
+
+fn ready(model: &str) -> Value {
+    json!({"type": "ready", "backend": "gemini_live", "model": model, "sample_rate": 24000})
+}
+
+async fn with_fallback(scripts: Vec<Script>) -> (Server, Seen) {
+    let (server, seen) = resumable(scripts).await;
+    server.change(json!({"live_model": "one", "live_fallback_model": "two"})).await;
+    (server, seen)
+}
+
+impl Seen {
+    fn setup(&self, connection: usize) -> Value {
+        self.setups.lock().unwrap()[connection]["setup"].clone()
+    }
+    /// The key and model of each connection.
+    fn tried(&self) -> Vec<(String, String)> {
+        let models = self.setups.lock().unwrap();
+        let models = models.iter().map(|s| s["setup"]["model"].as_str().unwrap().to_owned());
+        self.keys.lock().unwrap().iter().cloned().zip(models).collect()
+    }
+}
+
+fn tried(targets: &[(&str, &str)]) -> Vec<(String, String)> {
+    targets.iter().map(|(key, model)| ((*key).into(), format!("models/{model}"))).collect()
+}
+
+/// Like `with_fallback`, but with a fallback key, which is sent to the test's
+/// backend instead of Google.
+async fn with_fallback_key(scripts: Vec<Script>, fallback_model: &str) -> (Server, Seen) {
+    let (mut server, seen) = resumable(scripts).await;
+    let settings = json!({"live_model": "one", "live_fallback_model": fallback_model,
+        "live_google_fallback_api_key": "spare-key"});
+    server.change(settings).await;
+    let core = server.core.clone();
+    let app = Router::new().route(
+        "/ws/voice/live",
+        any(move |upgrade: WebSocketUpgrade| async move {
+            upgrade.on_upgrade(move |socket| async move {
+                let (settings, keys) = voice::effective_live(&core).await.unwrap();
+                let mut fallback_keys = voice::live_fallback_api_keys(&core).await.unwrap();
+                assert_eq!(fallback_keys.google.base_url, None);
+                fallback_keys.google.base_url = keys.google.base_url.clone();
+                let cache = &core.live_sessions;
+                let session = Session::new(&settings, &keys, &fallback_keys, false, cache).unwrap();
+                let Ok(mut seat) = Seat::claim(&core, None) else { panic!() };
+                let mut client = WebSocket::new(socket);
+                let (speaker, ctx) = (Speaker::default(), LiveContext::default());
+                let mut log = CallLog::new(&core.store.db);
+                let end = converse(
+                    &core,
+                    &mut client,
+                    &mut seat,
+                    session,
+                    speaker,
+                    "be brief",
+                    &ctx,
+                    &mut log,
+                );
+                if let Err(message) = end.await {
+                    let _ = tell(&mut client, LiveServerMsg::Error { message }).await;
+                }
+                client.send(ClientFrame::Close(None)).await;
+            })
+        }),
+    );
+    server.address = serve(app).await;
+    (server, seen)
+}
+
+fn refusing() -> Script {
+    vec![("functionDeclarations", vec![json!("close")])]
+}
+
+#[tokio::test]
+async fn every_call_tries_the_primary_model_first() {
+    // Whatever the error is.
+    for failing in [exhausted, refusing] {
+        let scripts = vec![failing(), accepting("h1"), accepting("h2")];
+        let (server, seen) = with_fallback(scripts).await;
+        server.change(json!({"live_voice": "library-voice"})).await;
+        let mut client = server.open().await;
+        client.expect(ready("models/two")).await;
+        assert_eq!(client.next().await.unwrap()["type"], "audio");
+        client.hang_up().await;
+        let voice = |n: usize| seen.setup(n)["generationConfig"]["speechConfig"].clone();
+        assert_ne!(voice(0), Value::Null);
+        assert_eq!(voice(1), Value::Null);
+
+        server.open().await.expect(ready("models/one")).await;
+        let key = "secret-key";
+        assert_eq!(seen.tried(), tried(&[(key, "one"), (key, "two"), (key, "one")]));
+        // The handle was of the fallback.
+        assert_eq!(seen.resumption(2), json!({}));
+    }
+}
+
+#[tokio::test]
+async fn a_fallback_key_is_used_with_or_without_a_fallback_model() {
+    for (fallback_model, used) in [("", "one"), ("two", "two")] {
+        for failing in [exhausted, refusing] {
+            let scripts = vec![failing(), accepting("h1"), accepting("h2")];
+            let (server, seen) = with_fallback_key(scripts, fallback_model).await;
+            let mut client = server.open().await;
+            client.expect(ready(&format!("models/{used}"))).await;
+            assert_eq!(client.next().await.unwrap()["type"], "audio");
+            client.hang_up().await;
+
+            server.open().await.expect(ready("models/one")).await;
+            let (main, spare) = (("secret-key", "one"), ("spare-key", used));
+            assert_eq!(seen.tried(), tried(&[main, spare, main]));
+            // Even with the same model, a session belongs to its key.
+            assert_eq!(seen.resumption(2), json!({}));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_fallback_key_takes_over_mid_call() {
+    let mut first = accepting("h1");
+    first.push((r#""text":"one""#, vec![json!("quota")]));
+    let (server, seen) = with_fallback_key(vec![first, accepting("h2")], "").await;
+    let mut client = server.open().await;
+    client.started().await;
+    client.send(json!({"type": "text", "text": "one"})).await;
+    client.started().await;
+    assert_eq!(seen.tried(), tried(&[("secret-key", "one"), ("spare-key", "one")]));
+    assert_eq!(seen.resumption(1), json!({}));
+}
+
+#[test]
+fn handles_belong_to_the_key_they_were_given_to() {
+    let cache = LiveSessionStore::default();
+    let models = Models {
+        backend: gemini::BACKEND,
+        voice: None,
+        language: "ko".into(),
+        through_tts: false,
+        primary_model: "models/one".into(),
+        fallback: None,
+    };
+    let candidate = |key: &str| {
+        let target = Target { key: key.into(), base_url: None, model: "models/one".into() };
+        models.candidate(target, true, &cache).unwrap()
+    };
+    let fingerprint = candidate("main-key").fingerprint.unwrap();
+    assert!(!format!("{fingerprint:?}").contains("main-key"));
+    assert_ne!(Some(&fingerprint), candidate("spare-key").fingerprint.as_ref());
+    let dialect = Gemini::new("models/one", None).with_handle(Some("h1".into()));
+    cache.remember(Some(&fingerprint), &dialect);
+    assert!(candidate("main-key").used_cached_handle);
+    assert!(!candidate("spare-key").used_cached_handle);
+}
+
+#[tokio::test]
+async fn a_rejected_handle_is_dropped_before_falling_back() {
+    // Refused with the handle, and then: without it as well, or for the quota at once.
+    for (failing, retried) in [(vec![refusing(), refusing()], true), (vec![exhausted()], false)] {
+        let mut scripts = vec![accepting("h1")];
+        scripts.extend(failing);
+        scripts.push(accepting("h2"));
+        let (server, seen) = with_fallback(scripts).await;
+        let mut client = server.open().await;
+        client.started().await;
+        client.hang_up().await;
+
+        server.open().await.expect(ready("models/two")).await;
+        assert_eq!(seen.resumption(1), json!({"handle": "h1"}));
+        if retried {
+            assert_eq!(seen.setup(2)["model"], "models/one");
+            assert_eq!(seen.resumption(2), json!({}));
+        }
+        assert_eq!(seen.connections(), if retried { 4 } else { 3 });
+    }
+}
+
+#[tokio::test]
+async fn a_call_that_cannot_be_resumed_falls_back() {
+    let without_handle =
+        vec![("functionDeclarations", vec![json!({"setupComplete": {}}), sound("AQI=")])];
+    // Without a handle at once, else after every attempt to resume.
+    for (mut first, attempts) in [(without_handle, 0), (accepting("h1"), MAX_RECONNECTS as usize)] {
+        first.push((r#""text":"one""#, vec![json!("close")]));
+        let mut scripts = vec![first];
+        scripts.extend((0..attempts).map(|_| refusing()));
+        scripts.push(accepting("h2"));
+        let (server, seen) = with_fallback(scripts).await;
+        let mut client = server.open().await;
+        client.started().await;
+        client.send(json!({"type": "text", "text": "one"})).await;
+        client.expect(ready("models/two")).await;
+        assert_eq!(seen.connections(), attempts + 2);
+        for n in 1..=attempts {
+            assert_eq!(seen.setup(n)["model"], "models/one");
+            assert_eq!(seen.resumption(n), json!({"handle": "h1"}));
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_ordinary_drop_stays_with_the_primary() {
+    let mut first = accepting("h1");
+    first.push((r#""text":"one""#, vec![json!("close")]));
+    let (server, seen) = with_fallback(vec![first, accepting("h2")]).await;
+    let mut client = server.open().await;
+    client.started().await;
+    client.send(json!({"type": "text", "text": "one"})).await;
+    timeout(Duration::from_secs(5), async {
+        while seen.setups.lock().unwrap().len() < 2 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(seen.setup(1)["model"], "models/one");
+    assert_eq!(seen.resumption(1), json!({"handle": "h1"}));
+}
+
+#[tokio::test]
+async fn a_refusal_with_429_switches_the_model() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    let app = Router::new().route(
+        "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+        any(move |upgrade: WebSocketUpgrade| {
+            let first = seen.fetch_add(1, Ordering::SeqCst) == 0;
+            async move {
+                if first {
+                    return axum::response::IntoResponse::into_response(
+                        axum::http::StatusCode::TOO_MANY_REQUESTS,
+                    );
+                }
+                upgrade.on_upgrade(|mut socket| async move {
+                    socket.recv().await;
+                    let ready = json!({"setupComplete": {}}).to_string();
+                    let _ = socket.send(ClientFrame::Text(ready.into())).await;
+                    while socket.recv().await.is_some() {}
+                })
+            }
+        }),
+    );
+    let server = Server::start().await;
+    server.configure("gemini_live").await;
+    server.change(json!({"live_model": "one", "live_fallback_model": "two"})).await;
+    server.save_key(Provider::Google, format!("http://{}", serve(app).await)).await;
+    server.open().await.expect(ready("models/two")).await;
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_model_exhausted_mid_call_hands_the_talk_over() {
+    let talk = json!({"serverContent": {"inputTranscription": {"text": "기억해"},
+        "outputTranscription": {"text": "네"}, "turnComplete": true}});
+    // At once, and when resuming after an ordinary drop.
+    for resuming in [false, true] {
+        let mut first = accepting("h1");
+        let end = if resuming { "close" } else { "quota" };
+        first.push((r#""text":"one""#, vec![talk.clone(), json!(end)]));
+        let mut scripts = vec![first];
+        if resuming {
+            scripts.push(exhausted());
+        }
+        scripts.push(accepting("h2"));
+        let (server, seen) = with_fallback(scripts).await;
+        let mut client = server.open().await;
+        client.expect(ready("models/one")).await;
+        assert_eq!(client.next().await.unwrap()["type"], "audio");
+        client.send(json!({"type": "text", "text": "one"})).await;
+        for _ in 0..2 {
+            assert_eq!(client.next().await.unwrap()["type"], "transcript");
+        }
+        client.expect(ready("models/two")).await;
+        assert_eq!(client.next().await.unwrap()["type"], "audio");
+        let setup = seen.setup(seen.connections() - 1);
+        assert_eq!(setup["model"], "models/two");
+        assert_eq!(setup["sessionResumption"], json!({}));
+        let told = setup["systemInstruction"]["parts"][0]["text"].as_str().unwrap();
+        assert!(told.contains("사용자: 기억해\nAI: 네"), "{told}");
+    }
+}
+
+#[tokio::test]
+async fn without_a_fallback_the_error_is_told() {
+    let (server, seen) = resumable(vec![refusing()]).await;
+    let error = server.open().await.next().await.unwrap();
+    assert!(error["message"].as_str().unwrap().contains("session not found"), "{error}");
+    assert_eq!(seen.connections(), 1);
+}
+
+#[tokio::test]
+async fn the_call_fails_once_both_models_are_exhausted() {
+    let (server, seen) = with_fallback(vec![exhausted(), exhausted()]).await;
+    let mut client = server.open().await;
+    let error = client.next().await.unwrap();
+    assert!(error["message"].as_str().unwrap().contains("quota"), "{error}");
+    assert_eq!(client.next().await, None);
+    assert_eq!(seen.connections(), 2);
 }

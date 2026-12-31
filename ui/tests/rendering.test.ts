@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
-import { createElement } from "react";
+import { createElement, isValidElement, type ReactElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createServer, type ViteDevServer } from "vite";
 import type { Attachment, ProviderQuota } from "../src/types.ts";
@@ -95,4 +95,71 @@ test("a worker starts with the logo of its AI and keeps the name", async () => {
   assert.match(await row("failed"), /bg-red-400/);
   const done = await row("done");
   assert.ok(done.includes("bg-emerald-400") && !done.includes("animate-pulse"));
+});
+
+test("every worker row opens its worker when it can, and unfolds a result otherwise", async () => {
+  const { WorkerRow } = await vite.ssrLoadModule("/src/components/WorkerProgressCard.tsx");
+  type ButtonProps = { onClick: () => void; disabled?: boolean; children?: ReactNode; "aria-expanded"?: boolean };
+  /** The buttons of a row, as there is no page to click on. */
+  const buttons = (props: object) => {
+    const found: ReactElement<ButtonProps>[] = [];
+    const visit = (node: ReactNode): void => {
+      if (Array.isArray(node)) return node.forEach(visit);
+      if (!isValidElement<ButtonProps>(node)) return;
+      if (node.type === "button") found.push(node);
+      visit(node.props.children);
+    };
+    const Row = () => {
+      const row = WorkerRow(props);
+      visit(row);
+      return row;
+    };
+    renderToStaticMarkup(createElement(Row));
+    return found.map((button) => button.props);
+  };
+  const opened: unknown[] = [];
+  const cancelled: string[] = [];
+  const row = (status: string, more: object = {}) => {
+    const worker = { id: status, title: "t", status, node_id: "n", ai_profile_id: "a", started_at: "", output: "o" };
+    return buttons({ worker, now: 0, onCancel: async (id: string) => void cancelled.push(id), ...more });
+  };
+  const onOpenWorker = (worker: { id: string }) => opened.push(worker.id);
+  for (const status of ["running", "done", "failed", "canceled"]) {
+    const [open, stop] = row(status, { onOpenWorker });
+    assert.ok(!open!.disabled && open!["aria-expanded"] === undefined, status);
+    open!.onClick();
+    assert.equal(stop !== undefined, status === "running");
+    stop?.onClick();
+  }
+  assert.deepEqual(opened, ["running", "done", "failed", "canceled"]);
+  assert.deepEqual(cancelled, ["running"]);
+  assert.equal(row("running")[0]!.disabled, true);
+  assert.equal(row("done")[0]!["aria-expanded"], false);
+});
+
+test("a worker's reply is put together from what the server had and what was heard", async () => {
+  const { mergePartial } = await vite.ssrLoadModule("/src/components/WorkerTabView.tsx");
+  assert.equal(mergePartial("", ""), "");
+  assert.equal(mergePartial("one", ""), "one");
+  assert.equal(mergePartial("", "one"), "one");
+  assert.equal(mergePartial("one", "one two"), "one two");
+  // This window missed the beginning.
+  const [start, middle, end] = ["a".repeat(100), "0123456789".repeat(10), " end"];
+  assert.equal(mergePartial(start + middle, middle + end), start + middle + end);
+  assert.equal(mergePartial(start + middle + end, middle), start + middle + end);
+});
+
+test("a worker tab can be closed and shows its title until the worker is loaded", async () => {
+  const { tabMenuItems } = await vite.ssrLoadModule("/src/components/TabBar.tsx");
+  const closed: string[] = [];
+  const tab = { id: "worker:w", kind: "worker", path: "w", label: "로그인 수정" };
+  const items = tabMenuItems([tab], tab.id, { onClose: (id: string) => closed.push(id), onCopyPath: () => {} });
+  assert.deepEqual(items.map((item: { label: string }) => item.label), ["탭 닫기"]);
+  items[0].onClick();
+  assert.deepEqual(closed, ["worker:w"]);
+
+  assert.match(await render("/src/components/WorkerTabView.tsx", "WorkerTabDot", { id: "w" }), /aria-label="워커"/);
+  const props = { workerId: "w", title: tab.label, active: true, profiles: [], nodes: [] };
+  const html = await render("/src/components/WorkerTabView.tsx", "WorkerTabView", props);
+  assert.match(textOf(html), /로그인 수정불러오는 중…/);
 });

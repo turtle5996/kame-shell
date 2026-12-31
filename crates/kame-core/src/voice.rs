@@ -97,6 +97,7 @@ pub(crate) async fn effective_live(core: &Core) -> Result<(VoiceSettings, ApiKey
             settings = VoiceSettings {
                 live_backend: hub.live_backend,
                 live_model: hub.live_model,
+                live_fallback_model: hub.live_fallback_model,
                 live_voice: hub.live_voice,
                 live_output: hub.live_output,
                 live_idle_minutes: hub.live_idle_minutes,
@@ -180,7 +181,13 @@ async fn put_settings(
                 CASE WHEN ?21 IS NULL THEN live_character_persona ELSE NULLIF(?21, '') END,
             live_output = COALESCE(?22, live_output),
             live_character_appearance =
-                CASE WHEN ?23 IS NULL THEN live_character_appearance ELSE NULLIF(?23, '') END
+                CASE WHEN ?23 IS NULL THEN live_character_appearance ELSE NULLIF(?23, '') END,
+            live_fallback_model =
+                CASE WHEN ?24 IS NULL THEN live_fallback_model ELSE NULLIF(?24, '') END,
+            live_google_fallback_api_key =
+                CASE WHEN ?25 IS NULL THEN live_google_fallback_api_key ELSE NULLIF(?25, '') END,
+            live_openai_fallback_api_key =
+                CASE WHEN ?26 IS NULL THEN live_openai_fallback_api_key ELSE NULLIF(?26, '') END
          WHERE id = 'default'",
     )
     .bind(change.stt_backend)
@@ -206,6 +213,9 @@ async fn put_settings(
     .bind(change.live_character_persona.as_deref().map(str::trim))
     .bind(change.live_output)
     .bind(change.live_character_appearance.as_deref().map(str::trim))
+    .bind(change.live_fallback_model.as_deref().map(str::trim))
+    .bind(change.live_google_fallback_api_key.as_deref().map(str::trim))
+    .bind(change.live_openai_fallback_api_key.as_deref().map(str::trim))
     .execute(&core.store.db)
     .await?;
     Ok(Json(load(&core).await?))
@@ -408,6 +418,19 @@ pub(crate) async fn live_api_keys(core: &Core) -> Result<ApiKeys> {
     })
 }
 
+/// The keys that live calls fall back to, always at the provider's own server.
+pub(crate) async fn live_fallback_api_keys(core: &Core) -> Result<ApiKeys> {
+    let (google, openai): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT live_google_fallback_api_key, live_openai_fallback_api_key
+         FROM voice_settings WHERE id = 'default'",
+    )
+    .fetch_optional(&core.store.db)
+    .await?
+    .unwrap_or_default();
+    let access = |key| ApiAccess { key, base_url: None };
+    Ok(ApiKeys { google: access(google), openai: access(openai) })
+}
+
 /// A key saved only for live calls goes to the provider's own server, never to
 /// the server the provider's key was saved for.
 fn prefer_live_key(live: Option<String>, provider: ApiAccess) -> ApiAccess {
@@ -433,6 +456,7 @@ pub(crate) async fn load(core: &Core) -> Result<VoiceSettings> {
                 custom_tts_cmd: r.try_get("custom_tts_cmd")?,
                 live_backend: r.try_get("live_backend")?,
                 live_model: r.try_get("live_model")?,
+                live_fallback_model: r.try_get("live_fallback_model")?,
                 live_voice: r.try_get("live_voice")?,
                 live_output: r.try_get("live_output")?,
                 live_idle_minutes: r.try_get("live_idle_minutes")?,
@@ -441,6 +465,12 @@ pub(crate) async fn load(core: &Core) -> Result<VoiceSettings> {
                     .is_some(),
                 live_openai_key_set: r
                     .try_get::<Option<String>, _>("live_openai_api_key")?
+                    .is_some(),
+                live_google_fallback_key_set: r
+                    .try_get::<Option<String>, _>("live_google_fallback_api_key")?
+                    .is_some(),
+                live_openai_fallback_key_set: r
+                    .try_get::<Option<String>, _>("live_openai_fallback_api_key")?
                     .is_some(),
                 live_override: r.try_get("live_override")?,
                 live_computer_use_ai: r.try_get("live_computer_use_ai")?,
@@ -524,9 +554,11 @@ mod tests {
             "stt_backend": "browser", "tts_backend": tts, "voice_mode": "off",
             "auto_speak_reply": false, "language": "auto", "voice_id": null,
             "speech_rate": 1.25, "custom_tts_url": null, "custom_tts_cmd": null,
-            "live_backend": "off", "live_model": null, "live_voice": null, "live_idle_minutes": 10,
+            "live_backend": "off", "live_model": null, "live_fallback_model": null,
+            "live_voice": null, "live_idle_minutes": 10,
             "live_output": "model",
             "live_google_key_set": false, "live_openai_key_set": false,
+            "live_google_fallback_key_set": false, "live_openai_fallback_key_set": false,
             "live_override": false,
             "live_computer_use_ai": null, "live_computer_use_model": null,
             "live_computer_use_effort": null,
@@ -539,7 +571,8 @@ mod tests {
             "auto_speak_reply": true, "language": "ko", "voice_id": " Yuna ", "speech_rate": 1.1,
             "custom_tts_url": "http://localhost:8880/v1/audio/speech",
             "custom_tts_cmd": "tts --out {out} {text}",
-            "live_backend": "gemini_live", "live_model": "gemini-x", "live_voice": "Kore", "live_idle_minutes": 30,
+            "live_backend": "gemini_live", "live_model": "gemini-x",
+            "live_fallback_model": "gemini-y", "live_voice": "Kore", "live_idle_minutes": 30,
             "live_output": "tts",
             "live_computer_use_ai": "claude", "live_computer_use_model": "sonnet",
             "live_computer_use_effort": "low",
@@ -566,7 +599,8 @@ mod tests {
             assert!(error["error"].as_str().unwrap().contains(field), "{error}");
         }
         let clear = json!({"voice_id": "", "custom_tts_url": " ", "custom_tts_cmd": "",
-            "live_model": "", "live_voice": "", "live_computer_use_ai": "", "live_computer_use_model": "",
+            "live_model": "", "live_fallback_model": "",
+            "live_voice": "", "live_computer_use_ai": "", "live_computer_use_model": "",
             "live_computer_use_effort": "", "live_character_name": "", "live_character_persona": "",
             "live_character_appearance": "",
             "speech_rate": 99, "live_idle_minutes": 999});
@@ -576,6 +610,7 @@ mod tests {
             "custom_tts_url",
             "custom_tts_cmd",
             "live_model",
+            "live_fallback_model",
             "live_voice",
             "live_computer_use_ai",
             "live_computer_use_model",
@@ -687,6 +722,43 @@ mod tests {
         );
         let live = live_api_keys(&api.1).await.unwrap();
         assert_eq!((live.google.key, live.openai.key), (None, None));
+    }
+
+    #[tokio::test]
+    async fn live_fallback_api_keys_are_saved_but_never_shown() {
+        let api = Api::start().await;
+        let set = |settings: &Value| {
+            ["live_google_fallback_key_set", "live_openai_fallback_key_set"]
+                .map(|field| settings[field].as_bool().unwrap())
+        };
+        let saved_keys = async || {
+            let keys = live_fallback_api_keys(&api.1).await.unwrap();
+            assert_eq!((keys.google.base_url, keys.openai.base_url), (None, None));
+            (keys.google.key, keys.openai.key)
+        };
+        assert_eq!(saved_keys().await, (None, None));
+
+        let keys = json!({"live_google_fallback_api_key": " g-spare ",
+            "live_openai_fallback_api_key": "o-spare"});
+        let (status, saved) = api.call("PUT", "/voice/settings", keys).await;
+        assert_eq!((status, set(&saved)), (200, [true, true]));
+        // The primary keys are others.
+        assert_eq!(saved["live_google_key_set"], false);
+        let (_, shown) = api.call("GET", "/voice/settings", json!({})).await;
+        let (_, defaults) = api.call("GET", "/voice/live-defaults", json!({})).await;
+        for reply in [&saved, &shown, &defaults] {
+            assert!(!reply.to_string().contains("-spare"), "{reply}");
+        }
+        assert!(!defaults.to_string().contains("fallback_key"), "{defaults}");
+        assert_eq!(saved_keys().await, (Some("g-spare".into()), Some("o-spare".into())));
+
+        // Left out is unchanged; empty clears.
+        let (_, kept) = api.call("PUT", "/voice/settings", json!({"language": "ko"})).await;
+        assert_eq!(set(&kept), [true, true]);
+        let clear = json!({"live_google_fallback_api_key": " "});
+        let (_, cleared) = api.call("PUT", "/voice/settings", clear).await;
+        assert_eq!(set(&cleared), [false, true]);
+        assert_eq!(saved_keys().await, (None, Some("o-spare".into())));
     }
 
     #[tokio::test]

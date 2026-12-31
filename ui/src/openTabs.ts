@@ -1,8 +1,8 @@
 import { useCallback, useState } from "react";
 
-/** A file of a project, its uncommitted changes, a shell in its folder, or the AI's browser. */
+/** A file of a project, its uncommitted changes, a shell in its folder, the AI's browser, or a worker by its id. */
 export interface TabTarget {
-  kind: "file" | "diff" | "terminal" | "browser";
+  kind: "file" | "diff" | "terminal" | "browser" | "worker";
   path: string;
   label: string;
 }
@@ -26,6 +26,13 @@ export const TERMINAL_TAB: OpenTab = { id: "terminal:", kind: "terminal", path: 
 export const BROWSER_TAB: OpenTab = { id: "browser:", kind: "browser", path: "", label: "브라우저" };
 
 export const NO_TABS: ProjectTabs = { tabs: [], activeId: null, revision: 0 };
+
+/** What a worker is doing. */
+export const workerTab = ({ id, title }: { id: string; title: string }): TabTarget => ({
+  kind: "worker",
+  path: id,
+  label: title,
+});
 
 /** Shows the target, in its own tab if it has one already. */
 export function openTab(state: ProjectTabs, target: TabTarget): ProjectTabs {

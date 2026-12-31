@@ -35,6 +35,9 @@ const MAX_HISTORY: usize = 24_000;
 /// A conversation that the AI is given this many tokens of is compacted after the turn.
 const AUTO_COMPACT_TOKENS: i64 = 100_000;
 
+/// How much of the end of a reply in progress is kept for those who look at it later.
+const MAX_PARTIAL: usize = 256 * 1024;
+
 /// The error of a turn that ended without a result.
 const INTERRUPTED: &str = "작업이 완료되기 전에 중단되었습니다.";
 
@@ -58,6 +61,8 @@ pub(crate) struct ActiveTurn {
     /// `None` if the turn cannot be canceled, or already is.
     cancel: Option<oneshot::Sender<()>>,
     done: watch::Receiver<()>,
+    /// What was written of the reply so far.
+    partial: String,
 }
 
 impl Turn {
@@ -86,7 +91,12 @@ impl Turn {
                 return Err(AppError::conflict("a reply is already in progress in this session"));
             }
             Entry::Vacant(entry) => {
-                entry.insert(ActiveTurn { started_at: started_at.clone(), cancel, done })
+                entry.insert(ActiveTurn {
+                    started_at: started_at.clone(),
+                    cancel,
+                    done,
+                    partial: String::new(),
+                })
             }
         };
         let turn = Self {
@@ -170,6 +180,28 @@ pub(crate) fn busy_info(core: &Core, session_id: &str) -> Option<String> {
 pub(crate) fn busy_sessions(core: &Core) -> Vec<(String, String)> {
     let busy = core.busy.lock().unwrap();
     busy.iter().map(|(id, turn)| (id.clone(), turn.started_at.clone())).collect()
+}
+
+/// Adds to what was written of the reply in progress.
+pub(crate) fn append_partial(core: &Core, session_id: &str, text: &str) {
+    if let Some(turn) = core.busy.lock().unwrap().get_mut(session_id) {
+        push_capped(&mut turn.partial, text, MAX_PARTIAL);
+    }
+}
+
+/// What was written so far of the reply in progress, if there is one.
+pub(crate) fn active_partial(core: &Core, session_id: &str) -> Option<String> {
+    core.busy.lock().unwrap().get(session_id).map(|turn| turn.partial.clone())
+}
+
+/// Appends the text and keeps at most the last `max` bytes, cut between characters.
+fn push_capped(buffer: &mut String, text: &str, max: usize) {
+    buffer.push_str(text);
+    let mut cut = buffer.len().saturating_sub(max);
+    while !buffer.is_char_boundary(cut) {
+        cut += 1;
+    }
+    buffer.drain(..cut);
 }
 
 /// Whether a reply is in progress in any of the sessions.
@@ -430,6 +462,7 @@ async fn ask(
             match event {
                 StreamEvent::Delta { text } => {
                     reply.push_str(&text);
+                    append_partial(core, &session.id, &text);
                     core.emit(ClientEvent::MessageDelta {
                         session_id: session.id.clone(),
                         message_id: message_id.to_owned(),
@@ -650,6 +683,16 @@ mod tests {
 
     fn message(role: Role, content: impl Into<String>) -> ChatMessage {
         ChatMessage { role, content: content.into() }
+    }
+
+    #[test]
+    fn a_long_partial_reply_keeps_its_end() {
+        let mut buffer = String::new();
+        push_capped(&mut buffer, "abc", 8);
+        assert_eq!(buffer, "abc");
+        // Each takes three bytes, so the cut would be within one.
+        push_capped(&mut buffer, "가나다", 8);
+        assert_eq!(buffer, "나다");
     }
 
     #[test]

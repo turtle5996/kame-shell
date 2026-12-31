@@ -23,10 +23,10 @@ const TerminalView = lazy(() =>
   import("./components/TerminalView").then((m) => ({ default: m.TerminalView })),
 );
 import { isDesktopFinderAvailable, isLocalProject } from "./finder";
-import { BROWSER_TAB, TERMINAL_TAB, useOpenTabs, type TabTarget } from "./openTabs";
+import { BROWSER_TAB, TERMINAL_TAB, useOpenTabs, workerTab, type TabTarget } from "./openTabs";
 import { getPreferences, setPreferences, usePreferences } from "./preferences";
 import { hasAi, isOffered, toSystems, withMainHost } from "./systems";
-import type { Project, Worktree } from "./types";
+import type { Project, WorkerInfo, Worktree } from "./types";
 import { useCore } from "./useCore";
 import { isLiveBackend } from "./liveAudio";
 import { useOverlayBridge } from "./overlayBridge";
@@ -300,6 +300,16 @@ export function App() {
     },
     [setBrowserNode, openPage, openProfile, openTab],
   );
+  /** Like a link, a worker of a hub chat is shown in a workspace: that of its project, if it has one. */
+  const openHubWorker = useCallback(
+    (worker: WorkerInfo, profileId: string) => {
+      const project = core.projects.find((p) => p.id === worker.project_id);
+      if (project) openProject(project);
+      else openProfile(profileId);
+      openTab(project ? workspaceKey(project.id) : `ai:${profileId}`, workerTab(worker));
+    },
+    [core.projects, openProject, openProfile, openTab],
+  );
   const refreshFiles = useCallback(() => {
     if (tabsKey) refreshTabs(tabsKey);
   }, [tabsKey, refreshTabs]);
@@ -436,6 +446,7 @@ export function App() {
                   onToggle={setChatOpen}
                   onPersona={openPersona}
                   onOpenLink={openHubLink}
+                  onOpenWorker={openHubWorker}
                   inputRef={hostInput}
                 />
               )}
@@ -452,6 +463,7 @@ export function App() {
                   onToggle={setChatOpen}
                   onPersona={openPersona}
                   onOpenLink={openHubLink}
+                  onOpenWorker={openHubWorker}
                   inputRef={remoteInput}
                 />
               )}

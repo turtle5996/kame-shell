@@ -6,7 +6,7 @@ import { StopIcon } from "./Icons";
 import { Markdown } from "./Markdown";
 import { ProviderLogo, resolveProvider } from "./ProviderLogo";
 
-const STATE_LABELS: Record<WorkerState, string> = {
+export const STATE_LABELS: Record<WorkerState, string> = {
   running: "작업 중",
   done: "완료",
   failed: "실패",
@@ -54,7 +54,7 @@ function StateIcon({ state }: { state: WorkerState }) {
   return <Line d="M3 7h8" className="text-muted" />;
 }
 
-const DOT: Record<WorkerState, string> = {
+export const STATE_DOTS: Record<WorkerState, string> = {
   running: "bg-emerald-400",
   done: "bg-emerald-400",
   failed: "bg-red-400",
@@ -62,7 +62,7 @@ const DOT: Record<WorkerState, string> = {
 };
 
 /** Which AI it is, with how its work stands in the corner. */
-function WorkerBadge({ id, name, state }: { id: string; name?: string; state: WorkerState }) {
+export function WorkerBadge({ id, name, state }: { id: string; name?: string; state: WorkerState }) {
   const pulse = useMotion() && state === "running" ? "animate-pulse" : "";
   return (
     <span
@@ -71,7 +71,7 @@ function WorkerBadge({ id, name, state }: { id: string; name?: string; state: Wo
     >
       <ProviderLogo id={id} name={name} size={14} />
       <span
-        className={`absolute -right-0.5 -bottom-0.5 size-2 rounded-full ring-2 ring-raised ${pulse} ${DOT[state]}`}
+        className={`absolute -right-0.5 -bottom-0.5 size-2 rounded-full ring-2 ring-raised ${pulse} ${STATE_DOTS[state]}`}
       />
     </span>
   );
@@ -108,15 +108,17 @@ interface RowProps {
   profileName?: string;
   now: number;
   onCancel: (id: string) => Promise<void>;
+  /** Shows the worker in a tab of its own; without it, a finished one unfolds its result here. */
+  onOpenWorker?: (worker: WorkerInfo) => void;
 }
 
-export function WorkerRow({ worker, profileName, now, onCancel }: RowProps) {
+export function WorkerRow({ worker, profileName, now, onCancel, onOpenWorker }: RowProps) {
   const [open, setOpen] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [error, setError] = useState("");
   const state = workerState(worker);
   const running = state === "running";
-  const expandable = !running && Boolean(worker.error || worker.output);
+  const expandable = !onOpenWorker && !running && Boolean(worker.error || worker.output);
   const shown = open && expandable;
 
   const cancel = async () => {
@@ -136,9 +138,9 @@ export function WorkerRow({ worker, profileName, now, onCancel }: RowProps) {
       <div className="flex items-center gap-2 pr-2">
         <button
           type="button"
-          disabled={!expandable}
+          disabled={!expandable && !onOpenWorker}
           aria-expanded={expandable ? open : undefined}
-          onClick={() => setOpen(!open)}
+          onClick={() => (onOpenWorker ? onOpenWorker(worker) : setOpen(!open))}
           className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-3 py-1.5 text-left enabled:hover:bg-line/50"
         >
           <WorkerBadge id={worker.ai_profile_id} name={profileName} state={state} />
@@ -155,7 +157,7 @@ export function WorkerRow({ worker, profileName, now, onCancel }: RowProps) {
             </span>
           )}
           <span className="ml-auto shrink-0 text-muted tabular-nums">{workerElapsed(worker, now)}</span>
-          {expandable && <Chevron open={open} />}
+          {(expandable || onOpenWorker) && <Chevron open={shown} />}
         </button>
         {running && (
           <button
@@ -187,10 +189,12 @@ export function WorkerRow({ worker, profileName, now, onCancel }: RowProps) {
 interface Props {
   /** Only the workers of this project; null for those of the whole cluster. */
   projectId: string | null;
+  /** Shows a worker in a tab of its own. */
+  onOpenWorker?: (worker: WorkerInfo) => void;
 }
 
 /** What AIs are doing in the background. Takes no room while there is nothing to tell. */
-export function WorkerProgressCard({ projectId }: Props) {
+export function WorkerProgressCard({ projectId, onOpenWorker }: Props) {
   const { workers, names, now, cancel, clearFinished } = useWorkers(projectId);
   const [open, setOpen] = useState(true);
   if (workers.length === 0) return null;
@@ -236,6 +240,7 @@ export function WorkerProgressCard({ projectId }: Props) {
               profileName={names.get(w.ai_profile_id)}
               now={now}
               onCancel={cancel}
+              onOpenWorker={onOpenWorker}
             />
           ))}
         </ul>

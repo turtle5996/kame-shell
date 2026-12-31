@@ -4,6 +4,7 @@
 use crate::{
     chat,
     error::{AppError, Result},
+    permissions,
     remote::Remote,
     settings,
     store::{effort_level, is_synced, new_id, non_empty, now, required},
@@ -19,6 +20,7 @@ use futures::future::join_all;
 use kame_node::{FinishedWork, ProjectRoot};
 use kame_protocol::*;
 use reqwest::Method;
+use serde::de::DeserializeOwned;
 use sqlx::{sqlite::SqliteRow, Row};
 use std::{
     collections::{HashMap, HashSet},
@@ -28,6 +30,8 @@ use std::{
 use tokio::sync::{oneshot, watch};
 
 const MAX_TITLE_CHARS: usize = 80;
+/// Messages of its chat that the activity of a worker shows.
+const MAX_ACTIVITY_MESSAGES: i64 = 200;
 /// How much of a worker's answer the notice of its end repeats.
 const MAX_NOTICE_BYTES: usize = 2000;
 /// Marks a request already forwarded from another server, preventing recursion.
@@ -39,6 +43,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/workers", get(list_workers).post(spawn_worker))
         .route("/workers/{id}", get(get_worker))
+        .route("/workers/{id}/activity", get(get_activity))
         .route("/workers/{id}/cancel", post(cancel_worker))
 }
 
@@ -81,6 +86,7 @@ fn worker(r: SqliteRow) -> sqlx::Result<WorkerInfo> {
         ai_profile_id: r.try_get("ai_profile_id")?,
         project_id: r.try_get("project_id")?,
         worktree_path: r.try_get("worktree_path")?,
+        session_id: r.try_get("session_id")?,
         output: r.try_get("output")?,
         error: r.try_get("error")?,
         started_at: r.try_get("started_at")?,
@@ -100,8 +106,8 @@ pub(crate) async fn find(store: &Store, id: &str) -> Result<WorkerInfo> {
 async fn insert(store: &Store, new: &WorkerInfo) -> Result<()> {
     sqlx::query(
         "INSERT INTO workers (id, title, status, node_id, ai_profile_id, project_id,
-            worktree_path, started_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            worktree_path, session_id, started_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&new.id)
     .bind(&new.title)
@@ -110,6 +116,7 @@ async fn insert(store: &Store, new: &WorkerInfo) -> Result<()> {
     .bind(&new.ai_profile_id)
     .bind(&new.project_id)
     .bind(&new.worktree_path)
+    .bind(&new.session_id)
     .bind(&new.started_at)
     .execute(&store.db)
     .await?;
@@ -350,21 +357,38 @@ async fn fetch_remote_workers(core: &Core, node: &Node, local_projects: &[Projec
     workers.into_iter().map(|w| map_remote_worker(w, &node.id, own_id, &projects)).collect()
 }
 
-/// Finds or cancels a worker on one of the connected peers.
-async fn remote_worker_request(
+/// An answer of a peer about one of its workers.
+trait AboutWorker: DeserializeOwned {
+    fn worker(&mut self) -> &mut WorkerInfo;
+}
+
+impl AboutWorker for WorkerInfo {
+    fn worker(&mut self) -> &mut WorkerInfo {
+        self
+    }
+}
+
+impl AboutWorker for WorkerActivity {
+    fn worker(&mut self) -> &mut WorkerInfo {
+        &mut self.worker
+    }
+}
+
+/// Finds, looks into or cancels a worker on one of the connected peers.
+async fn remote_worker_request<T: AboutWorker>(
     core: &Core,
     id: &str,
     method: Method,
     path: &str,
-) -> Option<WorkerInfo> {
+) -> Option<T> {
     let peers = reachable_peers(core).await.ok()?;
     let local_projects = core.store.projects().await.ok()?;
     for node in peers {
         let Ok(remote) = Remote::open(core, &node).await else { continue };
         let req = remote.request(method.clone(), path).header(FORWARDED, "1").timeout(REMOTE_TIMEOUT);
         let Ok(value) = remote.send(req).await else { continue };
-        let Ok(worker): Result<WorkerInfo> = remote.decode(value) else { continue };
-        if worker.id != id {
+        let Ok(mut answer): Result<T> = remote.decode(value) else { continue };
+        if answer.worker().id != id {
             continue;
         }
         let remote_projects: Vec<Project> = remote
@@ -379,7 +403,9 @@ async fn remote_worker_request(
             .and_then(|v| remote.decode(v))
             .ok();
         let own_id = own.as_ref().map(|n| n.id.as_str());
-        return Some(map_remote_worker(worker, &node.id, own_id, &projects));
+        let worker = answer.worker();
+        *worker = map_remote_worker(worker.clone(), &node.id, own_id, &projects);
+        return Some(answer);
     }
     None
 }
@@ -475,6 +501,43 @@ async fn get_worker(
     Ok(Json(find_any(&core, &id).await?))
 }
 
+/// What a worker of this server has done so far.
+async fn local_activity(core: &Core, id: &str) -> Result<WorkerActivity> {
+    // Read first: once it has ended, all of its messages are saved.
+    let worker = find(&core.store, id).await?;
+    let Some(session_id) = worker.session_id.clone() else {
+        return Ok(WorkerActivity {
+            worker,
+            messages: Vec::new(),
+            partial: None,
+            permissions: Vec::new(),
+        });
+    };
+    let messages = core.store.messages(&session_id, MAX_ACTIVITY_MESSAGES).await?;
+    let partial = (worker.status == "running")
+        .then(|| chat::active_partial(core, &session_id))
+        .flatten()
+        .filter(|text| !text.is_empty());
+    let permissions = permissions::pending(&core.store, &session_id).await?;
+    Ok(WorkerActivity { worker, messages, partial, permissions })
+}
+
+/// Also for a worker on a connected peer.
+async fn get_activity(
+    State(core): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<WorkerActivity>> {
+    let activity = match local_activity(&core, &id).await {
+        Err(err) if err.status == StatusCode::NOT_FOUND && !headers.contains_key(FORWARDED) => {
+            let path = format!("/workers/{id}/activity");
+            remote_worker_request(&core, &id, Method::GET, &path).await.ok_or(err)?
+        }
+        found => found?,
+    };
+    Ok(Json(activity))
+}
+
 async fn spawn_worker(
     State(core): State<AppState>,
     Json(new): Json<SpawnWorkerRequest>,
@@ -559,6 +622,7 @@ pub(crate) async fn spawn(core: &AppState, new: SpawnWorkerRequest) -> Result<Wo
         ai_profile_id: profile.id.clone(),
         project_id: project.as_ref().map(|p| p.id.clone()),
         worktree_path: worktree.map(|w| w.path),
+        session_id: Some(session.id.clone()),
         output: None,
         error: None,
         started_at: at.clone(),
@@ -605,7 +669,7 @@ fn start(
     let (core, id) = (core.clone(), id.to_owned());
     tokio::spawn(async move {
         let outcome = work(&core, session_id.clone(), prompt, canceled).await;
-        if let Err(error) = crate::permissions::close(&core, &session_id).await {
+        if let Err(error) = permissions::close(&core, &session_id).await {
             tracing::warn!(%error, id, "cannot close the permission requests of a worker");
         }
         let succeeded = matches!(outcome, Outcome::Done(_));
@@ -790,6 +854,7 @@ mod tests {
             ai_profile_id: ai.into(),
             project_id: proj.map(Into::into),
             worktree_path: None,
+            session_id: None,
             output: None,
             error: None,
             started_at: at.into(),
@@ -819,5 +884,144 @@ mod tests {
         assert_eq!(merged[0].id, "w2");
         assert_eq!(merged[1].id, "w1");
         assert_eq!(merged[1].ai_profile_id, "local-claude");
+    }
+
+    /// Writes a little, then goes on forever if it is told to `wait`.
+    struct Writer(AiProfile);
+
+    #[async_trait::async_trait]
+    impl kame_ai::AiProvider for Writer {
+        fn backend_type(&self) -> BackendType {
+            self.0.backend_type
+        }
+        async fn stream_chat(
+            &self,
+            request: ChatRequest,
+            tx: tokio::sync::mpsc::Sender<StreamEvent>,
+        ) -> anyhow::Result<TokenUsageRecord> {
+            for text in ["절반", "쯤"] {
+                tx.send(StreamEvent::Delta { text: text.into() }).await?;
+            }
+            if request.messages.last().is_some_and(|m| m.content == "wait") {
+                std::future::pending::<()>().await;
+            }
+            Ok(TokenUsageRecord {
+                backend_type: self.0.backend_type,
+                provider: self.0.provider,
+                model: request.model,
+                input_tokens: 1,
+                output_tokens: 1,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                estimated_cost_usd: 0.0,
+            })
+        }
+    }
+
+    struct Writers;
+    impl kame_ai::ProviderFactory for Writers {
+        fn create(
+            &self,
+            profile: &AiProfile,
+            _: &kame_ai::ProviderSettings,
+        ) -> anyhow::Result<std::sync::Arc<dyn kame_ai::AiProvider>> {
+            Ok(std::sync::Arc::new(Writer(profile.clone())))
+        }
+        fn detect_binary(&self, _: Provider) -> Option<std::path::PathBuf> {
+            Some("/fake/bin".into())
+        }
+    }
+
+    async fn activity(core: &AppState, id: &str, forwarded: bool) -> Result<WorkerActivity> {
+        let mut headers = HeaderMap::new();
+        if forwarded {
+            headers.insert(FORWARDED, "1".parse().unwrap());
+        }
+        Ok(get_activity(State(core.clone()), headers, Path(id.to_owned())).await?.0)
+    }
+
+    async fn activity_when(
+        core: &AppState,
+        id: &str,
+        ready: impl Fn(&WorkerActivity) -> bool,
+    ) -> WorkerActivity {
+        let wait = async {
+            loop {
+                let now = activity(core, id, false).await.unwrap();
+                if ready(&now) {
+                    return now;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), wait).await.expect("the worker gets there")
+    }
+
+    fn roles(activity: &WorkerActivity) -> Vec<(Role, &str)> {
+        activity.messages.iter().map(|m| (m.role, m.content.as_str())).collect()
+    }
+
+    #[tokio::test]
+    async fn the_activity_of_a_worker_shows_its_chat_here_and_from_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open(dir.path(), "there".into(), Box::new(Writers)).await.unwrap();
+        let new = |prompt: &str| SpawnWorkerRequest { prompt: prompt.into(), ..Default::default() };
+
+        let done = spawn(&core, new("write")).await.unwrap();
+        let ended = activity_when(&core, &done.id, |a| a.worker.status == "done").await;
+        assert_eq!(roles(&ended), [(Role::User, "write"), (Role::Assistant, "절반쯤")]);
+        assert_eq!((ended.partial, ended.worker.session_id), (None, done.session_id.clone()));
+
+        let running = spawn(&core, new("wait")).await.unwrap();
+        let session_id = running.session_id.clone().unwrap();
+        let written = |a: &WorkerActivity| a.partial.as_deref() == Some("절반쯤");
+        let now = activity_when(&core, &running.id, written).await;
+        assert_eq!(now.worker, running);
+        assert_eq!(roles(&now), [(Role::User, "wait")]);
+        assert!(now.permissions.is_empty());
+        let session = core.store.session(&session_id).await.unwrap();
+        permissions::request(&core, &session, "wait", vec!["Bash".into()]).await;
+
+        // Another server asks the one that runs it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let app = crate::router(core.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let hub_dir = tempfile::tempdir().unwrap();
+        let hub = Core::open(hub_dir.path(), "here".into(), Box::new(Writers)).await.unwrap();
+        let node = CreateNodeRequest {
+            id: Some("pc".into()),
+            name: "pc".into(),
+            os: Os::Linux,
+            address,
+            accent_color: None,
+            has_gui: None,
+            api_token: Some("there".into()),
+        };
+        hub.store.create_node(node).await.unwrap();
+        hub.store.heartbeat("pc").await.unwrap();
+        let seen = activity(&hub, &running.id, false).await.unwrap();
+        assert_eq!(seen.worker.node_id, "pc");
+        assert_eq!(seen.worker.ai_profile_id, format!("pc:{}", running.ai_profile_id));
+        assert_eq!(seen.partial.as_deref(), Some("절반쯤"));
+        assert_eq!(roles(&seen), [(Role::User, "wait")]);
+        let tools: Vec<_> = seen.permissions.iter().map(|p| p.tool_name.as_str()).collect();
+        assert_eq!(tools, ["Bash"]);
+        for (id, forwarded) in [(running.id.as_str(), true), ("nope", false)] {
+            let error = activity(&hub, id, forwarded).await.unwrap_err();
+            assert_eq!(error.status, StatusCode::NOT_FOUND, "{id}");
+        }
+
+        cancel_local(&core, &running.id).await.unwrap();
+        let over = activity(&core, &running.id, false).await.unwrap();
+        assert_eq!((over.worker.status.as_str(), over.partial), ("canceled", None));
+        assert!(over.permissions.is_empty());
+
+        // Those from before the chat was recorded only have their result.
+        let forget = sqlx::query("UPDATE workers SET session_id = NULL WHERE id = ?");
+        forget.bind(&done.id).execute(&core.store.db).await.unwrap();
+        let old = activity(&core, &done.id, false).await.unwrap();
+        assert!(old.messages.is_empty());
+        assert_eq!(old.worker.output.as_deref(), Some("절반쯤"));
     }
 }

@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState, useSyncExternalStore, type PointerEvent, type RefObject } from "react";
-import type { AiProfile } from "../types";
+import type { AiProfile, WorkerInfo } from "../types";
 import { useChat } from "../useChat";
 import { RoleBadge } from "./Badge";
 import { CompactButton, Composer, MessageLog } from "./Chat";
@@ -22,6 +22,8 @@ interface Props {
   onPersona: (profileId: string) => void;
   /** Shows a page in the Chromium of a node, next to the chat with this AI. */
   onOpenLink: (url: string, profileId: string, nodeId?: string) => void;
+  /** Shows a worker next to the chat of its project, or else with this AI. */
+  onOpenWorker: (worker: WorkerInfo, profileId: string) => void;
   inputRef: RefObject<HTMLDivElement | null>;
 }
 
@@ -92,7 +94,7 @@ export const useHostChatHeight = () =>
 
 /** Talks to a server's main AI straight from the hub. */
 export function HostChat(props: Props) {
-  const { profile: entry, profiles, nodeId, hostName, recipient, active, open, onToggle, onPersona, onOpenLink, inputRef } = props;
+  const { profile: entry, profiles, nodeId, hostName, recipient, active, open, onToggle, onPersona, onOpenLink, onOpenWorker, inputRef } = props;
   const chat = useChat(entry.id, null, active);
   const profile = profiles.find((p) => p.id === chat.session?.ai_profile_id) ?? entry;
   const aiNodeId = chat.session?.node_id ?? profile.default_node_id ?? nodeId;
@@ -266,6 +268,7 @@ export function HostChat(props: Props) {
               intro={`${recipient}에게 메시지를 보내 시작하세요.`}
               className="gap-4 px-4 py-3"
               onOpenLink={(url) => onOpenLink(url, entry.id, aiNodeId)}
+              onOpenWorker={(worker) => onOpenWorker(worker, entry.id)}
             />
           </div>
         )}

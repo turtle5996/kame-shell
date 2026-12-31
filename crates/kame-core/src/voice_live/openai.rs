@@ -1,7 +1,10 @@
 //! OpenAI's Realtime API: <https://developers.openai.com/api/docs/guides/realtime>.
 //! This is its released form; the beta (`OpenAI-Beta: realtime=v1`) is shut down.
 
-use super::{socket_url, speech, transcript, Action, Dialect, ToolCall, ToolResult, OUTPUT_RATE, TOOLS};
+use super::{
+    is_quota_error, socket_url, speech, transcript, Action, Dialect, ToolCall, ToolResult,
+    OUTPUT_RATE, TOOLS,
+};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use kame_protocol::{LiveClientMsg, LiveServerMsg, Role};
 use serde_json::{json, Value};
@@ -108,8 +111,13 @@ impl OpenAi {
             return None;
         }
         let message = error["message"].as_str().unwrap_or("unknown error").to_owned();
-        Some(if self.ready {
+        let code = error["code"].as_str().unwrap_or_default();
+        // Another model may take over then, so the session is told of it.
+        let quota = is_quota_error(&message) || is_quota_error(code);
+        Some(if self.ready && !quota {
             Action::Tell(LiveServerMsg::Error { message: format!("OpenAI: {message}") })
+        } else if quota && !is_quota_error(&message) {
+            Action::Fail(format!("{message} ({code})"))
         } else {
             Action::Fail(message)
         })

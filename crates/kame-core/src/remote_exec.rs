@@ -2,7 +2,7 @@
 
 use crate::{
     attachments,
-    chat::{canceled, Cancel},
+    chat::{append_partial, canceled, Cancel},
     error::{AppError, Result},
     permissions,
     remote::{self, Remote},
@@ -347,6 +347,7 @@ async fn relay(
         // A newer server may have events that are unknown here.
         match serde_json::from_str(&text) {
             Ok(ClientEvent::MessageDelta { session_id, text, .. }) if session_id == remote_id => {
+                append_partial(core, &session.id, &text);
                 core.emit(ClientEvent::MessageDelta {
                     session_id: session.id.clone(),
                     message_id: message_id.to_owned(),

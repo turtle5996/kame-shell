@@ -80,6 +80,11 @@ const LIVE_MODELS = {
   openai_realtime: "gpt-realtime-2.1",
 };
 
+const LIVE_FALLBACK_MODELS = {
+  gemini_live: "gemini-4-live",
+  openai_realtime: "gpt-realtime-mini",
+};
+
 const LIVE_VOICES: Record<keyof typeof LIVE_MODELS, readonly string[]> = {
   gemini_live: ["Puck", "Charon", "Kore", "Fenrir", "Aoede", "Leda", "Orus", "Zephyr"],
   openai_realtime: ["marin", "cedar", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse"],
@@ -98,16 +103,33 @@ const LIVE_KEYS = {
   openai_realtime: { title: "OpenAI Realtime API 키", field: "live_openai_api_key", saved: "live_openai_key_set" },
 } as const;
 
+const LIVE_FALLBACK_KEYS = {
+  gemini_live: {
+    title: "Gemini Live 예비 API 키 (선택)",
+    field: "live_google_fallback_api_key",
+    saved: "live_google_fallback_key_set",
+  },
+  openai_realtime: {
+    title: "OpenAI Realtime 예비 API 키 (선택)",
+    field: "live_openai_fallback_api_key",
+    saved: "live_openai_fallback_key_set",
+  },
+} as const;
+
+const FALLBACK_HINT = "통화마다 기본 설정을 먼저 시도하고, 문제가 생기면 자동으로 예비로 전환합니다.";
+
 interface LiveKeyRowProps {
   backend: keyof typeof LIVE_KEYS;
+  /** The key used once the primary one fails. */
+  fallback?: boolean;
   config: VoiceConfig;
   disabled: boolean;
   onChange: (update: VoiceSettingsChange) => void;
 }
 
 /** A key only for live calls; the server never sends it back. */
-function LiveKeyRow({ backend, config, disabled, onChange }: LiveKeyRowProps) {
-  const { title, field, saved } = LIVE_KEYS[backend];
+function LiveKeyRow({ backend, fallback = false, config, disabled, onChange }: LiveKeyRowProps) {
+  const { title, field, saved } = (fallback ? LIVE_FALLBACK_KEYS : LIVE_KEYS)[backend];
   const [draft, setDraft] = useState("");
   useEffect(() => setDraft(""), [backend]);
   const isSet = config[saved] === true;
@@ -120,9 +142,11 @@ function LiveKeyRow({ backend, config, disabled, onChange }: LiveKeyRowProps) {
     <Row
       title={title}
       hint={
-        isSet
-          ? "저장됨 · 라이브 통화에만 사용합니다. 바꿀 때만 입력하고 Enter로 저장합니다."
-          : "비워 두면 API 프로바이더 탭의 키나 환경 변수를 사용합니다. Enter로 저장합니다."
+        fallback
+          ? `${FALLBACK_HINT} ${isSet ? "저장됨 · 바꿀 때만 입력하고" : "비워 두면 기본 API 키를 사용합니다."} Enter로 저장합니다.`
+          : isSet
+            ? "저장됨 · 라이브 통화에만 사용합니다. 바꿀 때만 입력하고 Enter로 저장합니다."
+            : "비워 두면 API 프로바이더 탭의 키나 환경 변수를 사용합니다. Enter로 저장합니다."
       }
     >
       <div className="flex items-center gap-2">
@@ -194,12 +218,13 @@ function LiveFields({ config, disabled, onChange, children }: LiveFieldsProps) {
           options={LIVE}
           disabled={disabled}
           // The model and voice belonged to the other backend; empty uses defaults.
-          onChange={(live_backend) => onChange({ live_backend, live_model: "", live_voice: "" })}
+          onChange={(live_backend) => onChange({ live_backend, live_model: "", live_fallback_model: "", live_voice: "" })}
         />
       </Row>
       {backend !== "off" && (
         <>
           <LiveKeyRow backend={backend} config={config} disabled={disabled} onChange={onChange} />
+          <LiveKeyRow fallback backend={backend} config={config} disabled={disabled} onChange={onChange} />
           <Row title="목소리 (선택)" hint={
               libraryError || "아래 모델에서 쓸 수 있는 목소리만 나옵니다. 다음 통화부터 적용됩니다."
             }
@@ -252,6 +277,14 @@ function LiveFields({ config, disabled, onChange, children }: LiveFieldsProps) {
               )
             }
           />
+          <TextRow
+            title="예비 모델 (선택)"
+            hint={`${FALLBACK_HINT} 비워 두면 기본 모델을 사용합니다. Enter로 저장합니다.`}
+            placeholder={`예: ${LIVE_FALLBACK_MODELS[backend]}`}
+            value={config.live_fallback_model ?? ""}
+            disabled={disabled}
+            onSave={(live_fallback_model) => onChange({ live_fallback_model })}
+          />
           <Row title="자동 종료 대기 시간" hint="이 시간 동안 대화가 없으면 통화를 끊어 요금을 아낍니다.">
             <Segmented
               label="자동 종료 대기 시간"
@@ -273,9 +306,11 @@ function liveSummary(hub: VoiceConfig): string {
   const backend = isLiveBackend(hub.live_backend) ? hub.live_backend : "off";
   if (backend === "off") return "허브: 끄기";
   const idle = hub.live_idle_minutes ?? 10;
+  const model = hub.live_model || "기본 모델";
+  const modelSummary = hub.live_fallback_model ? `${model} → ${hub.live_fallback_model}` : model;
   return [
     `허브: ${LIVE.find(([id]) => id === backend)?.[1]}`,
-    hub.live_model || "기본 모델",
+    modelSummary,
     hub.live_voice || "기본 목소리",
     idle ? `${idle}분 후 종료` : "자동 종료 끄기",
   ].join(" · ");
@@ -326,7 +361,13 @@ export function LiveCard({ config, nodes, online, busy, onChange }: LiveCardProp
     if (!selected || !nodeConfig) return;
     const id = selected.id;
     const before = nodeConfig;
-    const { live_google_api_key: _google, live_openai_api_key: _openai, ...shown } = update;
+    const {
+      live_google_api_key: _google,
+      live_openai_api_key: _openai,
+      live_google_fallback_api_key: _googleFallback,
+      live_openai_fallback_api_key: _openaiFallback,
+      ...shown
+    } = update;
     const merge = (part?: Partial<VoiceConfig>) =>
       setNodeConfigs((now) => ({ ...now, [id]: { ...(now[id] ?? before), ...part } }));
     merge(shown);
@@ -402,7 +443,10 @@ export function LiveCard({ config, nodes, online, busy, onChange }: LiveCardProp
           ) : (
             // Keys are never taken from the hub.
             backend !== "off" && (
-              <LiveKeyRow backend={backend} config={nodeConfig} disabled={nodeBusy} onChange={changeNode} />
+              <>
+                <LiveKeyRow backend={backend} config={nodeConfig} disabled={nodeBusy} onChange={changeNode} />
+                <LiveKeyRow fallback backend={backend} config={nodeConfig} disabled={nodeBusy} onChange={changeNode} />
+              </>
             )
           )}
         </>

@@ -32,6 +32,19 @@ pub fn request(base_url: Option<&str>, key: &str) -> Result<Request, String> {
     url.as_str().into_client_request().map_err(|_| "not a valid address".into())
 }
 
+const BASIC_VOICES: [&str; 8] =
+    ["Puck", "Charon", "Kore", "Fenrir", "Aoede", "Leda", "Orus", "Zephyr"];
+
+/// `voice` if `model` can speak with it: only some know the extended library, and
+/// the setup of the others fails with one of its voices.
+pub fn compatible_voice<'a>(model: &str, voice: Option<&'a str>) -> Option<&'a str> {
+    let name = model.strip_prefix("models/").unwrap_or(model);
+    let library = ["gemini-live-1", "gemini-4-live"].iter().any(|m| name.starts_with(m));
+    voice.filter(|voice| {
+        library || BASIC_VOICES.iter().any(|basic| basic.eq_ignore_ascii_case(voice.trim()))
+    })
+}
+
 /// A voice of Google's extended library, which only the models since
 /// `gemini-live-1` can speak with.
 #[derive(Debug, PartialEq, Serialize)]

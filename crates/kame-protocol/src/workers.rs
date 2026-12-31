@@ -1,3 +1,4 @@
+use crate::{Message, PermissionRequest};
 use serde::{Deserialize, Serialize};
 
 /// Hands a prompt to another AI, which works on it in the background.
@@ -39,9 +40,26 @@ pub struct WorkerInfo {
     pub ai_profile_id: String,
     pub project_id: Option<String>,
     pub worktree_path: Option<String>,
+    /// The chat it works in. Workers from before this was recorded have none.
+    #[serde(default)]
+    pub session_id: Option<String>,
     /// The AI's answer, once it is `done`.
     pub output: Option<String>,
     pub error: Option<String>,
     pub started_at: String,
     pub finished_at: Option<String>,
+}
+
+/// What a worker has done so far, for a view of its own.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerActivity {
+    pub worker: WorkerInfo,
+    /// The latest messages of its chat, oldest first.
+    pub messages: Vec<Message>,
+    /// The reply it is still writing.
+    #[serde(default)]
+    pub partial: Option<String>,
+    /// Tools it waits to be allowed.
+    #[serde(default)]
+    pub permissions: Vec<PermissionRequest>,
 }

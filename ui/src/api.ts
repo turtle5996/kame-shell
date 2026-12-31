@@ -73,6 +73,7 @@ import type {
   LiveCallDetail,
   LiveCallSummary,
   LiveSyncStatus,
+  WorkerActivity,
   WorkerInfo,
   Worktree,
   WolResult,
@@ -850,6 +851,8 @@ export const api = {
     call<AutomationRun[]>("GET", `/automations/${encodeURIComponent(id)}/runs`),
   /** Fails on servers that predate workers, as permissions do below. */
   listWorkers: () => call<WorkerInfo[]>("GET", "/workers"),
+  workerActivity: (id: string) =>
+    call<WorkerActivity>("GET", `/workers/${encodeURIComponent(id)}/activity`),
   cancelWorker: (id: string) =>
     call<unknown>("POST", `/workers/${encodeURIComponent(id)}/cancel`),
   /** Open requests of every session, with the workspace whose AI waits; fails on older servers. */

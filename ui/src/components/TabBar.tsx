@@ -6,6 +6,7 @@ import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { FileIcon } from "./FileIcon";
 import { useDirty } from "./FileTabView";
 import { CopyIcon, ExternalFolderIcon, GlobeIcon, TerminalIcon } from "./Icons";
+import { WorkerTabDot } from "./WorkerTabView";
 
 interface TabMenuActions {
   onClose: (id: string) => void;
@@ -57,7 +58,7 @@ interface Props extends TabMenuActions {
   onSelect: (id: string | null) => void;
 }
 
-/** Below the header of a workspace: the chat, and the files, the terminal and the browser open next to it. */
+/** Below the header of a workspace: the chat, and the files, the terminal, the browser and the workers open next to it. */
 export function TabBar({ project, worktreeId, files, onSelect, onClose, onCopyPath, onReveal }: Props) {
   const [menu, setMenu] = useState<{ x: number; y: number; items: ContextMenuItem[] }>();
   const openMenu = (e: MouseEvent, id: string | null) => {
@@ -120,12 +121,13 @@ function FileTab({ project, worktreeId, tab, folder, active, onSelect, onClose, 
   const dirty = useDirty(project, worktreeId, tab);
   const terminal = tab.kind === "terminal";
   const browser = tab.kind === "browser";
+  const worker = tab.kind === "worker";
   return (
     <Tab active={active} onMiddleClick={onClose} onContextMenu={onContextMenu}>
       <button
         type="button"
         aria-pressed={active}
-        title={terminal ? "터미널 (Ctrl+`)" : browser ? "AI 브라우저" : tab.path || "커밋되지 않은 변경"}
+        title={terminal ? "터미널 (Ctrl+`)" : browser ? "AI 브라우저" : worker ? `워커: ${tab.label}` : tab.path || "커밋되지 않은 변경"}
         onClick={onSelect}
         className="flex items-center gap-1.5 py-1.5 pl-3 -outline-offset-2"
       >
@@ -133,6 +135,8 @@ function FileTab({ project, worktreeId, tab, folder, active, onSelect, onClose, 
           <TerminalIcon size={13} />
         ) : browser ? (
           <GlobeIcon size={13} />
+        ) : worker ? (
+          <WorkerTabDot id={tab.path} />
         ) : (
           <FileIcon name={tab.kind === "diff" ? ".git" : tab.label} />
         )}

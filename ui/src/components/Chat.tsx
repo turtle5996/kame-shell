@@ -8,7 +8,7 @@ import {
 } from "react";
 import { api } from "../api";
 import { splitMarkers } from "../imagePills";
-import type { Attachment, Message } from "../types";
+import type { Attachment, Message, WorkerInfo } from "../types";
 import { replyDuration, useSessionTurns, type Chat } from "../useChat";
 import { isImage } from "../useAttachments";
 import { formatDispatchPrompt, mergeChatTimeline, useDispatches, type Dispatch } from "../useDispatches";
@@ -27,7 +27,7 @@ import { WorkerProgressCard } from "./WorkerProgressCard";
 export { Composer, LoopPill, refillDraft } from "./ChatComposer";
 
 /** A thin ring with a gap that goes round. */
-function Spinner({ color }: { color: string }) {
+export function Spinner({ color }: { color: string }) {
   return (
     <svg width="14" height="14" viewBox="0 0 14 14" fill="none" strokeWidth="1.5" aria-hidden className="spinner shrink-0">
       <circle cx="7" cy="7" r="5.5" stroke="currentColor" opacity="0.25" />
@@ -213,10 +213,12 @@ interface LogProps {
   onOpenPersona?: () => void;
   /** Shows a page in the browser of the app. */
   onOpenLink?: (url: string) => void;
+  /** Shows what a worker is doing; without it, only its result unfolds in the list. */
+  onOpenWorker?: (worker: WorkerInfo) => void;
 }
 
 export function MessageLog(props: LogProps) {
-  const { chat, color, intro, visible = true, projectId, nodeId, className, onReset, onOpenPersona, onOpenLink } = props;
+  const { chat, color, intro, visible = true, projectId, nodeId, className, onReset, onOpenPersona, onOpenLink, onOpenWorker } = props;
   const { messages, partial, busy, startedAt, durations, error, ready } = chat;
   const log = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
@@ -426,7 +428,7 @@ export function MessageLog(props: LogProps) {
               {error}
             </p>
           )}
-          {workersOf !== undefined && <WorkerProgressCard projectId={workersOf} />}
+          {workersOf !== undefined && <WorkerProgressCard projectId={workersOf} onOpenWorker={onOpenWorker} />}
           {permissions.pending.map((request) => (
             <PermissionCard
               key={request.id}
@@ -605,7 +607,7 @@ export function DispatchExchange({
   );
 }
 
-const Bubble = memo(function Bubble({ id, role, content, files, color, duration }: BubbleProps) {
+export const Bubble = memo(function Bubble({ id, role, content, files, color, duration }: BubbleProps) {
   const [opened, setOpened] = useState<Attachment>();
   const box = useRef<HTMLDivElement>(null);
   // Skipped only once measured, so scrolling up never meets a guessed height.
