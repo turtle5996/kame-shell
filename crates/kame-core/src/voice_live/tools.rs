@@ -457,13 +457,13 @@ pub(super) async fn delete_automation(core: &AppState, id: String) -> CoreResult
 /// Which AI is to do something and how, as far as the user said so.
 #[derive(Default)]
 pub(super) struct AiChoice {
-    ai: Option<String>,
-    model: Option<String>,
-    effort: Option<String>,
+    pub(super) ai: Option<String>,
+    pub(super) model: Option<String>,
+    pub(super) effort: Option<String>,
 }
 
 impl AiChoice {
-    fn of(optional: &impl Fn(&str) -> Option<String>) -> Self {
+    pub(super) fn of(optional: &impl Fn(&str) -> Option<String>) -> Self {
         Self {
             ai: optional("ai"),
             model: optional("model"),

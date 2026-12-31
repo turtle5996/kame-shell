@@ -523,7 +523,16 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
   const [expression, setExpression] = useState<AvatarExpression | null>(null);
   const exprSeq = useRef(0);
   const [screenSharing, setScreenSharing] = useState(false);
+  /** What the user says is being written to a note on the server. */
+  const [noteRecording, setNoteRecording] = useState(false);
+  /** The project or node the note is for, if that is known yet. */
+  const [noteTarget, setNoteTarget] = useState<string | null>(null);
   const call = useRef<Call | null>(null);
+
+  const clearNote = useCallback(() => {
+    setNoteRecording(false);
+    setNoteTarget(null);
+  }, []);
 
   const stop = useCallback(() => {
     call.current?.end();
@@ -533,7 +542,8 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
     setTools([]);
     setError("");
     setExpression(null);
-  }, []);
+    clearNote();
+  }, [clearNote]);
 
   const start = useCallback((wanted: LiveBackend) => {
     if (call.current) return;
@@ -545,6 +555,7 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
     setTools([]);
     setError("");
     setExpression(null);
+    clearNote();
     const onFail = (message: string) => {
       call.current = null;
       setStatus("error");
@@ -552,6 +563,7 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
       setTools([]);
       setError(message);
       setExpression(null);
+      clearNote();
     };
     try {
       call.current = openCall({
@@ -567,6 +579,7 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
           setTools([]);
           setError("");
           setExpression(null);
+          clearNote();
         },
         onFail,
         onReconnecting: (lost) => {
@@ -583,6 +596,8 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
             case "ready":
               if (isLiveBackend(event.backend)) setBackend(event.backend);
               setStatus("live");
+              // The server says so right after if one is still being recorded.
+              clearNote();
               break;
             case "transcript":
               setLog((lines) => [...lines, { kind: "transcript", role: event.role, text: event.text }]);
@@ -601,6 +616,10 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
               exprSeq.current += 1;
               setExpression({ name: event.expression, seq: exprSeq.current });
               break;
+            case "note_recording":
+              setNoteRecording(event.active);
+              setNoteTarget(event.active ? (event.target ?? null) : null);
+              break;
             case "error":
               setError(event.message);
               break;
@@ -610,7 +629,7 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
     } catch (e) {
       onFail((e as Error).message);
     }
-  }, []);
+  }, [clearNote]);
 
   const toggleMute = useCallback(() => {
     setMuted(!muted);
@@ -663,8 +682,8 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
     return () => setLiveCallActive(false);
   }, [active]);
   return useMemo(
-    () => ({ status, reconnecting, active, muted, backend, transcript, log, toolStatus, error, expression, level, levels, start, stop, toggleMute, sendText, sendInteraction, screenSharing, stopScreenShare }),
-    [status, reconnecting, active, muted, backend, transcript, log, toolStatus, error, expression, level, levels, start, stop, toggleMute, sendText, sendInteraction, screenSharing, stopScreenShare],
+    () => ({ status, reconnecting, active, muted, backend, transcript, log, toolStatus, error, expression, level, levels, start, stop, toggleMute, sendText, sendInteraction, screenSharing, stopScreenShare, noteRecording, noteTarget }),
+    [status, reconnecting, active, muted, backend, transcript, log, toolStatus, error, expression, level, levels, start, stop, toggleMute, sendText, sendInteraction, screenSharing, stopScreenShare, noteRecording, noteTarget],
   );
 }
 

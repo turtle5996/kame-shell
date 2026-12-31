@@ -35,6 +35,9 @@ export interface OverlayState {
   expression?: { name: string; seq: number } | null;
   defaultBackend: string | null;
   screenSharing?: boolean;
+  /** What the user says is being written to a note, for `noteTarget` if known. */
+  noteRecording?: boolean;
+  noteTarget?: string | null;
 }
 
 export type AvatarKind = "image" | "live2d";

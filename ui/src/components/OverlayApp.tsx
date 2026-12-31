@@ -21,6 +21,7 @@ import {
 } from "../overlayProtocol";
 import { MAX_OVERLAY_SCALE, MIN_OVERLAY_SCALE } from "../preferences";
 import type { HitRef } from "./Live2DCanvas";
+import { NoteBadge } from "./NoteBadge";
 import { OrbCanvas, type OrbMood } from "./OrbCanvas";
 
 const EMPTY: OverlayState = {
@@ -38,6 +39,8 @@ const EMPTY: OverlayState = {
   defaultBackend: null,
 };
 const DRAG_PX = 4;
+/** Over the character, which dragging and clicking are for. */
+const NOTE_ON_PILL = "pointer-events-none absolute left-1/2 z-20 -translate-x-1/2 bg-ink/90 text-[10px] leading-4";
 const MAX_TEXT_FILE_BYTES = 50 * 1024;
 const BASE_SIZES = {
   pillBust: [148, 64] as const,
@@ -446,6 +449,7 @@ function Pill({
           />
         </div>
         {state.screenSharing && <SharingBadge className="absolute top-1 left-1/2 -translate-x-1/2" />}
+        {state.noteRecording && <NoteBadge target={state.noteTarget} className={`${NOTE_ON_PILL} bottom-1`} />}
         <ResizeGrips scale={scale} baseSize={BASE_SIZES.pillFull} onResize={onResize} onResizeEnd={onResizeEnd} />
       </div>
     );
@@ -473,6 +477,7 @@ function Pill({
         <span className={`pointer-events-none absolute right-0 bottom-0 size-2 rounded-full ring-2 ring-[#090c0d] ${dotColor(state)}`} />
       </div>
       {state.screenSharing && <SharingBadge className="absolute top-0 left-1/2 -translate-x-1/2" />}
+      {state.noteRecording && <NoteBadge target={state.noteTarget} className={`${NOTE_ON_PILL} bottom-0`} />}
       <ResizeGrips scale={scale} baseSize={BASE_SIZES.pillBust} onResize={onResize} onResizeEnd={onResizeEnd} />
     </div>
   );
@@ -640,7 +645,12 @@ function Expanded({
         </div>
       </div>
 
-      {state.screenSharing && <SharingBadge className="mx-3 self-start" />}
+      {(state.screenSharing || state.noteRecording) && (
+        <div className="mx-3 flex items-center gap-1.5">
+          {state.screenSharing && <SharingBadge />}
+          {state.noteRecording && <NoteBadge target={state.noteTarget} className="text-[10px] leading-4" />}
+        </div>
+      )}
 
       <div className="flex min-h-0 flex-1 items-center gap-3 px-3">
         <div

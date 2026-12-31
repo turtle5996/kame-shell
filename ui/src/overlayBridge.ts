@@ -67,6 +67,8 @@ export function useOverlayBridge({ live, activeNodeName, defaultBackend }: Optio
     expression: live.expression,
     defaultBackend,
     screenSharing: live.screenSharing,
+    noteRecording: live.noteRecording,
+    noteTarget: live.noteTarget,
   };
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -166,7 +168,7 @@ export function useOverlayBridge({ live, activeNodeName, defaultBackend }: Optio
     return () => offs.forEach((p) => void p.then((off) => off()));
   }, []);
 
-  const { status, muted, backend, transcript, toolStatus, error, expression, active, screenSharing } = live;
+  const { status, muted, backend, transcript, toolStatus, error, expression, active, screenSharing, noteRecording, noteTarget } = live;
   useEffect(() => {
     const wasActive = wasActiveRef.current;
     wasActiveRef.current = active;
@@ -178,7 +180,7 @@ export function useOverlayBridge({ live, activeNodeName, defaultBackend }: Optio
   useEffect(() => {
     if (!isTauri()) return;
     void emit(OVERLAY_STATE_EVENT, stateRef.current).catch(() => {});
-  }, [status, muted, backend, transcript, toolStatus, error, expression, activeNodeName, overlayAvatar, overlayAvatarKind, coreVersion, overlayOpacity, overlayScale, overlayFraming, defaultBackend, screenSharing]);
+  }, [status, muted, backend, transcript, toolStatus, error, expression, activeNodeName, overlayAvatar, overlayAvatarKind, coreVersion, overlayOpacity, overlayScale, overlayFraming, defaultBackend, screenSharing, noteRecording, noteTarget]);
 
   const sending = visible && live.active;
   useEffect(() => {

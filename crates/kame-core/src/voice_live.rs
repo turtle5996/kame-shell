@@ -4,6 +4,7 @@
 
 mod fast_cu;
 pub(crate) mod gemini;
+mod notes;
 mod openai;
 mod speaker;
 mod tools;
@@ -34,6 +35,7 @@ use axum::{
 use futures::{SinkExt, StreamExt};
 use kame_protocol::*;
 use kame_voice::ApiAccess;
+use notes::{NoteOutcome, VoiceNoteRecorder, NOTE_STARTED};
 use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -137,6 +139,7 @@ const DELETE_AUTOMATION: &str = "kame_delete_automation";
 const GOOGLE_LOOKUP: &str = "kame_google_lookup";
 const GOOGLE_EVENT: &str = "kame_google_event";
 const GOOGLE_MAIL: &str = "kame_google_mail";
+const VOICE_NOTE: &str = "kame_voice_note";
 /// Screen sharing that was forgotten about stops by itself.
 const SCREEN_STREAM_MAX_DURATION: Duration =
     if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(600) };
@@ -323,7 +326,7 @@ struct Tool {
     parameters: &'static [(&'static str, &'static str, bool)],
 }
 
-const TOOLS: [Tool; 21] = [
+const TOOLS: [Tool; 22] = [
     Tool {
         name: ASK_NODE,
         description: "클러스터의 다른 서버(노드)에 있는 AI에게 메시지나 명령을 보내고 답을 받는다. \
@@ -629,6 +632,41 @@ const TOOLS: [Tool; 21] = [
         parameters: &[
             ("action", "trash, untrash, empty_trash, archive, unarchive, star, unstar, read, unread 중 하나", true),
             ("id", "대상 메일의 ID. 여러 통이면 쉼표(,)로 구분한 ID 목록. empty_trash 외에는 필수", false),
+        ],
+    },
+    Tool {
+        name: VOICE_NOTE,
+        description:
+            "사용자의 말을 요약 없이 원문 그대로 서버의 md 파일에 받아 적고, 다 말하면 프로젝트의 AI에게 보낸다. \
+             start: \"적어놔\", \"받아적어\", \"지금부터 말하는 거 보낼 거니까 적어놔\"처럼 기록을 원하면 표현이 달라도 바로 호출한다. \
+             send: \"이제 보내\", \"전달해 줘\"처럼 다 말했을 때 호출한다. start 없이 불러도 이번 통화에서 한 말을 원문으로 보낸다. \
+             cancel: 기록을 버린다. status: 기록 상태를 본다. 원문은 서버가 직접 기록하므로 내용을 인자에 옮겨 적지 않는다.",
+        parameters: &[
+            ("action", "start, send, cancel, status 중 하나", true),
+            (
+                "project",
+                "보낼 프로젝트의 이름 또는 ID. 사용자가 말했으면 반드시 지정한다. send에서 지정하면 start 때보다 우선한다.",
+                false,
+            ),
+            ("node", "보낼 노드의 이름 또는 ID. 사용자가 말했을 때만 지정한다.", false),
+            ("title", "메모의 짧은 주제", false),
+            (
+                "mode",
+                "send: chat(기본, 프로젝트 채팅의 AI에게) 또는 worker(사용자가 워커로 시키라고 했을 때)",
+                false,
+            ),
+            ("ai", "send: 사용자가 특정 AI를 말했을 때만 그 이름 또는 ID", false),
+            ("model", "send: 사용자가 특정 모델을 말했을 때만 지정한다.", false),
+            (
+                "effort",
+                "send: 추론 강도 low, medium, high, max 중 하나. 사용자가 말했을 때만 지정한다.",
+                false,
+            ),
+            (
+                "extra",
+                "사용자가 이 호출을 부탁한 바로 그 말에 함께 담긴 메모 내용이나 마지막 지시. 요약하지 말고 말한 그대로 쓴다.",
+                false,
+            ),
         ],
     },
 ];
@@ -1404,6 +1442,13 @@ async fn instructions(
          사용자가 아이디어를 말하거나 설명을 이어 가는 중이면 끝까지 다 들은 뒤 짧게 요점을 정리해 확인하고, \
          사용자가 \"진행해\", \"시작해\", \"시켜줘\"처럼 실행 의사를 분명히 마쳤을 때 한 번에 정리해서 호출한다(단, 단순 상태 확인처럼 \
          한 문장으로 완전히 끝난 짧은 요청은 바로 실행해도 된다). \
+         받아쓰기({VOICE_NOTE}): 사용자가 \"적어놔\", \"받아적어\", \"메모해\", \"지금부터 말하는 거 어느 프로젝트에 보낼 거니까 \
+         적어놔\"처럼 말을 기록해 달라는 뜻을 비치면, 정확한 표현이 아니어도 위의 성급한 실행 금지와 상관없이 바로 `start`를 \
+         호출하고 반드시 \"{NOTE_STARTED}\"라고 소리 내어 말한다. 서버가 원문을 그대로 md 파일에 기록하므로 \
+         기록하는 동안에는 내용을 요약하거나 되묻지 말고 \"네, 계속 말씀하세요\"처럼 짧게만 맞장구치며, 받아 적는 내용을 다른 \
+         도구로 실행하지 않는다. 사용자가 \"이제 보내\", \"전달해\"처럼 마쳤다고 하면 `send`를 호출한다. 미리 `start`하지 않았어도 \
+         길게 설명한 내용을 프로젝트에 전해 달라고 하면, 요약해서 {ASK_NODE}로 보내지 말고 바로 `send`로 원문을 보낸다. \
+         워커로 시키라고 하면 `mode`를 worker로 하고, 그만 적으라거나 버리라고 하면 `cancel`을 호출한다. \
          특정 프로젝트와 관련된 요청이면 \
          {ASK_NODE}나 {SPAWN_WORKER} 호출 시 `project`에 맞는 프로젝트 이름을 반드시 지정한다(그래야 \
          메인 노드가 아니라 그 프로젝트 채팅에 기록된다). 최신 정보나 실시간 사실 확인이 필요하면 웹 \
@@ -1525,6 +1570,7 @@ async fn converse(
     // Written-out calls that are running, and whether the model said something along.
     let mut recovered_calls = HashMap::new();
     let mut spoke = false;
+    let mut notes = VoiceNoteRecorder::default();
     let (finished, mut results) = mpsc::unbounded_channel::<(ToolCall, ToolResult)>();
     let mut events = core.events.subscribe();
     let mut next_worker_check = Instant::now() + WORKER_CHECK_INTERVAL;
@@ -1584,6 +1630,9 @@ async fn converse(
                 let Action::Tell(message) = action else { continue };
                 if let LiveServerMsg::Transcript { role, text } = &message {
                     turns.add(*role, text);
+                    if *role == Role::User {
+                        notes.heard(text).await;
+                    }
                     log.add("transcript", Some(role.as_str()), None, text).await;
                 }
                 let _ = tell(client, message).await;
@@ -1599,6 +1648,7 @@ async fn converse(
                 if give_up && models.has_next() {
                     current = models.switch(&current, &error, false, &core.live_sessions)?;
                     instructions = turns.continuation(base_instructions);
+                    instructions.extend(notes.reminder());
                     switched = true;
                     reconnects = 0;
                 }
@@ -1632,6 +1682,9 @@ async fn converse(
                 let (backend, model) = (backend.to_owned(), current.model.clone());
                 let message = LiveServerMsg::Ready { backend, model, sample_rate: OUTPUT_RATE };
                 let _ = tell(client, message).await;
+                if let Some(message) = notes.recording() {
+                    let _ = tell(client, message).await;
+                }
             }
         }
         let hang_up = hang_up_at.map(|at| speaker.done_by(at, at + HANG_UP_WAIT));
@@ -1667,8 +1720,9 @@ async fn converse(
                 {
                     last_activity = Instant::now();
                 }
-                if matches!(&message, Ok(LiveClientMsg::Text { .. })) {
+                if let Ok(LiveClientMsg::Text { text }) = &message {
                     speaker.new_turn();
+                    notes.heard(text).await;
                 }
                 match &message {
                     Ok(LiveClientMsg::ScreenStream { active: false }) => screen_stream_until = None,
@@ -1723,6 +1777,7 @@ async fn converse(
                             if let LiveServerMsg::Transcript { role, text } = &message {
                                 if *role == Role::User {
                                     speaker.new_turn();
+                                    notes.heard(text).await;
                                 }
                                 spoke = *role == Role::Assistant;
                                 turns.add(*role, text);
@@ -1804,6 +1859,45 @@ async fn converse(
                                 summary: Some(summary.into()),
                             }
                         }
+                        Action::Call(call) if call.name == VOICE_NOTE => {
+                            log.add("tool", Some("call"), Some(VOICE_NOTE), &asked(&call)).await;
+                            let NoteOutcome { result, summary, recording, dispatch } =
+                                notes.handle(core, &call, ctx).await;
+                            for event in answer(&mut *current.dialect, &call, &result, recovered) {
+                                upstream.send(service, event).await;
+                            }
+                            // It gets no tool result, but has to know what it cannot have told yet.
+                            if recovered
+                                && (!spoke || result.is_err() || call.arguments["action"] == "status")
+                            {
+                                let text = background_result_message(VOICE_NOTE, &result);
+                                match current.dialect.on_client(LiveClientMsg::Text { text }) {
+                                    Ok(events) => for event in events {
+                                        upstream.send(service, event).await;
+                                    },
+                                    Err(error) => tracing::warn!(%error, "could not send tool result to live session"),
+                                }
+                            }
+                            if let Some(message) = recording {
+                                let _ = tell(client, message).await;
+                            }
+                            if let Some(dispatch) = dispatch {
+                                in_flight += 1;
+                                dispatch.start(core, call, finished.clone());
+                                LiveServerMsg::ToolStatus {
+                                    name: VOICE_NOTE.into(),
+                                    status: "running".into(),
+                                    summary: None,
+                                }
+                            } else {
+                                log.add("tool", Some("result"), Some(VOICE_NOTE), &summary).await;
+                                LiveServerMsg::ToolStatus {
+                                    name: VOICE_NOTE.into(),
+                                    status: "done".into(),
+                                    summary: Some(shorten(&summary, MAX_SUMMARY_CHARS)),
+                                }
+                            }
+                        }
                         Action::Call(call) if call.name == COMPUTER_TASK => {
                             log.add("tool", Some("call"), Some(COMPUTER_TASK), &asked(&call)).await;
                             let ack = "작업을 시작했고 아직 끝나지 않았습니다. 이미 한마디 했다면 덧붙이지 말고 결과를 기다리세요.".to_owned();
@@ -1870,9 +1964,12 @@ async fn converse(
                     summary: Some(shorten(text, MAX_SUMMARY_CHARS)),
                 };
                 let _ = tell(client, done).await;
+                if call.name == VOICE_NOTE {
+                    notes.finished(&call.id, result.is_ok());
+                }
                 let recovered = recovered_calls.remove(&call.id);
                 let note = match (recovered, &result) {
-                    _ if call.name == COMPUTER_TASK => {
+                    _ if [COMPUTER_TASK, VOICE_NOTE].contains(&call.name.as_str()) => {
                         Some(background_result_message(&call.name, &result))
                     }
                     (None, _) => {
@@ -1963,6 +2060,9 @@ async fn converse(
                     let (backend, model) = (backend.to_owned(), current.model.clone());
                     let message = LiveServerMsg::Ready { backend, model, sample_rate: OUTPUT_RATE };
                     let _ = tell(client, message).await;
+                    if let Some(message) = notes.recording() {
+                        let _ = tell(client, message).await;
+                    }
                 }
             }
             Ok(()) = seat.cancel_rx.changed(), if parked_until.is_some() => break,
@@ -2071,6 +2171,13 @@ fn asked(call: &ToolCall) -> String {
             format!("일정 {} {} {}", text("action"), text("title"), text("start")).trim_end().into()
         }
         GOOGLE_MAIL => format!("메일 {}", text("action")).trim_end().into(),
+        VOICE_NOTE => {
+            let about: Vec<_> = [text("node"), project, text("title"), text("extra")]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect();
+            format!("음성 메모 {} {}", text("action"), about.join(" / ")).trim_end().into()
+        }
         CLI_QUOTA => {
             let node = text("node");
             if node.is_empty() {

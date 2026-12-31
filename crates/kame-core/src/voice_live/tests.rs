@@ -3516,3 +3516,278 @@ async fn the_call_fails_once_both_models_are_exhausted() {
     assert_eq!(client.next().await, None);
     assert_eq!(seen.connections(), 2);
 }
+
+// ---- voice notes ----
+
+fn noted(recording: Option<LiveServerMsg>) -> Value {
+    serde_json::to_value(recording).unwrap()
+}
+
+/// The names and contents of the notes on disk.
+fn note_files(core: &Core) -> Vec<(String, String)> {
+    let Ok(dir) = std::fs::read_dir(core.store.data_dir().join("voice_notes")) else {
+        return Vec::new();
+    };
+    dir.map(|entry| {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        (name, std::fs::read_to_string(path).unwrap())
+    })
+    .collect()
+}
+
+async fn add_project(server: &Server, name: &str) -> (Project, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let new = CreateProject {
+        name: name.into(),
+        root_path: dir.path().to_string_lossy().into_owned(),
+        node_id: Some(server.core.local_node_id.clone()),
+        ..Default::default()
+    };
+    let project = server.core.store.create_project(new, &server.core.local_node_id).await.unwrap();
+    (project, dir)
+}
+
+async fn note(
+    notes: &mut VoiceNoteRecorder,
+    server: &Server,
+    ctx: &LiveContext,
+    arguments: Value,
+) -> NoteOutcome {
+    notes.handle(&server.core, &call("n", VOICE_NOTE, arguments), ctx).await
+}
+
+/// What the AI of the project was sent.
+async fn sent(core: &Core, project: &Project) -> String {
+    let sessions = core.store.sessions(Some(&project.id), None).await.unwrap();
+    assert_eq!(sessions.len(), 1);
+    sqlx::query_scalar("SELECT content FROM messages WHERE session_id = ? AND role = 'user'")
+        .bind(&sessions[0].id)
+        .fetch_one(&core.store.db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn dictation_is_written_down_and_sent_to_the_project() {
+    let heard = |text: &str| json!({"serverContent": {"inputTranscription": {"text": text},
+        "turnComplete": true}});
+    let note = |id: &str, args: Value| json!({"toolCall": {"functionCalls": [
+        {"id": id, "name": VOICE_NOTE, "args": args},
+    ]}});
+    let mut script = accepting("h1");
+    script.extend([
+        (r#""text":"go""#, vec![note("1", json!({"action": "start", "project": "Kame Shell"}))]),
+        ("md 파일로 기록 시작합니다", vec![heard("로그인 버튼을 음... 파란색으로")]),
+        (r#""text":"typed""#, vec![note("2", json!({"action": "send"}))]),
+        // The call goes on before the answer is there.
+        ("보내고 있습니다", vec![]),
+        ("백그라운드 작업 완료 알림", vec![sound("AwQ=")]),
+    ]);
+    let (server, _) = resumable(vec![script]).await;
+    let (project, _dir) = add_project(&server, "kame-shell").await;
+    let mut client = server.open_with("&call_id=a").await;
+    client.started().await;
+    client.send(json!({"type": "text", "text": "go"})).await;
+    let recording = json!({"type": "note_recording", "active": true, "target": "kame-shell"});
+    client.expect(recording.clone()).await;
+    assert_eq!(client.next().await.unwrap()["status"], "done");
+    assert_eq!(client.next().await.unwrap()["type"], "transcript");
+    let files = note_files(&server.core);
+    assert_eq!(files.len(), 1, "{files:?}");
+    let (name, text) = &files[0];
+    assert!(name.ends_with(".md") && name.len() == "20261231-235959-12345678.md".len(), "{name}");
+    assert!(text.contains("- 대상 프로젝트: kame-shell\n"), "{text}");
+    let (_, lines) = text.split_once("## 사용자 발화 원문\n\n1. [").unwrap();
+    assert!(lines.ends_with("] 로그인 버튼을 음... 파란색으로\n"), "{text}");
+
+    // A client that comes back is told.
+    drop(client);
+    sleep(Duration::from_millis(50)).await;
+    let mut client = server.open_with("&call_id=a").await;
+    assert_eq!(client.next().await.unwrap()["type"], "ready");
+    client.expect(recording).await;
+    // What is done to the character is not said by the user.
+    client.send(json!({"type": "avatar_interaction", "kind": "click"})).await;
+    client.send(json!({"type": "text", "text": "typed"})).await;
+    client.expect(json!({"type": "note_recording", "active": false})).await;
+    client.expect(json!({"type": "tool_status", "name": VOICE_NOTE, "status": "running"})).await;
+    let done = client.next().await.unwrap();
+    assert_eq!((&done["name"], &done["status"]), (&json!(VOICE_NOTE), &json!("done")));
+    assert_eq!(client.next().await.unwrap()["type"], "audio");
+
+    let files = note_files(&server.core);
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert!(files[0].1.contains("\n2. [") && files[0].1.ends_with("] typed\n"), "{files:?}");
+    assert!(!files[0].1.contains(INTERACTION_TAG), "{files:?}");
+    let message = sent(&server.core, &project).await;
+    assert!(message.contains("(원본 메모 파일: ") && message.contains(&files[0].0), "{message}");
+    assert!(message.ends_with(&files[0].1), "{message}");
+}
+
+#[tokio::test]
+async fn a_model_that_takes_over_knows_of_the_recording() {
+    let mut first = accepting("h1");
+    first.push((
+        r#""text":"go""#,
+        vec![json!({"toolCall": {"functionCalls": [
+            {"id": "1", "name": VOICE_NOTE, "args": {"action": "start"}},
+        ]}})],
+    ));
+    first.push((r#""text":"more""#, vec![json!("quota")]));
+    let (server, seen) = with_fallback(vec![first, accepting("h2")]).await;
+    let mut client = server.open().await;
+    client.started().await;
+    client.send(json!({"type": "text", "text": "go"})).await;
+    client.expect(json!({"type": "note_recording", "active": true})).await;
+    assert_eq!(client.next().await.unwrap()["type"], "tool_status");
+    client.send(json!({"type": "text", "text": "more"})).await;
+    client.expect(ready("models/two")).await;
+    client.expect(json!({"type": "note_recording", "active": true})).await;
+    let setup = seen.setup(1);
+    let told = setup["systemInstruction"]["parts"][0]["text"].as_str().unwrap();
+    assert!(told.contains("[음성 메모 기록 중]"), "{told}");
+    assert!(note_files(&server.core)[0].1.ends_with("] more\n"));
+}
+
+#[tokio::test]
+async fn notes_can_be_sent_to_a_worker() {
+    let server = Server::start().await;
+    let (project, _dir) = add_project(&server, "kame-shell").await;
+    let (ctx, mut notes) = (LiveContext::default(), VoiceNoteRecorder::default());
+    note(&mut notes, &server, &ctx, json!({"action": "start", "project": "kame"})).await;
+    notes.heard("테스트 좀 고쳐 줘").await;
+    let args = json!({"action": "send", "mode": "worker", "ai": "claude", "extra": "고쳐 줘."});
+    let outcome = note(&mut notes, &server, &ctx, args).await;
+    assert!(outcome.result.unwrap().contains("워커를 시작했습니다"));
+    assert!(outcome.dispatch.is_none());
+    assert_eq!(noted(outcome.recording), json!({"type": "note_recording", "active": false}));
+    assert!(notes.recording().is_none());
+
+    let workers = workers::list_all(&server.core).await.unwrap();
+    assert_eq!(workers.len(), 1);
+    assert_eq!(workers[0].project_id.as_deref(), Some(project.id.as_str()));
+    assert!(ctx.started_workers.lock().unwrap().contains(&workers[0].id));
+    let message = sent_to_worker(&server.core).await;
+    // What was heard already is not repeated.
+    assert!(message.ends_with("] 테스트 좀 고쳐 줘\n"), "{message}");
+}
+
+/// The worker starts on its own time.
+async fn sent_to_worker(core: &Core) -> String {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let message =
+                sqlx::query_scalar("SELECT content FROM messages WHERE role = 'user' LIMIT 1")
+                    .fetch_optional(&core.store.db)
+                    .await
+                    .unwrap();
+            match message {
+                Some(message) => break message,
+                None => sleep(Duration::from_millis(5)).await,
+            }
+        }
+    })
+    .await
+    .expect("the worker is given the note")
+}
+
+#[tokio::test]
+async fn what_was_said_can_be_sent_without_recording_first() {
+    let server = Server::start().await;
+    let (project, _dir) = add_project(&server, "kame-shell").await;
+    // The open project is meant if none is named.
+    let ctx = LiveContext { active_project_id: Some(project.id.clone()), ..Default::default() };
+    let mut notes = VoiceNoteRecorder::default();
+    let outcome = note(&mut notes, &server, &ctx, json!({"action": "send"})).await;
+    assert!(outcome.result.unwrap_err().contains("보낼 내용이 없습니다"));
+    assert!(note_files(&server.core).is_empty());
+
+    notes.heard("첫 번째").await;
+    notes.heard("두 번째").await;
+    let args = json!({"action": "send", "extra": "테스트도 돌려"});
+    let outcome = note(&mut notes, &server, &ctx, args).await;
+    assert!(outcome.recording.is_none());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    outcome.dispatch.unwrap().start(&server.core, call("n", VOICE_NOTE, json!({})), tx);
+    assert!(rx.recv().await.unwrap().1.unwrap().starts_with("echo:"));
+    let files = note_files(&server.core);
+    assert_eq!(files.len(), 1);
+    for line in ["첫 번째", "두 번째", "테스트도 돌려"] {
+        assert!(files[0].1.contains(&format!("] {line}\n")), "{files:?}");
+    }
+    assert!(sent(&server.core, &project).await.ends_with(&files[0].1));
+
+    // It is not sent twice, unless it did not get there.
+    notes.finished("n", true);
+    let again = json!({"action": "send"});
+    assert!(note(&mut notes, &server, &ctx, again.clone()).await.result.is_err());
+    notes.heard("세 번째").await;
+    assert!(note(&mut notes, &server, &ctx, again.clone()).await.dispatch.is_some());
+    notes.finished("n", false);
+    assert!(note(&mut notes, &server, &ctx, again).await.dispatch.is_some());
+    assert_eq!(note_files(&server.core).len(), 2);
+}
+
+#[tokio::test]
+async fn an_unknown_target_does_not_lose_the_note() {
+    let server = Server::start().await;
+    let (_project, _dir) = add_project(&server, "kame-shell").await;
+    let (ctx, mut notes) = (LiveContext::default(), VoiceNoteRecorder::default());
+    let started = note(&mut notes, &server, &ctx, json!({"action": "start", "title": "로그인"})).await;
+    assert!(started.result.unwrap().contains(NOTE_STARTED));
+    notes.heard("중요한 말").await;
+    for wrong in [
+        json!({"action": "send", "project": "nowhere"}),
+        json!({"action": "send", "project": "kame-shell", "node": "nowhere"}),
+        json!({"action": "send", "project": "kame-shell", "ai": "nobody"}),
+        json!({"action": "send", "mode": "pigeon"}),
+        json!({"action": "sing"}),
+    ] {
+        let outcome = note(&mut notes, &server, &ctx, wrong.clone()).await;
+        assert!(outcome.result.is_err(), "{wrong}");
+        assert!(outcome.recording.is_none() && outcome.dispatch.is_none(), "{wrong}");
+    }
+    // Starting again only adds the target.
+    let args = json!({"action": "start", "project": "kame-shell"});
+    let outcome = note(&mut notes, &server, &ctx, args).await;
+    assert_eq!(
+        noted(outcome.recording),
+        json!({"type": "note_recording", "active": true, "target": "kame-shell"})
+    );
+    let status = note(&mut notes, &server, &ctx, json!({"action": "status"})).await;
+    let status = status.result.unwrap();
+    let files = note_files(&server.core);
+    assert_eq!(files.len(), 1);
+    assert!(status.contains("kame-shell, 1줄") && status.contains(&files[0].0), "{status}");
+    assert!(files[0].1.starts_with("# 로그인\n") && files[0].1.contains("중요한 말"), "{files:?}");
+}
+
+#[tokio::test]
+async fn a_canceled_note_is_deleted() {
+    let server = Server::start().await;
+    let (ctx, mut notes) = (LiveContext::default(), VoiceNoteRecorder::default());
+    note(&mut notes, &server, &ctx, json!({"action": "start", "extra": "버릴 말"})).await;
+    assert!(note_files(&server.core)[0].1.ends_with("] 버릴 말\n"));
+    let outcome = note(&mut notes, &server, &ctx, json!({"action": "cancel"})).await;
+    assert_eq!(noted(outcome.recording), json!({"type": "note_recording", "active": false}));
+    assert!(outcome.result.is_ok() && notes.recording().is_none());
+    assert!(note_files(&server.core).is_empty());
+    let again = note(&mut notes, &server, &ctx, json!({"action": "cancel"})).await;
+    assert!(again.recording.is_none());
+}
+
+#[tokio::test]
+async fn the_model_is_told_how_to_take_notes() {
+    let server = Server::start().await;
+    let text = instructions(&server.core, &LiveContext::default(), None, None, None).await.unwrap();
+    assert!(text.contains(VOICE_NOTE) && text.contains(NOTE_STARTED), "{text}");
+    let mut notes = VoiceNoteRecorder::default();
+    for _ in 0..100 {
+        notes.heard(&"가".repeat(1000)).await;
+    }
+    // 64 KiB of what was said is kept: 21 turns of 3000 bytes.
+    let ctx = LiveContext::default();
+    let status = note(&mut notes, &server, &ctx, json!({"action": "status"})).await;
+    assert!(status.result.unwrap().contains("발화 21개"));
+}

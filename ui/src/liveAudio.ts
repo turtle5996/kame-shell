@@ -192,6 +192,8 @@ export type LiveEvent =
   | { type: "expression"; expression: string }
   /** Starts or stops sharing the screen. */
   | { type: "screen_stream"; active: boolean }
+  /** Whether what the user says is being written to a note, and for whom. */
+  | { type: "note_recording"; active: boolean; target?: string }
   /** The call was ended cleanly (e.g. the AI hung up when asked). */
   | { type: "ended" }
   /** The connection closes afterwards if the call cannot go on. */
@@ -202,6 +204,7 @@ const TOOL_TEXT: Record<string, string> = {
   kame_spawn_worker: "⚡ 워커 시작 중…",
   kame_end_call: "⚡ 통화 종료 중…",
   kame_live_stream: "⚡ 화면 공유 전환 중…",
+  kame_voice_note: "⚡ 음성 메모 전달 중…",
 };
 
 /** Tools can run at the same time, even the same one twice. */

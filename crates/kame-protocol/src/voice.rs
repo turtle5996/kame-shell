@@ -360,6 +360,13 @@ pub enum LiveServerMsg {
     Expression { expression: String },
     /// Tells the client to start or stop sharing its screen.
     ScreenStream { active: bool },
+    /// Whether what the user says is being written to a note, and for which
+    /// project or node, if that is known yet.
+    NoteRecording {
+        active: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+    },
     /// The call was ended cleanly (for example, the AI hung up when asked).
     Ended,
     /// The connection is closed afterwards if it cannot go on.
@@ -451,6 +458,14 @@ mod tests {
         assert_eq!(
             to_json(LiveServerMsg::ScreenStream { active: true }),
             json!({"type": "screen_stream", "active": true})
+        );
+        assert_eq!(
+            to_json(LiveServerMsg::NoteRecording { active: true, target: Some("kame".into()) }),
+            json!({"type": "note_recording", "active": true, "target": "kame"})
+        );
+        assert_eq!(
+            to_json(LiveServerMsg::NoteRecording { active: false, target: None }),
+            json!({"type": "note_recording", "active": false})
         );
         assert_eq!(
             to_json(tool("running", None)),

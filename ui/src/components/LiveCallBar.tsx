@@ -5,6 +5,7 @@ import { formatShortcut } from "../overlayProtocol";
 import { MAX_AUDIO_GAIN, setPreferences, usePreferences } from "../preferences";
 import type { LiveVoice } from "../useLiveVoice";
 import { MicIcon, MicOffIcon, PhoneIcon } from "./Icons";
+import { NoteBadge } from "./NoteBadge";
 import { CallLines } from "./LiveCallHistory";
 
 /** How far each bar follows the level: the middle ones move the most. */
@@ -250,7 +251,7 @@ function VolumeIcon({ muted }: { muted?: boolean }) {
 
 /** Floats above everything, the settings too, for as long as a live call goes on. */
 export function LiveCallBar({ live }: { live: LiveVoice }) {
-  const { status, reconnecting, backend, muted, transcript, log, toolStatus, error } = live;
+  const { status, reconnecting, backend, muted, transcript, log, toolStatus, error, noteRecording, noteTarget } = live;
   const { micVolume, liveVoiceVolume, micShortcut, liveCallShortcutEnabled, liveCallShortcut } = usePreferences();
   const micPercent = Math.round(micVolume * 100);
   const voicePercent = Math.round(liveVoiceVolume * 100);
@@ -288,7 +289,7 @@ export function LiveCallBar({ live }: { live: LiveVoice }) {
 
   useLayoutEffect(() => {
     if (status !== "idle") reclamp();
-  }, [status, collapsed, transcript.length, toolStatus, error, reclamp]);
+  }, [status, collapsed, transcript.length, toolStatus, error, noteRecording, reclamp]);
 
   useEffect(() => {
     window.addEventListener("resize", reclamp);
@@ -398,6 +399,7 @@ export function LiveCallBar({ live }: { live: LiveVoice }) {
             {LIVE_NAMES[backend]}
           </span>
         )}
+        {noteRecording && <NoteBadge target={noteTarget} className="text-[11px]" />}
         {!failed && (
           <button
             type="button"
@@ -462,6 +464,7 @@ export function LiveCallBar({ live }: { live: LiveVoice }) {
           {LIVE_NAMES[backend]}
         </span>
       )}
+      {noteRecording && <NoteBadge target={noteTarget} className="text-[11px]" />}
       {failed ? (
         <p role="alert" className="selectable min-w-0 cursor-text break-words text-danger">
           {error}

@@ -11,6 +11,7 @@ import type { LiveVoice } from "../useLiveVoice";
 import type { Voice } from "../useVoice";
 import { LoopPill } from "./Chat";
 import { MicIcon, MicOffIcon, PhoneIcon, SettingsIcon, VolumeIcon } from "./Icons";
+import { NoteBadge } from "./NoteBadge";
 import { ProviderLogo } from "./ProviderLogo";
 import { QuotaPopover } from "./QuotaPopover";
 
@@ -100,6 +101,7 @@ export function StatusBar({
             화면 공유 중 · 끄기
           </button>
         )}
+        {live.noteRecording && <NoteBadge target={live.noteTarget} />}
         <UpdatePill count={outdatedCount} onOpen={onOpenUpdateSettings} />
       </div>
       <UsagePill
