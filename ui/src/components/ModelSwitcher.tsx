@@ -52,7 +52,7 @@ const FAMILIES: Record<string, Family> = {
   anthropic: CLAUDE,
   "claude-cli": CLAUDE,
   openai: CODEX,
-  "codex-cli": CODEX,
+  "codex-cli": { ...CODEX, models: ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-luna"] },
   google: GEMINI,
   "gemini-cli": GEMINI,
   ollama: LOCAL,

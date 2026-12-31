@@ -43,3 +43,10 @@ test("claude fable, patchless, and dated model IDs format and fold properly", ()
   );
   assert.equal(modelLabel("claude-fable-5-2").hint, "가장 어려운 작업용");
 });
+
+test("Codex keeps CLI IDs and displays searchable model names", () => {
+  const ids = ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-sol"];
+  const entries = modelEntries("codex-cli", ids);
+  assert.deepEqual(entries.map((e) => e.id), ids);
+  assert.deepEqual(entries.map((e) => e.label), ["Astra 6.3", "Sol 6.2", "Sol 6.1"]);
+});

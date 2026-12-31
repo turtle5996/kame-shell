@@ -23,6 +23,11 @@ export const baseModel = (provider: string, model: string) =>
   provider === "agy-cli" ? model.replace(EFFORT_SUFFIX, "") : model;
 
 export function modelLabel(model: string): { label: string; hint?: string } {
+  const codex = /^gpt-(\d+(?:\.\d+)?)-(astra|sol|terra|luna)$/.exec(model);
+  if (codex?.[2]) {
+    const [, version, name] = codex;
+    return { label: `${name.charAt(0).toUpperCase()}${name.slice(1)} ${version}` };
+  }
   const v = parse(model);
   if (!v) return { label: model };
   const { tier, major, minor } = v;

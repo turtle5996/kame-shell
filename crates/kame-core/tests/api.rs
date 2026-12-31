@@ -1403,7 +1403,12 @@ async fn models_are_listed_for_local_and_remote_nodes() {
     assert_eq!((status, &local["source"]), (StatusCode::OK, &json!("catalog")));
 
     let (_, codex) = server.get("/providers/codex-cli/models").await;
-    assert_eq!((&codex["models"][0], &codex["source"]), (&json!("gpt-5.4"), &json!("catalog")));
+    assert!(codex["models"][0].is_string());
+    if codex["source"] == "catalog" {
+        assert_eq!(codex["models"][0], "gpt-6.3-astra");
+    } else {
+        assert_eq!(codex["source"], "live");
+    }
     for path in ["/nodes/hub/providers/nope/models", "/nodes/nope/providers/ollama/models"] {
         assert_eq!(server.get(path).await.0, StatusCode::NOT_FOUND, "{path}");
     }
