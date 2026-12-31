@@ -879,6 +879,8 @@ export interface LiveVoiceContextParams {
   expressions?: string[];
   /** The character the user sees; left out for the orb. */
   avatarKind?: "live2d" | "image";
+  /** Stays the same across reconnects, so that the server resumes the call. */
+  callId?: string;
 }
 
 /** Where a live call sends what it hears and gets the answers from. */
@@ -907,6 +909,7 @@ export async function liveVoiceUrl(
     query.set("expressions", JSON.stringify(context.expressions));
   }
   if (context?.avatarKind) query.set("avatar_kind", context.avatarKind);
+  if (context?.callId) query.set("call_id", context.callId);
   return `${url.replace(/^http/, "ws")}/ws/voice/live?${query}`;
 }
 

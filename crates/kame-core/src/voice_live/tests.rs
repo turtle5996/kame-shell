@@ -2948,3 +2948,212 @@ async fn nothing_is_resumed_without_a_handle_or_when_hanging_up() {
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
+
+// ---- calls that outlive their connections ----
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+
+/// What one connection to the backend gets and sends; the event `"close"` hangs up.
+type Script = Vec<(&'static str, Vec<Value>)>;
+
+#[derive(Clone, Default)]
+struct Seen {
+    connections: Arc<AtomicUsize>,
+    closed: Arc<AtomicUsize>,
+    /// The setup of each connection.
+    setups: Arc<Mutex<Vec<Value>>>,
+}
+
+impl Seen {
+    fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+    fn resumption(&self, connection: usize) -> Value {
+        self.setups.lock().unwrap()[connection]["setup"]["sessionResumption"].clone()
+    }
+    async fn closed(&self, count: usize) {
+        timeout(Duration::from_secs(5), async {
+            while self.closed.load(Ordering::SeqCst) < count {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the backend connection is closed");
+    }
+}
+
+/// A Gemini server that follows the next script on each new connection.
+async fn resumable(scripts: Vec<Script>) -> (Server, Seen) {
+    let seen = Seen::default();
+    let scripts = Arc::new(scripts);
+    let shared = seen.clone();
+    let app = Router::new().route(
+        "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+        any(move |upgrade: WebSocketUpgrade| {
+            let (seen, scripts) = (shared.clone(), scripts.clone());
+            async move {
+                upgrade.on_upgrade(move |mut socket| async move {
+                    let number = seen.connections.fetch_add(1, Ordering::SeqCst);
+                    let mut steps = scripts.get(number).cloned().unwrap_or_default().into_iter();
+                    let mut first = true;
+                    let mut step = steps.next();
+                    while let Some(Ok(frame)) = socket.recv().await {
+                        let ClientFrame::Text(got) = frame else { continue };
+                        if std::mem::take(&mut first) {
+                            seen.setups.lock().unwrap().push(serde_json::from_str(&got).unwrap());
+                        }
+                        if !step.as_ref().is_some_and(|(wanted, _)| got.contains(wanted)) {
+                            continue;
+                        }
+                        for event in step.take().unwrap().1 {
+                            let frame = if event == "close" {
+                                ClientFrame::Close(Some(axum::extract::ws::CloseFrame {
+                                    code: 1008,
+                                    reason: "session not found".into(),
+                                }))
+                            } else {
+                                ClientFrame::Binary(event.to_string().into())
+                            };
+                            let _ = socket.send(frame).await;
+                        }
+                        step = steps.next();
+                    }
+                    seen.closed.fetch_add(1, Ordering::SeqCst);
+                })
+            }
+        }),
+    );
+    let server = Server::start().await;
+    server.configure("gemini_live").await;
+    server.save_key(Provider::Google, format!("http://{}", serve(app).await)).await;
+    (server, seen)
+}
+
+fn sound(data: &str) -> Value {
+    json!({"serverContent": {"modelTurn": {"parts": [
+        {"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": data}},
+    ]}}})
+}
+
+/// Accepts the setup, then gives a handle and some audio.
+fn accepting(handle: &str) -> Script {
+    let update = json!({"sessionResumptionUpdate": {"newHandle": handle, "resumable": true}});
+    vec![("functionDeclarations", vec![json!({"setupComplete": {}}), update, sound("AQI=")])]
+}
+
+impl Client {
+    async fn started(&mut self) {
+        assert_eq!(self.next().await.unwrap()["type"], "ready");
+        assert_eq!(self.next().await.unwrap()["type"], "audio");
+    }
+    async fn hang_up(mut self) {
+        let close = CloseFrame { code: CloseCode::Normal, reason: "".into() };
+        self.0.close(Some(close)).await.unwrap();
+        while self.next().await.is_some() {}
+    }
+}
+
+#[test]
+fn gemini_keepalive_is_a_moment_of_silence() {
+    let event = Gemini::new("m", None).keepalive_event().unwrap();
+    let audio = &event["realtimeInput"]["audio"];
+    assert_eq!(audio["mimeType"], "audio/pcm;rate=16000");
+    assert_eq!(STANDARD.decode(audio["data"].as_str().unwrap()).unwrap(), [0u8; 3200]);
+    assert!(OpenAi::new("m", None).keepalive_event().is_none());
+}
+
+#[tokio::test]
+async fn the_next_call_resumes_the_session() {
+    let (server, seen) = resumable(vec![accepting("h1"), accepting("h2"), accepting("h3")]).await;
+    for _ in 0..2 {
+        let mut client = server.open().await;
+        client.started().await;
+        client.hang_up().await;
+    }
+    assert_eq!(seen.resumption(0), json!({}));
+    assert_eq!(seen.resumption(1), json!({"handle": "h1"}));
+
+    // Another voice is another session.
+    server.change(json!({"live_voice": "Kore"})).await;
+    let mut client = server.open().await;
+    client.started().await;
+    assert_eq!(seen.resumption(2), json!({}));
+}
+
+#[tokio::test]
+async fn a_rejected_handle_starts_a_new_session() {
+    let refusing = vec![("functionDeclarations", vec![json!("close")])];
+    let (server, seen) = resumable(vec![accepting("h1"), refusing, accepting("h2")]).await;
+    let mut client = server.open().await;
+    client.started().await;
+    client.hang_up().await;
+
+    let mut client = server.open().await;
+    client.started().await;
+    assert_eq!(seen.connections(), 3);
+    assert_eq!(seen.resumption(1), json!({"handle": "h1"}));
+    assert_eq!(seen.resumption(2), json!({}));
+}
+
+#[tokio::test]
+async fn a_dropped_client_gets_back_into_its_call() {
+    let mut script = accepting("h1");
+    script.push((r#""data":"AAA=""#, vec![sound("AwQ=")]));
+    let (server, seen) = resumable(vec![script]).await;
+    let mut client = server.open_with("&call_id=a").await;
+    client.started().await;
+    drop(client);
+    sleep(Duration::from_millis(50)).await;
+
+    let mut client = server.open_with("&call_id=a").await;
+    assert_eq!(client.next().await.unwrap()["type"], "ready");
+    // Past the grace period, which no longer counts.
+    sleep(CLIENT_GRACE_PERIOD * 2).await;
+    client.send(json!({"type": "audio", "data": "AAA="})).await;
+    client.expect(json!({"type": "audio", "data": "AwQ=", "sample_rate": 24000})).await;
+    assert_eq!(seen.connections(), 1);
+
+    // A connection that is still open is taken over.
+    let mut other = server.open_with("&call_id=a").await;
+    assert_eq!(other.next().await.unwrap()["type"], "ready");
+    assert_eq!(client.next().await, None);
+    assert_eq!(seen.connections(), 1);
+    let calls = crate::voice_live_log::list(&server.core.store.db, 50).await.unwrap();
+    assert_eq!(calls.len(), 1);
+
+    // Nobody comes back.
+    drop(other);
+    seen.closed(1).await;
+}
+
+#[tokio::test]
+async fn hanging_up_ends_the_call_at_once() {
+    let (server, seen) = resumable(vec![accepting("h1"), accepting("h2")]).await;
+    let mut client = server.open_with("&call_id=a").await;
+    client.started().await;
+    let at = Instant::now();
+    client.hang_up().await;
+    seen.closed(1).await;
+    assert!(at.elapsed() < CLIENT_GRACE_PERIOD);
+
+    let mut client = server.open_with("&call_id=a").await;
+    client.started().await;
+    assert_eq!(seen.resumption(1), json!({"handle": "h1"}));
+}
+
+#[tokio::test]
+async fn a_new_call_ends_a_parked_one() {
+    let (server, seen) = resumable(vec![accepting("h1"), accepting("h2")]).await;
+    let mut client = server.open_with("&call_id=a").await;
+    client.started().await;
+    let at = Instant::now();
+    drop(client);
+    sleep(Duration::from_millis(50)).await;
+
+    let mut client = server.open_with("&call_id=b").await;
+    client.started().await;
+    seen.closed(1).await;
+    assert!(at.elapsed() < CLIENT_GRACE_PERIOD);
+    assert_eq!(seen.resumption(1), json!({"handle": "h1"}));
+}

@@ -250,7 +250,7 @@ function VolumeIcon({ muted }: { muted?: boolean }) {
 
 /** Floats above everything, the settings too, for as long as a live call goes on. */
 export function LiveCallBar({ live }: { live: LiveVoice }) {
-  const { status, backend, muted, transcript, log, toolStatus, error } = live;
+  const { status, reconnecting, backend, muted, transcript, log, toolStatus, error } = live;
   const { micVolume, liveVoiceVolume, micShortcut, liveCallShortcutEnabled, liveCallShortcut } = usePreferences();
   const micPercent = Math.round(micVolume * 100);
   const voicePercent = Math.round(liveVoiceVolume * 100);
@@ -473,9 +473,9 @@ export function LiveCallBar({ live }: { live: LiveVoice }) {
               {error}
             </p>
           )}
-          {transcript.length === 0 ? (
+          {transcript.length === 0 || reconnecting ? (
             <p role="status" className="text-muted">
-              {status === "connecting" ? "연결 중…" : muted ? "음소거됨" : "말씀하세요"}
+              {status === "connecting" ? (reconnecting ? "재연결 중…" : "연결 중…") : muted ? "음소거됨" : "말씀하세요"}
             </p>
           ) : (
             transcript.map(({ role, text }, i) => (

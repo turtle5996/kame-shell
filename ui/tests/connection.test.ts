@@ -199,3 +199,11 @@ test("the looks of the character are also saved on this machine", async () => {
     "PUT http://127.0.0.1:7878/api/v1/voice/settings Bearer local-token",
   ]);
 });
+
+test("a live call URL carries the call id only when there is one", async () => {
+  const id = async (callId?: string) =>
+    new URL(await switches.liveVoiceUrl({ callId }, "hub")).searchParams.get("call_id");
+  assert.equal(await id("call-1"), "call-1");
+  assert.equal(await id(""), null);
+  assert.equal(await id(), null);
+});

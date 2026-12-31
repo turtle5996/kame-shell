@@ -111,6 +111,7 @@ pub struct Core {
     pub(crate) releases: release::Releases,
     pub(crate) repo_ids: worktrees::RepoIds,
     pub(crate) computer_sessions: computer_session::ComputerSessions,
+    pub(crate) live_sessions: voice_live::LiveSessionStore,
 }
 
 pub type AppState = Arc<Core>;
@@ -177,6 +178,7 @@ impl Core {
             releases: Default::default(),
             repo_ids: Default::default(),
             computer_sessions: Default::default(),
+            live_sessions: Default::default(),
         }))
     }
 

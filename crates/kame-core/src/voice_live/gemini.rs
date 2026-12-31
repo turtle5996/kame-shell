@@ -252,6 +252,12 @@ impl Gemini {
         self
     }
 
+    /// Goes on with the session of an earlier call.
+    pub fn with_handle(mut self, handle: Option<String>) -> Self {
+        self.handle = handle;
+        self
+    }
+
     /// Drops the audio of the model and gives its words out to be said by TTS.
     pub fn through_tts(mut self) -> Self {
         self.sentences = Some(Splitter::default());
@@ -559,6 +565,21 @@ impl Dialect for Gemini {
 
     fn can_resume(&self) -> bool {
         self.handle.is_some()
+    }
+
+    fn resumption_handle(&self) -> Option<&str> {
+        self.handle.as_deref()
+    }
+
+    fn clear_resumption_handle(&mut self) {
+        self.handle = None;
+    }
+
+    /// 100 ms of silence: without input for two minutes Google ends the session,
+    /// and WebSocket pings do not count.
+    fn keepalive_event(&self) -> Option<Value> {
+        let silence = STANDARD.encode([0u8; 3200]);
+        Some(json!({"realtimeInput": {"audio": {"mimeType": "audio/pcm;rate=16000", "data": silence}}}))
     }
 
     fn safe_to_resume(&self) -> bool {

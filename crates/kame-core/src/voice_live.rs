@@ -26,7 +26,7 @@ use crate::{
 };
 use axum::{
     extract::{
-        ws::{Message as ClientFrame, WebSocket, WebSocketUpgrade},
+        ws::{Message as ClientFrame, WebSocket as ClientSocket, WebSocketUpgrade},
         Query, State,
     },
     response::Response,
@@ -45,7 +45,7 @@ use std::{
 };
 use tokio::{
     net::TcpStream,
-    sync::{broadcast::error::RecvError, mpsc},
+    sync::{broadcast::error::RecvError, mpsc, watch},
     time::{sleep, sleep_until, timeout, Instant},
 };
 use tokio_tungstenite::{
@@ -61,6 +61,18 @@ pub(crate) const LIVE_OUTPUTS: [&str; 2] = ["model", "tts"];
 /// in case a broadcast event is missed due to lag or a fast finish.
 const WORKER_CHECK_INTERVAL: Duration = Duration::from_secs(3);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long Gemini takes a resumption handle.
+const RESUMPTION_TTL: Duration = Duration::from_secs(2 * 3600);
+/// Input is sent at least this often, so that a quiet session is not ended.
+const UPSTREAM_KEEPALIVE: Duration = Duration::from_secs(45);
+/// How long a call waits for a client that dropped to come back.
+const CLIENT_GRACE_PERIOD: Duration =
+    if cfg!(test) { Duration::from_millis(400) } else { Duration::from_secs(30) };
+const CLIENT_PING_INTERVAL: Duration = Duration::from_secs(15);
+/// A client that takes longer to be sent something is given up.
+const CLIENT_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a new call waits for a parked one to end.
+const PARKED_END_WAIT: Duration = Duration::from_secs(2);
 /// Attempts in a row to resume a session before the call is given up.
 const MAX_RECONNECTS: u32 = 3;
 const RECONNECT_BACKOFF: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 500 });
@@ -174,6 +186,8 @@ pub(crate) struct LiveQuery {
     pub expressions: Option<String>,
     /// `live2d` or `image` if the user sees such a character.
     pub avatar_kind: Option<String>,
+    /// Kept by the client over reconnects, to get back into the same call.
+    pub call_id: Option<String>,
 }
 
 const MAX_AVATAR_EXPRESSIONS: usize = 64;
@@ -249,6 +263,15 @@ trait Dialect: Send {
     /// Whether a new connection can go on with this session.
     fn can_resume(&self) -> bool {
         false
+    }
+    /// What a later connection, also of another call, can resume with.
+    fn resumption_handle(&self) -> Option<&str> {
+        None
+    }
+    fn clear_resumption_handle(&mut self) {}
+    /// What keeps a session alive that gets no other input.
+    fn keepalive_event(&self) -> Option<Value> {
+        None
     }
     /// Whether nothing would be lost by resuming right now.
     fn safe_to_resume(&self) -> bool {
@@ -652,6 +675,172 @@ fn socket_url(base: &str, path: &str, query: (&str, &str)) -> Result<Url, String
     Ok(url)
 }
 
+// ---- what outlives a connection ----
+
+/// What a resumption handle belongs to.
+#[derive(Debug, Clone, PartialEq)]
+struct Fingerprint {
+    model: String,
+    voice: Option<String>,
+    language: String,
+    through_tts: bool,
+    base_url: Option<String>,
+}
+
+struct CachedHandle {
+    handle: String,
+    fingerprint: Fingerprint,
+    updated_at: Instant,
+}
+
+/// A call that its client can get back into.
+struct ActiveCall {
+    serial: u64,
+    call_id: String,
+    reattach_tx: mpsc::Sender<ClientSocket>,
+    parked: bool,
+    cancel_tx: watch::Sender<bool>,
+    done_rx: watch::Receiver<bool>,
+}
+
+#[derive(Default)]
+struct LiveSessions {
+    handle: Option<CachedHandle>,
+    calls: Vec<ActiveCall>,
+    serial: u64,
+}
+
+/// The live calls of this server, and what the next one can go on with.
+#[derive(Default)]
+pub(crate) struct LiveSessionStore(Mutex<LiveSessions>);
+
+impl LiveSessionStore {
+    fn lock(&self) -> std::sync::MutexGuard<'_, LiveSessions> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn handle(&self, fingerprint: &Fingerprint) -> Option<String> {
+        let sessions = self.lock();
+        let cached = sessions.handle.as_ref()?;
+        (cached.fingerprint == *fingerprint && cached.updated_at.elapsed() < RESUMPTION_TTL)
+            .then(|| cached.handle.clone())
+    }
+
+    fn remember(&self, fingerprint: Option<&Fingerprint>, dialect: &dyn Dialect) {
+        let (Some(fingerprint), Some(handle)) = (fingerprint, dialect.resumption_handle()) else {
+            return;
+        };
+        self.lock().handle = Some(CachedHandle {
+            handle: handle.to_owned(),
+            fingerprint: fingerprint.clone(),
+            updated_at: Instant::now(),
+        });
+    }
+
+    /// Drops the cached handle if it is this one.
+    fn forget(&self, handle: Option<&str>) {
+        let mut sessions = self.lock();
+        if sessions.handle.as_ref().is_some_and(|cached| Some(cached.handle.as_str()) == handle) {
+            sessions.handle = None;
+        }
+    }
+
+    fn set_parked(&self, serial: u64, parked: bool) {
+        if let Some(call) = self.lock().calls.iter_mut().find(|call| call.serial == serial) {
+            call.parked = parked;
+        }
+    }
+
+    /// Tells the parked calls to end, and gives out how to wait for that.
+    fn cancel_parked(&self) -> Vec<watch::Receiver<bool>> {
+        let sessions = self.lock();
+        let parked = sessions.calls.iter().filter(|call| call.parked);
+        parked
+            .map(|call| {
+                let _ = call.cancel_tx.send(true);
+                call.done_rx.clone()
+            })
+            .collect()
+    }
+}
+
+/// The place of a call among the others, given up when dropped.
+struct Seat {
+    core: AppState,
+    serial: u64,
+    /// Whether the client can come back, as it named the call.
+    named: bool,
+    reattach_rx: mpsc::Receiver<ClientSocket>,
+    cancel_rx: watch::Receiver<bool>,
+    done_tx: watch::Sender<bool>,
+}
+
+impl Seat {
+    /// A new place, or else the way to the call that already has this id.
+    fn claim(core: &AppState, call_id: Option<&str>) -> Result<Self, mpsc::Sender<ClientSocket>> {
+        let (reattach_tx, reattach_rx) = mpsc::channel(1);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (done_tx, done_rx) = watch::channel(false);
+        let mut sessions = core.live_sessions.lock();
+        sessions.serial += 1;
+        let serial = sessions.serial;
+        if let Some(call_id) = call_id {
+            sessions.calls.retain(|call| !call.reattach_tx.is_closed());
+            if let Some(call) = sessions.calls.iter().find(|call| call.call_id == call_id) {
+                return Err(call.reattach_tx.clone());
+            }
+            sessions.calls.push(ActiveCall {
+                serial,
+                call_id: call_id.to_owned(),
+                reattach_tx,
+                parked: false,
+                cancel_tx,
+                done_rx,
+            });
+        }
+        let named = call_id.is_some();
+        Ok(Self { core: core.clone(), serial, named, reattach_rx, cancel_rx, done_tx })
+    }
+
+    /// No client can get back in from here on.
+    fn retire(&self) {
+        self.core.live_sessions.lock().calls.retain(|call| call.serial != self.serial);
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        self.retire();
+        let _ = self.done_tx.send(true);
+    }
+}
+
+/// The client's end of a call, which is empty while the client is away.
+struct WebSocket {
+    socket: Option<ClientSocket>,
+    /// The connection failed, which the session has yet to deal with.
+    broken: bool,
+}
+
+impl WebSocket {
+    fn new(socket: ClientSocket) -> Self {
+        Self { socket: Some(socket), broken: false }
+    }
+
+    async fn recv(&mut self) -> Option<Result<ClientFrame, axum::Error>> {
+        match &mut self.socket {
+            Some(socket) => socket.recv().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Does nothing while there is no working connection.
+    async fn send(&mut self, frame: ClientFrame) {
+        let Some(socket) = self.socket.as_mut().filter(|_| !self.broken) else { return };
+        self.broken = !matches!(timeout(CLIENT_SEND_TIMEOUT, socket.send(frame)).await, Ok(Ok(())));
+    }
+}
+
 // ---- the session ----
 
 struct Session {
@@ -663,6 +852,10 @@ struct Session {
     dialect: Box<dyn Dialect>,
     /// How long a call may go on with nothing said; `None` is for ever.
     idle: Option<Duration>,
+    /// Set for backends whose sessions later calls can resume.
+    fingerprint: Option<Fingerprint>,
+    /// Whether the setup asks to go on with the session of an earlier call.
+    used_cached_handle: bool,
 }
 
 impl Session {
@@ -670,6 +863,7 @@ impl Session {
         settings: &VoiceSettings,
         keys: &kame_voice::ApiKeys,
         through_tts: bool,
+        cache: &LiveSessionStore,
     ) -> Result<Self, String> {
         let model = |default: &str| settings.live_model.clone().unwrap_or_else(|| default.into());
         let key = |access: &ApiAccess, missing: &str| access.key.clone().ok_or(missing.to_owned());
@@ -688,7 +882,16 @@ impl Session {
                 if through_tts {
                     dialect = dialect.through_tts();
                 }
-                let dialect = Box::new(dialect);
+                let fingerprint = Fingerprint {
+                    model: model.clone(),
+                    voice: settings.live_voice.clone(),
+                    language: settings.language.clone(),
+                    through_tts,
+                    base_url: keys.google.base_url.clone(),
+                };
+                let handle = cache.handle(&fingerprint);
+                let used_cached_handle = handle.is_some();
+                let dialect = Box::new(dialect.with_handle(handle));
                 Ok(Self {
                     backend: gemini::BACKEND,
                     service: "Gemini",
@@ -696,6 +899,8 @@ impl Session {
                     request,
                     dialect,
                     idle,
+                    fingerprint: Some(fingerprint),
+                    used_cached_handle,
                 })
             }
             openai::BACKEND => {
@@ -714,6 +919,8 @@ impl Session {
                     request,
                     dialect,
                     idle,
+                    fingerprint: None,
+                    used_cached_handle: false,
                 })
             }
             _ => Err("실시간 음성 대화가 꺼져 있습니다. 설정에서 백엔드를 선택하세요.".into()),
@@ -737,14 +944,42 @@ pub(crate) async fn connect(
         ..Default::default()
     };
     let speech = query.speech.as_deref() == Some("1");
-    upgrade.max_message_size(MAX_CLIENT_MESSAGE).on_upgrade(move |mut client| async move {
-        if let Err(message) = run(&core, &mut client, ctx, speech).await {
-            tracing::warn!(message, "live voice ended");
-            // Fails if it is the client who is gone.
-            let _ = tell(&mut client, LiveServerMsg::Error { message }).await;
+    let call_id = clean(query.call_id);
+    upgrade
+        .max_message_size(MAX_CLIENT_MESSAGE)
+        .on_upgrade(move |socket| serve_call(core, socket, ctx, speech, call_id))
+}
+
+/// Hands the connection to the call it belongs to, or starts one.
+async fn serve_call(
+    core: AppState,
+    mut socket: ClientSocket,
+    ctx: LiveContext,
+    speech: bool,
+    call_id: Option<String>,
+) {
+    let mut seat = loop {
+        match Seat::claim(&core, call_id.as_deref()) {
+            Ok(seat) => break seat,
+            Err(call) => match call.send(socket).await {
+                Ok(()) => return,
+                // It ended just now.
+                Err(mpsc::error::SendError(back)) => socket = back,
+            },
         }
-        let _ = client.send(ClientFrame::Close(None)).await;
-    })
+    };
+    // They close first, which keeps their latest handle for this call.
+    for mut done in core.live_sessions.cancel_parked() {
+        let _ = timeout(PARKED_END_WAIT, done.wait_for(|done| *done)).await;
+    }
+    let mut client = WebSocket::new(socket);
+    if let Err(message) = run(&core, &mut client, ctx, speech, &mut seat).await {
+        tracing::warn!(message, "live voice ended");
+        // Fails if it is the client who is gone.
+        let _ = tell(&mut client, LiveServerMsg::Error { message }).await;
+    }
+    drop(seat);
+    client.send(ClientFrame::Close(None)).await;
 }
 
 async fn run(
@@ -752,6 +987,7 @@ async fn run(
     client: &mut WebSocket,
     mut ctx: LiveContext,
     speech: bool,
+    seat: &mut Seat,
 ) -> Result<(), String> {
     let text = |error: AppError| error.message;
     let (settings, keys) = voice::effective_live(core).await.map_err(text)?;
@@ -762,7 +998,7 @@ async fn run(
         && settings.live_output == "tts"
         && settings.live_backend == gemini::BACKEND
         && settings.tts_backend != "browser";
-    let session = Session::new(&settings, &keys, through_tts)?;
+    let session = Session::new(&settings, &keys, through_tts, &core.live_sessions)?;
     let speaker = if through_tts {
         // Those of the AI providers: the keys for live calls are only for those.
         let keys = voice::api_keys(core).await.map_err(text)?;
@@ -780,7 +1016,8 @@ async fn run(
     .await
     .map_err(text)?;
     let mut log = CallLog::new(&core.store.db);
-    let result = converse(core, client, session, speaker, &instructions, &ctx, &mut log).await;
+    let result =
+        converse(core, client, seat, session, speaker, &instructions, &ctx, &mut log).await;
     log.end(result.as_ref().err()).await;
     result
 }
@@ -1046,24 +1283,35 @@ fn runs_on(profile: &AiProfile, node: &Node) -> bool {
 }
 
 /// Passes everything on until one side leaves. An error ends the session.
+#[allow(clippy::too_many_arguments)]
 async fn converse(
     core: &AppState,
     client: &mut WebSocket,
+    seat: &mut Seat,
     session: Session,
     mut speaker: Speaker,
     instructions: &str,
     ctx: &LiveContext,
     log: &mut CallLog,
 ) -> Result<(), String> {
-    let Session { backend, service, model, request, mut dialect, idle } = session;
-    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    let Session {
+        backend,
+        service,
+        model,
+        request,
+        mut dialect,
+        idle,
+        fingerprint,
+        mut used_cached_handle,
+    } = session;
+    let mut deadline = Instant::now() + CONNECT_TIMEOUT;
     let too_slow = || format!("{service}이(가) 제때 응답하지 않았습니다.");
-    let (socket, _) = timeout(CONNECT_TIMEOUT, connect_async(request.clone()))
-        .await
-        .map_err(|_| too_slow())?
-        .map_err(|error| refused(service, &error))?;
-    let mut upstream = Link { socket, lost: None };
+    let mut upstream = Link::open(service, request.clone()).await?;
     upstream.send(service, dialect.setup(instructions)).await;
+    let keepalive = dialect.keepalive_event();
+    // Set while the client is away: when the call is given up.
+    let mut parked_until: Option<Instant> = None;
+    let mut next_ping = Instant::now() + CLIENT_PING_INTERVAL;
 
     let mut ready = false;
     let mut last_activity = Instant::now();
@@ -1088,6 +1336,15 @@ async fn converse(
     let mut reconnects = 0u32;
     let mut connected_at = Instant::now();
     loop {
+        if client.broken {
+            if !(ready && hang_up_at.is_none() && seat.named) {
+                break;
+            }
+            tracing::info!(service, "live client dropped, waiting for it to come back");
+            *client = WebSocket { socket: None, broken: false };
+            parked_until = Some(Instant::now() + CLIENT_GRACE_PERIOD);
+            core.live_sessions.set_parked(seat.serial, true);
+        }
         if let Some(at) = go_away {
             let due = Instant::now() >= at;
             if ready && hang_up_at.is_none() && dialect.can_resume() {
@@ -1105,6 +1362,17 @@ async fn converse(
                 let _ = tell(client, LiveServerMsg::Ended).await;
                 break;
             }
+            // The handle of the earlier call was not taken: a new session then.
+            if !ready && used_cached_handle {
+                tracing::info!(service, reason = %error, "starting a new live session");
+                core.live_sessions.forget(dialect.resumption_handle());
+                dialect.clear_resumption_handle();
+                used_cached_handle = false;
+                deadline = Instant::now() + CONNECT_TIMEOUT;
+                upstream = Link::open(service, request.clone()).await?;
+                upstream.send(service, dialect.setup(instructions)).await;
+                continue;
+            }
             if !ready || !dialect.can_resume() {
                 return Err(error);
             }
@@ -1116,9 +1384,7 @@ async fn converse(
                 if let LiveServerMsg::Transcript { role, text } = &message {
                     log.add("transcript", Some(role.as_str()), None, text).await;
                 }
-                if tell(client, message).await.is_err() {
-                    return Ok(());
-                }
+                let _ = tell(client, message).await;
             }
             // The new connection knows nothing of these calls, so their results
             // are told in words.
@@ -1127,12 +1393,16 @@ async fn converse(
             }
             upstream.socket = loop {
                 if reconnects >= MAX_RECONNECTS {
+                    core.live_sessions.forget(dialect.resumption_handle());
                     return Err(error);
                 }
                 reconnects += 1;
                 tracing::info!(service, attempt = reconnects, reason = %error, "resuming live session");
                 sleep(RECONNECT_BACKOFF * (reconnects - 1)).await;
-                match resume(service, request.clone(), &mut *dialect, instructions).await {
+                let remember = |dialect: &dyn Dialect| {
+                    core.live_sessions.remember(fingerprint.as_ref(), dialect);
+                };
+                match resume(service, request.clone(), &mut *dialect, instructions, remember).await {
                     Ok(socket) => break socket,
                     Err(failed) => {
                         tracing::warn!(service, attempt = reconnects, error = %failed, "could not resume live session");
@@ -1140,6 +1410,7 @@ async fn converse(
                     }
                 }
             };
+            upstream.sent_at = Instant::now();
             tracing::info!(service, "live session resumed");
             connected_at = Instant::now();
             go_away = None;
@@ -1147,10 +1418,15 @@ async fn converse(
         }
         let hang_up = hang_up_at.map(|at| speaker.done_by(at, at + HANG_UP_WAIT));
         tokio::select! {
-            frame = client.recv(), if ready => {
+            frame = client.recv(), if ready && client.socket.is_some() => {
                 let text = match frame {
                     Some(Ok(ClientFrame::Text(text))) => text,
-                    Some(Ok(ClientFrame::Close(_)) | Err(_)) | None => break,
+                    // The user hung up.
+                    Some(Ok(ClientFrame::Close(Some(close)))) if close.code == 1000 => break,
+                    Some(Ok(ClientFrame::Close(_)) | Err(_)) | None => {
+                        client.broken = true;
+                        continue;
+                    }
                     Some(Ok(_)) => continue,
                 };
                 let mut message = serde_json::from_str(&text).map_err(|e| e.to_string());
@@ -1189,7 +1465,7 @@ async fn converse(
                     // Its own mistake, which does not have to end the talk.
                     Err(error) => {
                         let message = format!("잘못된 메시지입니다: {error}");
-                        if tell(client, LiveServerMsg::Error { message }).await.is_err() { break }
+                        let _ = tell(client, LiveServerMsg::Error { message }).await;
                     }
                 }
             }
@@ -1203,7 +1479,9 @@ async fn converse(
                         continue;
                     }
                 };
-                for action in dialect.on_server(&event) {
+                let actions = dialect.on_server(&event);
+                core.live_sessions.remember(fingerprint.as_ref(), &*dialect);
+                for action in actions {
                     if is_activity(&action) {
                         last_activity = Instant::now();
                         reconnects = 0;
@@ -1215,6 +1493,7 @@ async fn converse(
                     let message = match action {
                         Action::Ready => {
                             ready = true;
+                            next_ping = Instant::now() + CLIENT_PING_INTERVAL;
                             log.start(backend, &model).await;
                             let (backend, model) = (backend.to_owned(), model.clone());
                             LiveServerMsg::Ready { backend, model, sample_rate: OUTPUT_RATE }
@@ -1298,7 +1577,7 @@ async fn converse(
                                 screen_stream_until =
                                     active.then(|| Instant::now() + SCREEN_STREAM_MAX_DURATION);
                                 let message = LiveServerMsg::ScreenStream { active };
-                                if tell(client, message).await.is_err() { return Ok(()) }
+                                let _ = tell(client, message).await;
                             }
                             LiveServerMsg::ToolStatus {
                                 name: LIVE_STREAM.into(),
@@ -1342,9 +1621,16 @@ async fn converse(
                             go_away = Some(Instant::now() + wait);
                             continue;
                         }
-                        Action::Fail(message) => return Err(format!("{service}: {message}")),
+                        Action::Fail(message) => {
+                            let error = format!("{service}: {message}");
+                            if ready || !used_cached_handle {
+                                return Err(error);
+                            }
+                            upstream.lost = Some(error);
+                            break;
+                        }
                     };
-                    if tell(client, message).await.is_err() { return Ok(()) }
+                    let _ = tell(client, message).await;
                 }
                 if event["serverContent"]["turnComplete"] == true {
                     spoke = false;
@@ -1361,7 +1647,7 @@ async fn converse(
                     status: "done".into(),
                     summary: Some(shorten(text, MAX_SUMMARY_CHARS)),
                 };
-                if tell(client, done).await.is_err() { break }
+                let _ = tell(client, done).await;
                 let recovered = recovered_calls.remove(&call.id);
                 let note = match (recovered, &result) {
                     _ if call.name == COMPUTER_TASK => {
@@ -1420,13 +1706,10 @@ async fn converse(
                 };
                 for worker in done_workers {
                     last_activity = Instant::now();
-                    if !report_worker_done(
+                    report_worker_done(
                         core, &worker, log, client, &mut *dialect, &mut upstream, service,
                     )
-                    .await?
-                    {
-                        return Ok(());
-                    }
+                    .await?;
                 }
             }
             () = sleep_until(next_worker_check),
@@ -1435,19 +1718,44 @@ async fn converse(
                 next_worker_check = Instant::now() + WORKER_CHECK_INTERVAL;
                 for worker in collect_finished_workers(core, &ctx.started_workers).await {
                     last_activity = Instant::now();
-                    if !report_worker_done(
+                    report_worker_done(
                         core, &worker, log, client, &mut *dialect, &mut upstream, service,
                     )
-                    .await?
-                    {
-                        return Ok(());
-                    }
+                    .await?;
                 }
             }
             Some(said) = speaker.next(), if speaker.busy() => {
                 last_activity = Instant::now();
                 let Some(message) = said else { continue };
-                if tell(client, message).await.is_err() { break }
+                let _ = tell(client, message).await;
+            }
+            Some(socket) = seat.reattach_rx.recv() => {
+                tracing::info!(service, "live client is back");
+                *client = WebSocket::new(socket);
+                parked_until = None;
+                core.live_sessions.set_parked(seat.serial, false);
+                screen_stream_until = None;
+                next_ping = Instant::now() + CLIENT_PING_INTERVAL;
+                // Otherwise it is told when the backend is ready.
+                if ready {
+                    let (backend, model) = (backend.to_owned(), model.clone());
+                    let message = LiveServerMsg::Ready { backend, model, sample_rate: OUTPUT_RATE };
+                    let _ = tell(client, message).await;
+                }
+            }
+            Ok(()) = seat.cancel_rx.changed(), if parked_until.is_some() => break,
+            () = sleep_until(parked_until.unwrap_or_else(Instant::now)),
+                if parked_until.is_some() => break,
+            () = sleep_until(next_ping), if ready && client.socket.is_some() => {
+                next_ping = Instant::now() + CLIENT_PING_INTERVAL;
+                client.send(ClientFrame::Ping(Default::default())).await;
+            }
+            () = sleep_until(upstream.sent_at + UPSTREAM_KEEPALIVE),
+                if ready && hang_up_at.is_none() && keepalive.is_some() =>
+            {
+                if let Some(event) = &keepalive {
+                    upstream.send(service, event.clone()).await;
+                }
             }
             () = sleep_until(deadline), if !ready => return Err(too_slow()),
             // Looked at again at the top of the loop.
@@ -1459,7 +1767,7 @@ async fn converse(
                 let summary = "시간이 지나 화면 공유를 자동으로 중지했습니다.";
                 log.add("tool", Some("result"), Some(LIVE_STREAM), summary).await;
                 let message = LiveServerMsg::ScreenStream { active: false };
-                if tell(client, message).await.is_err() { break }
+                let _ = tell(client, message).await;
             }
             () = sleep_until(hang_up.unwrap_or_else(Instant::now)),
                 if hang_up.is_some() =>
@@ -1477,6 +1785,7 @@ async fn converse(
             }
         }
     }
+    seat.retire();
     let _ = upstream.socket.close(None).await;
     Ok(())
 }
@@ -1567,9 +1876,11 @@ fn is_activity(action: &Action) -> bool {
     )
 }
 
+/// A failure to deliver is noted in `client`, for the session to deal with.
 async fn tell(client: &mut WebSocket, message: LiveServerMsg) -> Result<(), axum::Error> {
     let json = serde_json::to_string(&message).map_err(axum::Error::new)?;
-    client.send(ClientFrame::text(json)).await
+    client.send(ClientFrame::text(json)).await;
+    Ok(())
 }
 
 /// The connection to the backend. A failure is kept for the session to deal
@@ -1577,10 +1888,21 @@ async fn tell(client: &mut WebSocket, message: LiveServerMsg) -> Result<(), axum
 struct Link {
     socket: Upstream,
     lost: Option<String>,
+    /// When input was last sent.
+    sent_at: Instant,
 }
 
 impl Link {
+    async fn open(service: &str, request: Request) -> Result<Self, String> {
+        let (socket, _) = timeout(CONNECT_TIMEOUT, connect_async(request))
+            .await
+            .map_err(|_| format!("{service}이(가) 제때 응답하지 않았습니다."))?
+            .map_err(|error| refused(service, &error))?;
+        Ok(Self { socket, lost: None, sent_at: Instant::now() })
+    }
+
     async fn send(&mut self, service: &str, event: Value) {
+        self.sent_at = Instant::now();
         if self.lost.is_none() {
             self.lost = send(&mut self.socket, service, event).await.err();
         }
@@ -1593,6 +1915,7 @@ async fn resume(
     request: Request,
     dialect: &mut dyn Dialect,
     instructions: &str,
+    remember: impl Fn(&dyn Dialect),
 ) -> Result<Upstream, String> {
     let attempt = async {
         let (mut upstream, _) =
@@ -1601,7 +1924,9 @@ async fn resume(
         loop {
             let frame = upstream.next().await;
             let Some(event) = parse(service, frame)? else { continue };
-            for action in dialect.on_server(&event) {
+            let actions = dialect.on_server(&event);
+            remember(dialect);
+            for action in actions {
                 match action {
                     Action::Ready => return Ok(upstream),
                     Action::Fail(message) => return Err(format!("{service}: {message}")),
