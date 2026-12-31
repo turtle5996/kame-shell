@@ -3347,6 +3347,58 @@ async fn quotas_are_cached_and_proxied() {
     assert_eq!(codex["buckets"][0]["id"], "codex-weekly");
     assert_eq!(codex["buckets"][0]["remaining_percent"], 60.0);
 
+    // Codex can also be asked live via `app-server`, and what it told stays when it fails later.
+    let (codex_cli, codex_runs) = (b.dir.path().join("codex"), b.dir.path().join("codex-runs"));
+    let codex_script = |body: &str| {
+        let text = format!("#!/bin/sh\necho \"$*\" >> '{}'\n{body}\n", codex_runs.display());
+        std::fs::write(&codex_cli, text).unwrap();
+        std::fs::set_permissions(&codex_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let codex_count = || std::fs::read_to_string(&codex_runs).unwrap_or_default().lines().count();
+    codex_script(
+        r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"id":1,"result":{"userAgent":"codex"}}'
+      printf '%s\n' '{"method":"skills/changed","params":{}}'
+      ;;
+    *'"method":"account/rateLimits/read"'*)
+      printf '%s\n' '{"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":12,"windowDurationMins":300,"resetsAt":32000000000},"secondary":{"usedPercent":5,"windowDurationMins":10080,"resetsAt":32000500000}}}}'
+      ;;
+  esac
+done"#,
+    );
+    let (status, saved) =
+        b.call(Method::PUT, "/settings/providers/codex-cli", json!({"cli_path": codex_cli})).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let codex = named(&a.get(path).await.1, "codex-cli");
+    assert_eq!(codex["status"], "live");
+    let codex_left: Vec<_> = codex["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| (b["id"].as_str().unwrap(), b["remaining_percent"].as_f64().unwrap()))
+        .collect();
+    assert_eq!(codex_left, [("codex-5h", 88.0), ("codex-weekly", 95.0)]);
+    codex_script(
+        r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) printf '%s\n' '{"id":1,"result":{}}' ;;
+    *'"method":"account/rateLimits/read"'*) printf '%s\n' '{"id":2,"error":{"code":-32600,"message":"auth required"}}' ;;
+  esac
+done"#,
+    );
+    a.get(path).await;
+    assert_eq!(codex_count(), 1);
+    let codex = named(&a.get(&format!("{path}?refresh=1")).await.1, "codex-cli");
+    let codex_left: Vec<_> = codex["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| (b["id"].as_str().unwrap(), b["remaining_percent"].as_f64().unwrap()))
+        .collect();
+    assert_eq!((codex_left, codex_count()), (vec![("codex-5h", 88.0), ("codex-weekly", 95.0)], 2));
+
     assert_eq!(a.get("/nodes/nope/quotas").await.0, StatusCode::NOT_FOUND);
 }
 

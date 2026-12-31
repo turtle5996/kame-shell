@@ -33,6 +33,7 @@ pub(crate) fn is_hidden(provider: &str) -> bool {
 pub(crate) struct Quotas {
     agy: Asked,
     claude: Asked,
+    codex: Asked,
     /// Where the CLIs keep their logs, if not in the user's home directory.
     home: OnceLock<PathBuf>,
 }
@@ -70,6 +71,7 @@ impl Asked {
         let asked = Instant::now();
         let buckets = match provider {
             Provider::ClaudeCli => kame_ai::claude_quota(&program).await,
+            Provider::CodexCli => kame_ai::codex_quota(&program).await,
             _ => kame_ai::agy_quota(&program).await,
         };
         let buckets = buckets.map_err(|e| format!("{e:#}"));
@@ -92,6 +94,19 @@ async fn ask_claude(core: &Core, refresh: bool) -> Result<()> {
         match answer.buckets {
             Ok(buckets) => record(core, provider, buckets).await,
             Err(error) => tracing::debug!(error, "claude did not tell its limits"),
+        }
+    }
+    Ok(())
+}
+
+/// Saves what `codex` answers. Without an answer, what is known already counts.
+async fn ask_codex(core: &Core, refresh: bool) -> Result<()> {
+    let provider = Provider::CodexCli;
+    let Some(program) = program(core, provider).await? else { return Ok(()) };
+    if let (answer, true) = core.quotas.codex.ask(provider, program, refresh).await {
+        match answer.buckets {
+            Ok(buckets) => record(core, provider, buckets).await,
+            Err(error) => tracing::debug!(error, "codex did not tell its limits"),
         }
     }
     Ok(())
@@ -153,7 +168,8 @@ pub(crate) async fn local(core: &Core, refresh: bool) -> Result<NodeQuotasRespon
         })
     };
     // Each takes seconds.
-    let (mut agy, ()) = tokio::try_join!(ask_agy(core, refresh), ask_claude(core, refresh))?;
+    let (mut agy, (), ()) =
+        tokio::try_join!(ask_agy(core, refresh), ask_claude(core, refresh), ask_codex(core, refresh))?;
     let mut fetched_at = now();
     let mut providers = Vec::new();
     for (provider, name) in SHOWN {

@@ -13,7 +13,10 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
-use tokio::process::Command;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::Command,
+};
 
 /// A limit and when the provider reported it.
 #[derive(Debug, Clone, PartialEq)]
@@ -52,6 +55,115 @@ pub async fn claude_quota(program: &Path) -> Result<Vec<QuotaBucket>> {
         SPENDS.store(true, Ordering::Relaxed);
     }
     parse_claude_usage(result, Utc::now())
+}
+
+/// Asks `codex` for its subscription limits via `app-server` JSON-RPC, which spends no tokens.
+pub async fn codex_quota(program: &Path) -> Result<Vec<QuotaBucket>> {
+    let mut command = cli::command(program);
+    command
+        .arg("app-server")
+        .current_dir(std::env::temp_dir())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("{}을(를) 실행할 수 없습니다.", program.display()))?;
+    let mut stdin = child.stdin.take().context("codex stdin을 열 수 없습니다.")?;
+    let stdout = child.stdout.take().context("codex stdout을 열 수 없습니다.")?;
+    let stderr = child.stderr.take();
+    // Drain stderr concurrently so verbose logs never fill the pipe buffer.
+    let stderr_task = tokio::spawn(async move {
+        let Some(mut err) = stderr else { return String::new() };
+        let mut snippet = Vec::new();
+        let mut buf = [0u8; 1024];
+        while let Ok(n) = err.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            if snippet.len() < 4096 {
+                let take = (4096 - snippet.len()).min(n);
+                snippet.extend_from_slice(&buf[..take]);
+            }
+        }
+        String::from_utf8_lossy(&snippet).into_owned()
+    });
+
+    let rpc = async {
+        let mut lines = BufReader::new(stdout).lines();
+        let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"kame-shell","version":"0.1.0"}}}"#;
+        stdin.write_all(init.as_bytes()).await?;
+        stdin.write_all(b"\n").await?;
+        stdin.flush().await?;
+
+        let Some(init_resp) = read_rpc_response(&mut lines, 1).await? else {
+            return Ok(None);
+        };
+        if let Some(error) = rpc_error(&init_resp) {
+            bail!("codex initialize: {}", shorten(&error));
+        }
+
+        let query = concat!(
+            r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"account/rateLimits/read","params":{}}"#,
+            "\n",
+        );
+        stdin.write_all(query.as_bytes()).await?;
+        stdin.flush().await?;
+        read_rpc_response(&mut lines, 2).await
+    };
+
+    let outcome = tokio::time::timeout(TIMEOUT, rpc).await;
+    drop(stdin);
+    let _ = child.kill().await;
+    let stderr_text = stderr_task.await.unwrap_or_default();
+
+    let response = outcome
+        .with_context(|| format!("{}초 안에 응답이 없습니다.", TIMEOUT.as_secs()))??
+        .with_context(|| {
+            let detail =
+                stderr_text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("출력 없음");
+            format!("{} app-server 실행 실패: {}", program.display(), shorten(detail))
+        })?;
+    parse_codex_rate_limits(&response)
+}
+
+async fn read_rpc_response(
+    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    expected_id: i64,
+) -> Result<Option<Value>> {
+    while let Some(line) = lines.next_line().await? {
+        let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+        if msg["id"].as_i64() == Some(expected_id) {
+            return Ok(Some(msg));
+        }
+    }
+    Ok(None)
+}
+
+fn rpc_error(msg: &Value) -> Option<String> {
+    let err = &msg["error"];
+    if err.is_null() {
+        return None;
+    }
+    Some(err["message"].as_str().map(str::to_owned).unwrap_or_else(|| err.to_string()))
+}
+
+/// The answer of `codex app-server`'s `account/rateLimits/read`.
+fn parse_codex_rate_limits(response: &Value) -> Result<Vec<QuotaBucket>> {
+    if let Some(error) = rpc_error(response) {
+        bail!("codex rateLimits: {}", shorten(&error));
+    }
+    let result = &response["result"];
+    let mut buckets = codex_limits(&result["rateLimits"]);
+    if buckets.is_empty() {
+        buckets = codex_limits(&result["rateLimitsByLimitId"]["codex"]);
+    }
+    if buckets.is_empty() {
+        bail!("codex가 할당량을 알려주지 않았습니다.");
+    }
+    Ok(buckets)
 }
 
 /// The JSON that a program answers with.
@@ -210,25 +322,29 @@ pub(crate) fn claude_limits(info: &Value) -> Vec<QuotaBucket> {
     limits.collect()
 }
 
-/// The `rate_limits` of Codex's `token_count` events.
+/// The `rate_limits` of Codex's `token_count` events or `account/rateLimits/read`.
 pub(crate) fn codex_limits(limits: &Value) -> Vec<QuotaBucket> {
     // Some models have limits of their own, which are not the subscription's.
-    if limits["limit_id"].as_str().is_some_and(|id| id != "codex") {
+    let limit_id = limits["limit_id"].as_str().or_else(|| limits["limitId"].as_str());
+    if limit_id.is_some_and(|id| id != "codex") {
         return Vec::new();
     }
     let windows = [("primary", QuotaBucket::FIVE_HOURS), ("secondary", QuotaBucket::WEEKLY)];
     let buckets = windows.into_iter().filter_map(|(kind, usual)| {
         let limit = &limits[kind];
-        let used = limit["used_percent"].as_f64()?;
+        let used = limit["used_percent"].as_f64().or_else(|| limit["usedPercent"].as_f64())?;
         // Plans with a single limit have the weekly one first. Versions differ by a minute.
-        let window = match limit["window_minutes"].as_i64() {
+        let minutes =
+            limit["window_minutes"].as_i64().or_else(|| limit["windowDurationMins"].as_i64());
+        let window = match minutes {
             None => usual,
             Some(295..=305) => QuotaBucket::FIVE_HOURS,
             Some(10_070..=10_090) => QuotaBucket::WEEKLY,
             Some(_) => return None,
         };
+        let reset = if limit["resets_at"].is_null() { &limit["resetsAt"] } else { &limit["resets_at"] };
         let id = format!("codex-{window}");
-        Some(bucket(&id, "Codex", window, 100.0 - used, unix_time(&limit["resets_at"])))
+        Some(bucket(&id, "Codex", window, 100.0 - used, unix_time(reset)))
     });
     buckets.collect()
 }
@@ -390,5 +506,49 @@ mod tests {
         assert!(rows(json!({"limit_id": "codex_other", "primary": only})).is_empty());
         let monthly = json!({"used_percent": 1.0, "window_minutes": 43200});
         assert!(rows(json!({"primary": monthly})).is_empty());
+    }
+
+    #[test]
+    fn codex_app_server_rate_limits_become_buckets() {
+        let response = json!({
+            "id": 2,
+            "result": {
+                "rateLimits": {
+                    "limitId": "codex",
+                    "primary": {"usedPercent": 8, "windowDurationMins": 300, "resetsAt": 1798738599},
+                    "secondary": {"usedPercent": 1, "windowDurationMins": 10080, "resetsAt": 1799325399}
+                }
+            }
+        });
+        let buckets = parse_codex_rate_limits(&response).unwrap();
+        let rows: Vec<_> = buckets
+            .iter()
+            .map(|b| (b.id.as_str(), b.label.as_str(), b.used_percent, b.remaining_percent, b.reset_at.as_deref()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("codex-5h", "Codex 5h", 8.0, 92.0, Some("2026-12-31T17:36:39Z")),
+                ("codex-weekly", "Codex 주간", 1.0, 99.0, Some("2027-01-07T12:36:39Z")),
+            ]
+        );
+
+        // Falls back to rateLimitsByLimitId["codex"] when top-level rateLimits is for another model.
+        let by_id = json!({
+            "id": 2,
+            "result": {
+                "rateLimits": {"limitId": "codex_other", "primary": {"usedPercent": 50, "windowDurationMins": 300}},
+                "rateLimitsByLimitId": {
+                    "codex": {"limitId": "codex", "primary": {"usedPercent": 25, "windowDurationMins": 300}}
+                }
+            }
+        });
+        let fallback = parse_codex_rate_limits(&by_id).unwrap();
+        assert_eq!((fallback.len(), fallback[0].remaining_percent), (1, 75.0));
+
+        // RPC errors and empty results fail cleanly.
+        let err = parse_codex_rate_limits(&json!({"id": 2, "error": {"code": -32600, "message": "codex account authentication required"}}));
+        assert!(err.unwrap_err().to_string().contains("authentication required"));
+        assert!(parse_codex_rate_limits(&json!({"id": 2, "result": {}})).is_err());
     }
 }

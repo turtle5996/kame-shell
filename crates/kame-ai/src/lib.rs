@@ -26,7 +26,7 @@ pub use models::{available_models, list_models};
 pub use parse::is_blank;
 pub use pricing::{ModelPrice, Pricing};
 pub use probe::test_provider;
-pub use quota::{agy_quota, claude_quota, logged_quota, QuotaReading};
+pub use quota::{agy_quota, claude_quota, codex_quota, logged_quota, QuotaReading};
 pub use settings::{
     effective_key, effective_model, lacks_key, validate_base_url, ProviderSettings,
 };
