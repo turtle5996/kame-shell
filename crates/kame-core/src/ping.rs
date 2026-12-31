@@ -197,12 +197,9 @@ async fn refresh(core: &AppState, node: &Node) -> Result<()> {
             let synced = async {
                 let remote = Remote::open(&core, &updated).await?;
                 // A quick restart, as for an update, goes unnoticed, yet the
-                // new version may tell better whether there is a screen.
+                // new version may tell better what the machine has.
                 if !changed {
-                    let own = remote.own_node().await?;
-                    if own.is_none_or(|own| own.has_gui == updated.has_gui) {
-                        return Ok(());
-                    }
+                    return remote.sync_if_changed(&core).await.map(|_| ());
                 }
                 remote.sync(&core).await?;
                 remote::announce(&core, &updated.id).await

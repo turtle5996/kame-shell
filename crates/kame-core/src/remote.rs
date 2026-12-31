@@ -239,7 +239,7 @@ impl Remote {
 
     pub async fn discover(&self, core: &Core) -> Result<DiscoveryResult> {
         let found = self.call(Method::POST, "/discover", None).await?;
-        self.sync_and_announce(core).await?;
+        self.sync_if_changed(core).await?;
         let mut profiles = core.store.profiles().await?;
         profiles.retain(|p| p.default_node_id.as_deref() == Some(&self.node_id));
         Ok(DiscoveryResult {
@@ -254,6 +254,16 @@ impl Remote {
         announce(core, &self.node_id).await
     }
 
+    /// Like [`Self::sync`], but tells clients, and only when something changed.
+    /// Returns whether it did.
+    pub async fn sync_if_changed(&self, core: &Core) -> Result<bool> {
+        let (_, changed) = self.sync_checked(core).await?;
+        if changed {
+            announce(core, &self.node_id).await?;
+        }
+        Ok(changed)
+    }
+
     /// The remote machine as it describes itself.
     pub async fn own_node(&self) -> Result<Option<Node>> {
         if let Ok(node) = self.call(Method::GET, "/node", None).await {
@@ -266,6 +276,11 @@ impl Remote {
 
     /// Copies the AIs that run on the remote machine. Returns how many.
     pub async fn sync(&self, core: &Core) -> Result<usize> {
+        Ok(self.sync_checked(core).await?.0)
+    }
+
+    /// Like [`Self::sync`], but also returns whether anything changed here.
+    async fn sync_checked(&self, core: &Core) -> Result<(usize, bool)> {
         let profiles = self.call(Method::GET, "/profiles", None).await?;
         if !profiles.is_array() {
             return Err(self.unrecognized());
@@ -282,8 +297,8 @@ impl Remote {
         });
         profiles.truncate(MAX_PROFILES);
         let count = profiles.len();
-        core.store.sync_remote(&self.node_id, profiles, own.as_ref()).await?;
-        Ok(count)
+        let changed = core.store.sync_remote(&self.node_id, profiles, own.as_ref()).await?;
+        Ok((count, changed))
     }
 }
 

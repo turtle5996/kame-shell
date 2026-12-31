@@ -6,7 +6,7 @@ use crate::{
     failover, google, live_sync, mesh, overview, pair, permissions, persona, ping, preview, quota, remote,
     remote_exec::RemoteFile,
     settings, shared_memory, slack,
-    store::non_empty,
+    store::{is_synced, non_empty},
     tasks, telegram, terminal, transfer, update, voice, voice_live, voice_live_files, voice_live_log, wol, workers,
     worktrees, AppState,
     Core,
@@ -745,6 +745,8 @@ async fn delete_message(
 // ---- provider settings ----
 
 async fn list_providers(State(core): State<AppState>) -> Result<Json<Vec<ProviderStatus>>> {
+    // One that is shown as installed should be usable as well.
+    discovery::attach_and_announce(&core).await?;
     Ok(Json(settings::list(&core.store, core.providers.as_ref()).await?))
 }
 
@@ -794,9 +796,36 @@ async fn list_node_providers(
     Path(id): Path<String>,
 ) -> Result<Response> {
     Ok(match remote::of(&core, &id).await? {
-        Some(remote) => Json(remote.providers().await?).into_response(),
+        Some(remote) => {
+            let statuses = remote.providers().await?;
+            // The settings can be shown either way; the next sync catches up.
+            if let Err(error) = sync_listed(&core, &remote, &remote::known(&statuses)).await {
+                tracing::warn!(%error, node = id, "profile sync failed");
+            }
+            Json(statuses).into_response()
+        }
         None => list_providers(State(core)).await?.into_response(),
     })
+}
+
+/// Copies the AIs of a node whose providers were just listed.
+async fn sync_listed(core: &Core, remote: &remote::Remote, statuses: &[ProviderStatus]) -> Result<()> {
+    let mut profiles = core.store.profiles().await?;
+    profiles.retain(|p| {
+        is_synced(&p.id) && p.default_node_id.as_deref() == Some(remote.node_id())
+    });
+    let is_missing = statuses.iter().any(|s| {
+        s.configured
+            && discovery::is_preset_provider(s.provider)
+            && !profiles.iter().any(|p| p.provider == s.provider)
+    });
+    if is_missing {
+        // Older servers do not attach new AIs when they list their providers.
+        remote.discover(core).await?;
+    } else {
+        remote.sync_if_changed(core).await?;
+    }
+    Ok(())
 }
 
 async fn update_node_provider(

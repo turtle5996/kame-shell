@@ -12,7 +12,7 @@ use kame_protocol::*;
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use std::{
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
 use tokio::sync::{mpsc, Barrier};
@@ -163,8 +163,10 @@ impl FakeAi {
     }
 }
 
-/// The providers that are "installed" or have a key.
-struct FakeFactory(Vec<Provider>);
+/// The providers that are "installed" or have a key. Tests can add some later.
+type Installed = Arc<Mutex<Vec<Provider>>>;
+
+struct FakeFactory(Installed);
 
 /// What tests find on their machine unless they say otherwise: one of each backend.
 const USUAL: [Provider; 3] = [Provider::ClaudeCli, Provider::Openai, Provider::Ollama];
@@ -188,12 +190,12 @@ impl ProviderFactory for FakeFactory {
         Ok(Arc::new(FakeAi(p.backend_type, p.provider, env)))
     }
     fn environment_key(&self, provider: Provider, _: bool) -> Option<String> {
-        let has_key = provider.backend_type() == BackendType::Api && self.0.contains(&provider);
+        let has_key = provider.backend_type() == BackendType::Api && self.0.lock().unwrap().contains(&provider);
         has_key.then(|| "fake-key".into())
     }
     fn detect_binary(&self, provider: Provider) -> Option<std::path::PathBuf> {
         let has_program = provider.backend_type() != BackendType::Api;
-        (has_program && self.0.contains(&provider)).then(|| "/fake/bin".into())
+        (has_program && self.0.lock().unwrap().contains(&provider)).then(|| "/fake/bin".into())
     }
 }
 
@@ -225,9 +227,18 @@ async fn open_as(
     has_gui: bool,
     installed: &[Provider],
 ) -> kame_core::AppState {
+    open_shared(name, data, has_gui, Arc::new(Mutex::new(installed.to_vec()))).await
+}
+
+async fn open_shared(
+    name: &str,
+    data: &std::path::Path,
+    has_gui: bool,
+    installed: Installed,
+) -> kame_core::AppState {
     let id = name.to_lowercase();
     let machine = Machine { id, name: name.into(), os: Os::current(), has_gui };
-    let ai = Box::new(FakeFactory(installed.to_vec()));
+    let ai = Box::new(FakeFactory(installed));
     let core = Core::open_on(data, TOKEN.into(), ai, &machine, Box::new(FakeDesktop)).await;
     let core = core.unwrap();
     // Not the logs of whoever runs the tests.
@@ -277,16 +288,24 @@ impl Server {
     }
 
     async fn start_as(name: &str, has_gui: bool, installed: &[Provider]) -> Self {
+        Self::start_shared(name, has_gui, Arc::new(Mutex::new(installed.to_vec()))).await.0
+    }
+
+    async fn start_shared(
+        name: &str,
+        has_gui: bool,
+        installed: Installed,
+    ) -> (Self, kame_core::AppState) {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
-        let core = open_as(name, &data, has_gui, installed).await;
+        let core = open_shared(name, &data, has_gui, installed).await;
         // The tests run in a checkout, which must not be pulled and built by them.
         let log = data.join("updates");
         core.set_update_command(&format!("echo updated >> '{}'; sleep 1; exit 3", log.display()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
-        tokio::spawn(kame_core::serve(listener, core));
-        Self { address, client: reqwest::Client::new(), dir }
+        tokio::spawn(kame_core::serve(listener, core.clone()));
+        (Self { address, client: reqwest::Client::new(), dir }, core)
     }
 
     /// The event stream, past the initial snapshot of the only node.
@@ -368,7 +387,7 @@ async fn reboot_keeps_the_same_main_host() {
     let dir = tempfile::tempdir().unwrap();
     let mut ids = Vec::new();
     for _ in 0..2 {
-        let core = Core::open(dir.path(), TOKEN.into(), Box::new(FakeFactory(USUAL.to_vec())))
+        let core = Core::open(dir.path(), TOKEN.into(), Box::new(FakeFactory(Arc::new(Mutex::new(USUAL.to_vec())))))
             .await
             .unwrap();
         assert_eq!(core.store.nodes().await.unwrap().len(), 1);
@@ -1222,6 +1241,139 @@ async fn ais_that_cannot_run_are_refused() {
     let (_, session) = server.post("/sessions", json!({"ai_profile_id": "lm"})).await;
     let messages = format!("/sessions/{}/messages", session["id"].as_str().unwrap());
     assert_eq!(server.post(&messages, json!({"content": "hi"})).await.0, StatusCode::OK);
+}
+
+/// The nodes that were announced until it stayed quiet: those whose status was
+/// sent, and those whose profiles changed.
+async fn announced(ws: &mut Events) -> (Vec<String>, Vec<String>) {
+    let (mut statuses, mut profiles) = (Vec::new(), Vec::new());
+    while let Ok(Some(frame)) = tokio::time::timeout(Duration::from_millis(300), ws.next()).await {
+        match serde_json::from_str(frame.unwrap().to_text().unwrap()).unwrap() {
+            ClientEvent::NodeStatus(node) => statuses.push(node.id),
+            ClientEvent::ProfilesUpdated { node_id } => profiles.push(node_id),
+            _ => {}
+        }
+    }
+    (statuses, profiles)
+}
+
+#[tokio::test]
+async fn newly_installed_ais_are_attached_by_themselves() {
+    let installed: Installed = Arc::new(Mutex::new(vec![Provider::ClaudeCli]));
+    let (server, core) = Server::start_shared("Hub", true, installed.clone()).await;
+    let mut ws = server.events().await;
+    let once = (vec!["hub".to_owned()], vec!["hub".to_owned()]);
+
+    // Looking at the settings is enough, also when several clients do at once.
+    installed.lock().unwrap().push(Provider::CodexCli);
+    let path = "/settings/providers";
+    let (all, _, _) = tokio::join!(server.get(path), server.get(path), server.get(path));
+    let codex = all.1.as_array().unwrap().iter().find(|p| p["provider"] == "codex-cli").unwrap();
+    assert_eq!((all.0, &codex["configured"]), (StatusCode::OK, &json!(true)));
+    assert_eq!(server.profile_ids().await, ["claude", "codex"]);
+    assert_eq!(announced(&mut ws).await, once);
+
+    // So is waiting.
+    installed.lock().unwrap().push(Provider::AgyCli);
+    core.watch_ais_once().await;
+    assert_eq!(server.profile_ids().await, ["antigravity", "claude", "codex"]);
+    assert_eq!(announced(&mut ws).await, once);
+
+    server.get(path).await;
+    core.watch_ais_once().await;
+    assert_eq!(announced(&mut ws).await, (vec![], vec![]));
+}
+
+#[tokio::test]
+async fn temporarily_missing_cli_is_only_pruned_after_two_consecutive_misses() {
+    let installed: Installed =
+        Arc::new(Mutex::new(vec![Provider::ClaudeCli, Provider::CodexCli, Provider::AgyCli]));
+    let (server, core) = Server::start_shared("Hub", true, installed.clone()).await;
+    let mut ws = server.events().await;
+    let once = (vec!["hub".to_owned()], vec!["hub".to_owned()]);
+    assert_eq!(server.profile_ids().await, ["antigravity", "claude", "codex"]);
+    assert_eq!(server.node("hub").await["primary_ai_profile_id"], "claude");
+
+    // First miss during a brief CLI update keeps the profile and main AI intact.
+    installed.lock().unwrap().retain(|p| *p != Provider::ClaudeCli);
+    core.watch_ais_once().await;
+    assert_eq!(server.profile_ids().await, ["antigravity", "claude", "codex"]);
+    assert_eq!(server.node("hub").await["primary_ai_profile_id"], "claude");
+    assert_eq!(announced(&mut ws).await, (vec![], vec![]));
+
+    // Opening provider settings repeatedly does not advance the miss count either.
+    let path = "/settings/providers";
+    let (a, b) = tokio::join!(server.get(path), server.get(path));
+    assert_eq!((a.0, b.0), (StatusCode::OK, StatusCode::OK));
+    assert_eq!(server.profile_ids().await, ["antigravity", "claude", "codex"]);
+    assert_eq!(announced(&mut ws).await, (vec![], vec![]));
+
+    // Once the CLI comes back, the miss state resets.
+    installed.lock().unwrap().push(Provider::ClaudeCli);
+    core.watch_ais_once().await;
+    assert_eq!(server.profile_ids().await, ["antigravity", "claude", "codex"]);
+    assert_eq!(announced(&mut ws).await, (vec![], vec![]));
+
+    // Missing again requires two consecutive watch checks before pruning.
+    installed.lock().unwrap().retain(|p| *p != Provider::ClaudeCli);
+    core.watch_ais_once().await;
+    assert_eq!(server.profile_ids().await, ["antigravity", "claude", "codex"]);
+    assert_eq!(server.node("hub").await["primary_ai_profile_id"], "claude");
+
+    core.watch_ais_once().await;
+    assert_eq!(server.profile_ids().await, ["antigravity", "codex"]);
+    assert_eq!(server.node("hub").await["primary_ai_profile_id"], "antigravity");
+    assert_eq!(announced(&mut ws).await, once);
+
+    // Explicit manual discovery still prunes immediately.
+    installed.lock().unwrap().retain(|p| *p != Provider::CodexCli);
+    assert_eq!(server.post("/discover", Value::Null).await.0, StatusCode::OK);
+    assert_eq!(server.profile_ids().await, ["antigravity"]);
+    assert_eq!(announced(&mut ws).await, once);
+}
+
+#[tokio::test]
+async fn newly_installed_ais_of_remote_nodes_are_synced_by_themselves() {
+    let installed: Installed = Arc::new(Mutex::new(vec![Provider::ClaudeCli]));
+    let (remote, remote_core) = Server::start_shared("Nas", false, installed.clone()).await;
+    let usual = Arc::new(Mutex::new(vec![Provider::ClaudeCli]));
+    let (server, core) = Server::start_shared("Hub", true, usual).await;
+    let body = json!({"id": "nas", "name": "NAS", "os": "linux", "address": remote.address,
+        "api_token": TOKEN});
+    server.post("/nodes", body).await;
+    assert_eq!(server.post("/nodes/nas/sync", Value::Null).await.1["ok"], true);
+    assert_eq!(server.profile_ids().await, ["claude", "nas:claude"]);
+    let mut ws = events_after_snapshot(&server, 2).await;
+    let once = (vec!["nas".to_owned()], vec!["nas".to_owned()]);
+
+    let path = "/nodes/nas/settings/providers";
+    installed.lock().unwrap().push(Provider::CodexCli);
+    assert_eq!(server.get(path).await.0, StatusCode::OK);
+    assert_eq!(server.profile_ids().await, ["claude", "nas:claude", "nas:codex"]);
+    assert_eq!(announced(&mut ws).await, once);
+
+    // The remote finds it on its own, and this server hears of it in its next round.
+    installed.lock().unwrap().push(Provider::AgyCli);
+    remote_core.watch_ais_once().await;
+    core.watch_ais_once().await;
+    let ids = ["claude", "nas:antigravity", "nas:claude", "nas:codex"];
+    assert_eq!(server.profile_ids().await, ids);
+    assert_eq!(announced(&mut ws).await, once);
+
+    // Another main AI counts as a change too.
+    remote_core.store.set_primary_ai("nas", "codex").await.unwrap();
+    core.watch_ais_once().await;
+    assert_eq!(server.node("nas").await["primary_ai_profile_id"], "nas:codex");
+    assert_eq!(announced(&mut ws).await, once);
+
+    server.get(path).await;
+    core.watch_ais_once().await;
+    assert_eq!(announced(&mut ws).await, (vec![], vec![]));
+
+    // One that is gone is skipped without holding up the rest.
+    server.call(Method::PATCH, "/nodes/nas", json!({"address": "127.0.0.1:1"})).await;
+    core.watch_ais_once().await;
+    assert_eq!(server.profile_ids().await, ids);
 }
 
 #[tokio::test]

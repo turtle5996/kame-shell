@@ -262,6 +262,25 @@ pub(crate) fn is_synced(profile_id: &str) -> bool {
 /// Matches the profiles copied from the node `?1`.
 const SYNCED_FROM_NODE: &str = "substr(id, 1, length(?1) + 1) = ?1 || ':'";
 
+/// Everything that [`Store::sync_remote`] may change about a node.
+async fn synced_state(
+    db: &mut SqliteConnection,
+    id: &str,
+) -> Result<(Vec<AiProfile>, Option<Node>)> {
+    let profiles =
+        sqlx::query(&format!("SELECT * FROM ai_profiles WHERE {SYNCED_FROM_NODE} ORDER BY id"))
+            .bind(id)
+            .try_map(profile)
+            .fetch_all(&mut *db)
+            .await?;
+    let node = sqlx::query("SELECT * FROM nodes WHERE id = ?")
+        .bind(id)
+        .try_map(node)
+        .fetch_optional(&mut *db)
+        .await?;
+    Ok((profiles, node))
+}
+
 impl Store {
     pub fn new(db: SqlitePool, data_dir: PathBuf) -> Self {
         Self { db, data_dir }
@@ -543,15 +562,17 @@ impl Store {
     }
 
     /// Replaces the copies of a node's profiles. `remote` is the node as it
-    /// describes itself, when known.
+    /// describes itself, when known. Returns whether anything is different now.
     pub(crate) async fn sync_remote(
         &self,
         id: &str,
         profiles: Vec<AiProfile>,
         remote: Option<&Node>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let synced_id = |profile: &str| format!("{id}{SYNCED_SEPARATOR}{profile}");
-        let mut tx = self.db.begin().await?;
+        // A transaction that reads first could not write after someone else did.
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        let before = synced_state(&mut tx, id).await?;
         for p in &profiles {
             // `home_dir` is a path on the other machine, so it is left out.
             sqlx::query(
@@ -602,8 +623,9 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         }
+        let changed = synced_state(&mut tx, id).await? != before;
         tx.commit().await?;
-        Ok(())
+        Ok(changed)
     }
 
     /// Forgets another machine and the profiles copied from it. Its projects

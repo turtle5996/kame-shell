@@ -104,6 +104,8 @@ pub struct Core {
     pub(crate) live_sync: live_sync::LiveSync,
     /// Held while looking up and adding servers, so that none is added twice.
     pub(crate) registering: tokio::sync::Mutex<()>,
+    /// Held while attaching AIs, so that none is attached twice, and tracks recent misses.
+    pub(crate) discovering: tokio::sync::Mutex<discovery::State>,
     pub(crate) workers: workers::Workers,
     pub(crate) quotas: quota::Quotas,
     pub(crate) grants: permissions::Grants,
@@ -171,6 +173,7 @@ impl Core {
             failover: Default::default(),
             live_sync: Default::default(),
             registering: Default::default(),
+            discovering: Default::default(),
             workers: Default::default(),
             quotas: Default::default(),
             grants: Default::default(),
@@ -217,6 +220,12 @@ impl Core {
     #[doc(hidden)]
     pub async fn is_google_connected(&self) -> bool {
         google::is_connected(self).await
+    }
+
+    /// Looks for new AIs here and on other nodes right away. For tests.
+    #[doc(hidden)]
+    pub async fn watch_ais_once(&self) {
+        discovery::watch_once(self).await;
     }
 
     /// Runs the Discord voice bridge from another directory than the default one,
@@ -328,6 +337,7 @@ pub async fn serve_also(
     let _releases = release::spawn_check(core.clone());
     let _ai_updates = ai_update::spawn_check(core.clone());
     let _worktrees = worktrees::spawn_watch(core.clone());
+    let _discovery = discovery::spawn_watch(core.clone());
     // Stops when it is dropped.
     let _scheduler = automations::spawn_automation_scheduler(core.clone());
     let _bots = discord_gateway::StopOnDrop(core.clone());
