@@ -1551,6 +1551,28 @@ async fn set_expression_passes_through_custom_model_expressions() {
 }
 
 #[test]
+fn gemini_takes_still_images_on_video_field() {
+    let mut gemini = Gemini::new("m", None);
+    let image = LiveClientMsg::Image {
+        mime_type: "image/png".into(),
+        data: "AAA=".into(),
+        name: Some("photo.png".into()),
+    };
+    assert_eq!(
+        gemini.on_client(image).unwrap(),
+        [json!({"realtimeInput": {"video": {"mimeType": "image/png", "data": "AAA="}}})]
+    );
+    assert_eq!(
+        gemini.show_image("image/jpeg", "AQI=", Some("a.jpg")),
+        [json!({"realtimeInput": {"video": {"mimeType": "image/jpeg", "data": "AQI="}}})]
+    );
+    let mut openai = OpenAi::new("m", None);
+    let shown = openai.show_image("image/png", "AQI=", Some("a.png"));
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0]["type"], "conversation.item.create");
+}
+
+#[test]
 fn gemini_takes_frames_of_the_screen() {
     let mut gemini = Gemini::new("m", None);
     let frame = |mime: &str, data: &str| LiveClientMsg::VideoFrame {
@@ -3889,8 +3911,18 @@ async fn project_files_are_shared_without_leaving_the_project() {
     let shared = ctx.shared_files.lock().unwrap().pop().unwrap();
     assert_eq!((shared.name.as_str(), shared.mime_type.as_str()), ("chart.png", "image/png"));
     assert_eq!((shared.source.as_str(), shared.project.as_deref()), ("ai", Some("kame-shell")));
-    let read = live_file(&server, &ctx, json!({"action": "read", "id": shared.id})).await;
-    assert!(read.unwrap_err().contains("chart.png"));
+    let read = live_file(&server, &ctx, json!({"action": "read", "id": shared.id})).await.unwrap();
+    assert!(read.contains("chart.png"), "{read}");
+    let pending = ctx.pending_images.lock().unwrap().pop().unwrap();
+    assert_eq!((pending.mime_type.as_str(), pending.name.as_deref()), ("image/png", Some("chart.png")));
+
+    // Non-image binary files cannot be viewed directly in live calls.
+    std::fs::write(dir.path().join("docs/archive.zip"), b"PK\x03\x04").unwrap();
+    let args = json!({"action": "share_path", "project": "Kame Shell", "path": "docs/archive.zip"});
+    live_file(&server, &ctx, args).await.unwrap();
+    let zip = ctx.shared_files.lock().unwrap().pop().unwrap();
+    let read_zip = live_file(&server, &ctx, json!({"action": "read", "id": zip.id})).await;
+    assert!(read_zip.unwrap_err().contains("archive.zip"));
 
     // The open project is meant if none is named.
     let args = json!({"action": "share_path", "path": "docs/chart.png"});
@@ -3952,4 +3984,33 @@ async fn only_written_notes_are_announced() {
     assert!(TOOLS.iter().any(|tool| tool.name == LIVE_FILE));
     let text = instructions(&server.core, &ctx, None, None, None).await.unwrap();
     assert!(text.contains(LIVE_FILE), "{text}");
+}
+
+#[tokio::test]
+async fn reading_a_live_box_image_sends_it_to_gemini_before_tool_response() {
+    let mut script = accepting("h1");
+    let args = json!({"action": "read", "name": "screen.png"});
+    script.push((
+        r#""text":"check image""#,
+        vec![json!({"toolCall": {"functionCalls": [{"id": "img-1", "name": LIVE_FILE, "args": args}]}})],
+    ));
+    // First the image arrives on `realtimeInput.video`, then the tool response arrives.
+    script.push((r#""video":{"data":"iVBORw==","mimeType":"image/png"}"#, vec![]));
+    script.push((r#""functionResponses""#, vec![]));
+    let (server, _) = resumable(vec![script]).await;
+    let saved = voice_live_files::save(
+        &server.core,
+        NewFile { name: "screen.png".into(), mime_type: "image/png".into(), source: "user", ..Default::default() },
+        b"\x89PNG".to_vec(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved.mime_type, "image/png");
+
+    let mut client = server.open().await;
+    client.started().await;
+    client.send(json!({"type": "text", "text": "check image"})).await;
+    client.expect(json!({"type": "tool_status", "name": LIVE_FILE, "status": "running"})).await;
+    let done = client.next().await.unwrap();
+    assert_eq!((&done["type"], &done["status"]), (&json!("tool_status"), &json!("done")));
 }

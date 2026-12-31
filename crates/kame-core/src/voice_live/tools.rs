@@ -636,14 +636,41 @@ async fn live_file(core: &AppState, call: &ToolCall, ctx: &LiveContext) -> CoreR
                 .ok_or_else(|| AppError::bad_request("id or name is required"))?;
             let LiveFileDetail { item, text } = find_file(core, &wanted).await?;
             let about = describe_file(&item);
-            match text {
-                Some(text) => {
-                    Ok(format!("{about}\n\n{}", kame_ai::truncate_middle(text, MAX_FILE_TEXT_BYTES)))
-                }
-                None => Err(AppError::bad_request(format!(
-                    "텍스트가 아니거나 512KB보다 커서 내용을 읽을 수 없습니다: {about}"
-                ))),
+            if let Some(text) = text {
+                return Ok(format!("{about}\n\n{}", kame_ai::truncate_middle(text, MAX_FILE_TEXT_BYTES)));
             }
+            let base_mime = base_mime_type(&item.mime_type);
+            if is_inline_live_image(base_mime) {
+                let (_, bytes) = voice_live_files::load(core, &item.id).await?;
+                if bytes.len() > MAX_LIVE_IMAGE_READ_BYTES {
+                    return Err(AppError::bad_request(format!(
+                        "이미지 용량이 커서 직접 불러올 수 없습니다 ({about}). 보관함에서 '통화로 보내기'를 누르면 자동 축소해 보낼 수 있습니다."
+                    )));
+                }
+                use base64::{engine::general_purpose::STANDARD, Engine};
+                ctx.pending_images.lock().unwrap().push(PendingLiveImage {
+                    mime_type: base_mime.to_owned(),
+                    data: STANDARD.encode(&bytes),
+                    name: Some(item.name.clone()),
+                });
+                return Ok(format!(
+                    "이미지를 통화 화면으로 불러왔습니다: {about}. 방금 전달된 이미지를 직접 보고 답하세요."
+                ));
+            }
+            if voice_live_files::is_text(base_mime) {
+                let (_, bytes) = voice_live_files::load(core, &item.id).await?;
+                if !bytes.contains(&0) {
+                    let text = String::from_utf8_lossy(&bytes);
+                    return Ok(format!(
+                        "{about}\n\n{}",
+                        kame_ai::truncate_middle(text.into_owned(), MAX_FILE_TEXT_BYTES)
+                    ));
+                }
+            }
+            Err(AppError::bad_request(format!(
+                "이 파일 형식({})은 통화에서 직접 내용을 열람할 수 없습니다: {about}. 텍스트·마크다운·이미지(PNG/JPEG/WebP) 파일만 직접 확인할 수 있으며, 다른 파일은 보관함의 '프로젝트로 보내기'로 처리할 수 있습니다.",
+                item.mime_type
+            )))
         }
         "save" => {
             let mut name = required("name")?;
@@ -699,8 +726,23 @@ async fn live_file(core: &AppState, call: &ToolCall, ctx: &LiveContext) -> CoreR
     }
 }
 
+const MAX_LIVE_IMAGE_READ_BYTES: usize = 4 * 1024 * 1024;
+
+fn base_mime_type(mime: &str) -> &str {
+    mime.split(';').next().unwrap_or("").trim()
+}
+
+fn is_inline_live_image(mime: &str) -> bool {
+    matches!(mime.to_ascii_lowercase().as_str(), "image/png" | "image/jpeg" | "image/webp")
+}
+
 fn describe_file(item: &LiveFileItem) -> String {
-    let mut about = vec![item.kind.clone(), item.source.clone(), size_text(item.size_bytes)];
+    let mut about = vec![
+        item.kind.clone(),
+        item.mime_type.clone(),
+        item.source.clone(),
+        size_text(item.size_bytes),
+    ];
     about.extend(item.project.as_ref().map(|project| format!("프로젝트 {project}")));
     about.push(format!("ID {}", item.id));
     let title = item.title.as_ref().map(|title| format!(" \"{title}\"")).unwrap_or_default();

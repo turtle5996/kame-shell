@@ -77,7 +77,7 @@ export function StatusBar({
   onOpenLiveFiles,
 }: Props) {
   return (
-    <footer className="flex min-h-10 shrink-0 items-center gap-5 border-t border-line bg-panel px-4 py-2 text-xs text-muted">
+    <footer className="flex min-h-10 shrink-0 flex-wrap items-center gap-x-4 gap-y-1.5 border-t border-line bg-panel px-4 py-2 text-xs text-muted">
       <HubStatus
         link={link}
         mainHost={mainHost}
@@ -86,7 +86,7 @@ export function StatusBar({
         remoteAvailable={remoteAvailable}
         onReconnect={onReconnect}
       />
-      <div className="flex shrink-0 items-center gap-2">
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
         <VoicePill voice={voice} onSettings={onVoiceSettings} />
         <LiveButton
           live={live}
@@ -99,7 +99,7 @@ export function StatusBar({
             type="button"
             title="라이브 보관함: 음성 메모와 파일"
             onClick={onOpenLiveFiles}
-            className="flex items-center gap-1.5 rounded-full border border-line px-2.5 py-0.5 text-text hover:bg-raised"
+            className="flex shrink-0 items-center gap-1.5 rounded-full border border-line px-2.5 py-0.5 whitespace-nowrap text-text hover:bg-raised"
           >
             <ArchiveIcon size={14} />
             보관함
@@ -111,7 +111,7 @@ export function StatusBar({
             type="button"
             title="클릭하면 화면 공유를 끕니다"
             onClick={live.stopScreenShare}
-            className="flex items-center gap-1.5 rounded-full border border-danger/50 bg-danger/10 px-2.5 py-0.5 text-danger hover:bg-danger/20"
+            className="flex shrink-0 items-center gap-1.5 rounded-full border border-danger/50 bg-danger/10 px-2.5 py-0.5 whitespace-nowrap text-danger hover:bg-danger/20"
           >
             <span className="size-1.5 animate-pulse rounded-full bg-danger" />
             화면 공유 중 · 끄기
@@ -208,7 +208,7 @@ export function QuotaSummary({ providers, mode }: QuotaSummaryProps) {
   const highlights = quotaHighlights(providers);
   if (highlights.length === 0) return <span className="text-muted">사용량</span>;
   return (
-    <span className="flex items-center gap-2 whitespace-nowrap">
+    <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5 whitespace-nowrap">
       {highlights.map(({ provider, name, windows }, i) => {
         // The bucket's own label also tells which models of Antigravity are meant.
         const limits = windows.map((w) => `${w.bucket.label} ${quotaDisplayText(w.bucket.remaining_percent, mode)}`);
@@ -259,7 +259,7 @@ function UsagePill({ nodes, mainHost, usage, online, onUsage, onProviders }: Usa
   }, [hostId, online, usage]);
 
   return (
-    <div className="relative ml-auto shrink-0">
+    <div className="relative ml-auto max-w-full shrink-0">
       <button
         ref={trigger}
         type="button"
@@ -315,7 +315,7 @@ function VoicePill({ voice, onSettings }: { voice: Voice; onSettings: () => void
           type="button"
           title={title}
           onClick={onClick}
-          className={`flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 hover:bg-raised ${color}`}
+          className={`flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-0.5 whitespace-nowrap hover:bg-raised ${color}`}
         >
           <Icon size={14} />
           {text}
@@ -358,7 +358,7 @@ function LiveButton({ live, backend, online, onSettings }: LiveButtonProps) {
             : "클릭하면 라이브 통화를 설정합니다"
       }
       onClick={live.active ? live.stop : ready ? () => live.start(backend) : onSettings}
-      className={`flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 hover:bg-raised disabled:opacity-40 ${
+      className={`flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-0.5 whitespace-nowrap hover:bg-raised disabled:opacity-40 ${
         live.active ? "border-shell/50 bg-shell/10 text-shell" : ready ? "border-line text-text" : "border-line"
       }`}
     >

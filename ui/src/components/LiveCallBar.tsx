@@ -290,12 +290,21 @@ export function LiveCallBar({ live, onOpenFiles }: { live: LiveVoice; onOpenFile
 
   useLayoutEffect(() => {
     if (status !== "idle") reclamp();
-  }, [status, collapsed, transcript.length, toolStatus, error, noteRecording, reclamp]);
+  }, [status, collapsed, pinned, transcript.length, toolStatus, error, noteRecording, live.unreadFiles, reclamp]);
 
   useEffect(() => {
     window.addEventListener("resize", reclamp);
     return () => window.removeEventListener("resize", reclamp);
   }, [reclamp]);
+
+  useEffect(() => {
+    if (status === "idle" || typeof ResizeObserver === "undefined") return;
+    const el = barRef.current;
+    if (!el) return;
+    const observer = new ResizeObserver(() => reclamp());
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [status, collapsed, reclamp]);
 
   const onPointerDown = (e: React.PointerEvent<HTMLElement>) => {
     if (pinned || e.button !== 0) return;
@@ -377,7 +386,7 @@ export function LiveCallBar({ live, onOpenFiles }: { live: LiveVoice; onOpenFile
         onPointerMove={onPointerMove}
         onPointerUp={endDrag}
         onPointerCancel={endDrag}
-        className={`live-bar fixed ${positionClass} z-30 flex items-center gap-2 rounded-full border border-line bg-panel/95 py-1.5 pr-1.5 pl-2.5 text-xs shadow-[0_12px_40px_rgb(0_0_0/0.55)] select-none ${
+        className={`live-bar fixed ${positionClass} z-30 flex max-w-[calc(100%-32px)] flex-wrap items-center gap-2 rounded-[20px] border border-line bg-panel/95 py-1.5 pr-1.5 pl-2.5 text-xs shadow-[0_12px_40px_rgb(0_0_0/0.55)] select-none ${
           pinned ? "" : dragging ? "cursor-grabbing" : "cursor-grab"
         }`}
       >
@@ -446,203 +455,229 @@ export function LiveCallBar({ live, onOpenFiles }: { live: LiveVoice; onOpenFile
       onPointerMove={onPointerMove}
       onPointerUp={endDrag}
       onPointerCancel={endDrag}
-      className={`live-bar fixed ${positionClass} z-30 flex w-fit max-w-[min(720px,calc(100%-32px))] items-center gap-2.5 rounded-2xl border border-line bg-panel/95 py-2 pr-2 pl-2.5 text-xs shadow-[0_12px_40px_rgb(0_0_0/0.55)] select-none ${
+      className={`live-bar fixed ${positionClass} z-30 flex w-fit max-w-[min(780px,calc(100%-32px))] flex-col gap-1.5 rounded-2xl border border-line bg-panel/95 p-2 text-xs shadow-[0_12px_40px_rgb(0_0_0/0.55)] select-none ${
         pinned ? "" : dragging ? "cursor-grabbing" : "cursor-grab"
       }`}
     >
-      {!pinned && (
-        <span
-          title="드래그하여 이동 · 더블클릭 시 우측 하단"
-          onDoubleClick={resetPos}
-          className="flex h-6 shrink-0 items-center px-0.5 text-muted/70 hover:text-text"
-        >
-          <GripIcon />
-        </span>
-      )}
-      {!failed && <Meter levels={live.levels} />}
-      {backend && (
-        <span className="shrink-0 rounded-full border border-shell/40 px-2 py-0.5 text-[11px] text-shell">
-          {LIVE_NAMES[backend]}
-        </span>
-      )}
-      {noteRecording && <NoteBadge target={noteTarget} className="text-[11px]" />}
-      {failed ? (
-        <p role="alert" className="selectable min-w-0 cursor-text break-words text-danger">
-          {error}
-        </p>
-      ) : (
-        <div className="min-w-0 flex-1 overflow-hidden">
-          {error && (
-            <p role="alert" className="selectable cursor-text break-words text-danger">
-              {error}
-            </p>
+      <div
+        data-live-bar-controls
+        className="flex min-w-0 flex-wrap items-center justify-between gap-x-2.5 gap-y-1.5"
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          {!pinned && (
+            <span
+              title="드래그하여 이동 · 더블클릭 시 우측 하단"
+              onDoubleClick={resetPos}
+              className="flex h-6 shrink-0 items-center px-0.5 text-muted/70 hover:text-text"
+            >
+              <GripIcon />
+            </span>
           )}
-          {transcript.length === 0 || reconnecting ? (
-            <p role="status" className="text-muted">
-              {status === "connecting" ? (reconnecting ? "재연결 중…" : "연결 중…") : muted ? "음소거됨" : "말씀하세요"}
-            </p>
+          {failed ? (
+            <span className="size-2 shrink-0 rounded-full bg-danger" aria-hidden />
           ) : (
-            transcript.map(({ role, text }, i) => (
-              <p key={i} className={`flex gap-1.5 ${role === "user" ? "text-muted" : "text-text"}`}>
-                <span className="shrink-0">{role === "user" ? "나" : "AI"}</span>
-                {/* Cut off at its start, as the newest words are at the end. */}
-                <span dir="rtl" className="min-w-0 truncate">
-                  <bdi dir="ltr">{text}</bdi>
-                </span>
-              </p>
-            ))
+            <Meter levels={live.levels} />
+          )}
+          {backend && (
+            <span className="shrink-0 rounded-full border border-shell/40 px-2 py-0.5 text-[11px] whitespace-nowrap text-shell">
+              {LIVE_NAMES[backend]}
+            </span>
           )}
         </div>
-      )}
-      {toolStatus && (
-        <span
-          role="status"
-          title={toolStatus}
-          className="max-w-44 shrink-0 truncate rounded-full bg-shell/15 px-2.5 py-0.5 text-shell"
-        >
-          {toolStatus}
-        </span>
-      )}
-      <div className="flex shrink-0 items-center gap-1.5">
-        {!failed && (
-          <button
-            type="button"
-            aria-label="볼륨 조절"
-            aria-expanded={showVolume}
-            title="마이크 · AI 음성 볼륨"
-            onClick={() => {
-              setShowLog(false);
-              setShowVolume((v) => !v);
-            }}
-            className={`grid size-8 place-items-center rounded-full border ${
-              showVolume ? "border-shell/50 text-shell" : "border-line hover:bg-line"
-            }`}
-          >
-            <VolumeIcon muted={voicePercent === 0} />
-          </button>
-        )}
-        <button
-          type="button"
-          aria-expanded={showLog}
-          title="이번 통화의 전체 대화와 도구 실행"
-          onClick={() => {
-            setShowVolume(false);
-            setShowLog(!showLog);
-          }}
-          className={`h-8 rounded-full border px-2.5 ${showLog ? "border-shell/50 text-shell" : "border-line hover:bg-line"}`}
-        >
-          내역
-        </button>
-        {onOpenFiles && (
-          <button
-            type="button"
-            title="라이브 보관함: 음성 메모와 파일"
-            onClick={onOpenFiles}
-            className="flex h-8 items-center gap-1.5 rounded-full border border-line px-2.5 hover:bg-line"
-          >
-            보관함
-            <UnreadFiles count={live.unreadFiles} />
-          </button>
-        )}
-        {failed ? (
-          <>
-            {backend && (
-              <button
-                type="button"
-                onClick={() => live.start(backend)}
-                className="rounded-full border border-line px-3 py-1 hover:bg-line"
-              >
-                다시 걸기
-              </button>
-            )}
-            <button type="button" onClick={live.stop} className="rounded-full px-3 py-1 text-muted hover:bg-raised hover:text-text">
-              닫기
-            </button>
-          </>
-        ) : (
-          <>
+        <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1.5">
+          {!failed && (
             <button
               type="button"
-              aria-label="음소거"
-              aria-pressed={muted}
-              title={`${muted ? "음소거 해제" : "음소거"} (${formatShortcut(micShortcut)})`}
-              onClick={live.toggleMute}
-              className={`grid size-8 place-items-center rounded-full border ${
-                muted ? "border-danger/50 bg-danger/10 text-danger" : "border-line hover:bg-line"
+              aria-label="볼륨 조절"
+              aria-expanded={showVolume}
+              title="마이크 · AI 음성 볼륨"
+              onClick={() => {
+                setShowLog(false);
+                setShowVolume((v) => !v);
+              }}
+              className={`grid size-8 shrink-0 place-items-center rounded-full border ${
+                showVolume ? "border-shell/50 text-shell" : "border-line hover:bg-line"
               }`}
             >
-              <MuteIcon />
+              <VolumeIcon muted={voicePercent === 0} />
             </button>
+          )}
+          <button
+            type="button"
+            aria-expanded={showLog}
+            title="이번 통화의 전체 대화와 도구 실행"
+            onClick={() => {
+              setShowVolume(false);
+              setShowLog(!showLog);
+            }}
+            className={`h-8 shrink-0 rounded-full border px-2.5 whitespace-nowrap ${showLog ? "border-shell/50 text-shell" : "border-line hover:bg-line"}`}
+          >
+            내역
+          </button>
+          {onOpenFiles && (
             <button
               type="button"
-              title={`통화 종료${endShortcut}`}
-              onClick={live.stop}
-              className="flex h-8 items-center gap-1.5 rounded-full bg-red-600 px-3 font-semibold text-white hover:bg-red-500"
+              title="라이브 보관함: 음성 메모와 파일"
+              onClick={onOpenFiles}
+              className="flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-line px-2.5 whitespace-nowrap hover:bg-line"
             >
-              <PhoneIcon size={14} className="rotate-[135deg]" />
-              통화 종료
+              보관함
+              <UnreadFiles count={live.unreadFiles} />
             </button>
-          </>
-        )}
-        {isTauri() && (
-          <button
-            type="button"
-            aria-label="화면 위로 띄우기"
-            title="화면 위로 띄우기"
-            onClick={() => void invoke("overlay_toggle").catch(() => {})}
-            className="grid size-8 shrink-0 place-items-center rounded-full border border-line text-muted hover:bg-line hover:text-text"
-          >
-            <OverlayIcon />
-          </button>
-        )}
-        <div
-          role="group"
-          aria-label="위치 모드"
-          className="flex shrink-0 items-center rounded-full border border-line p-0.5"
-        >
-          <button
-            type="button"
-            aria-label="위치 고정"
-            aria-pressed={pinned}
-            title="위치 고정 (더블클릭 시 우측 하단)"
-            onClick={() => changePinned(true)}
-            onDoubleClick={resetPos}
-            className={`grid size-7 place-items-center rounded-full ${
-              pinned ? "bg-shell/20 text-shell" : "text-muted hover:bg-line hover:text-text"
-            }`}
-          >
-            <PinIcon />
-          </button>
-          <button
-            type="button"
-            aria-label="자유 이동"
-            aria-pressed={!pinned}
-            title="자유 이동 (드래그하여 이동)"
-            onClick={() => changePinned(false)}
-            className={`grid size-7 place-items-center rounded-full ${
-              !pinned ? "bg-shell/20 text-shell" : "text-muted hover:bg-line hover:text-text"
-            }`}
-          >
-            <MoveIcon />
-          </button>
+          )}
+          {failed ? (
+            <div className="flex shrink-0 items-center gap-1.5">
+              {backend && (
+                <button
+                  type="button"
+                  onClick={() => live.start(backend)}
+                  className="h-8 rounded-full border border-line px-3 whitespace-nowrap hover:bg-line"
+                >
+                  다시 걸기
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={live.stop}
+                className="h-8 rounded-full px-3 whitespace-nowrap text-muted hover:bg-raised hover:text-text"
+              >
+                닫기
+              </button>
+            </div>
+          ) : (
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                aria-label="음소거"
+                aria-pressed={muted}
+                title={`${muted ? "음소거 해제" : "음소거"} (${formatShortcut(micShortcut)})`}
+                onClick={live.toggleMute}
+                className={`grid size-8 shrink-0 place-items-center rounded-full border ${
+                  muted ? "border-danger/50 bg-danger/10 text-danger" : "border-line hover:bg-line"
+                }`}
+              >
+                <MuteIcon />
+              </button>
+              <button
+                type="button"
+                title={`통화 종료${endShortcut}`}
+                onClick={live.stop}
+                className="flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-red-600 px-3 font-semibold whitespace-nowrap text-white hover:bg-red-500"
+              >
+                <PhoneIcon size={14} className="rotate-[135deg]" />
+                통화 종료
+              </button>
+            </div>
+          )}
+          <div className="flex shrink-0 items-center gap-1.5">
+            {isTauri() && (
+              <button
+                type="button"
+                aria-label="화면 위로 띄우기"
+                title="화면 위로 띄우기"
+                onClick={() => void invoke("overlay_toggle").catch(() => {})}
+                className="grid size-8 shrink-0 place-items-center rounded-full border border-line text-muted hover:bg-line hover:text-text"
+              >
+                <OverlayIcon />
+              </button>
+            )}
+            <div
+              role="group"
+              aria-label="위치 모드"
+              className="flex shrink-0 items-center rounded-full border border-line p-0.5"
+            >
+              <button
+                type="button"
+                aria-label="위치 고정"
+                aria-pressed={pinned}
+                title="위치 고정 (더블클릭 시 우측 하단)"
+                onClick={() => changePinned(true)}
+                onDoubleClick={resetPos}
+                className={`grid size-7 place-items-center rounded-full ${
+                  pinned ? "bg-shell/20 text-shell" : "text-muted hover:bg-line hover:text-text"
+                }`}
+              >
+                <PinIcon />
+              </button>
+              <button
+                type="button"
+                aria-label="자유 이동"
+                aria-pressed={!pinned}
+                title="자유 이동 (드래그하여 이동)"
+                onClick={() => changePinned(false)}
+                className={`grid size-7 place-items-center rounded-full ${
+                  !pinned ? "bg-shell/20 text-shell" : "text-muted hover:bg-line hover:text-text"
+                }`}
+              >
+                <MoveIcon />
+              </button>
+            </div>
+            <button
+              type="button"
+              aria-label="라이브 통화 접기"
+              title="접기"
+              onClick={() => {
+                setShowLog(false);
+                setShowVolume(false);
+                setCollapsed(true);
+              }}
+              className="grid size-8 shrink-0 place-items-center rounded-full border border-line text-muted hover:bg-line hover:text-text"
+            >
+              <CollapseIcon />
+            </button>
+          </div>
         </div>
-        <button
-          type="button"
-          aria-label="라이브 통화 접기"
-          title="접기"
-          onClick={() => {
-            setShowLog(false);
-            setShowVolume(false);
-            setCollapsed(true);
-          }}
-          className="grid size-8 shrink-0 place-items-center rounded-full border border-line text-muted hover:bg-line hover:text-text"
-        >
-          <CollapseIcon />
-        </button>
+      </div>
+      <div
+        data-live-bar-status
+        className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 border-t border-line/60 px-0.5 pt-1.5"
+      >
+        {failed ? (
+          <p role="alert" className="selectable min-w-0 flex-1 cursor-text break-words text-danger">
+            {error}
+          </p>
+        ) : (
+          <div className="min-w-[min(160px,100%)] flex-1 overflow-hidden">
+            {error && (
+              <p role="alert" className="selectable cursor-text break-words text-danger">
+                {error}
+              </p>
+            )}
+            {transcript.length === 0 || reconnecting ? (
+              <p role="status" className="truncate text-muted">
+                {status === "connecting" ? (reconnecting ? "재연결 중…" : "연결 중…") : muted ? "음소거됨" : "말씀하세요"}
+              </p>
+            ) : (
+              transcript.map(({ role, text }, i) => (
+                <p key={i} className={`flex gap-1.5 ${role === "user" ? "text-muted" : "text-text"}`}>
+                  <span className="shrink-0">{role === "user" ? "나" : "AI"}</span>
+                  {/* Cut off at its start, as the newest words are at the end. */}
+                  <span dir="rtl" className="min-w-0 truncate">
+                    <bdi dir="ltr">{text}</bdi>
+                  </span>
+                </p>
+              ))
+            )}
+          </div>
+        )}
+        {(noteRecording || toolStatus) && (
+          <div className="flex max-w-full flex-wrap items-center gap-1.5">
+            {noteRecording && <NoteBadge target={noteTarget} className="text-[11px]" />}
+            {toolStatus && (
+              <span
+                role="status"
+                title={toolStatus}
+                className="max-w-[min(14rem,100%)] truncate rounded-full bg-shell/15 px-2.5 py-0.5 text-shell"
+              >
+                {toolStatus}
+              </span>
+            )}
+          </div>
+        )}
       </div>
       {showVolume && !failed && (
         <div
-          className={`absolute right-0 w-72 rounded-2xl border border-line bg-panel/95 p-3 shadow-[0_12px_40px_rgb(0_0_0/0.55)] ${
+          className={`absolute right-0 w-72 max-w-[calc(100vw-32px)] rounded-2xl border border-line bg-panel/95 p-3 shadow-[0_12px_40px_rgb(0_0_0/0.55)] ${
             pos === null || pos.y > window.innerHeight * 0.55 ? "bottom-full mb-2" : "top-full mt-2"
           }`}
         >
@@ -682,7 +717,7 @@ export function LiveCallBar({ live, onOpenFiles }: { live: LiveVoice; onOpenFile
       )}
       {showLog && (
         <div
-          className={`selectable absolute right-0 left-0 max-h-80 min-w-80 cursor-text overflow-y-auto rounded-2xl border border-line bg-panel/95 p-3 shadow-[0_12px_40px_rgb(0_0_0/0.55)] ${
+          className={`selectable absolute right-0 left-0 max-h-80 min-w-[min(320px,100%)] cursor-text overflow-y-auto rounded-2xl border border-line bg-panel/95 p-3 shadow-[0_12px_40px_rgb(0_0_0/0.55)] ${
             pos === null || pos.y > window.innerHeight * 0.55 ? "bottom-full mb-2" : "top-full mt-2"
           }`}
         >

@@ -20,6 +20,7 @@ import {
   type ResizeCorner,
 } from "../overlayProtocol";
 import { MAX_OVERLAY_SCALE, MIN_OVERLAY_SCALE } from "../preferences";
+import { MicIcon, MicOffIcon } from "./Icons";
 import type { HitRef } from "./Live2DCanvas";
 import { NoteBadge } from "./NoteBadge";
 import { OrbCanvas, type OrbMood } from "./OrbCanvas";
@@ -191,17 +192,6 @@ function Svg({ children, size = 14 }: { children: ReactNode; size?: number }) {
     </svg>
   );
 }
-const MicOff = () => (
-  <Svg size={12}>
-    <path d="M12 3a3 3 0 0 0-3 3v5a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zM5 11a7 7 0 0 0 14 0M12 18v3" />
-    <path d="M3 3l18 18" />
-  </Svg>
-);
-const Mic = () => (
-  <Svg>
-    <path d="M12 3a3 3 0 0 0-3 3v5a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zM5 11a7 7 0 0 0 14 0M12 18v3" />
-  </Svg>
-);
 
 const dotColor = (s: OverlayState) =>
   s.status === "live" ? "bg-emerald-400" : s.status === "connecting" ? "bg-amber-400" : s.status === "error" ? "bg-danger" : "bg-muted";
@@ -333,18 +323,55 @@ function useClickThrough(on: boolean, hit: HitRef) {
   }, [on, hit]);
 }
 
+/** Shows that the microphone is muted during a call, and unmutes on click. */
+function MutedBadge({ className = "" }: { className?: string }) {
+  return (
+    <button
+      type="button"
+      data-interactive
+      aria-label="음소거 해제"
+      title="마이크 음소거됨 (클릭하여 해제)"
+      onPointerDown={(e) => e.stopPropagation()}
+      onClick={() => send({ type: "toggle_mute" })}
+      className={`pointer-events-auto z-20 grid size-6 shrink-0 place-items-center rounded-full border border-danger/50 bg-[#251b1a]/95 text-danger shadow-sm hover:border-danger/80 hover:bg-[#332322] ${className}`}
+    >
+      <MicOffIcon size={12} />
+    </button>
+  );
+}
+
 /** Shows that the AI sees the screen, and stops it. */
 function SharingBadge({ className = "" }: { className?: string }) {
   return (
     <div
       data-interactive
-      className={`z-20 flex items-center gap-1 rounded-full bg-red-600 py-0.5 pr-0.5 pl-1.5 text-[10px] leading-4 whitespace-nowrap text-white ${className}`}
+      onPointerDown={(e) => e.stopPropagation()}
+      className={`pointer-events-auto z-20 flex shrink-0 items-center gap-1 rounded-full bg-red-600 py-0.5 pr-0.5 pl-1.5 text-[10px] leading-4 whitespace-nowrap text-white ${className}`}
     >
       <span className="size-1.5 animate-pulse rounded-full bg-white" />
       화면 공유 중
       <button type="button" onClick={() => send({ type: "stop_screen_share" })} className="rounded-full bg-black/30 px-1.5 hover:bg-black/50">
         중지
       </button>
+    </div>
+  );
+}
+
+/** Places mute and screen-share badges side by side above the collapsed character. */
+export function OverlayTopBadges({
+  muted,
+  screenSharing,
+  className = "",
+}: {
+  muted: boolean;
+  screenSharing: boolean;
+  className?: string;
+}) {
+  if (!muted && !screenSharing) return null;
+  return (
+    <div data-top-badges className={`pointer-events-none z-30 flex items-center justify-center gap-1 ${className}`}>
+      {muted && <MutedBadge />}
+      {screenSharing && <SharingBadge />}
     </div>
   );
 }
@@ -373,6 +400,7 @@ function Pill({
   const hit: HitRef = useRef(null);
   const pillRef = useRef<HTMLDivElement>(null);
   const orbRef = useRef<HTMLDivElement>(null);
+  const showMuted = (state.status === "live" || state.status === "connecting") && state.muted;
   const isLive2dFull = framing === "full" && state.avatarKind === "live2d" && !!state.avatar;
   const onCharacter = (e: PointerEvent) => hit.current?.(e.clientX, e.clientY) ?? true;
   useEffect(() => {
@@ -448,7 +476,7 @@ function Pill({
             cubismCoreUrl={state.cubismCoreUrl}
           />
         </div>
-        {state.screenSharing && <SharingBadge className="absolute top-1 left-1/2 -translate-x-1/2" />}
+        <OverlayTopBadges muted={showMuted} screenSharing={!!state.screenSharing} className="absolute top-1 left-1/2 -translate-x-1/2" />
         {state.noteRecording && <NoteBadge target={state.noteTarget} className={`${NOTE_ON_PILL} bottom-1`} />}
         <ResizeGrips scale={scale} baseSize={BASE_SIZES.pillFull} onResize={onResize} onResizeEnd={onResizeEnd} />
       </div>
@@ -476,7 +504,7 @@ function Pill({
         <OrbCanvas mood={mood} level={level} size={av} expression={state.expression} dragging={dragging} avatar={state.avatar} avatarKind={state.avatarKind} cubismCoreUrl={state.cubismCoreUrl} />
         <span className={`pointer-events-none absolute right-0 bottom-0 size-2 rounded-full ring-2 ring-[#090c0d] ${dotColor(state)}`} />
       </div>
-      {state.screenSharing && <SharingBadge className="absolute top-0 left-1/2 -translate-x-1/2" />}
+      <OverlayTopBadges muted={showMuted} screenSharing={!!state.screenSharing} className="absolute top-0 left-1/2 -translate-x-1/2" />
       {state.noteRecording && <NoteBadge target={state.noteTarget} className={`${NOTE_ON_PILL} bottom-0`} />}
       <ResizeGrips scale={scale} baseSize={BASE_SIZES.pillBust} onResize={onResize} onResizeEnd={onResizeEnd} />
     </div>
@@ -645,8 +673,9 @@ function Expanded({
         </div>
       </div>
 
-      {(state.screenSharing || state.noteRecording) && (
-        <div className="mx-3 flex items-center gap-1.5">
+      {((active && state.muted) || state.screenSharing || state.noteRecording) && (
+        <div data-top-badges className="mx-3 flex flex-wrap items-center gap-1.5">
+          {active && state.muted && <MutedBadge />}
           {state.screenSharing && <SharingBadge />}
           {state.noteRecording && <NoteBadge target={state.noteTarget} className="text-[10px] leading-4" />}
         </div>
@@ -748,7 +777,7 @@ function Expanded({
           onClick={() => send({ type: "toggle_mute" })}
           className={`grid size-8 place-items-center rounded-full border disabled:opacity-40 ${state.muted ? "border-danger/50 bg-danger/10 text-danger" : "border-line hover:bg-white/10"}`}
         >
-          {state.muted ? <MicOff /> : <Mic />}
+          {state.muted ? <MicOffIcon size={14} /> : <MicIcon size={14} />}
         </button>
       </div>
 

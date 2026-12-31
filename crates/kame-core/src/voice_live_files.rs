@@ -375,7 +375,7 @@ pub(crate) async fn detail(core: &Core, id: &str) -> Result<LiveFileDetail> {
     blocking(core, move |data| find(data, &id)?.detail()).await
 }
 
-async fn load(core: &Core, id: &str) -> Result<(LiveFileItem, Vec<u8>)> {
+pub(crate) async fn load(core: &Core, id: &str) -> Result<(LiveFileItem, Vec<u8>)> {
     let id = id.to_owned();
     blocking(core, move |data| {
         let found = find(data, &id)?;
@@ -504,7 +504,7 @@ fn guess_type(name: &str) -> &'static str {
     }
 }
 
-fn is_text(mime_type: &str) -> bool {
+pub(crate) fn is_text(mime_type: &str) -> bool {
     mime_type.starts_with("text/")
         || mime_type.ends_with("+json")
         || mime_type.ends_with("+xml")

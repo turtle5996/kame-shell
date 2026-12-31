@@ -235,3 +235,22 @@ test("the message to a call has the text of the file, but not all of a long one"
   expect(liveFileNotice(note, "내용")).toMatch(/\n\n내용$/);
   expect(liveFileNotice(note, "a".repeat(30_000)).length).toBeLessThan(20_200);
 });
+
+test("uploads a pasted image and shares it with the call", async () => {
+  const uploaded = item("pasted", { name: "clip.png", kind: "file", source: "user", mime_type: "image/png" });
+  const upload = vi.spyOn(api, "uploadLiveFile").mockResolvedValue(uploaded);
+  const live = { ...idle(), status: "live" as const };
+  await render(live);
+  const dialog = box.querySelector("dialog")!;
+  const event = new Event("paste", { bubbles: true, cancelable: true });
+  Object.defineProperty(event, "clipboardData", {
+    value: { files: [new File(["png"], "clip.png", { type: "image/png" })] },
+  });
+  await act(async () => {
+    dialog.dispatchEvent(event);
+  });
+  await vi.waitFor(() =>
+    expect(live.sendLiveFile).toHaveBeenCalledWith(uploaded, { imageBase64: btoa("png"), mimeType: "image/png" }),
+  );
+  expect(upload).toHaveBeenCalledTimes(1);
+});

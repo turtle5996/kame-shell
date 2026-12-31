@@ -454,7 +454,8 @@ impl Dialect for Gemini {
             LiveClientMsg::Image { mime_type, data, .. } => {
                 STANDARD.decode(&data).map_err(|_| "image data is not valid Base64")?;
                 let mime = if mime_type.trim().is_empty() { "image/png" } else { mime_type.trim() };
-                json!({"media": {"mimeType": mime, "data": data}})
+                // `BidiGenerateContentRealtimeInput` takes still images on `video` (PNG/JPEG/WebP).
+                json!({"video": {"mimeType": mime, "data": data}})
             }
             LiveClientMsg::EndTurn => json!({"audioStreamEnd": true}),
             LiveClientMsg::VideoFrame { mime_type, data } => {
@@ -509,6 +510,11 @@ impl Dialect for Gemini {
             self.canceled.extend(canceled.iter().filter_map(|id| id.as_str()).map(Into::into));
         }
         actions
+    }
+
+    fn show_image(&mut self, mime_type: &str, data: &str, _name: Option<&str>) -> Vec<Value> {
+        let mime = if mime_type.trim().is_empty() { "image/png" } else { mime_type.trim() };
+        vec![json!({"realtimeInput": {"video": {"mimeType": mime, "data": data}}})]
     }
 
     fn tool_result(&mut self, call: &ToolCall, result: &ToolResult) -> Vec<Value> {

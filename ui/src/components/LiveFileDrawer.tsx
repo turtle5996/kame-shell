@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState, type DragEvent, type KeyboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent, type ReactNode } from "react";
 import { api, readBase64 } from "../api";
 import { downloadFile } from "../finder";
 import {
@@ -191,6 +191,13 @@ function Drawer({ onClose, live, projects, nodes }: Omit<Props, "open">) {
     if (!e.nativeEvent.isComposing && e.keyCode !== 229) close();
   };
 
+  const onPaste = (e: ClipboardEvent) => {
+    const files = [...(e.clipboardData?.files ?? [])];
+    if (files.length === 0) return;
+    e.preventDefault();
+    void upload(files);
+  };
+
   const shown = items?.filter((i) => matches(i, filter));
   const selected = items?.find((i) => i.id === selectedId);
 
@@ -200,6 +207,7 @@ function Drawer({ onClose, live, projects, nodes }: Omit<Props, "open">) {
       tabIndex={-1}
       aria-labelledby={titleId}
       onKeyDown={onKeyDown}
+      onPaste={onPaste}
       onCancel={(e) => {
         // The file picker has a cancel event of its own, which bubbles.
         if (e.target !== e.currentTarget) return;
@@ -289,7 +297,7 @@ function Drawer({ onClose, live, projects, nodes }: Omit<Props, "open">) {
               <p className="p-3 text-xs text-muted">{error ? "목록을 불러오지 못했습니다." : "불러오는 중…"}</p>
             ) : shown.length === 0 ? (
               <p className="p-3 text-xs text-muted">
-                {filter === "note" ? "아직 음성 메모가 없습니다." : "아직 파일이 없습니다. 여기로 끌어다 놓아 올릴 수 있습니다."}
+                {filter === "note" ? "아직 음성 메모가 없습니다." : "아직 파일이 없습니다. 여기로 끌어다 놓거나 붙여넣어 올릴 수 있습니다."}
               </p>
             ) : (
               <ul aria-label="보관함 목록" className="flex flex-col gap-1">

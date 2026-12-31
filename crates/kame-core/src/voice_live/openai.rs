@@ -104,6 +104,16 @@ impl OpenAi {
         json!({"type": "conversation.item.create", "item": item})
     }
 
+    fn image_item(mime_type: &str, data: &str, name: Option<&str>) -> Value {
+        let mime = if mime_type.trim().is_empty() { "image/png" } else { mime_type.trim() };
+        let url = format!("data:{mime};base64,{data}");
+        let mut content = vec![json!({"type": "input_image", "image_url": url})];
+        if let Some(n) = name.filter(|s| !s.trim().is_empty()) {
+            content.push(json!({"type": "input_text", "text": format!("(첨부 이미지: {n})")}))
+        }
+        json!({"type": "message", "role": "user", "content": content})
+    }
+
     fn error(&mut self, error: &Value) -> Option<Action> {
         // The user spoke just when a response was asked for, which comes later then.
         if error["code"] == "conversation_already_has_active_response" {
@@ -183,13 +193,7 @@ impl Dialect for OpenAi {
                 if STANDARD.decode(&data).is_err() {
                     return Err("image data is not valid Base64".into());
                 }
-                let mime = if mime_type.trim().is_empty() { "image/png" } else { mime_type.trim() };
-                let url = format!("data:{mime};base64,{data}");
-                let mut content = vec![json!({"type": "input_image", "image_url": url})];
-                if let Some(n) = name.filter(|s| !s.trim().is_empty()) {
-                    content.push(json!({"type": "input_text", "text": format!("(첨부 이미지: {n})")}))
-                }
-                let item = json!({"type": "message", "role": "user", "content": content});
+                let item = Self::image_item(&mime_type, &data, name.as_deref());
                 self.respond_next = true;
                 [Self::add_item(item)].into_iter().chain(self.respond()).collect()
             }
@@ -248,6 +252,10 @@ impl Dialect for OpenAi {
             _ => None,
         };
         action.into_iter().collect()
+    }
+
+    fn show_image(&mut self, mime_type: &str, data: &str, name: Option<&str>) -> Vec<Value> {
+        vec![Self::add_item(Self::image_item(mime_type, data, name))]
     }
 
     fn tool_result(&mut self, call: &ToolCall, result: &ToolResult) -> Vec<Value> {

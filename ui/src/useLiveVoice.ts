@@ -674,7 +674,7 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
   const sendLiveFile = useCallback(
     (file: LiveFileItem, opts: { text?: string | null; imageBase64?: string; mimeType?: string } = {}): boolean => {
       if (opts.imageBase64) {
-        return sendText("", [
+        const sent = call.current?.sendText(liveFileNotice(file, "이미지를 함께 보냈습니다."), [
           {
             kind: "image",
             name: file.name,
@@ -683,13 +683,16 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
             size: file.size_bytes,
           },
         ]);
+        if (!sent) return false;
+        setLog((lines) => [...lines, { kind: "transcript", role: "user", text: `[첨부: ${file.name}]` }]);
+        return true;
       }
       if (!call.current?.sendText(liveFileNotice(file, opts.text))) return false;
       // The whole text would bury the talk.
       setLog((lines) => [...lines, { kind: "transcript", role: "user", text: `[첨부: ${file.name}]` }]);
       return true;
     },
-    [sendText],
+    [],
   );
 
   useEffect(() => {

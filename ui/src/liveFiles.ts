@@ -1,10 +1,8 @@
 import type { LiveFileItem } from "./types";
 
 export const MAX_LIVE_FILE_BYTES = 15 * 1024 * 1024;
-/** Larger pictures are only mentioned in a call, not shown. */
-export const MAX_LIVE_IMAGE_BYTES = 4 * 1024 * 1024;
-/** The server drops the call over a message of more than 1 MB, base64 and JSON included. */
-const MAX_INLINE_BASE64 = 900 * 1024;
+/** Target base64 size for inline call images; larger images are resized to JPEG first. */
+const MAX_INLINE_BASE64 = 1200 * 1024;
 /** All of it stays in the context of the call, which is paid for. */
 const MAX_NOTICE_CHARS = 20_000;
 
@@ -50,7 +48,7 @@ const readBase64 = (blob: Blob) =>
 
 /** A picture as a call can take it, made smaller if needed; null if it cannot be shown. */
 export async function toLiveImage(blob: Blob, mimeType: string): Promise<LiveImage | null> {
-  if (blob.size > MAX_LIVE_IMAGE_BYTES) return null;
+  if (blob.size > MAX_LIVE_FILE_BYTES) return null;
   if (INLINE_IMAGES.has(mimeType) && (blob.size * 4) / 3 <= MAX_INLINE_BASE64) {
     return { imageBase64: await readBase64(blob), mimeType };
   }
