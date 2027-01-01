@@ -1,8 +1,9 @@
 //! Gemini's Live API: <https://ai.google.dev/api/live>.
 
 use super::{
-    socket_url, speaker::Splitter, speech, transcript, Action, Dialect, Tool, ToolCall, ToolResult,
-    SET_EXPRESSION, SILENT_TOOLS, SLOW_TOOLS, TOOLS,
+    catalog::{Tool, SET_EXPRESSION, SILENT_TOOLS, SLOW_TOOLS, TOOLS},
+    dialect::{mime_or, socket_url, speech, transcript, Action, Dialect, ToolCall, ToolResult},
+    speaker::Splitter,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use kame_protocol::{LiveClientMsg, LiveServerMsg, Role};
@@ -14,7 +15,6 @@ use tokio_tungstenite::tungstenite::{client::IntoClientRequest, handshake::clien
 pub const BACKEND: &str = "gemini_live";
 pub const DEFAULT_MODEL: &str = "models/gemini-2.5-flash-native-audio-preview-12-2025";
 pub(super) const SERVER: &str = "https://generativelanguage.googleapis.com";
-/// Puts pictures into words, outside of a call.
 const PATH: &str = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
 /// Models are listed with and without the prefix.
@@ -24,6 +24,10 @@ pub fn model_name(model: &str) -> String {
     } else {
         format!("models/{model}")
     }
+}
+
+fn bare_name(model: &str) -> &str {
+    model.strip_prefix("models/").unwrap_or(model)
 }
 
 pub fn request(base_url: Option<&str>, key: &str) -> Result<Request, String> {
@@ -37,7 +41,7 @@ const BASIC_VOICES: [&str; 8] =
 /// `voice` if `model` can speak with it: only some know the extended library, and
 /// the setup of the others fails with one of its voices.
 pub fn compatible_voice<'a>(model: &str, voice: Option<&'a str>) -> Option<&'a str> {
-    let name = model.strip_prefix("models/").unwrap_or(model);
+    let name = bare_name(model);
     let library = ["gemini-live-1", "gemini-4-live"].iter().any(|m| name.starts_with(m));
     voice.filter(|voice| {
         library || BASIC_VOICES.iter().any(|basic| basic.eq_ignore_ascii_case(voice.trim()))
@@ -99,6 +103,10 @@ pub fn library_voices(reply: &Value, language_prefix: &str) -> Vec<LibraryVoice>
         .collect()
 }
 
+fn voices_failed(error: reqwest::Error) -> String {
+    format!("cannot list the voices of Gemini: {error}")
+}
+
 async fn fetch_language_voices(
     client: &reqwest::Client,
     url: &str,
@@ -106,14 +114,13 @@ async fn fetch_language_voices(
     language_code: &str,
     prefix: &str,
 ) -> Result<Vec<LibraryVoice>, String> {
-    let failed = |e: reqwest::Error| format!("cannot list the voices of Gemini: {e}");
     let reply = client
         .get(url)
         .query(&[("type", "prebuilt"), ("language_code", language_code), ("page_size", "1000")])
         .header("x-goog-api-key", key)
         .send()
         .await
-        .map_err(failed)?;
+        .map_err(voices_failed)?;
     let status = reply.status();
     let body: Value = reply.json().await.unwrap_or_default();
     if !status.is_success() {
@@ -128,14 +135,13 @@ pub async fn list_library_voices(
     base_url: Option<&str>,
     key: &str,
 ) -> Result<Vec<LibraryVoice>, String> {
-    let failed = |e: reqwest::Error| format!("cannot list the voices of Gemini: {e}");
     let url = format!("{}/v1beta/voices", base_url.unwrap_or(SERVER).trim_end_matches('/'));
     let client = reqwest::Client::builder()
         // The key must not follow to another server.
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .build()
-        .map_err(failed)?;
+        .map_err(voices_failed)?;
     let (mut ko, ja) = tokio::try_join!(
         fetch_language_voices(&client, &url, key, "ko-KR", "ko"),
         fetch_language_voices(&client, &url, key, "ja-JP", "ja"),
@@ -147,14 +153,14 @@ pub async fn list_library_voices(
 /// Whether the model takes `languageCode`. Without one, these speak every
 /// language with an American accent; the older ones refuse it and choose themselves.
 fn takes_language(model: &str) -> bool {
-    let name = model.strip_prefix("models/").unwrap_or(model);
+    let name = bare_name(model);
     ["gemini-live-1", "gemini-4-live", "gemini-3.8-live"].iter().any(|m| name.starts_with(m))
 }
 
 /// Whether tools can run while the model goes on talking. It has to be asked for
 /// with the older models, and this one refuses it.
 fn talks_during_tools(model: &str) -> bool {
-    let name = model.strip_prefix("models/").unwrap_or(model);
+    let name = bare_name(model);
     !name.starts_with("gemini-3.1-flash-live")
 }
 
@@ -238,6 +244,14 @@ impl Gemini {
         }
     }
 
+    /// Says the sentences that end with this piece, if TTS does the talking.
+    fn say_piece(&mut self, piece: &str, actions: &mut Vec<Action>) {
+        if let Some(sentences) = &mut self.sentences {
+            let done = sentences.push(piece);
+            self.say(done, actions);
+        }
+    }
+
     /// The end of what there is to say, though no sentence ends there.
     fn say_rest(&mut self, actions: &mut Vec<Action>) {
         let rest = self.sentences.as_mut().and_then(Splitter::flush);
@@ -303,10 +317,7 @@ impl Gemini {
         if !rest.is_empty() {
             self.spoken.push_str(&rest);
             if speak {
-                if let Some(sentences) = &mut self.sentences {
-                    let done = sentences.push(&rest);
-                    self.say(done, actions);
-                }
+                self.say_piece(&rest, actions);
             }
         }
     }
@@ -351,10 +362,7 @@ impl Gemini {
         self.recover(calls, actions);
         if !clean.is_empty() {
             self.spoken.push_str(&clean);
-            if let Some(sentences) = &mut self.sentences {
-                let done = sentences.push(&clean);
-                self.say(done, actions);
-            }
+            self.say_piece(&clean, actions);
         }
         if self.sentences.is_none() {
             let audio = parts.iter().map(|part| &part["inlineData"]);
@@ -380,7 +388,7 @@ impl Gemini {
 /// `thinkingBudget`; newer models (e.g. `gemini-live-1`, `gemini-4-live`)
 /// reject it and expect `thinkingLevel` instead.
 fn thinking_config(model: &str) -> Value {
-    let name = model.strip_prefix("models/").unwrap_or(model);
+    let name = bare_name(model);
     if name.starts_with("gemini-2.5") {
         json!({"thinkingBudget": 0})
     } else {
@@ -454,22 +462,17 @@ impl Dialect for Gemini {
             LiveClientMsg::Text { text } => json!({"text": text}),
             LiveClientMsg::Image { mime_type, data, .. } => {
                 STANDARD.decode(&data).map_err(|_| "image data is not valid Base64")?;
-                let mime = if mime_type.trim().is_empty() { "image/png" } else { mime_type.trim() };
                 // `BidiGenerateContentRealtimeInput` takes still images on `video` (PNG/JPEG/WebP).
-                json!({"video": {"mimeType": mime, "data": data}})
+                json!({"video": {"mimeType": mime_or(&mime_type, "image/png"), "data": data}})
             }
             LiveClientMsg::EndTurn => json!({"audioStreamEnd": true}),
             LiveClientMsg::VideoFrame { mime_type, data } => {
                 STANDARD.decode(&data).map_err(|_| "video data is not valid Base64")?;
-                let mime =
-                    if mime_type.trim().is_empty() { "image/jpeg" } else { mime_type.trim() };
-                json!({"video": {"mimeType": mime, "data": data}})
+                json!({"video": {"mimeType": mime_or(&mime_type, "image/jpeg"), "data": data}})
             }
             LiveClientMsg::Music { .. }
             | LiveClientMsg::ScreenStream { .. }
-            | LiveClientMsg::AvatarInteraction { .. } => {
-                return Ok(Vec::new())
-            }
+            | LiveClientMsg::AvatarInteraction { .. } => return Ok(Vec::new()),
         };
         Ok(vec![json!({"realtimeInput": input})])
     }
@@ -516,7 +519,7 @@ impl Dialect for Gemini {
     }
 
     fn show_image(&mut self, mime_type: &str, data: &str, _name: Option<&str>) -> Vec<Value> {
-        let mime = if mime_type.trim().is_empty() { "image/png" } else { mime_type.trim() };
+        let mime = mime_or(mime_type, "image/png");
         vec![json!({"realtimeInput": {"video": {"mimeType": mime, "data": data}}})]
     }
 
@@ -555,7 +558,9 @@ impl Dialect for Gemini {
     /// and WebSocket pings do not count.
     fn keepalive_event(&self) -> Option<Value> {
         let silence = STANDARD.encode([0u8; 3200]);
-        Some(json!({"realtimeInput": {"audio": {"mimeType": "audio/pcm;rate=16000", "data": silence}}}))
+        Some(
+            json!({"realtimeInput": {"audio": {"mimeType": "audio/pcm;rate=16000", "data": silence}}}),
+        )
     }
 
     fn safe_to_resume(&self) -> bool {

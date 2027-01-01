@@ -191,8 +191,14 @@ mod tests {
 
     #[test]
     fn sentences_end_at_punctuation() {
-        assert_eq!(split(&["안녕하", "세요. 반가", "워요! 네?"]), ["안녕하세요.", "반가워요!", "네?"]);
-        assert_eq!(split(&["好。네！응？음…끝\n다음"]), ["好。", "네！", "응？", "음…", "끝", "다음"]);
+        assert_eq!(
+            split(&["안녕하", "세요. 반가", "워요! 네?"]),
+            ["안녕하세요.", "반가워요!", "네?"]
+        );
+        assert_eq!(
+            split(&["好。네！응？음…끝\n다음"]),
+            ["好。", "네！", "응？", "음…", "끝", "다음"]
+        );
         // Only once it is known what follows.
         let mut splitter = Splitter::default();
         assert!(splitter.push("끝.").is_empty());

@@ -45,7 +45,7 @@ const NOTE_PREFIX: &str = "note:";
 const MARKDOWN: &str = "text/markdown";
 const UNKNOWN_TYPE: &str = "application/octet-stream";
 /// How a note says that it has no target.
-const UNDECIDED: &str = "지정 안 함";
+pub(crate) const UNDECIDED: &str = "지정 안 함";
 
 /// Relative to `/api/v1`.
 pub(crate) fn routes() -> Router<AppState> {
@@ -109,8 +109,7 @@ async fn update(
         }
         let mut part = found.path.clone().into_os_string();
         part.push(format!(".{}.part", new_id()));
-        let written =
-            fs::write(&part, &body.content).and_then(|()| fs::rename(&part, &found.path));
+        let written = fs::write(&part, &body.content).and_then(|()| fs::rename(&part, &found.path));
         if written.is_err() {
             let _ = fs::remove_file(&part);
         }
@@ -121,10 +120,7 @@ async fn update(
     .map(Json)
 }
 
-async fn remove(
-    State(core): State<AppState>,
-    UrlPath(id): UrlPath<String>,
-) -> Result<StatusCode> {
+async fn remove(State(core): State<AppState>, UrlPath(id): UrlPath<String>) -> Result<StatusCode> {
     blocking(&core, move |data| {
         let found = find(data, &id)?;
         fs::remove_file(&found.path).map_err(NodeError::Io)?;
@@ -422,9 +418,8 @@ pub(crate) async fn save(core: &Core, new: NewFile, bytes: Vec<u8>) -> Result<Li
     }
     let name = attachments::safe_name(&new.name);
     let mime_type = type_of(&name, &new.mime_type, &bytes);
-    let title = non_empty(new.title).map(|title| {
-        shorten(&title.split_whitespace().collect::<Vec<_>>().join(" "), TITLE_CHARS)
-    });
+    let title = non_empty(new.title)
+        .map(|title| shorten(&title.split_whitespace().collect::<Vec<_>>().join(" "), TITLE_CHARS));
     let at = now();
     let item = LiveFileItem {
         id: new_id(),
@@ -466,9 +461,8 @@ fn type_of(name: &str, given: &str, bytes: &[u8]) -> String {
         return MARKDOWN.into();
     }
     if given == UNKNOWN_TYPE || (is_text(guess) && !is_text(&given)) {
-        let is_plain = guess == UNKNOWN_TYPE
-            && !bytes.contains(&0)
-            && std::str::from_utf8(bytes).is_ok();
+        let is_plain =
+            guess == UNKNOWN_TYPE && !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok();
         return if is_plain { "text/plain" } else { guess }.into();
     }
     given
@@ -617,9 +611,8 @@ async fn target(
 async fn path_on(core: &Core, node: &Node, file: &Attachment) -> Result<String> {
     let Some(remote) = remote::of(core, &node.id).await? else { return Ok(file.path.clone()) };
     let upload = attachments::to_upload(core, file).await?;
-    let there: Attachment = remote
-        .execute(Method::POST, "/attachments", &upload, remote_exec::UPLOAD_TIMEOUT)
-        .await?;
+    let there: Attachment =
+        remote.execute(Method::POST, "/attachments", &upload, remote_exec::UPLOAD_TIMEOUT).await?;
     Ok(there.path)
 }
 
@@ -637,9 +630,11 @@ fn message(
     };
     let request = match instruction {
         Some(instruction) => format!("사용자 지시: {}", instruction.trim()),
-        None => "별도 지시가 없으니 내용을 확인해 요청 사항이 있으면 정리한 뒤 수행하고, 없으면 핵심을 \
+        None => {
+            "별도 지시가 없으니 내용을 확인해 요청 사항이 있으면 정리한 뒤 수행하고, 없으면 핵심을 \
                  요약해 주세요."
-            .into(),
+                .into()
+        }
     };
     let mut message = format!(
         "[라이브 박스 파일 전달]\n{what}\n{request}\n\n파일 이름: {} ({})\n{place}",
@@ -725,12 +720,22 @@ mod tests {
         fs::write(dir.path().join("secret.md"), "x").unwrap();
         let status = |id: &str| find(dir.path(), id).err().unwrap().status;
         for bad in [
-            "../secret.md", "/etc/passwd", "a/b.md", "..\\secret.md", "a\0.md", "C:a.md", ".md",
-            "a.txt", "a.md.part", "",
+            "../secret.md",
+            "/etc/passwd",
+            "a/b.md",
+            "..\\secret.md",
+            "a\0.md",
+            "C:a.md",
+            ".md",
+            "a.txt",
+            "a.md.part",
+            "",
         ] {
             assert_eq!(status(&format!("note:{bad}")), StatusCode::BAD_REQUEST, "{bad:?}");
         }
-        for unknown in ["note:gone.md", "../secret", "", "x", "00000000-0000-4000-8000-000000000000"] {
+        for unknown in
+            ["note:gone.md", "../secret", "", "x", "00000000-0000-4000-8000-000000000000"]
+        {
             assert_eq!(status(unknown), StatusCode::NOT_FOUND, "{unknown:?}");
         }
         #[cfg(unix)]

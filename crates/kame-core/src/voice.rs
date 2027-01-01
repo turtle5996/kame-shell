@@ -243,7 +243,8 @@ async fn voices(State(core): State<AppState>) -> Result<Json<VoiceList>> {
     tokio::fs::create_dir_all(&dir).await.map_err(VoiceError::Io)?;
     let mut voices = kame_voice::voices(&api_keys(&core).await?, &dir).await;
     if let Ok(settings) = load(&core).await {
-        if let Some(url) = settings.custom_tts_url.as_deref().map(str::trim).filter(|u| !u.is_empty())
+        if let Some(url) =
+            settings.custom_tts_url.as_deref().map(str::trim).filter(|u| !u.is_empty())
         {
             voices.extend(kame_voice::custom_voices(url).await);
         }
@@ -293,14 +294,21 @@ async fn clone_voice(
     Ok(Json(CloneVoiceResponse { voice }))
 }
 
+/// It becomes a part of the address.
+fn check_voice_id(id: &str) -> Result<()> {
+    if id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        Ok(())
+    } else {
+        Err(AppError::bad_request("invalid voice id"))
+    }
+}
+
 async fn delete_voice(
     State(core): State<AppState>,
     UrlPath(id): UrlPath<String>,
 ) -> Result<StatusCode> {
     let url = custom_url(&core).await?;
-    if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
-        return Err(AppError::bad_request("invalid voice id"));
-    }
+    check_voice_id(&id)?;
     kame_voice::custom_delete_voice(&url, &id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -310,15 +318,13 @@ async fn preview_voice(
     UrlPath(id): UrlPath<String>,
 ) -> Result<axum::response::Response> {
     let url = custom_url(&core).await?;
-    if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
-        return Err(AppError::bad_request("invalid voice id"));
-    }
+    check_voice_id(&id)?;
     let (content_type, audio) = kame_voice::custom_voice_preview(&url, &id).await?;
-    Ok(axum::response::Response::builder()
+    axum::response::Response::builder()
         .status(StatusCode::OK)
         .header(axum::http::header::CONTENT_TYPE, content_type)
         .body(axum::body::Body::from(audio))
-        .map_err(|e| AppError::internal(e.to_string()))?)
+        .map_err(|e| AppError::internal(e.to_string()))
 }
 
 /// Where the user puts Piper models.
@@ -326,18 +332,7 @@ pub(crate) fn voices_dir(core: &Core) -> PathBuf {
     core.store.data_dir().join("voices")
 }
 
-/// What is said in a recording, such as a voice message.
-#[allow(dead_code)] // For the Discord gateway.
-pub(crate) async fn transcribe_audio(core: &Core, bytes: &[u8], mime: &str) -> Result<String> {
-    Ok(hear(core, bytes, mime, None).await?.text)
-}
-
-/// The text as audio, with the voice in the settings.
-#[allow(dead_code)] // For the Discord gateway.
-pub(crate) async fn synthesize_speech(core: &Core, text: &str) -> Result<SpeakResponse> {
-    say(core, text, None).await
-}
-
+/// What is said in a recording.
 async fn hear(
     core: &Core,
     audio: &[u8],
@@ -348,6 +343,7 @@ async fn hear(
     Ok(kame_voice::transcribe(&settings, &keys, audio, mime_type, language).await?)
 }
 
+/// The text as audio, with the voice in the settings unless another is given.
 async fn say(core: &Core, text: &str, voice_id: Option<String>) -> Result<SpeakResponse> {
     let (mut settings, keys) = (load(core).await?, api_keys(core).await?);
     settings.voice_id = voice_id.filter(|v| !v.trim().is_empty()).or(settings.voice_id);
@@ -844,10 +840,9 @@ mod tests {
             (200, &json!(true), &json!(true))
         );
 
-        // What messengers call.
-        let text = transcribe_audio(&api.1, b"x", "audio/ogg").await.unwrap();
-        assert_eq!(text, "0 bytes");
-        assert_eq!(synthesize_speech(&api.1, "hi").await.unwrap().backend, "openai_api");
+        let heard = hear(&api.1, b"x", "audio/ogg", None).await.unwrap();
+        assert_eq!(heard.text, "0 bytes");
+        assert_eq!(say(&api.1, "hi", None).await.unwrap().backend, "openai_api");
 
         for (path, body) in [
             ("/voice/transcribe", json!({"audio_base64": "%", "mime_type": "audio/wav"})),

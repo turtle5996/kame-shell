@@ -2,8 +2,23 @@
 //! to the AI of a project. The live model only says when, so that a long
 //! request does not get lost in its summary.
 
-use super::*;
-use std::path::PathBuf;
+use super::{
+    catalog::VOICE_NOTE,
+    dialect::{ToolCall, ToolResult},
+    instructions::INTERACTION_TAG,
+    plain_key,
+    tools::{ask_node, computer_node, find_project, AiChoice, Finished},
+    LiveContext,
+};
+use crate::{
+    discord::shorten,
+    error::{AppError, Result as CoreResult},
+    voice_live_files::{self, UNDECIDED},
+    workers, AppState, Core,
+};
+use kame_protocol::{LiveFileItem, LiveServerMsg, Node, Project, SpawnWorkerRequest};
+use std::{collections::HashMap, path::PathBuf};
+use tokio::sync::mpsc;
 
 /// What the user has to hear once recording begins.
 pub(super) const NOTE_STARTED: &str = "네, md 파일로 기록 시작합니다.";
@@ -50,13 +65,12 @@ impl Note {
     }
 
     fn markdown(&self) -> String {
-        let undecided = "지정 안 함";
         let mut text = format!(
             "# {}\n\n- 기록 시작: {}\n- 대상 프로젝트: {}\n- 대상 노드: {}\n\n## 사용자 발화 원문\n\n",
             self.title.as_deref().unwrap_or("라이브 음성 메모"),
             self.created_at,
-            self.project.as_deref().unwrap_or(undecided),
-            self.node.as_deref().unwrap_or(undecided),
+            self.project.as_deref().unwrap_or(UNDECIDED),
+            self.node.as_deref().unwrap_or(UNDECIDED),
         );
         for (i, (time, said)) in self.lines.iter().enumerate() {
             text.push_str(&format!("{}. [{time}] {said}\n", i + 1));
@@ -91,7 +105,7 @@ impl Dispatch {
         self,
         core: &AppState,
         call: ToolCall,
-        finished: mpsc::UnboundedSender<(ToolCall, ToolResult, Vec<super::PendingLiveImage>)>,
+        finished: mpsc::UnboundedSender<Finished>,
     ) {
         let core = core.clone();
         tokio::spawn(async move {
@@ -175,7 +189,8 @@ impl VoiceNoteRecorder {
     /// Takes down something the user said or typed while recording is active.
     pub(super) async fn heard(&mut self, text: &str) {
         let text = text.trim();
-        if text.is_empty() || text.starts_with(INTERACTION_TAG) || text.starts_with(FILE_SHARE_TAG) {
+        if text.is_empty() || text.starts_with(INTERACTION_TAG) || text.starts_with(FILE_SHARE_TAG)
+        {
             return;
         }
         let Some(note) = &mut self.active else {
@@ -201,15 +216,11 @@ impl VoiceNoteRecorder {
         call: &ToolCall,
         ctx: &LiveContext,
     ) -> NoteOutcome {
-        let optional = |name: &str| {
-            let value = call.arguments[name].as_str().map(str::trim).filter(|v| !v.is_empty());
-            value.map(str::to_owned)
-        };
-        let outcome = match optional("action").map(|action| action.to_lowercase()).as_deref() {
-            Some("start") => self.start(core, ctx, &optional).await,
+        let outcome = match call.optional("action").map(|action| action.to_lowercase()).as_deref() {
+            Some("start") => self.start(core, ctx, call).await,
             Some("pause") => Ok(self.pause()),
             Some("resume") => self.resume().await,
-            Some("send") => self.send(core, ctx, &call.id, &optional).await,
+            Some("send") => self.send(core, ctx, call).await,
             Some("cancel") => Ok(self.cancel().await),
             Some("status") => Ok(self.status()),
             _ => Err(AppError::bad_request(
@@ -234,15 +245,15 @@ impl VoiceNoteRecorder {
         &mut self,
         core: &AppState,
         ctx: &LiveContext,
-        optional: &impl Fn(&str) -> Option<String>,
+        call: &ToolCall,
     ) -> CoreResult<NoteOutcome> {
         let mut note = self.active.clone().unwrap_or_else(|| Note::new(core));
-        if let Some(title) = optional("title") {
+        if let Some(title) = call.optional("title") {
             note.title = Some(one_line(&title));
         }
         let mut unknown = None;
-        if optional("project").is_some() || optional("node").is_some() {
-            let (project, node) = wanted(optional, Some(&note));
+        if call.optional("project").is_some() || call.optional("node").is_some() {
+            let (project, node) = wanted(call, &note);
             // It is fine not to find it yet: sending asks again.
             match resolve(core, ctx, project.as_deref(), node.as_deref()).await {
                 Ok((found_node, found)) => {
@@ -256,7 +267,7 @@ impl VoiceNoteRecorder {
                 }
             }
         }
-        if let Some(extra) = optional("extra") {
+        if let Some(extra) = call.optional("extra") {
             add_extra(&mut note.lines, extra);
         }
         note.save().await.map_err(not_written)?;
@@ -385,10 +396,7 @@ impl VoiceNoteRecorder {
             }
             _ => "기록을 취소하고 메모 파일을 지웠습니다.".into(),
         };
-        NoteOutcome {
-            recording: was_active.then(stopped),
-            ..NoteOutcome::new(text.clone(), text)
-        }
+        NoteOutcome { recording: was_active.then(stopped), ..NoteOutcome::new(text.clone(), text) }
     }
 
     /// Nothing is given up before the note has a place to go to.
@@ -396,10 +404,9 @@ impl VoiceNoteRecorder {
         &mut self,
         core: &AppState,
         ctx: &LiveContext,
-        call_id: &str,
-        optional: &impl Fn(&str) -> Option<String>,
+        call: &ToolCall,
     ) -> CoreResult<NoteOutcome> {
-        let to_worker = match optional("mode").map(|mode| mode.to_lowercase()).as_deref() {
+        let to_worker = match call.optional("mode").map(|mode| mode.to_lowercase()).as_deref() {
             None | Some("chat") => false,
             Some("worker") => true,
             _ => return Err(AppError::bad_request("mode must be chat or worker")),
@@ -412,15 +419,15 @@ impl VoiceNoteRecorder {
                  길게 받아 적으려면 먼저 start로 기록을 시작하고, 짧은 지시는 일반 전달 도구로 보내세요.",
             ));
         };
-        let (project, node) = wanted(optional, Some(earlier));
+        let (project, node) = wanted(call, earlier);
         let (node, project) = resolve(core, ctx, project.as_deref(), node.as_deref()).await?;
-        let choice = AiChoice::of(optional);
+        let choice = AiChoice::of(call);
         if choice.ai.is_some() {
             workers::pick_ai(&node, &core.store.profiles().await?, choice.ai.as_deref())?;
         }
 
         let mut note = earlier.clone();
-        if let Some(extra) = optional("extra") {
+        if let Some(extra) = call.optional("extra") {
             add_extra(&mut note.lines, extra);
         }
         if note.lines.is_empty() {
@@ -428,7 +435,7 @@ impl VoiceNoteRecorder {
                 "보낼 내용이 없습니다. 아직 기록된 사용자 발화가 없으니 내용을 먼저 말해 달라고 하세요.",
             ));
         }
-        if let Some(title) = optional("title") {
+        if let Some(title) = call.optional("title") {
             note.title = Some(one_line(&title));
         }
         note.project = project.as_ref().map(|p| p.name.clone());
@@ -475,7 +482,7 @@ impl VoiceNoteRecorder {
             )
         } else {
             let file = note.file_name();
-            self.sending.insert(call_id.to_owned(), note);
+            self.sending.insert(call.id.clone(), note);
             NoteOutcome {
                 dispatch: Some(Dispatch {
                     node_id: node.id,
@@ -538,13 +545,9 @@ fn add_extra(lines: &mut Vec<Line>, extra: String) {
 }
 
 /// The project and node asked for now, or else those of the note.
-fn wanted(
-    optional: &impl Fn(&str) -> Option<String>,
-    note: Option<&Note>,
-) -> (Option<String>, Option<String>) {
-    let (project, node) = (optional("project"), optional("node"));
-    let (old_project, old_node) =
-        note.map_or((None, None), |note| (note.project.clone(), note.node.clone()));
+fn wanted(call: &ToolCall, note: &Note) -> (Option<String>, Option<String>) {
+    let (project, node) = (call.optional("project"), call.optional("node"));
+    let (old_project, old_node) = (note.project.clone(), note.node.clone());
     // The node of one project says nothing about where another one is.
     let old_node = old_node.filter(|_| project.is_none() || old_project.is_none());
     (project.or(old_project), node.or(old_node))
