@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 kame-ai.workspace = true
+jpeg-decoder = { version = "0.3", default-features = false }
 kame-browser.workspace = true
 kame-node.workspace = true
 kame-protocol.workspace = true

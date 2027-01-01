@@ -2343,6 +2343,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "jpeg-decoder"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00810f1d8b74be64b13dbf3db89ac67740615d6c891f0e7b6179326533011a07"
+
+[[package]]
 name = "js-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2426,6 +2432,7 @@ dependencies = [
  "flate2",
  "futures",
  "iana-time-zone",
+ "jpeg-decoder",
  "kame-ai",
  "kame-browser",
  "kame-node",
@@ -2475,6 +2482,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "camino",
+ "cc",
  "dirs 6.0.0",
  "dunce",
  "gethostname",

@@ -62,6 +62,7 @@ pub async fn run(
 ) -> Result<()> {
     let (action, out) = command.into_action();
     match client.use_computer(node, &action).await? {
+        ComputerUseResult::TextLocations { .. } => bail!("unexpected text search result"),
         ComputerUseResult::Screenshot(shot) => {
             let path = save(&shot, out.as_deref())?;
             let Screenshot { width, height, scale, .. } = shot;

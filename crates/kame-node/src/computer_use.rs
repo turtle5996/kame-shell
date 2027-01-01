@@ -20,6 +20,9 @@ pub trait ComputerUseDriver: Send + Sync {
     async fn screenshot(&self) -> Result<Screenshot> {
         unsupported("screenshot")
     }
+    async fn find_text(&self, _target: &str) -> Result<(Screenshot, Vec<[i32; 2]>)> {
+        unsupported("find_text")
+    }
     async fn list_windows(&self) -> Result<Vec<WindowInfo>> {
         unsupported("list_windows")
     }
@@ -124,6 +127,17 @@ pub async fn execute(
     match action {
         ComputerUseAction::Screenshot => {
             return Ok(ComputerUseResult::Screenshot(driver.screenshot().await?));
+        }
+        ComputerUseAction::FindText { target } => {
+            let target = target.trim();
+            if target.is_empty()
+                || target.chars().count() > 128
+                || target.chars().any(char::is_control)
+            {
+                return Err(NodeError::Invalid("expected a single short label".into()));
+            }
+            let (screenshot, points) = driver.find_text(target).await?;
+            return Ok(ComputerUseResult::TextLocations { screenshot, points });
         }
         ComputerUseAction::ListWindows => {
             return Ok(ComputerUseResult::Windows { windows: driver.list_windows().await? });

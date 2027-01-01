@@ -1025,7 +1025,7 @@ async fn tools_take_an_ai_model_and_effort() {
     };
 
     let text = instructions(&server.core, &ctx, None, None, None).await.unwrap();
-    let line = format!("- {}(ID {}, {}, 메인 호스트): ", node.name, node.id, node.mode);
+    let line = format!("- {}(ID {}, {}, 메인 호스트, {}): ", node.name, node.id, node.mode, node.os);
     let line = text.lines().find(|l| l.starts_with(&line)).expect(&text);
     assert!(line.contains(&format!("{}(ID {}, 기본 모델 ", other.name, other.id)), "{line}");
     assert_eq!(line.matches("메인 AI").count(), 1, "{line}");
@@ -1611,8 +1611,8 @@ async fn the_screen_is_shared_only_while_asked_for() {
             setup(),
             // The frame sent before sharing was started never gets here.
             (r#""text":"go""#, vec![live_stream("s1", "start")]),
-            ("functionResponses", vec![]),
-            (r#""video":{"data":"AQI=""#, vec![live_stream("s2", "stop")]),
+            (r#""video":{"data":"AQI=""#, vec![]),
+            ("functionResponses", vec![live_stream("s2", "stop")]),
             ("functionResponses", vec![]),
             (r#""text":"bye""#, vec![]),
         ],
@@ -1626,8 +1626,8 @@ async fn the_screen_is_shared_only_while_asked_for() {
     client.send(frame("AAA=")).await;
     client.send(json!({"type": "text", "text": "go"})).await;
     client.expect(json!({"type": "screen_stream", "active": true})).await;
-    client.expect(shared("화면 공유 시작")).await;
     client.send(frame("AQI=")).await;
+    client.expect(shared("화면 공유 시작")).await;
     client.expect(json!({"type": "screen_stream", "active": false})).await;
     client.expect(shared("화면 공유 중지")).await;
     client.send(frame("AAA=")).await;
@@ -1644,6 +1644,7 @@ async fn screen_sharing_stops_by_itself() {
         "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
         vec![
             ("functionDeclarations", vec![json!({"setupComplete": {}}), live_stream("s", "start")]),
+            ("video", vec![]),
             ("functionResponses", vec![]),
             ("never", vec![]),
         ],
@@ -1653,8 +1654,29 @@ async fn screen_sharing_stops_by_itself() {
     let mut client = server.open().await;
     assert_eq!(client.next().await.unwrap()["type"], "ready");
     client.expect(json!({"type": "screen_stream", "active": true})).await;
+    client.send(json!({"type":"video_frame", "mime_type":"image/jpeg", "data":"AQI="})).await;
     client.expect(shared("화면 공유 시작")).await;
     client.expect(json!({"type": "screen_stream", "active": false})).await;
+}
+
+#[tokio::test]
+async fn screen_sharing_failure_does_not_announce_success() {
+    let server = Server::start().await;
+    server.configure("gemini_live").await;
+    let base = backend(
+        "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+        vec![
+            ("functionDeclarations", vec![json!({"setupComplete": {}}), live_stream("s", "start")]),
+            (r#""error":"첫 화면"#, vec![]),
+            ("never", vec![]),
+        ],
+    );
+    server.save_key(Provider::Google, base.await).await;
+    let mut client = server.open().await;
+    assert_eq!(client.next().await.unwrap()["type"], "ready");
+    client.expect(json!({"type":"screen_stream", "active":true})).await;
+    client.send(json!({"type":"screen_stream", "active":false})).await;
+    client.expect(shared("첫 화면을 받기 전에 공유가 중단됐습니다.")).await;
 }
 
 #[tokio::test]
@@ -1745,6 +1767,8 @@ struct Desktop {
     log: Arc<std::sync::Mutex<Vec<String>>>,
     /// Screenshots fail.
     blind: bool,
+    labels: Arc<Mutex<VecDeque<Vec<[i32; 2]>>>>,
+    block_search: bool,
 }
 
 impl Desktop {
@@ -1772,6 +1796,27 @@ impl kame_node::ComputerUseDriver for Desktop {
             scale: 2.0,
         })
     }
+    async fn find_text(&self, target: &str) -> kame_node::Result<(Screenshot, Vec<[i32; 2]>)> {
+        self.record(format!("find {target}"))?;
+        if self.block_search {
+            std::future::pending::<()>().await;
+        }
+        self.record("screenshot".into())?;
+        let points = self.labels.lock().unwrap().pop_front().unwrap_or_default();
+        let bytes: &[u8] = if points.is_empty() {
+            include_bytes!("../../tests/fixtures/blank.jpg")
+        } else {
+            include_bytes!("../../tests/fixtures/button.jpg")
+        };
+        let shot = Screenshot {
+            mime_type: "image/jpeg".into(),
+            data_base64: STANDARD.encode(bytes),
+            width: 512,
+            height: 320,
+            scale: 1.0,
+        };
+        Ok((shot, points))
+    }
     async fn open(&self, target: &str) -> kame_node::Result<()> {
         self.record(format!("open {target}"))
     }
@@ -1795,12 +1840,8 @@ impl kame_node::ComputerUseDriver for Desktop {
 /// A core whose machine has [`Desktop`] and allows Computer Use.
 async fn with_desktop(desktop: &Desktop) -> (AppState, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
-    let machine = kame_node::Machine {
-        id: "desk".into(),
-        name: "desk".into(),
-        os: Os::current(),
-        has_gui: true,
-    };
+    let machine =
+        kame_node::Machine { id: "desk".into(), name: "desk".into(), os: Os::Macos, has_gui: true };
     let driver = Box::new(desktop.clone());
     let core =
         Core::open_on(dir.path(), "t".into(), Box::new(NoKeys), &machine, driver).await.unwrap();
@@ -1831,11 +1872,16 @@ async fn quick_actions_go_straight_to_the_desktop() {
             "hotkey cmd+w",
             "screenshot",
             "click 500 50",
+            "screenshot",
+            "screenshot", // Unchanged. Look again without another click.
             "double_click 250 100",
+            "screenshot",
             "screenshot",
         ]
     );
-    assert_eq!(ctx.pending_images.lock().unwrap().len(), 2);
+    assert_eq!(ctx.pending_images.lock().unwrap().len(), 3);
+    let reply = run(json!({"action":"click", "x":250, "y":200})).await.unwrap();
+    assert!(reply.contains("다시 누르지 않았습니다"), "{reply}");
     for bad in [
         json!({"action": "hotkey", "keys": "cmd+q"}),
         json!({"action": "open", "target": "/bin/sh"}),
@@ -1847,7 +1893,130 @@ async fn quick_actions_go_straight_to_the_desktop() {
     }
     core.store.set_computer_use(&core.local_node_id, false).await.unwrap();
     assert!(run(json!({"action": "hotkey", "keys": "enter"})).await.is_err());
-    assert_eq!(desktop.done().len(), 6);
+    assert_eq!(desktop.done().iter().filter(|s| *s != "screenshot").count(), 4);
+}
+
+#[tokio::test]
+async fn live_model_receives_click_frame_before_choosing_its_next_action() {
+    let desktop = Desktop::default();
+    desktop.labels.lock().unwrap().extend([vec![[103, 251]], vec![]]);
+    let (core, dir) = with_desktop(&desktop).await;
+    let server = Server { address: serve(crate::router(core.clone())).await, core, _dir: dir };
+    server.configure("gemini_live").await;
+    let quick = |id, args| {
+        json!({"toolCall":{"functionCalls":[{"id":id,"name":QUICK_ACTION,"args":args}]}})
+    };
+    let base = backend(
+        "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+        vec![
+            setup(),
+            ("go", vec![quick("a", json!({"action":"click","target":"이어하기"}))]),
+            (r#""video":{"data":"/9j/"#, vec![]),
+            ("functionResponses", vec![quick("b", json!({"action":"hotkey","keys":"space"}))]),
+            ("functionResponses", vec![]),
+        ],
+    );
+    server.save_key(Provider::Google, base.await).await;
+    let mut client = server.open().await;
+    assert_eq!(client.next().await.unwrap()["type"], "ready");
+    client.send(json!({"type":"text","text":"go"})).await;
+    for status in ["running", "done", "running", "done"] {
+        let event = client.next().await.unwrap();
+        assert_eq!(event["name"], QUICK_ACTION, "{event}");
+        assert_eq!(event["status"], status, "{event}");
+    }
+    assert_eq!(
+        desktop.done(),
+        ["find 이어하기", "screenshot", "click 103 251", "find 이어하기", "screenshot", "hotkey space"]
+    );
+}
+
+#[tokio::test]
+async fn quick_click_locates_a_label_and_verifies_with_no_task_badge() {
+    let desktop = Desktop::default();
+    let (core, _dir) = with_desktop(&desktop).await;
+    let mut events = core.events.subscribe();
+    let ctx = LiveContext::default();
+    let request =
+        call("click", QUICK_ACTION, json!({"action":"click","target":"이어하기","x":236,"y":260}));
+    let button = [103, 251];
+    // Still present during the first check, gone on the second.
+    desktop.labels.lock().unwrap().extend([vec![button], vec![button], vec![]]);
+    let reply = run_tool(&core, &request, &ctx).await.unwrap();
+    assert!(reply.contains("달라졌습니다"), "{reply}");
+    assert_eq!(
+        desktop.done(),
+        [
+            "find 이어하기",
+            "screenshot",
+            "click 103 251",
+            "find 이어하기",
+            "screenshot",
+            "find 이어하기",
+            "screenshot"
+        ]
+    );
+    assert!(!core.computer_sessions.is_active(&core.local_node_id));
+    let mut pointers = vec![];
+    while let Ok(event) = events.try_recv() {
+        match event {
+            ClientEvent::ComputerStatus { state, .. } => panic!("unexpected badge: {state}"),
+            ClientEvent::ComputerPointer { x, y, .. } => pointers.push((x, y)),
+            _ => {}
+        }
+    }
+    assert_eq!(pointers, [(Some(103), Some(251))]);
+    for (points, why) in [(vec![], "찾지 못해"), (vec![button, [500, 100]], "여러 곳")] {
+        desktop.labels.lock().unwrap().push_back(points);
+        let reply = run_tool(&core, &request, &ctx).await.unwrap();
+        assert!(reply.contains(why), "{reply}");
+    }
+    assert_eq!(desktop.done().iter().filter(|s| s.starts_with("click")).count(), 1);
+}
+
+#[tokio::test]
+async fn quick_click_does_not_repeat_an_unchanged_label_or_fall_back_to_guessed_coordinates() {
+    let desktop = Desktop::default();
+    let (core, _dir) = with_desktop(&desktop).await;
+    let ctx = LiveContext::default();
+    let request = call("click", QUICK_ACTION, json!({"action":"click","target":"설정"}));
+    desktop.labels.lock().unwrap().extend(vec![vec![[103, 251]]; 4]);
+    let reply = run_tool(&core, &request, &ctx).await.unwrap();
+    assert!(reply.contains("그대로"), "{reply}");
+    let reply = run_tool(&core, &request, &ctx).await.unwrap();
+    assert!(reply.contains("다시 누르지"), "{reply}");
+    assert_eq!(desktop.done().iter().filter(|s| s.starts_with("click")).count(), 1);
+    core.store.set_computer_use(&core.local_node_id, false).await.unwrap();
+    let log = desktop.done();
+    assert!(run_tool(&core, &request, &ctx).await.is_err());
+    assert_eq!(desktop.done(), log);
+    assert!(!core.computer_sessions.is_active(&core.local_node_id));
+}
+
+#[tokio::test]
+async fn quick_input_stops_on_interruption_and_leaves_background_tasks_alone() {
+    let desktop = Desktop { block_search: true, ..Default::default() };
+    let (core, _dir) = with_desktop(&desktop).await;
+    let ctx = LiveContext::default();
+    let request = call("click", QUICK_ACTION, json!({"action":"click","target":"설정"}));
+    let (finished, mut results) = mpsc::unbounded_channel();
+    let (interrupt, rx) = watch::channel(());
+    start_tool(&core, request.clone(), ctx.clone(), finished, rx);
+    timeout(Duration::from_secs(2), async {
+        while desktop.done().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    interrupt.send_replace(());
+    assert!(timeout(Duration::from_secs(2), results.recv()).await.unwrap().unwrap().1.is_err());
+    assert!(!core.computer_sessions.is_active(&core.local_node_id));
+    let (task, _guard) =
+        crate::computer_session::ComputerSessions::start(&core, &core.local_node_id, "test");
+    assert!(run_tool(&core, &request, &ctx).await.is_err());
+    assert!(!task.is_aborted());
+    assert_eq!(desktop.done(), ["find 설정"]);
 }
 
 /// A core whose direct computer tasks ask `app` in place of the Gemini API.
@@ -1946,7 +2115,7 @@ async fn flash_actions_are_followed_by_one_screenshot() {
         [
             "screenshot", // to know the size of the screen
             "double_click 500 250",
-            "right_click 0 500",
+            "right_click 0 499", // 1000 denotes the last visible point.
             "scroll 500 250 by 0 -5",
             "scroll 500 250 by 2 100",
             "screenshot",
@@ -2050,7 +2219,7 @@ async fn gemini_flash_runs_computer_tasks_directly() {
     let desktop = Desktop::default();
     let (answer, core, _dir) = run_flash_task(app, &desktop, None).await;
     assert_eq!(answer.unwrap(), "끝났어요");
-    assert_eq!(desktop.done(), ["screenshot", "screenshot", "click 1000 500", "screenshot"]);
+    assert_eq!(desktop.done(), ["screenshot", "screenshot", "click 999 499", "screenshot"]);
     let asked = asked.lock().unwrap().clone();
     assert_eq!(asked.len(), 4);
     assert_eq!(asked[0]["contents"][0]["parts"][0]["text"], "버튼 눌러");

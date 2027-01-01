@@ -54,48 +54,11 @@ pub struct MacDriver;
 #[async_trait]
 impl ComputerUseDriver for MacDriver {
     async fn screenshot(&self) -> Result<Screenshot> {
-        // A private directory, removed with its content on every way out.
-        let dir = tempfile::Builder::new().prefix("kame-screen-").tempdir()?;
-        let jpg_path = dir.path().join("screen.jpg");
-        let mut command = Command::new("/usr/sbin/screencapture");
-        command.args(["-x", "-m", "-t", "jpg"]).arg(&jpg_path);
-        run(command, "").await?;
+        capture(None).await.map(|(screenshot, _)| screenshot)
+    }
 
-        let meta = tokio::fs::metadata(&jpg_path).await.map_err(|_| {
-            NodeError::ComputerUse("no screenshot was taken; is Screen Recording allowed?".into())
-        })?;
-        let size = meta.len();
-        if size > MAX_SCREENSHOT_BYTES {
-            return Err(NodeError::TooLarge { size, limit: MAX_SCREENSHOT_BYTES });
-        }
-        let original = tokio::fs::read(&jpg_path).await?;
-        let unreadable = || NodeError::ComputerUse("screencapture did not write a JPEG".into());
-        let (orig_w, orig_h) = jpeg_size(&original).ok_or_else(unreadable)?;
-        let disp_scale = display_scale(orig_w, orig_h).await?;
-
-        if orig_w.max(orig_h) > MAX_SCREENSHOT_EDGE {
-            let small_path = dir.path().join("small.jpg");
-            if let Some((jpeg, width, height)) =
-                compress_screenshot(&jpg_path, &small_path, orig_w, orig_h).await
-            {
-                let effective_scale = disp_scale * (width as f64 / orig_w as f64);
-                return Ok(Screenshot {
-                    mime_type: "image/jpeg".into(),
-                    data_base64: BASE64_STANDARD.encode(jpeg),
-                    width,
-                    height,
-                    scale: effective_scale,
-                });
-            }
-        }
-
-        Ok(Screenshot {
-            mime_type: "image/jpeg".into(),
-            data_base64: BASE64_STANDARD.encode(original),
-            width: orig_w,
-            height: orig_h,
-            scale: disp_scale,
-        })
+    async fn find_text(&self, target: &str) -> Result<(Screenshot, Vec<[i32; 2]>)> {
+        capture(Some(target.to_owned())).await
     }
 
     async fn list_windows(&self) -> Result<Vec<WindowInfo>> {
@@ -143,6 +106,108 @@ impl ComputerUseDriver for MacDriver {
     async fn hotkey(&self, keys: &[String]) -> Result<()> {
         input(&chord(keys)?).await
     }
+}
+
+// Read text at the original resolution while making the smaller model image.
+async fn capture(label: Option<String>) -> Result<(Screenshot, Vec<[i32; 2]>)> {
+    // A private directory, removed with its content on every way out.
+    let dir = tempfile::Builder::new().prefix("kame-screen-").tempdir()?;
+    let jpg_path = dir.path().join("screen.jpg");
+    let mut command = Command::new("/usr/sbin/screencapture");
+    command.args(["-x", "-m", "-t", "jpg"]).arg(&jpg_path);
+    run(command, "").await?;
+
+    let meta = tokio::fs::metadata(&jpg_path).await.map_err(|_| {
+        NodeError::ComputerUse("no screenshot was taken; is Screen Recording allowed?".into())
+    })?;
+    let size = meta.len();
+    if size > MAX_SCREENSHOT_BYTES {
+        return Err(NodeError::TooLarge { size, limit: MAX_SCREENSHOT_BYTES });
+    }
+    let original = std::sync::Arc::new(tokio::fs::read(&jpg_path).await?);
+    let unreadable = || NodeError::ComputerUse("screencapture did not write a JPEG".into());
+    let (orig_w, orig_h) = jpeg_size(&original).ok_or_else(unreadable)?;
+    let disp_scale = display_scale(orig_w, orig_h).await?;
+
+    let recognize = async {
+        let Some(label) = label else { return Ok(Vec::new()) };
+        let original = original.clone();
+        tokio::task::spawn_blocking(move || find_text(&original, label, orig_w, orig_h, disp_scale))
+            .await
+            .map_err(|e| NodeError::ComputerUse(e.to_string()))?
+    };
+    let encode = async {
+        if orig_w.max(orig_h) > MAX_SCREENSHOT_EDGE {
+            let small_path = dir.path().join("small.jpg");
+            if let Some((jpeg, width, height)) =
+                compress_screenshot(&jpg_path, &small_path, orig_w, orig_h).await
+            {
+                let effective_scale = disp_scale * (width as f64 / orig_w as f64);
+                return Ok(Screenshot {
+                    mime_type: "image/jpeg".into(),
+                    data_base64: BASE64_STANDARD.encode(jpeg),
+                    width,
+                    height,
+                    scale: effective_scale,
+                });
+            }
+        }
+
+        Ok(Screenshot {
+            mime_type: "image/jpeg".into(),
+            data_base64: BASE64_STANDARD.encode(original.as_slice()),
+            width: orig_w,
+            height: orig_h,
+            scale: disp_scale,
+        })
+    };
+    tokio::try_join!(encode, recognize)
+}
+
+fn find_text(
+    bytes: &[u8],
+    label: String,
+    width: u32,
+    height: u32,
+    scale: f64,
+) -> Result<Vec<[i32; 2]>> {
+    use std::ffi::{c_char, CString};
+    extern "C" {
+        fn kame_find_text(
+            bytes: *const u8,
+            len: usize,
+            target: *const c_char,
+            centers: *mut f64,
+        ) -> i32;
+    }
+    let label = CString::new(label).map_err(|_| NodeError::Invalid("invalid label".into()))?;
+    let mut centers = [[0.0f64; 2]; 2];
+    // The synchronous request borrows the JPEG and label and writes at most two pairs.
+    let count = unsafe {
+        kame_find_text(bytes.as_ptr(), bytes.len(), label.as_ptr(), centers.as_mut_ptr().cast())
+    };
+    let failure = |message: &str| NodeError::ComputerUse(message.into());
+    match count {
+        -2 => return Err(failure("글자 인식 신뢰도가 낮아 위치를 확정하지 못했습니다.")),
+        0..=2 => {}
+        _ => return Err(failure("macOS에서 화면 글자를 읽을 수 없습니다.")),
+    }
+    centers[..count as usize]
+        .iter()
+        .map(|&[x, y]| {
+            if !(0.0..1.0).contains(&x)
+                || !(0.0..1.0).contains(&y)
+                || !scale.is_finite()
+                || scale <= 0.0
+            {
+                return Err(failure("invalid text position"));
+            }
+            Ok([
+                (x * width as f64 / scale).round() as i32,
+                (y * height as f64 / scale).round() as i32,
+            ])
+        })
+        .collect()
 }
 
 pub(super) async fn live_frame(max_height: u32) -> Result<Screenshot> {
@@ -200,9 +265,9 @@ async fn display_scale(orig_w: u32, orig_h: u32) -> Result<f64> {
     Ok(scale)
 }
 
-/// Converts a captured PNG into a resized JPEG using macOS `sips`.
+/// Downsamples a captured JPEG using macOS `sips`.
 async fn compress_screenshot(
-    png_path: &std::path::Path,
+    source_path: &std::path::Path,
     jpg_path: &std::path::Path,
     orig_w: u32,
     orig_h: u32,
@@ -217,12 +282,14 @@ async fn compress_screenshot(
         cmd.args(["-Z", &MAX_SCREENSHOT_EDGE.to_string()]);
     }
     cmd.args(["-s", "format", "jpeg", "-s", "formatOptions", JPEG_QUALITY])
-        .arg(png_path)
+        .arg(source_path)
         .arg("--out")
         .arg(jpg_path);
     if let Err(err) = run(cmd, "").await {
         SIPS_FAILED.store(true, Ordering::Relaxed);
-        eprintln!("kame-node: sips JPEG compression failed, falling back to PNG: {err}");
+        eprintln!(
+            "kame-node: sips JPEG compression failed, falling back to the original JPEG: {err}"
+        );
         return None;
     }
     let jpeg = tokio::fs::read(jpg_path).await.ok()?;

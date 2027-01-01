@@ -96,17 +96,15 @@ const FAST_TOOLS: [Tool; 10] = [
     },
 ];
 
-/// Carries out one action named as in [`FAST_TOOLS`]. `screen` is the last
+/// Prepares one action named as in [`FAST_TOOLS`]. `screen` is the last
 /// screenshot's width, height and scale, which positions are taken from.
-/// `show` tells the user's screen what is about to happen.
-async fn perform(
+async fn prepare(
     core: &AppState,
     node_id: &str,
     name: &str,
     arguments: &Value,
     screen: &mut Option<(u32, u32, f64)>,
-    show: bool,
-) -> Result<ComputerUseResult> {
+) -> Result<ComputerUseAction> {
     let text = |key: &str| {
         arguments[key]
             .as_str()
@@ -152,7 +150,10 @@ async fn perform(
                     *screen.insert((shot.width, shot.height, shot.scale))
                 }
             };
-            let point = |at: f64, size: u32| (at / GRID * f64::from(size) / scale).round() as i32;
+            let point = |at: f64, size: u32| {
+                let edge = f64::from(size) / scale;
+                (at / GRID * edge).round().min(edge.ceil() - 1.0) as i32
+            };
             let (x, y) = (point(x, width), point(y, height));
             match name {
                 "double_click" => ComputerUseAction::DoubleClick { x, y },
@@ -168,9 +169,18 @@ async fn perform(
         }
         other => return Err(AppError::bad_request(format!("there is no action `{other}`"))),
     };
-    if show {
-        emit_status(core, node_id, "running", status_of(&action));
-    }
+    Ok(action)
+}
+
+async fn perform(
+    core: &AppState,
+    node_id: &str,
+    name: &str,
+    args: &Value,
+    screen: &mut Option<(u32, u32, f64)>,
+) -> Result<ComputerUseResult> {
+    let action = prepare(core, node_id, name, args, screen).await?;
+    emit_status(core, node_id, "running", status_of(&action));
     let result = routes::computer_action(core, node_id, &action).await?;
     if let ComputerUseResult::Screenshot(shot) = &result {
         *screen = Some((shot.width, shot.height, shot.scale));
@@ -181,7 +191,9 @@ async fn perform(
 /// What the user's screen says while an action runs.
 fn status_of(action: &ComputerUseAction) -> Status {
     let (label, at) = match *action {
-        ComputerUseAction::Screenshot => ("화면 확인 중…", None),
+        ComputerUseAction::Screenshot | ComputerUseAction::FindText { .. } => {
+            ("화면 확인 중…", None)
+        }
         ComputerUseAction::ListWindows => ("창 목록 확인 중…", None),
         ComputerUseAction::Open { .. } => ("여는 중…", None),
         ComputerUseAction::TypeText { .. } => ("입력 중…", None),
@@ -277,83 +289,14 @@ fn describe(result: &ComputerUseResult) -> String {
             let lines: Vec<_> = windows.iter().map(|w| format!("{}: {}", w.app, w.title)).collect();
             kame_ai::truncate_middle(lines.join("\n"), MAX_ANSWER_BYTES)
         }
-        ComputerUseResult::Screenshot(_) | ComputerUseResult::Done => "실행했습니다.".into(),
+        ComputerUseResult::TextLocations { .. }
+        | ComputerUseResult::Screenshot(_)
+        | ComputerUseResult::Done => "실행했습니다.".into(),
     }
 }
 
-/// Shorter settle time for direct live actions when `capture` is requested.
-const QUICK_SETTLE: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 200 });
-const QUICK_ACTIONS: [&str; 9] = [
-    "screenshot",
-    "list_windows",
-    "open",
-    "click",
-    "double_click",
-    "right_click",
-    "scroll",
-    "type",
-    "hotkey",
-];
-
-fn pending_image(shot: &Screenshot) -> PendingLiveImage {
-    PendingLiveImage {
-        mime_type: shot.mime_type.clone(),
-        data: shot.data_base64.clone(),
-        name: Some("screen".into()),
-    }
-}
-
-/// `kame_quick_action`: executes a GUI action directly from the live session,
-/// reusing cached screen dimensions and optionally attaching a fresh screenshot.
-pub(super) async fn quick_action(
-    core: &AppState,
-    node_id: &str,
-    arguments: &Value,
-    cached_screen: Option<(u32, u32, f64)>,
-) -> Result<(String, Option<(u32, u32, f64)>, Option<PendingLiveImage>)> {
-    let name = arguments["action"].as_str().map(str::trim).unwrap_or_default();
-    if !QUICK_ACTIONS.contains(&name) {
-        return Err(AppError::bad_request(
-            "action must be one of: screenshot, list_windows, open, click, double_click, right_click, scroll, type, hotkey",
-        ));
-    }
-    if name == "hotkey" {
-        if let Some(keys) = arguments["keys"].as_str().filter(|keys| quits(keys)) {
-            return Err(AppError::bad_request(format!(
-                "앱 종료 단축키({keys})는 안전을 위해 바로 실행하지 않습니다. 사용자에게 먼저 확인하세요."
-            )));
-        }
-    }
-    let capture = arguments["capture"] == true
-        || arguments["capture"]
-            .as_str()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
-    let mut screen = cached_screen;
-    let result = perform(core, node_id, name, arguments, &mut screen, true).await?;
-    if let ComputerUseResult::Screenshot(shot) = result {
-        return Ok((
-            "현재 화면을 첨부했습니다. 방금 전달된 화면을 보고 다음 동작을 진행하세요.".into(),
-            screen,
-            Some(pending_image(&shot)),
-        ));
-    }
-    let mut image = None;
-    let mut summary = describe(&result);
-    if capture && !matches!(result, ComputerUseResult::Windows { .. }) {
-        tokio::time::sleep(QUICK_SETTLE).await;
-        match screenshot(core, node_id).await {
-            Ok(shot) => {
-                screen = Some((shot.width, shot.height, shot.scale));
-                image = Some(pending_image(&shot));
-                summary = "실행했고, 바뀐 화면을 첨부했습니다.".into();
-            }
-            Err(error) => {
-                tracing::warn!(%node_id, error = %error.message, "quick_action follow-up screenshot failed");
-            }
-        }
-    }
-    Ok((summary, screen, image))
-}
+mod quick;
+pub(super) use quick::{quick_action, QuickState};
 
 /// The API's id for a model that may have been spoken ("Gemini 2.5 Flash"); the
 /// default for a name without a version.
@@ -536,7 +479,7 @@ pub(super) async fn run_task(
                 if !matches!(name, "screenshot" | "list_windows") {
                     approved = false;
                 }
-                perform(core, node_id, name, args, &mut screen, true).await
+                perform(core, node_id, name, args, &mut screen).await
             };
             let response = match performed {
                 Ok(ComputerUseResult::Screenshot(shot)) => {

@@ -9,13 +9,21 @@ use super::*;
 pub(super) fn start_tool(
     core: &AppState,
     call: ToolCall,
-    ctx: LiveContext,
-    finished: mpsc::UnboundedSender<(ToolCall, ToolResult)>,
+    mut ctx: LiveContext,
+    finished: mpsc::UnboundedSender<(ToolCall, ToolResult, Vec<PendingLiveImage>)>,
+    mut interrupt: watch::Receiver<()>,
 ) {
     let core = core.clone();
     tokio::spawn(async move {
-        let result = run_tool(&core, &call, &ctx).await.map_err(|error| error.message);
-        let _ = finished.send((call, result));
+        // A concurrent result must not take this action's frame.
+        ctx.pending_images = Default::default();
+        let result = tokio::select! {
+            biased;
+            _ = interrupt.changed(), if call.name == QUICK_ACTION => Err("조작이 중단됐습니다. 이전 지시를 재시도하지 마세요.".into()),
+            result = run_tool(&core, &call, &ctx) => result.map_err(|error| error.message),
+        };
+        let images = std::mem::take(&mut *ctx.pending_images.lock().unwrap());
+        let _ = finished.send((call, result, images));
     });
 }
 
@@ -127,12 +135,13 @@ pub(super) async fn run_tool(core: &AppState, call: &ToolCall, ctx: &LiveContext
         QUICK_ACTION => {
             let nodes = core.store.nodes().await?;
             let node = computer_node(&nodes, ctx, optional("node").as_deref())?;
-            let cached = ctx.last_screens.lock().unwrap().get(&node.id).copied();
-            let (summary, screen, image) =
-                fast_cu::quick_action(core, &node.id, &call.arguments, cached).await?;
-            if let Some(screen) = screen {
-                ctx.last_screens.lock().unwrap().insert(node.id.clone(), screen);
-            }
+            let mut states = ctx
+                .quick
+                .try_lock()
+                .map_err(|_| AppError::conflict("이전 조작의 결과를 기다리세요."))?;
+            let state = states.entry(node.id.clone()).or_default();
+            let (summary, image) =
+                fast_cu::quick_action(core, node, &call.arguments, state).await?;
             if let Some(image) = image {
                 ctx.pending_images.lock().unwrap().push(image);
             }

@@ -91,7 +91,7 @@ impl Dispatch {
         self,
         core: &AppState,
         call: ToolCall,
-        finished: mpsc::UnboundedSender<(ToolCall, ToolResult)>,
+        finished: mpsc::UnboundedSender<(ToolCall, ToolResult, Vec<super::PendingLiveImage>)>,
     ) {
         let core = core.clone();
         tokio::spawn(async move {
@@ -100,7 +100,7 @@ impl Dispatch {
             let result = result.map_err(|error| {
                 format!("{} (메모 {file}은 남아 있어 다시 보낼 수 있습니다)", error.message)
             });
-            let _ = finished.send((call, result));
+            let _ = finished.send((call, result, Vec::new()));
         });
     }
 }

@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ComputerUseAction {
     Screenshot,
+    /// Inspect one frame without sending input.
+    FindText {
+        target: String,
+    },
     ListWindows,
     /// An http(s) URL in the browser, or an application by name.
     Open {
@@ -44,6 +48,11 @@ pub enum ComputerUseAction {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ComputerUseResult {
     Screenshot(Screenshot),
+    /// Exact matches on this frame in screen points. Two already means ambiguous.
+    TextLocations {
+        screenshot: Screenshot,
+        points: Vec<[i32; 2]>,
+    },
     Windows {
         windows: Vec<WindowInfo>,
     },
@@ -101,6 +110,10 @@ mod tests {
     fn actions_are_tagged_by_type() {
         for (value, action) in [
             (json!({"type": "screenshot"}), ComputerUseAction::Screenshot),
+            (
+                json!({"type": "find_text", "target": "이어하기"}),
+                ComputerUseAction::FindText { target: "이어하기".into() },
+            ),
             (json!({"type": "list_windows"}), ComputerUseAction::ListWindows),
             (
                 json!({"type": "open", "target": "Safari"}),

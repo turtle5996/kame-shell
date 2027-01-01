@@ -23,6 +23,7 @@ pub(crate) struct ComputerSessions {
 
 struct Session {
     task_id: u64,
+    quick: bool,
     cancel: watch::Sender<bool>,
     steer: mpsc::UnboundedSender<String>,
     pending_confirm: Mutex<Option<PendingConfirm>>,
@@ -94,22 +95,43 @@ impl ComputerSessions {
         node_id: &str,
         goal: &str,
     ) -> (SessionHandle, SessionGuard) {
+        Self::begin(core, node_id, Some(goal)).expect("a background task can replace any session")
+    }
+
+    /// A live input is interruptible but has only a transient pointer, no task badge.
+    pub(crate) fn quick(core: &AppState, node_id: &str) -> Result<(SessionHandle, SessionGuard)> {
+        Self::begin(core, node_id, None)
+    }
+
+    fn begin(
+        core: &AppState,
+        node_id: &str,
+        goal: Option<&str>,
+    ) -> Result<(SessionHandle, SessionGuard)> {
         let sessions = &core.computer_sessions;
+        let quick = goal.is_none();
         let task_id = sessions.next_task.fetch_add(1, Ordering::Relaxed);
         let (cancel, canceled) = watch::channel(false);
         let (steer, steered) = mpsc::unbounded_channel();
         let session =
-            Arc::new(Session { task_id, cancel, steer, pending_confirm: Mutex::default() });
-        let old = sessions.active.lock().unwrap().insert(node_id.to_owned(), session.clone());
+            Arc::new(Session { task_id, quick, cancel, steer, pending_confirm: Mutex::default() });
+        let mut active = sessions.active.lock().unwrap();
+        if quick && active.contains_key(node_id) {
+            return Err(AppError::conflict("이미 조작 중입니다. 결과를 기다리세요."));
+        }
+        let old = active.insert(node_id.to_owned(), session.clone());
+        drop(active);
         if let Some(old) = old {
             old.cancel.send_replace(true);
         }
-        let text = Some(crate::discord::shorten(goal, 80));
-        emit_status(core, node_id, "running", Status { text, ..Default::default() });
-        (
+        if let Some(goal) = goal {
+            let text = Some(crate::discord::shorten(goal, 80));
+            emit_status(core, node_id, "running", Status { text, ..Default::default() });
+        }
+        Ok((
             SessionHandle { session, cancel: canceled, steer: steered, instructions: Vec::new() },
             SessionGuard { core: core.clone(), node_id: node_id.to_owned(), task_id },
-        )
+        ))
     }
 
     /// The session of a node, unless it has been told to stop.
@@ -130,7 +152,7 @@ impl ComputerSessions {
 
     /// Hands a new instruction to the task of a node; `false` if there is none.
     pub(crate) fn steer(&self, node_id: &str, instruction: &str) -> bool {
-        self.get(node_id).is_some_and(|s| s.steer.send(instruction.to_owned()).is_ok())
+        self.get(node_id).is_some_and(|s| !s.quick && s.steer.send(instruction.to_owned()).is_ok())
     }
 
     /// Does what the user said, and tells what that was.
@@ -145,7 +167,9 @@ impl ComputerSessions {
             ComputerControl::Abort => {
                 let session = self.get(node_id).ok_or_else(none)?;
                 session.cancel.send_replace(true);
-                emit_status(core, node_id, "aborted", Status::default());
+                if !session.quick {
+                    emit_status(core, node_id, "aborted", Status::default());
+                }
                 Ok("작업을 중단했습니다.")
             }
             ComputerControl::Steer { instruction } => {
@@ -223,9 +247,9 @@ impl Drop for SessionGuard {
         if active.get(&self.node_id).is_none_or(|s| s.task_id != self.task_id) {
             return;
         }
-        let aborted = active.remove(&self.node_id).is_some_and(|s| *s.cancel.borrow());
+        let silent = active.remove(&self.node_id).is_some_and(|s| s.quick || *s.cancel.borrow());
         drop(active);
-        if !aborted {
+        if !silent {
             emit_status(&self.core, &self.node_id, "idle", Status::default());
         }
     }

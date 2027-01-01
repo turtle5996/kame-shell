@@ -390,7 +390,9 @@ fn pointer_event(node_id: &str, action: &ComputerUseAction) -> Option<ClientEven
         ComputerUseAction::Scroll { x, y, .. } => ("scroll", Some(*x), Some(*y), None),
         ComputerUseAction::TypeText { text } => ("type", None, None, preview(text)),
         ComputerUseAction::Hotkey { keys } => ("hotkey", None, None, Some(keys.join("+"))),
-        ComputerUseAction::Screenshot | ComputerUseAction::ListWindows => return None,
+        ComputerUseAction::Screenshot
+        | ComputerUseAction::FindText { .. }
+        | ComputerUseAction::ListWindows => return None,
     };
     Some(ClientEvent::ComputerPointer {
         node_id: node_id.to_string(),
