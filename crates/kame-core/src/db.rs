@@ -119,6 +119,7 @@ mod tests {
             "permission_requests",
             "permission_allowlist",
             "shared_memory",
+            "push_devices",
             "music_playlists",
             "music_playlist_items",
             "deleted_music_playlists",

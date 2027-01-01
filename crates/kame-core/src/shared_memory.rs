@@ -116,7 +116,7 @@ async fn sync(core: &Core) -> Result<SharedMemoryStatus> {
     Ok(SharedMemoryStatus { memory, max_bytes: MAX_BYTES, servers })
 }
 
-type Peer = (String, Result<Remote>);
+pub(crate) type Peer = (String, Result<Remote>);
 
 async fn exchange_all(core: &Core, peers: &[Peer], ours: &SharedMemory) -> Vec<Option<String>> {
     let exchanges = peers.iter().map(async |(_, remote)| match remote {
@@ -134,7 +134,7 @@ async fn exchange(core: &Core, remote: &Remote, ours: &SharedMemory) -> Result<(
 }
 
 /// The registered servers, and the Main Host if it is not one of them.
-async fn peers(core: &Core) -> Result<Vec<Peer>> {
+pub(crate) async fn peers(core: &Core) -> Result<Vec<Peer>> {
     let mut peers = Vec::new();
     let mut known = Vec::new();
     for node in core.store.nodes().await? {

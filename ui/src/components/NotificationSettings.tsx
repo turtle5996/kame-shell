@@ -1,9 +1,10 @@
 import { useEffect, useId, useRef } from "react";
 import { getPreferences, MIN_VOLUME, setPreferences, usePreferences } from "../preferences";
 import { playNotificationSound, SOUNDS } from "../sound";
+import { PushSettings } from "./PushSettings";
 import { BUTTON, Card, Highlight, Row, Switch } from "./SettingsParts";
 
-export function NotificationSettings() {
+export function NotificationSettings({ online, active }: { online: boolean; active: boolean }) {
   const { soundId, soundVolume, soundOnReply, soundOnTask, soundOnlyBackground } = usePreferences();
   const name = useId();
   const slider = useRef<HTMLInputElement>(null);
@@ -104,6 +105,7 @@ export function NotificationSettings() {
           />
         </Row>
       </Card>
+      <PushSettings online={online} active={active} />
     </>
   );
 }

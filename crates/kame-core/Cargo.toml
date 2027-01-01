@@ -27,6 +27,8 @@ serde_json.workspace = true
 portable-pty = "0.9"
 flate2 = "1"
 sha2 = "0.10"
+# Signs for Firebase; `rustls` is built on it as well.
+ring = "0.17"
 sqlx.workspace = true
 tokio.workspace = true
 # TLS for Discord's gateway, with the same roots as `reqwest`.

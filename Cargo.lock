@@ -1227,6 +1227,7 @@ dependencies = [
  "kame-voice",
  "portable-pty",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

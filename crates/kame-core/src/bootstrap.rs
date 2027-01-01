@@ -1,4 +1,4 @@
-use crate::{discovery, ping, store::now, AppState, Store};
+use crate::{discovery, ping, push, store::now, AppState, Store};
 use anyhow::Result;
 use chrono::{Duration, Utc};
 use kame_ai::ProviderFactory;
@@ -79,7 +79,10 @@ pub async fn expire_heartbeats(core: AppState) {
         // Give silent nodes extra grace so a single transient probe failure does not flap offline.
         let expire_cutoff = now - Duration::seconds(HEARTBEAT_TIMEOUT_SECS + 10);
         match core.store.expire_nodes(&core.local_node_id, expire_cutoff).await {
-            Ok(nodes) => nodes.into_iter().for_each(|n| core.emit(ClientEvent::NodeStatus(n))),
+            Ok(nodes) => {
+                push::nodes_offline(&core, &nodes).await;
+                nodes.into_iter().for_each(|n| core.emit(ClientEvent::NodeStatus(n)));
+            }
             Err(error) => tracing::warn!(%error, "heartbeat check failed"),
         }
     }

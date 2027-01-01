@@ -32,6 +32,7 @@ mod persona;
 mod ping;
 mod preview;
 mod project_copy;
+mod push;
 mod quota;
 mod release;
 mod remote;
@@ -97,6 +98,7 @@ pub struct Core {
     pub(crate) slack: SlackAdapter,
     pub(crate) slack_bots: SlackBotManager,
     pub(crate) google: google::GoogleAdapter,
+    pub(crate) push: Arc<push::Push>,
     token: String,
     /// The address it is served on, once it is.
     bound: OnceLock<SocketAddr>,
@@ -169,6 +171,7 @@ impl Core {
             slack: SlackAdapter::new()?,
             slack_bots: Default::default(),
             google: google::GoogleAdapter::new()?,
+            push: Arc::new(push::Push::new()?),
             token,
             bound: OnceLock::new(),
             busy: Mutex::default(),
@@ -209,6 +212,12 @@ impl Core {
         self.google.set_api(base_url);
     }
 
+    /// Sends pushes, and asks for the access to do so, through another server than
+    /// Google's.
+    pub fn set_push_api(&self, base_url: &str) {
+        self.push.set_api(base_url);
+    }
+
     /// What an AI on this server gets from Google. For tests.
     #[doc(hidden)]
     pub async fn ask_google(
@@ -216,6 +225,12 @@ impl Core {
         request: kame_protocol::GoogleRequest,
     ) -> Result<kame_protocol::GoogleReply> {
         Ok(google::ask(self, request).await?)
+    }
+
+    /// Looks for new mail and upcoming events right away. For tests.
+    #[doc(hidden)]
+    pub async fn tell_of_google_once(&self) -> Result<()> {
+        Ok(push::tell_of_google(self).await?)
     }
 
     /// Whether AIs on this server are told about Google. For tests.
@@ -337,6 +352,8 @@ pub async fn serve_also(
     let _shared_memory = shared_memory::spawn_sync(core.clone());
     let _live_sync = live_sync::spawn_sync(core.clone());
     let _google = google::spawn_sync(core.clone());
+    let _push = push::spawn_sync(core.clone());
+    let _google_alerts = push::spawn_google_alerts(core.clone());
     let _releases = release::spawn_check(core.clone());
     let _ai_updates = ai_update::spawn_check(core.clone());
     let _worktrees = worktrees::spawn_watch(core.clone());

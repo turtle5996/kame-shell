@@ -3,6 +3,7 @@
 
 use crate::{
     error::{AppError, Result},
+    push,
     remote::{self, Remote},
     remote_exec::ACTION_TIMEOUT,
     store::{new_id, now},
@@ -149,6 +150,7 @@ async fn add(core: &Core, new: PermissionRequest) -> Result<()> {
     .execute(&core.store.db)
     .await?;
     if added.rows_affected() > 0 {
+        push::permission_requested(core, &new).await;
         core.emit(ClientEvent::PermissionRequested {
             id: new.id,
             session_id: new.session_id,

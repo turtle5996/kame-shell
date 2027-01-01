@@ -3,7 +3,7 @@ use crate::{
     ai_update, attachments, automations, browse, browser, chat, checkpoints, compact, discord, discord_voice,
     discovery,
     error::{AppError, Result},
-    failover, google, live_sync, mesh, overview, pair, permissions, persona, ping, preview, quota, remote,
+    failover, google, live_sync, mesh, overview, pair, permissions, persona, ping, preview, push, quota, remote,
     remote_exec::RemoteFile,
     settings, shared_memory, slack,
     store::{is_synced, non_empty},
@@ -95,6 +95,7 @@ pub fn router(core: AppState) -> Router {
         .merge(shared_memory::routes())
         .merge(checkpoints::routes())
         .merge(permissions::routes())
+        .merge(push::routes())
         .merge(browse::routes())
         .merge(browser::routes())
         .merge(failover::routes())
@@ -699,10 +700,19 @@ async fn list_messages(
 
 async fn post_message(
     State(core): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(body): Json<PostMessage>,
 ) -> Result<Json<PostMessageResponse>> {
-    Ok(Json(chat::send(core, id, body.content, body.attachments).await?))
+    // Dropped with this request if the server that sent it goes away.
+    let _relayed = headers.contains_key(workers::FORWARDED).then(|| core.push.relay(&id));
+    // Phones are told even when the client does not wait for the reply.
+    let reply = tokio::spawn(async move {
+        let reply = chat::send(core.clone(), id, body.content, body.attachments).await?;
+        push::reply_done(&core, &reply.assistant_message).await;
+        Ok::<_, AppError>(reply)
+    });
+    Ok(Json(reply.await.map_err(AppError::internal)??))
 }
 
 async fn notify_session(
@@ -712,7 +722,11 @@ async fn notify_session(
     Json(body): Json<NotifySessionRequest>,
 ) -> Result<Json<Message>> {
     let forwarded = headers.contains_key(workers::FORWARDED);
-    Ok(Json(chat::notify_session(&core, &id, &body.content, forwarded).await?))
+    let message = chat::notify_session(&core, &id, &body.content, forwarded).await?;
+    if !forwarded {
+        push::reply_done(&core, &message).await;
+    }
+    Ok(Json(message))
 }
 
 async fn cancel_reply(

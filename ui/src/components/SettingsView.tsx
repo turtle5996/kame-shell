@@ -83,9 +83,9 @@ const GROUPS = [
       {
         id: "notifications",
         label: "알림",
-        hint: "AI 답변이나 작업이 끝났을 때 들을 알림음을 정합니다.",
+        hint: "알림음과 휴대폰으로 보낼 푸시 알림을 정합니다.",
         icon: "M4 11V7a4 4 0 0 1 8 0v4l1.5 1.5h-11zM6.75 14.5h2.5",
-        terms: ["알림음", "소리", "볼륨", "미리 듣기", "차임", "벨", "핑", "우주 펄스", "답변 완료", "작업 완료", "워커", "백그라운드"],
+        terms: ["알림음", "소리", "볼륨", "미리 듣기", "차임", "벨", "핑", "우주 펄스", "답변 완료", "작업 완료", "워커", "백그라운드", "푸시 알림", "Firebase", "FCM", "서비스 계정", "모바일", "휴대폰"],
       },
       {
         id: "usage",
@@ -298,7 +298,7 @@ export function SettingsView(props: Props) {
     general: () => (
       <GeneralSettings nodes={nodes} online={online} onSetMainHost={context.onSetMainHost} />
     ),
-    notifications: () => <NotificationSettings />,
+    notifications: (active) => <NotificationSettings online={online} active={active} />,
     usage: (active) => (
       <UsageSettings nodes={nodes} profiles={context.profiles} today={context.usage} online={online} active={active} />
     ),

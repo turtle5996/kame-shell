@@ -62,6 +62,8 @@ import type {
   SlackBinding,
   SlackUpdate,
   SpeakResponse,
+  PushReport,
+  PushStatus,
   TelegramBinding,
   TelegramUpdate,
   TranscribeResponse,
@@ -798,6 +800,10 @@ export const api = {
     call<DiscordBinding>("PUT", `/integrations/discord/${encodeURIComponent(nodeId)}`, update),
   testDiscord: (nodeId: string) =>
     call<ProviderTest>("POST", `/integrations/discord/${encodeURIComponent(nodeId)}/test`),
+  pushStatus: () => call<PushStatus>("GET", "/push/status"),
+  savePushConfig: (json: string) => call<unknown>("POST", "/push/config", { service_account_json: json }),
+  deletePushConfig: () => call<unknown>("DELETE", "/push/config"),
+  testPush: () => call<PushReport>("POST", "/push/test"),
   telegramBindings: () => call<TelegramBinding[]>("GET", "/integrations/telegram"),
   saveTelegram: (nodeId: string, update: TelegramUpdate) =>
     call<TelegramBinding>("PUT", `/integrations/telegram/${encodeURIComponent(nodeId)}`, update),
