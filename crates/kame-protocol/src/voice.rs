@@ -319,7 +319,7 @@ pub enum LiveClientMsg {
     #[serde(rename = "avatar_interaction")]
     AvatarInteraction { kind: String },
     Music {
-        /// `ended`, `next`, `pause`, `resume`, `stop`, `volume`, or `play_playlist`.
+        /// `ended`, `next`, `pause`, `resume`, `stop`, `volume`, `autoplay`, or `play_playlist`.
         action: String,
         #[serde(default)]
         track_id: Option<String>,
@@ -329,6 +329,8 @@ pub enum LiveClientMsg {
         shuffle: Option<bool>,
         #[serde(default)]
         volume: Option<f32>,
+        #[serde(default)]
+        autoplay: Option<bool>,
     },
 }
 
@@ -371,7 +373,7 @@ pub enum LiveServerMsg {
     FileAdded { file: LiveFileItem },
     /// Controls YouTube Music playback mixed on the client alongside live voice.
     Music {
-        /// `play`, `pause`, `resume`, `stop` or `volume`.
+        /// `play`, `pause`, `resume`, `stop`, `autoplay` or `volume`.
         action: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         track_id: Option<String>,
@@ -383,6 +385,8 @@ pub enum LiveServerMsg {
         duration_secs: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         volume: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        autoplay: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         url: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
