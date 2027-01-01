@@ -114,6 +114,7 @@ pub fn router(core: AppState) -> Router {
         .merge(voice::routes())
         .merge(voice_live_log::routes())
         .merge(voice_live_files::routes())
+        .merge(voice_live::music::routes())
         .merge(live_sync::routes())
         .route("/sessions", get(list_sessions).post(create_session))
         .route("/sessions/{id}", get(get_session).delete(delete_session))
@@ -172,6 +173,7 @@ async fn authenticate(
             || path == preview::PATH
             || path.starts_with("/api/v1/attachments/")
             || (path.starts_with("/api/v1/voice/live/files/") && path.ends_with("/download"))
+            || (path.starts_with("/api/v1/voice/live/music/") && path.ends_with("/stream"))
             || (path.starts_with("/api/v1/nodes/") && path.ends_with("/files/download"))))
     .then(|| Query::<TokenQuery>::try_from_uri(request.uri()).ok()?.0.token)
     .flatten();

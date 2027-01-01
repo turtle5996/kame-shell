@@ -357,6 +357,21 @@ pub enum LiveServerMsg {
     /// A note was written to the Live Box, or the AI put a file there. A note that
     /// is written again is announced again, with the same id.
     FileAdded { file: LiveFileItem },
+    /// Controls YouTube Music playback mixed on the client alongside live voice.
+    Music {
+        /// `play`, `pause`, `resume`, `stop` or `volume`.
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        track_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_secs: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        volume: Option<f32>,
+    },
     /// The call was ended cleanly (for example, the AI hung up when asked).
     Ended,
     /// The connection is closed afterwards if it cannot go on.

@@ -4,6 +4,7 @@
 
 mod fast_cu;
 pub(crate) mod gemini;
+pub(crate) mod music;
 mod notes;
 mod openai;
 mod speaker;
@@ -148,6 +149,7 @@ const GOOGLE_EVENT: &str = "kame_google_event";
 const GOOGLE_MAIL: &str = "kame_google_mail";
 const VOICE_NOTE: &str = "kame_voice_note";
 const LIVE_FILE: &str = "kame_live_file";
+const MUSIC: &str = "kame_music";
 /// Screen sharing that was forgotten about stops by itself.
 const SCREEN_STREAM_MAX_DURATION: Duration =
     if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(600) };
@@ -351,7 +353,7 @@ struct Tool {
     parameters: &'static [(&'static str, &'static str, bool)],
 }
 
-const TOOLS: [Tool; 23] = [
+const TOOLS: [Tool; 24] = [
     Tool {
         name: ASK_NODE,
         description: "클러스터의 다른 서버(노드)에 있는 AI에게 메시지나 명령을 보내고 답을 받는다. \
@@ -714,6 +716,18 @@ const TOOLS: [Tool; 23] = [
             ("mime_type", "save: 파일 형식. 생략하면 이름으로 정한다.", false),
             ("project", "share_path: 프로젝트의 이름 또는 ID. 생략하면 열려 있는 프로젝트", false),
             ("path", "share_path: 프로젝트 폴더 기준의 상대 경로. 필수", false),
+        ],
+    },
+    Tool {
+        name: MUSIC,
+        description:
+            "유튜브 뮤직(YouTube)에서 노래를 검색해 현재 통화 오디오와 같은 경로로 재생·제어한다. \
+             play: query에 곡 제목, 가수, 또는 유튜브 URL을 넣어 재생한다. \
+             pause: 일시 정지, resume: 다시 재생, stop: 정지, volume: 볼륨 조절(0~100).",
+        parameters: &[
+            ("action", "play, pause, resume, stop, volume 중 하나", true),
+            ("query", "play: 검색할 곡 제목·가수 또는 YouTube/YouTube Music URL", false),
+            ("volume", "volume: 0~100 사이의 숫자", false),
         ],
     },
 ];
@@ -1537,6 +1551,9 @@ async fn instructions(
          {LIVE_STREAM}은 사용자가 화면을 같이 보자고 분명히 요청했을 때만 `start`하고, 그만 보자고 하면 \
          `stop`한다. 공유 화면의 작은 코드·글자를 정확히 읽거나 GUI 앱을 조작할 때는 계속 \
          {COMPUTER_TASK}를 쓴다. \
+         음악({MUSIC}): 사용자가 노래나 배경음악을 틀어 달라고 하면 {MUSIC}(action=\"play\", query=...)를 호출하고, \
+         잠시 멈추라거나 다시 틀어 달라거나 끄라거나 볼륨을 조절하라고 하면 각각 `pause`, `resume`, `stop`, `volume`을 \
+         호출한다. 곡은 현재 통화 서버에서 직접 찾아 같은 오디오 출력으로 믹싱(말할 때 자동 덕킹)되어 재생된다. \
          화면에는 너의 캐릭터 아바타가 표시된다. 아바타나 화면이 없다고 말하지 말고, 대화하는 동안 \
          감정과 분위기에 맞춰 {SET_EXPRESSION} 도구로 표정을 자연스럽게 바꿔라(예: 반갑거나 칭찬할 때 \
          웃음·기쁨, 놀라운 소식에 놀람, 고민하거나 설명할 때 생각·진지, 농담·장난에 웃음·부끄러움, \
@@ -1913,6 +1930,127 @@ async fn converse(
                                 name: LIVE_STREAM.into(),
                                 status: "done".into(),
                                 summary: Some(summary.into()),
+                            }
+                        }
+                        Action::Call(call) if call.name == MUSIC => {
+                            log.add("tool", Some("call"), Some(MUSIC), &asked(&call)).await;
+                            let action = call.arguments["action"]
+                                .as_str()
+                                .map(str::trim)
+                                .unwrap_or_default()
+                                .to_ascii_lowercase();
+                            let (result, summary, msg): (ToolResult, String, Option<LiveServerMsg>) = match action.as_str() {
+                                "play" => {
+                                    let query = call.arguments["query"]
+                                        .as_str()
+                                        .map(str::trim)
+                                        .unwrap_or_default();
+                                    match music::resolve_and_register(query).await {
+                                        Ok(track) => {
+                                            let label = match &track.channel {
+                                                Some(ch) => format!("{} — {}", track.title, ch),
+                                                None => track.title.clone(),
+                                            };
+                                            (
+                                                Ok(format!("'{label}' 재생을 시작했습니다.")),
+                                                format!("재생: {}", track.title),
+                                                Some(LiveServerMsg::Music {
+                                                    action: "play".into(),
+                                                    track_id: Some(track.id),
+                                                    title: Some(track.title),
+                                                    channel: track.channel,
+                                                    duration_secs: track.duration_secs,
+                                                    volume: None,
+                                                }),
+                                            )
+                                        }
+                                        Err(err) => (Err(err.message.clone()), err.message, None),
+                                    }
+                                }
+                                "pause" => (
+                                    Ok("음악을 일시 정지했습니다.".to_owned()),
+                                    "음악 일시 정지".to_owned(),
+                                    Some(LiveServerMsg::Music {
+                                        action: "pause".into(),
+                                        track_id: None,
+                                        title: None,
+                                        channel: None,
+                                        duration_secs: None,
+                                        volume: None,
+                                    }),
+                                ),
+                                "resume" => (
+                                    Ok("음악을 다시 재생합니다.".to_owned()),
+                                    "음악 다시 재생".to_owned(),
+                                    Some(LiveServerMsg::Music {
+                                        action: "resume".into(),
+                                        track_id: None,
+                                        title: None,
+                                        channel: None,
+                                        duration_secs: None,
+                                        volume: None,
+                                    }),
+                                ),
+                                "stop" => (
+                                    Ok("음악을 정지했습니다.".to_owned()),
+                                    "음악 정지".to_owned(),
+                                    Some(LiveServerMsg::Music {
+                                        action: "stop".into(),
+                                        track_id: None,
+                                        title: None,
+                                        channel: None,
+                                        duration_secs: None,
+                                        volume: None,
+                                    }),
+                                ),
+                                "volume" => {
+                                    let raw = call.arguments["volume"]
+                                        .as_f64()
+                                        .or_else(|| {
+                                            call.arguments["volume"]
+                                                .as_str()
+                                                .and_then(|s| s.trim().trim_end_matches('%').parse::<f64>().ok())
+                                        });
+                                    match raw {
+                                        Some(v) => {
+                                            let clamped = (v.clamp(0.0, 100.0) / 100.0) as f32;
+                                            let pct = (clamped * 100.0).round() as u32;
+                                            (
+                                                Ok(format!("음악 볼륨을 {pct}%로 조절했습니다.")),
+                                                format!("볼륨 {pct}%"),
+                                                Some(LiveServerMsg::Music {
+                                                    action: "volume".into(),
+                                                    track_id: None,
+                                                    title: None,
+                                                    channel: None,
+                                                    duration_secs: None,
+                                                    volume: Some(clamped),
+                                                }),
+                                            )
+                                        }
+                                        None => {
+                                            let err = "volume은 0~100 사이의 숫자여야 합니다.".to_owned();
+                                            (Err(err.clone()), err, None)
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    let err = "action은 play, pause, resume, stop, volume 중 하나여야 합니다.".to_owned();
+                                    (Err(err.clone()), err, None)
+                                }
+                            };
+                            let (Ok(text) | Err(text)) = &result;
+                            log.add("tool", Some("result"), Some(MUSIC), text).await;
+                            for event in answer(&mut *current.dialect, &call, &result, recovered) {
+                                upstream.send(service, event).await;
+                            }
+                            if let Some(message) = msg {
+                                let _ = tell(client, message).await;
+                            }
+                            LiveServerMsg::ToolStatus {
+                                name: MUSIC.into(),
+                                status: "done".into(),
+                                summary: Some(shorten(&summary, MAX_SUMMARY_CHARS)),
                             }
                         }
                         Action::Call(call) if call.name == VOICE_NOTE => {

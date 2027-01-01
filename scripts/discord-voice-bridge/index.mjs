@@ -7,6 +7,8 @@
 // its stdin is closed, which works on every platform and if kame-core crashes.
 
 import { once } from 'node:events';
+import http from 'node:http';
+import https from 'node:https';
 import { Readable } from 'node:stream';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
@@ -23,10 +25,12 @@ import { Client, Events, GatewayIntentBits } from 'discord.js';
 import prism from 'prism-media';
 import {
   SPEECH_RATE,
-  createLiveAudioBuffer,
+  createAudioMixer,
+  createSpeechAgc,
   encodeWav,
   kameApi,
   liveWsUrl,
+  musicStreamUrl,
   pcmFrames,
   pcmMillis,
   splitText,
@@ -95,7 +99,8 @@ let sessionId = process.env.SESSION_ID?.trim() || null;
 let leaving = false;
 let liveMode = false;
 let liveWs = null;
-const liveAudio = createLiveAudioBuffer({
+let musicRequest = null;
+const mixer = createAudioMixer({
   onStart: (stream) => {
     if (leaving) {
       stream.destroy();
@@ -105,11 +110,87 @@ const liveAudio = createLiveAudioBuffer({
   },
 });
 
+function stopMusicStream() {
+  if (musicRequest) {
+    try {
+      musicRequest.destroy();
+    } catch {
+      // Already destroyed.
+    }
+    musicRequest = null;
+  }
+  mixer.clearMusic();
+}
+
+function handleMusicEvent(msg) {
+  switch (msg.action) {
+    case 'play': {
+      stopMusicStream();
+      if (!msg.track_id || leaving) return;
+      const url = new URL(musicStreamUrl(KAME_URL, KAME_TOKEN, msg.track_id, 'pcm'));
+      const transport = url.protocol === 'https:' ? https : http;
+      mixer.setMusicPaused(false);
+      mixer.setMusicActive(true);
+      const req = transport.get(url, (res) => {
+        if (res.statusCode !== 200) {
+          log('music stream failed', `status ${res.statusCode}`);
+          res.resume();
+          if (musicRequest === req) stopMusicStream();
+          return;
+        }
+        let carry = Buffer.alloc(0);
+        res.on('data', (chunk) => {
+          if (leaving || musicRequest !== req) return;
+          const combined = carry.length > 0 ? Buffer.concat([carry, chunk]) : chunk;
+          const usable = combined.length - (combined.length % 4);
+          carry = combined.subarray(usable);
+          if (usable > 0) mixer.pushMusic(combined.subarray(0, usable));
+        });
+        res.on('end', () => {
+          if (musicRequest === req) {
+            musicRequest = null;
+            mixer.setMusicActive(false);
+          }
+        });
+        res.on('error', (error) => {
+          log('music stream error', error);
+          if (musicRequest === req) {
+            musicRequest = null;
+            mixer.setMusicActive(false);
+          }
+        });
+      });
+      req.on('error', (error) => {
+        log('music request error', error);
+        if (musicRequest === req) stopMusicStream();
+      });
+      musicRequest = req;
+      break;
+    }
+    case 'pause':
+      mixer.setMusicPaused(true);
+      break;
+    case 'resume':
+      mixer.setMusicPaused(false);
+      break;
+    case 'stop':
+      stopMusicStream();
+      break;
+    case 'volume':
+      if (typeof msg.volume === 'number' && Number.isFinite(msg.volume)) {
+        mixer.setMusicVolume(msg.volume);
+      }
+      break;
+  }
+}
+
 // ---- leaving ----
 
 async function leave(code = 0) {
   if (leaving) return;
   leaving = true;
+  stopMusicStream();
+  mixer.resetAll();
   interrupt();
   if (liveWs) {
     try {
@@ -165,16 +246,15 @@ function onSpeech(userId) {
   const decoder = new prism.opus.Decoder({ rate: 48_000, channels: 2, frameSize: 960 });
   if (isLive) {
     let carry = Buffer.alloc(0);
-    let sentAudio = false;
+    const agc = createSpeechAgc(SPEECH_RATE);
     const sendChunk = (pcm) => {
       if (leaving || liveWs?.readyState !== WebSocket.OPEN) return;
       const combined = carry.length > 0 ? Buffer.concat([carry, pcm]) : pcm;
       const usable = combined.length - (combined.length % LIVE_CHUNK_ALIGN);
       carry = combined.subarray(usable);
       if (usable === 0) return;
-      const speechPcm = toSpeechPcm(combined.subarray(0, usable));
+      const speechPcm = toSpeechPcm(combined.subarray(0, usable), { agc });
       if (speechPcm.length === 0) return;
-      sentAudio = true;
       liveWs.send(JSON.stringify({ type: 'audio', data: speechPcm.toString('base64') }));
     };
     decoder.on('data', sendChunk);
@@ -193,9 +273,8 @@ function onSpeech(userId) {
         done = true;
         recording.delete(userId);
         decoder.destroy();
-        if (!leaving && sentAudio && liveWs?.readyState === WebSocket.OPEN) {
-          liveWs.send(JSON.stringify({ type: 'end_turn' }));
-        }
+        // Do not send end_turn here: Gemini Live's server VAD already detects
+        // turn boundaries, and manual audioStreamEnd cuts off pauses mid-sentence.
       };
       decoder.once('end', finish);
       decoder.once('close', finish);
@@ -322,7 +401,7 @@ let speech = null;
 function interrupt() {
   speech?.abort();
   stopLivePlayback();
-  player.stop(true);
+  if (!mixer.hasMusic) player.stop(true);
 }
 
 // ---- live voice ----
@@ -341,14 +420,14 @@ async function detectLiveVoice() {
 }
 
 function stopLivePlayback() {
-  liveAudio.reset();
+  mixer.resetVoice();
 }
 
 function playLiveAudio(base64) {
   if (!base64 || leaving) return;
   const pcm48k = upsample24kMonoTo48kStereo(Buffer.from(base64, 'base64'));
   if (pcm48k.length === 0) return;
-  liveAudio.push(pcm48k);
+  mixer.pushVoice(pcm48k);
 }
 
 async function onLiveMessage(raw) {
@@ -364,6 +443,9 @@ async function onLiveMessage(raw) {
       break;
     case 'audio':
       playLiveAudio(msg.data);
+      break;
+    case 'music':
+      handleMusicEvent(msg);
       break;
     case 'transcript':
       // Live call transcripts are saved in kame-shell's live call history; don't spam Discord text chat.

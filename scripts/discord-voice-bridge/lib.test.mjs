@@ -18,6 +18,33 @@ test('speech becomes 16 kHz mono', () => {
   assert.equal(lib.pcmMillis(48_000 * 4), 1000);
 });
 
+test('one-sided stereo mic keeps full loudness instead of halving with silence', () => {
+  // Left channel has 1000, right channel is silent (0).
+  const pcm = samples(1000, 0, 1000, 0, 1000, 0, 2000, 0, 2000, 0, 2000, 0);
+  assert.deepEqual(lib.toSpeechPcm(pcm), samples(1000, 2000));
+});
+
+test('speech AGC boosts quiet voice and clamps loud peaks', () => {
+  const agc = lib.createSpeechAgc(16_000);
+  const quiet = Buffer.alloc(1600 * 2);
+  for (let i = 0; i < 1600; i++) quiet.writeInt16LE(300, i * 2);
+  agc(quiet);
+  assert.ok(quiet.readInt16LE(0) > 300, `expected boost, got ${quiet.readInt16LE(0)}`);
+});
+
+test('mixPcm48k combines voice and ducked music with clamping', () => {
+  const voice = samples(1000, -1000, 30000, -30000);
+  const music = samples(2000, 2000, 20000, -20000);
+  assert.deepEqual(lib.mixPcm48k(voice, music, 0.25), samples(1500, -500, 32767, -32768));
+});
+
+test('musicStreamUrl encodes trackId and format', () => {
+  assert.equal(
+    lib.musicStreamUrl('http://127.0.0.1:7777/', 'a+b', 'track 1', 'pcm'),
+    'http://127.0.0.1:7777/api/v1/voice/live/music/track%201/stream?token=a%2Bb&format=pcm',
+  );
+});
+
 test('WAV files are converted for Discord', () => {
   const wav = lib.encodeWav(samples(0, 300), 16_000);
   const pcm = lib.wavToDiscordPcm(wav);

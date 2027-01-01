@@ -15,23 +15,95 @@ export const LIVE_PREBUFFER_FLUSH_MS = 160;
 
 const FACTOR = DISCORD_RATE / SPEECH_RATE;
 const BYTES_PER_FRAME = 4;
+const FRAME_MS = 20;
+const FRAME_BYTES = (DISCORD_RATE / 50) * BYTES_PER_FRAME;
+const AGC_TARGET_RMS = 0.12;
+const AGC_NOISE_FLOOR = 0.002;
+const AGC_MIN_GAIN = 0.5;
+const AGC_MAX_GAIN = 16;
+const AGC_ATTACK_S = 0.03;
+const AGC_RELEASE_S = 0.15;
+const AGC_PEAK_CEILING = 0.95;
 
 /** How long a piece of Discord's PCM lasts. */
 export function pcmMillis(bytes) {
   return (bytes / BYTES_PER_FRAME / DISCORD_RATE) * 1000;
 }
 
-/** 48 kHz stereo to 16 kHz mono, averaging the samples that become one. */
-export function toSpeechPcm(pcm) {
+/**
+ * Software automatic gain control for 16-bit mono PCM (in place), so quiet
+ * Discord microphones reach normal speech level for Gemini Live VAD & STT.
+ */
+export function createSpeechAgc(sampleRate = SPEECH_RATE) {
+  let gain = 1;
+  return (pcm) => {
+    const count = Math.floor(pcm.length / 2);
+    if (count === 0) return pcm;
+    let sum = 0;
+    let peak = 0;
+    for (let i = 0; i < count; i++) {
+      const v = pcm.readInt16LE(i * 2) / 0x8000;
+      sum += v * v;
+      const a = v < 0 ? -v : v;
+      if (a > peak) peak = a;
+    }
+    const level = Math.sqrt(sum / count);
+    if (level > AGC_NOISE_FLOOR) {
+      const desired = Math.min(AGC_MAX_GAIN, Math.max(AGC_MIN_GAIN, AGC_TARGET_RMS / level));
+      const tau = desired < gain ? AGC_ATTACK_S : AGC_RELEASE_S;
+      const alpha = 1 - Math.exp(-count / sampleRate / tau);
+      gain += (desired - gain) * alpha;
+    }
+    const applied = peak > 0 ? Math.min(gain, AGC_PEAK_CEILING / peak) : gain;
+    if (applied < gain) gain = applied;
+    if (applied === 1) return pcm;
+    for (let i = 0; i < count; i++) {
+      const v = Math.round(pcm.readInt16LE(i * 2) * applied);
+      pcm.writeInt16LE(Math.max(-32768, Math.min(32767, v)), i * 2);
+    }
+    return pcm;
+  };
+}
+
+/**
+ * 48 kHz stereo to 16 kHz mono, averaging the samples that become one.
+ * Detects one-sided stereo microphones (one silent channel) so voice loudness
+ * is not halved before reaching speech recognition or live VAD.
+ */
+export function toSpeechPcm(pcm, options) {
   const frames = Math.floor(pcm.length / BYTES_PER_FRAME / FACTOR);
+  if (frames === 0) return Buffer.alloc(0);
+
+  let leftEnergy = 0;
+  let rightEnergy = 0;
+  const totalStereoFrames = frames * FACTOR;
+  for (let i = 0; i < totalStereoFrames; i++) {
+    const l = pcm.readInt16LE(i * BYTES_PER_FRAME);
+    const r = pcm.readInt16LE(i * BYTES_PER_FRAME + 2);
+    leftEnergy += l * l;
+    rightEnergy += r * r;
+  }
+  const leftRms = Math.sqrt(leftEnergy / totalStereoFrames);
+  const rightRms = Math.sqrt(rightEnergy / totalStereoFrames);
+  const pickLeftOnly = leftRms > 100 && rightRms < leftRms * 0.15;
+  const pickRightOnly = rightRms > 100 && leftRms < rightRms * 0.15;
+
   const out = Buffer.alloc(frames * 2);
   for (let i = 0; i < frames; i++) {
     let sum = 0;
-    for (let j = 0; j < FACTOR * 2; j++) {
-      sum += pcm.readInt16LE(i * FACTOR * BYTES_PER_FRAME + j * 2);
+    const base = i * FACTOR * BYTES_PER_FRAME;
+    if (pickLeftOnly) {
+      for (let j = 0; j < FACTOR; j++) sum += pcm.readInt16LE(base + j * BYTES_PER_FRAME);
+      out.writeInt16LE(Math.round(sum / FACTOR), i * 2);
+    } else if (pickRightOnly) {
+      for (let j = 0; j < FACTOR; j++) sum += pcm.readInt16LE(base + j * BYTES_PER_FRAME + 2);
+      out.writeInt16LE(Math.round(sum / FACTOR), i * 2);
+    } else {
+      for (let j = 0; j < FACTOR * 2; j++) sum += pcm.readInt16LE(base + j * 2);
+      out.writeInt16LE(Math.round(sum / (FACTOR * 2)), i * 2);
     }
-    out.writeInt16LE(Math.round(sum / (FACTOR * 2)), i * 2);
   }
+  if (options?.agc) options.agc(out);
   return out;
 }
 
@@ -128,6 +200,203 @@ export function liveWsUrl(baseUrl, token) {
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
   url.searchParams.set('token', token);
   return url.toString();
+}
+
+/** Builds the authenticated HTTP stream URL for a resolved live music track. */
+export function musicStreamUrl(baseUrl, token, trackId, format = 'pcm') {
+  const url = new URL(
+    `${baseUrl.replace(/\/+$/, '')}/api/v1/voice/live/music/${encodeURIComponent(trackId)}/stream`,
+  );
+  url.searchParams.set('token', token);
+  url.searchParams.set('format', format);
+  return url.toString();
+}
+
+/** Mixes one 48 kHz stereo s16le voice frame and music frame with clamping. */
+export function mixPcm48k(voice, music, musicGain = 1) {
+  const len = Math.max(voice?.length ?? 0, music?.length ?? 0);
+  if (len === 0) return Buffer.alloc(0);
+  const out = Buffer.alloc(len);
+  const samples = Math.floor(len / 2);
+  for (let i = 0; i < samples; i++) {
+    const offset = i * 2;
+    const v = voice && offset + 2 <= voice.length ? voice.readInt16LE(offset) : 0;
+    const m = music && offset + 2 <= music.length ? music.readInt16LE(offset) : 0;
+    const mixed = Math.round(v + m * musicGain);
+    out.writeInt16LE(Math.max(-32768, Math.min(32767, mixed)), offset);
+  }
+  return out;
+}
+
+class PcmFifo {
+  #chunks = [];
+  #offset = 0;
+  bytes = 0;
+
+  push(chunk) {
+    if (!chunk || chunk.length === 0) return;
+    this.#chunks.push(chunk);
+    this.bytes += chunk.length;
+  }
+
+  pull(size) {
+    if (this.bytes === 0) return null;
+    const take = Math.min(size, this.bytes);
+    const out = Buffer.alloc(take);
+    let written = 0;
+    while (written < take) {
+      const head = this.#chunks[0];
+      const avail = head.length - this.#offset;
+      const copy = Math.min(avail, take - written);
+      head.copy(out, written, this.#offset, this.#offset + copy);
+      written += copy;
+      this.#offset += copy;
+      this.bytes -= copy;
+      if (this.#offset === head.length) {
+        this.#chunks.shift();
+        this.#offset = 0;
+      }
+    }
+    return out;
+  }
+
+  clear() {
+    this.#chunks = [];
+    this.#offset = 0;
+    this.bytes = 0;
+  }
+}
+
+/**
+ * Single-stream 48 kHz stereo PCM mixer for Discord. Combines live AI voice and
+ * music into one PassThrough stream with smooth ducking while the AI speaks.
+ */
+export function createAudioMixer({
+  onStart,
+  prebufferMs = LIVE_PREBUFFER_MS,
+  duckLevel = 0.22,
+  initialMusicVolume = 0.6,
+}) {
+  const prebufferBytes = Math.ceil((prebufferMs / 1000) * DISCORD_RATE * BYTES_PER_FRAME);
+  const voice = new PcmFifo();
+  const music = new PcmFifo();
+  let stream = null;
+  let timer = null;
+  let voiceStarted = false;
+  let musicPaused = false;
+  let musicActive = false;
+  let musicVolume = initialMusicVolume;
+  let currentDuck = 1;
+  let idleTicks = 0;
+
+  const ensureStream = () => {
+    if (stream && !stream.destroyed) return stream;
+    stream = new PassThrough({ highWaterMark: 128 * 1024 });
+    onStart(stream);
+    return stream;
+  };
+
+  const stopStream = () => {
+    if (timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+    voiceStarted = false;
+    idleTicks = 0;
+    if (stream) {
+      const old = stream;
+      stream = null;
+      old.destroy();
+    }
+  };
+
+  const tick = () => {
+    if (!voiceStarted && voice.bytes >= prebufferBytes) voiceStarted = true;
+    const voiceChunk = voiceStarted ? voice.pull(FRAME_BYTES) : null;
+    if (!voiceChunk && voiceStarted && voice.bytes === 0) voiceStarted = false;
+
+    const musicChunk = !musicPaused && music.bytes > 0 ? music.pull(FRAME_BYTES) : null;
+    const hasVoice = Boolean(voiceChunk && voiceChunk.length > 0);
+    const hasMusic = Boolean(musicChunk && musicChunk.length > 0);
+
+    if (!hasVoice && !hasMusic) {
+      idleTicks += 1;
+      if (!musicActive && idleTicks >= 5) stopStream();
+      return;
+    }
+    idleTicks = 0;
+
+    const targetDuck = hasVoice ? duckLevel : 1;
+    const step = hasVoice ? 0.35 : 0.08;
+    currentDuck += (targetDuck - currentDuck) * step;
+
+    const mixed = hasVoice && hasMusic
+      ? mixPcm48k(voiceChunk, musicChunk, musicVolume * currentDuck)
+      : hasVoice
+        ? voiceChunk
+        : mixPcm48k(null, musicChunk, musicVolume * currentDuck);
+
+    const out = ensureStream();
+    if (mixed.length === FRAME_BYTES) {
+      out.write(mixed);
+    } else {
+      const padded = Buffer.alloc(FRAME_BYTES);
+      mixed.copy(padded);
+      out.write(padded);
+    }
+  };
+
+  const ensureTimer = () => {
+    if (timer) return;
+    timer = setInterval(tick, FRAME_MS);
+    timer.unref?.();
+  };
+
+  return {
+    pushVoice(pcm48k) {
+      if (!pcm48k || pcm48k.length === 0) return;
+      voice.push(pcm48k);
+      ensureTimer();
+    },
+    pushMusic(pcm48k) {
+      if (!pcm48k || pcm48k.length === 0) return;
+      music.push(pcm48k);
+      ensureTimer();
+    },
+    setMusicActive(active) {
+      musicActive = active;
+      if (!active) music.clear();
+      else ensureTimer();
+    },
+    setMusicPaused(paused) {
+      musicPaused = paused;
+    },
+    setMusicVolume(volume) {
+      musicVolume = Math.max(0, Math.min(1, volume));
+    },
+    clearMusic() {
+      musicActive = false;
+      musicPaused = false;
+      music.clear();
+    },
+    resetVoice() {
+      voice.clear();
+      voiceStarted = false;
+    },
+    resetAll() {
+      voice.clear();
+      music.clear();
+      musicActive = false;
+      musicPaused = false;
+      stopStream();
+    },
+    get musicBufferedBytes() {
+      return music.bytes;
+    },
+    get hasMusic() {
+      return musicActive || music.bytes > 0;
+    },
+  };
 }
 
 /** Buffers live transcript chunks per role so a turn is posted once, not word by word. */

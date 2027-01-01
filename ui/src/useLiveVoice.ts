@@ -126,23 +126,50 @@ const openMicrophone = async () => {
     });
 };
 
-/** Plays the pieces of an answer one right after the other. */
+/** Plays the pieces of an answer one right after the other, plus optional ducked music. */
 function createPlayer(context: AudioContext, initialVolume: number) {
   const gain = context.createGain();
   gain.gain.value = initialVolume;
+  const musicGain = context.createGain();
+  let musicVolume = 0.6;
+  musicGain.gain.value = musicVolume;
   const analyser = context.createAnalyser();
   analyser.fftSize = 1024;
   gain.connect(analyser);
   analyser.connect(context.destination);
+  musicGain.connect(context.destination);
   const window = new Float32Array(analyser.fftSize);
   const sources = new Set<AudioBufferSourceNode>();
   let nextPlayTime = 0;
+  let musicEl: HTMLAudioElement | undefined;
+  let musicSource: MediaElementAudioSourceNode | undefined;
+
+  const updateDucking = () => {
+    const target = sources.size > 0 ? musicVolume * 0.22 : musicVolume;
+    musicGain.gain.setTargetAtTime(target, context.currentTime, sources.size > 0 ? 0.04 : 0.18);
+  };
+
+  const stopMusic = () => {
+    if (musicEl) {
+      musicEl.pause();
+      musicEl.removeAttribute("src");
+      musicEl.load();
+      musicEl = undefined;
+    }
+    musicSource?.disconnect();
+    musicSource = undefined;
+  };
+
   const schedule = (buffer: AudioBuffer) => {
     const source = context.createBufferSource();
     source.buffer = buffer;
     source.connect(gain);
-    source.onended = () => sources.delete(source);
+    source.onended = () => {
+      sources.delete(source);
+      updateDucking();
+    };
     sources.add(source);
+    updateDucking();
     if (nextPlayTime < context.currentTime) nextPlayTime = context.currentTime + LEAD_S;
     source.start(nextPlayTime);
     nextPlayTime += buffer.duration;
@@ -161,10 +188,38 @@ function createPlayer(context: AudioContext, initialVolume: number) {
       resumeAudio(context);
       files.push(async () => context.decodeAudioData(decodeFile(data)));
     },
+    playMusic(streamUrl: string) {
+      stopMusic();
+      resumeAudio(context);
+      const el = new Audio();
+      el.crossOrigin = "anonymous";
+      el.src = streamUrl;
+      musicEl = el;
+      try {
+        musicSource = context.createMediaElementSource(el);
+        musicSource.connect(musicGain);
+      } catch {}
+      updateDucking();
+      void el.play().catch(() => {});
+    },
+    pauseMusic() {
+      musicEl?.pause();
+    },
+    resumeMusic() {
+      if (musicEl) {
+        resumeAudio(context);
+        void musicEl.play().catch(() => {});
+      }
+    },
+    stopMusic,
+    setMusicVolume(volume: number) {
+      musicVolume = Math.max(0, Math.min(1, volume));
+      updateDucking();
+    },
     setVolume(volume: number) {
       gain.gain.value = volume;
     },
-    /** Barge-in: silence at once. */
+    /** Barge-in: silence AI voice at once while keeping music playing. */
     stop() {
       files.reset();
       for (const source of sources) {
@@ -176,6 +231,7 @@ function createPlayer(context: AudioContext, initialVolume: number) {
       }
       sources.clear();
       nextPlayTime = 0;
+      updateDucking();
     },
     level() {
       if (sources.size === 0) return 0;
@@ -263,6 +319,7 @@ function openCall({ context, onEvent, onScreenShare, onEnd, onReconnecting, onFa
     sinkGain?.disconnect();
     if (workletUrl) URL.revokeObjectURL(workletUrl);
     stream?.getTracks().forEach((track) => track.stop());
+    player.stopMusic();
     player.stop();
     socket?.close(1000, "user_hangup");
     void input?.close();
@@ -358,10 +415,11 @@ function openCall({ context, onEvent, onScreenShare, onEnd, onReconnecting, onFa
     };
     // A reconnect has this long to be `ready`, finding the server included.
     if (everReady) arm();
+    let socketUrl = "";
     try {
-      const url = await liveVoiceUrl(params, getPreferences().liveCallServer);
+      socketUrl = await liveVoiceUrl(params, getPreferences().liveCallServer);
       if (stale()) return;
-      ws = new WebSocket(url);
+      ws = new WebSocket(socketUrl);
     } catch (e) {
       if (!stale()) drop((e as Error).message, recording, microphone);
       return;
@@ -388,6 +446,24 @@ function openCall({ context, onEvent, onScreenShare, onEnd, onReconnecting, onFa
       if (event.type === "audio") player.play(decodePcm(event.data), event.sample_rate);
       else if (event.type === "speech") player.playFile(event.data);
       else if (event.type === "interrupted") player.stop();
+      else if (event.type === "music") {
+        if (event.action === "play" && event.track_id && socketUrl) {
+          const parsed = new URL(socketUrl);
+          parsed.protocol = parsed.protocol === "wss:" ? "https:" : "http:";
+          const token = parsed.searchParams.get("token") ?? "";
+          const streamUrl = new URL(
+            `${parsed.origin}/api/v1/voice/live/music/${encodeURIComponent(event.track_id)}/stream`,
+          );
+          if (token) streamUrl.searchParams.set("token", token);
+          streamUrl.searchParams.set("format", "mp3");
+          player.playMusic(streamUrl.toString());
+        } else if (event.action === "pause") player.pauseMusic();
+        else if (event.action === "resume") player.resumeMusic();
+        else if (event.action === "stop") player.stopMusic();
+        else if (event.action === "volume" && typeof event.volume === "number") {
+          player.setMusicVolume(event.volume);
+        }
+      }
       else if (event.type === "screen_stream") {
         if (event.active) startSharing();
         else stopSharing();

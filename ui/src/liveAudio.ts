@@ -198,6 +198,16 @@ export type LiveEvent =
   | { type: "note_recording"; active: boolean; target?: string }
   /** A note or file was added to the live box. */
   | { type: "file_added"; file: LiveFileItem }
+  /** Controls YouTube Music playback mixed into the live audio context. */
+  | {
+      type: "music";
+      action: "play" | "pause" | "resume" | "stop" | "volume";
+      track_id?: string;
+      title?: string;
+      channel?: string;
+      duration_secs?: number;
+      volume?: number;
+    }
   /** The call was ended cleanly (e.g. the AI hung up when asked). */
   | { type: "ended" }
   /** The connection closes afterwards if the call cannot go on. */
@@ -210,6 +220,7 @@ const TOOL_TEXT: Record<string, string> = {
   kame_live_stream: "⚡ 화면 공유 전환 중…",
   kame_voice_note: "⚡ 음성 메모 전달 중…",
   kame_live_file: "⚡ 라이브 파일 처리 중…",
+  kame_music: "⚡ 음악 제어 중…",
 };
 
 /** Tools can run at the same time, even the same one twice. */

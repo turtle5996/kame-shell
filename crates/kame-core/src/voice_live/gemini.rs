@@ -425,9 +425,10 @@ impl Dialect for Gemini {
             // Lets the call go on when the connection reaches its time limit.
             "sessionResumption": resumption,
             "generationConfig": generation,
-            // Give the user room to pause mid-sentence without prematurely cutting the turn.
+            // Catch quiet/short opening syllables while giving room to pause mid-sentence.
             "realtimeInputConfig": {
                 "automaticActivityDetection": {
+                    "startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
                     "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
                     "silenceDurationMs": 1200
                 }

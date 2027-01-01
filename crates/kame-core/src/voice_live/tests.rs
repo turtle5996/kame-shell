@@ -42,6 +42,7 @@ fn gemini_setup() {
         setup["realtimeInputConfig"],
         json!({
             "automaticActivityDetection": {
+                "startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
                 "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
                 "silenceDurationMs": 1200,
             }
