@@ -71,12 +71,14 @@ async fn put_node_settings(
 /// What a node without its own live settings takes from the Main Host.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct LiveDefaults {
+    #[serde(default)]
+    pub(crate) playlist_sync: bool,
     pub(crate) settings: SharedLiveSettings,
 }
 
 /// For other nodes, which use their own API keys.
 async fn live_defaults(State(core): State<AppState>) -> Result<Json<LiveDefaults>> {
-    Ok(Json(LiveDefaults { settings: load(&core).await?.into() }))
+    Ok(Json(LiveDefaults { playlist_sync: true, settings: load(&core).await?.into() }))
 }
 
 /// The live settings and keys in use here: this node's own if it overrides

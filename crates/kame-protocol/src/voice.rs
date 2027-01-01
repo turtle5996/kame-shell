@@ -318,6 +318,18 @@ pub enum LiveClientMsg {
     /// The user did something to the on-screen character: `drag_start` or `click`.
     #[serde(rename = "avatar_interaction")]
     AvatarInteraction { kind: String },
+    Music {
+        /// `ended`, `next`, `pause`, `resume`, `stop`, `volume`, or `play_playlist`.
+        action: String,
+        #[serde(default)]
+        track_id: Option<String>,
+        #[serde(default)]
+        playlist_id: Option<String>,
+        #[serde(default)]
+        shuffle: Option<bool>,
+        #[serde(default)]
+        volume: Option<f32>,
+    },
 }
 
 /// Server → client messages on `/ws/voice/live`.
@@ -371,6 +383,16 @@ pub enum LiveServerMsg {
         duration_secs: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         volume: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        playlist_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        playlist_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        queue_index: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        queue_len: Option<usize>,
     },
     /// The call was ended cleanly (for example, the AI hung up when asked).
     Ended,

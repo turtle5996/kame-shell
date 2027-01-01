@@ -16,6 +16,8 @@ export const LIVE_PREBUFFER_FLUSH_MS = 160;
 const FACTOR = DISCORD_RATE / SPEECH_RATE;
 const BYTES_PER_FRAME = 4;
 const FRAME_MS = 20;
+const MUSIC_HIGH_WATER = 576 * 1024;
+const MUSIC_LOW_WATER = 192 * 1024;
 const FRAME_BYTES = (DISCORD_RATE / 50) * BYTES_PER_FRAME;
 const AGC_TARGET_RMS = 0.12;
 const AGC_NOISE_FLOOR = 0.002;
@@ -273,6 +275,7 @@ class PcmFifo {
  */
 export function createAudioMixer({
   onStart,
+  onMusicEnded,
   prebufferMs = LIVE_PREBUFFER_MS,
   duckLevel = 0.22,
   initialMusicVolume = 0.6,
@@ -285,6 +288,8 @@ export function createAudioMixer({
   let voiceStarted = false;
   let musicPaused = false;
   let musicActive = false;
+  let musicStarted = false;
+  let pausedSource = null;
   let musicVolume = initialMusicVolume;
   let currentDuck = 1;
   let idleTicks = 0;
@@ -310,6 +315,20 @@ export function createAudioMixer({
     }
   };
 
+  const finishMusic = () => {
+    if (!musicStarted || musicActive || music.bytes !== 0) return;
+    musicStarted = false;
+    onMusicEnded?.();
+  };
+
+  const clearMusic = () => {
+    pausedSource = null;
+    musicActive = false;
+    musicStarted = false;
+    musicPaused = false;
+    music.clear();
+  };
+
   const tick = () => {
     if (!voiceStarted && voice.bytes >= prebufferBytes) voiceStarted = true;
     const voiceChunk = voiceStarted ? voice.pull(FRAME_BYTES) : null;
@@ -321,7 +340,7 @@ export function createAudioMixer({
 
     if (!hasVoice && !hasMusic) {
       idleTicks += 1;
-      if (!musicActive && idleTicks >= 5) stopStream();
+      if (idleTicks >= 5) stopStream();
       return;
     }
     idleTicks = 0;
@@ -344,6 +363,13 @@ export function createAudioMixer({
       mixed.copy(padded);
       out.write(padded);
     }
+    // The existing playback clock drives flow control even when speech is mixed.
+    if (pausedSource && music.bytes < MUSIC_LOW_WATER) {
+      const source = pausedSource;
+      pausedSource = null;
+      source.resume();
+    }
+    finishMusic();
   };
 
   const ensureTimer = () => {
@@ -358,36 +384,39 @@ export function createAudioMixer({
       voice.push(pcm48k);
       ensureTimer();
     },
-    pushMusic(pcm48k) {
+    pushMusic(pcm48k, source) {
       if (!pcm48k || pcm48k.length === 0) return;
+      musicStarted = true;
       music.push(pcm48k);
+      if (source && !pausedSource && music.bytes > MUSIC_HIGH_WATER) {
+        pausedSource = source;
+        source.pause();
+      }
       ensureTimer();
     },
     setMusicActive(active) {
       musicActive = active;
-      if (!active) music.clear();
-      else ensureTimer();
+      if (!active) {
+        pausedSource = null;
+        // HTTP EOF may arrive several seconds before the last sample plays.
+        finishMusic();
+      }
     },
     setMusicPaused(paused) {
       musicPaused = paused;
+      if (!paused && music.bytes > 0) ensureTimer();
     },
     setMusicVolume(volume) {
       musicVolume = Math.max(0, Math.min(1, volume));
     },
-    clearMusic() {
-      musicActive = false;
-      musicPaused = false;
-      music.clear();
-    },
+    clearMusic,
     resetVoice() {
       voice.clear();
       voiceStarted = false;
     },
     resetAll() {
       voice.clear();
-      music.clear();
-      musicActive = false;
-      musicPaused = false;
+      clearMusic();
       stopStream();
     },
     get musicBufferedBytes() {

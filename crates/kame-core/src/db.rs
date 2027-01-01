@@ -46,6 +46,23 @@ pub async fn open(path: &Path) -> Result<SqlitePool> {
         .await
         .with_context(|| format!("cannot open database {}", path.display()))?;
     sqlx::migrate!().run(&pool).await.context("database migration failed")?;
+    sqlx::raw_sql(
+        "CREATE TABLE IF NOT EXISTS music_playlists (
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS music_playlist_items (
+            id TEXT PRIMARY KEY,
+            playlist_id TEXT NOT NULL REFERENCES music_playlists(id) ON DELETE CASCADE,
+            title TEXT NOT NULL, channel TEXT, query TEXT NOT NULL, duration_secs INTEGER,
+            position INTEGER NOT NULL, created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS music_playlist_order ON music_playlist_items(playlist_id, position);
+        CREATE TABLE IF NOT EXISTS deleted_music_playlists (
+            id TEXT PRIMARY KEY, deleted_at TEXT NOT NULL
+        );",
+    )
+    .execute(&pool)
+    .await?;
     Ok(pool)
 }
 
@@ -102,6 +119,9 @@ mod tests {
             "permission_requests",
             "permission_allowlist",
             "shared_memory",
+            "music_playlists",
+            "music_playlist_items",
+            "deleted_music_playlists",
         ] {
             assert!(tables.iter().any(|t| t == table), "missing table {table}");
         }

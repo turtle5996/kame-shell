@@ -465,7 +465,9 @@ impl Dialect for Gemini {
                     if mime_type.trim().is_empty() { "image/jpeg" } else { mime_type.trim() };
                 json!({"video": {"mimeType": mime, "data": data}})
             }
-            LiveClientMsg::ScreenStream { .. } | LiveClientMsg::AvatarInteraction { .. } => {
+            LiveClientMsg::Music { .. }
+            | LiveClientMsg::ScreenStream { .. }
+            | LiveClientMsg::AvatarInteraction { .. } => {
                 return Ok(Vec::new())
             }
         };

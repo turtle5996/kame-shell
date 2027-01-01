@@ -3,6 +3,10 @@
 //! Runs directly on whichever `kame-core` handles the `/ws/voice/live` session,
 //! so music playback keeps working even when the hub/main server is offline.
 
+pub(crate) mod playlists;
+mod player;
+pub(super) use player::{Command as PlaybackCommand, Player};
+
 use crate::{
     discord_voice::find_node,
     error::{AppError, Result as CoreResult},
@@ -45,6 +49,7 @@ pub(crate) struct MusicTrack {
     pub id: String,
     pub title: String,
     pub channel: Option<String>,
+    pub url: Option<String>,
     pub duration_secs: Option<u64>,
     /// What `yt-dlp` found out, with which it downloads the song.
     info: String,
@@ -58,7 +63,7 @@ fn registry() -> &'static Mutex<HashMap<String, MusicTrack>> {
 }
 
 pub(crate) fn routes() -> Router<AppState> {
-    Router::new().route("/voice/live/music/{id}/stream", get(stream_track))
+    playlists::routes().route("/voice/live/music/{id}/stream", get(stream_track))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -109,6 +114,12 @@ pub(crate) async fn resolve_and_register(query: &str) -> CoreResult<MusicTrack> 
         return Err(AppError::bad_request("재생할 곡 이름이나 검색어를 입력하세요."));
     }
 
+    // Exercise the full live session without launching external programs in tests.
+    #[cfg(test)]
+    if let Some(info) = query.strip_prefix("fixture:") {
+        return register(query, info.to_owned());
+    }
+
     let mut cmd = yt_dlp()?;
     // Needed for playing, so rather fail now.
     program("ffmpeg")?;
@@ -116,7 +127,7 @@ pub(crate) async fn resolve_and_register(query: &str) -> CoreResult<MusicTrack> 
     let target =
         if is_youtube_url(query) { query.to_owned() } else { format!("ytsearch1:{query}") };
 
-    cmd.args(["-j", "--", &target]).stdin(Stdio::null());
+    cmd.args(["-j", "--", &target]).stdin(Stdio::null()).kill_on_drop(true);
 
     let output = timeout(RESOLVE_TIMEOUT, cmd.output())
         .await
@@ -147,6 +158,10 @@ pub(crate) async fn resolve_and_register(query: &str) -> CoreResult<MusicTrack> 
         .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "검색 결과가 없습니다."))?
         .to_owned();
 
+    register(query, first_line)
+}
+
+fn register(query: &str, first_line: String) -> CoreResult<MusicTrack> {
     let meta: Value = serde_json::from_str(&first_line).map_err(|e| {
         AppError::new(
             StatusCode::BAD_GATEWAY,
@@ -168,7 +183,14 @@ pub(crate) async fn resolve_and_register(query: &str) -> CoreResult<MusicTrack> 
         .map(str::to_owned);
     let duration_secs = meta["duration"].as_f64().filter(|d| *d > 0.0).map(|d| d as u64);
 
+    let url = meta["webpage_url"]
+        .as_str()
+        .filter(|url| !url.is_empty())
+        .map(str::to_owned)
+        .or_else(|| meta["id"].as_str().map(|id| format!("https://www.youtube.com/watch?v={id}")));
+
     let track = MusicTrack {
+        url,
         id: Uuid::new_v4().to_string(),
         title,
         channel,

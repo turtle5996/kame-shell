@@ -100,7 +100,15 @@ let leaving = false;
 let liveMode = false;
 let liveWs = null;
 let musicRequest = null;
+let currentTrackId = null;
 const mixer = createAudioMixer({
+  onMusicEnded() {
+    const trackId = currentTrackId;
+    currentTrackId = null;
+    if (trackId && !leaving && liveWs?.readyState === WebSocket.OPEN) {
+      liveWs.send(JSON.stringify({ type: 'music', action: 'ended', track_id: trackId }));
+    }
+  },
   onStart: (stream) => {
     if (leaving) {
       stream.destroy();
@@ -111,6 +119,7 @@ const mixer = createAudioMixer({
 });
 
 function stopMusicStream() {
+  currentTrackId = null;
   if (musicRequest) {
     try {
       musicRequest.destroy();
@@ -129,9 +138,13 @@ function handleMusicEvent(msg) {
       if (!msg.track_id || leaving) return;
       const url = new URL(musicStreamUrl(KAME_URL, KAME_TOKEN, msg.track_id, 'pcm'));
       const transport = url.protocol === 'https:' ? https : http;
-      mixer.setMusicPaused(false);
+      currentTrackId = msg.track_id;
       mixer.setMusicActive(true);
       const req = transport.get(url, (res) => {
+        if (leaving || musicRequest !== req) {
+          res.destroy();
+          return;
+        }
         if (res.statusCode !== 200) {
           log('music stream failed', `status ${res.statusCode}`);
           res.resume();
@@ -144,7 +157,7 @@ function handleMusicEvent(msg) {
           const combined = carry.length > 0 ? Buffer.concat([carry, chunk]) : chunk;
           const usable = combined.length - (combined.length % 4);
           carry = combined.subarray(usable);
-          if (usable > 0) mixer.pushMusic(combined.subarray(0, usable));
+          if (usable > 0) mixer.pushMusic(combined.subarray(0, usable), res);
         });
         res.on('end', () => {
           if (musicRequest === req) {
@@ -152,12 +165,12 @@ function handleMusicEvent(msg) {
             mixer.setMusicActive(false);
           }
         });
-        res.on('error', (error) => {
+        res.once('error', (error) => {
           log('music stream error', error);
-          if (musicRequest === req) {
-            musicRequest = null;
-            mixer.setMusicActive(false);
-          }
+          if (musicRequest === req) stopMusicStream();
+        });
+        res.once('close', () => {
+          if (musicRequest === req) stopMusicStream();
         });
       });
       req.on('error', (error) => {
@@ -500,7 +513,10 @@ async function startLiveVoice() {
     log('live voice websocket', event.error ?? 'error');
   });
   ws.addEventListener('close', (event) => {
-    if (liveWs === ws) liveWs = null;
+    if (liveWs === ws) {
+      liveWs = null;
+      stopMusicStream();
+    }
     stopLivePlayback();
     if (!leaving && liveMode) {
       log('live voice closed, falling back', `code ${event.code}`);

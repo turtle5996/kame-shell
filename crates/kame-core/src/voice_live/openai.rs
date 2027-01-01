@@ -199,6 +199,7 @@ impl Dialect for OpenAi {
             }
             // Only Gemini can watch the screen.
             LiveClientMsg::VideoFrame { .. }
+            | LiveClientMsg::Music { .. }
             | LiveClientMsg::ScreenStream { .. }
             | LiveClientMsg::AvatarInteraction { .. } => Vec::new(),
             // Ends the turn if there is one. To commit the audio would be an error

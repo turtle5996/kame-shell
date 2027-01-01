@@ -1160,3 +1160,66 @@ async fn live_settings_and_calls_are_shared_but_not_keys() {
     assert!(status["error"].is_string());
     assert_eq!(status["settings"]["live_character_persona"], "유쾌하다");
 }
+
+#[tokio::test]
+async fn live_sync_music_playlists_survive_offline_edits_and_deletions() {
+    let mut hub = Instance::start("a", "main").await;
+    let node = Instance::start("b", "laptop").await;
+    node.follow(&hub, 1).await;
+    let path = "/voice/live/playlists";
+    let sync = async || {
+        let (code, status) = node.call(Method::POST, "/voice/live/sync", Value::Null).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(status["calls_synced_at"].is_string(), "{status}");
+    };
+    let list = async |server: &Instance| server.call(Method::GET, path, Value::Null).await.1;
+
+    let (_, created) = hub.call(Method::POST, path, json!({"name": "  드라이브  "})).await;
+    assert_eq!(created["name"], "드라이브");
+    assert_eq!(created["tracks"], json!([]));
+    assert_eq!(created.as_object().unwrap().len(), 5);
+    let route = format!("{path}/{}", created["id"].as_str().unwrap());
+    let tracks = format!("{route}/tracks");
+    let add = async |server: &Instance, title: &str| {
+        let input =
+            json!({"query": title, "title": title, "duration_secs": 42, "channel": "테스트"});
+        let (code, track) = server.call(Method::POST, &tracks, input).await;
+        assert_eq!(code, StatusCode::OK, "{track}");
+        assert_eq!(track["title"], title);
+        assert_eq!(track["query"], title);
+        assert_eq!(track["playlist_id"], created["id"]);
+        assert_eq!(track["duration_secs"], 42);
+        assert_eq!(track["channel"], "테스트");
+        assert!(track["created_at"].is_string());
+        assert_eq!(track.as_object().unwrap().len(), 8);
+        track
+    };
+    let first = add(&hub, "첫 곡").await;
+    let second = add(&hub, "두 번째").await;
+    assert_eq!(first["position"], 0);
+    assert_eq!(second["position"], 1);
+    sync().await;
+    assert_eq!(list(&node).await[0]["tracks"], json!([first, second]));
+
+    hub.stop().await;
+    let item = format!("{tracks}/{}", first["id"].as_str().unwrap());
+    assert_eq!(node.call(Method::DELETE, &item, Value::Null).await.0, StatusCode::NO_CONTENT);
+    let third = add(&node, "세 번째").await;
+    assert_eq!(list(&node).await[0]["tracks"], json!([second, third]));
+    hub.restart().await;
+    sync().await;
+    sync().await;
+    let stale = list(&hub).await;
+    assert_eq!(stale, list(&node).await);
+    assert_eq!(stale[0]["tracks"], json!([second, third]));
+
+    assert_eq!(node.call(Method::DELETE, &route, Value::Null).await.0, StatusCode::NO_CONTENT);
+    sync().await;
+    assert_eq!(list(&hub).await, json!([]));
+    let replay = json!({"calls": [], "playlists": stale});
+    let (_, data) = hub.call(Method::POST, "/voice/live/calls/sync", replay).await;
+    assert_eq!(data["deleted_music_playlists"][0]["id"], created["id"]);
+    assert_eq!(data["playlists"], json!([]));
+    sync().await;
+    assert_eq!(list(&node).await, json!([]));
+}
