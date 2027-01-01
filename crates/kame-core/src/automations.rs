@@ -3,7 +3,7 @@
 use crate::{
     chat, discord,
     error::{AppError, Result},
-    failover, mesh, periodic, ping,
+    failover, mesh, periodic, ping, push,
     remote::{known, Remote},
     settings::trimmed,
     store::{is_synced, new_id, now, parsed, required, timestamp},
@@ -504,7 +504,11 @@ async fn carry_out(core: AppState, automation: Automation, run_id: String, delet
     .fetch_optional(&core.store.db)
     .await;
     match finished {
-        Ok(Some(run)) => announce(&core, &run),
+        Ok(Some(run)) => {
+            announce(&core, &run);
+            let ok = status == AutomationStatus::Completed;
+            push::automation_ended(&core, &automation, ok, &summary);
+        }
         // Deleted meanwhile, so nobody wants to hear about it.
         Ok(None) => return,
         Err(error) => tracing::error!(%error, run_id, "cannot record the end of a run"),

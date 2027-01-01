@@ -2,11 +2,12 @@
 
 use crate::{
     error::{AppError, Result},
+    push,
     remote::{self, Remote},
     AppState,
 };
 use chrono::{DateTime, Utc};
-use kame_protocol::{ClientEvent, Node, NodePingResult, DEFAULT_PORT};
+use kame_protocol::{ClientEvent, Node, NodeMode, NodePingResult, DEFAULT_PORT};
 use reqwest::{redirect::Policy, Client, StatusCode, Url};
 use std::{
     sync::OnceLock,
@@ -119,6 +120,9 @@ pub(crate) async fn ping(core: &AppState, id: &str) -> Result<NodePingResult> {
         Ok(_) => core.store.heartbeat(id).await?.0,
         Err(_) => core.store.mark_offline(id).await?,
     };
+    if node.mode != NodeMode::Offline && updated.mode == NodeMode::Offline {
+        push::nodes_offline(core, std::slice::from_ref(&updated)).await;
+    }
     let status = updated.mode.as_str();
     Ok(match outcome {
         Ok(Alive::Open(url)) => {

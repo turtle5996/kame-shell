@@ -427,8 +427,10 @@ pub(crate) async fn chat(
         let path = format!("/sessions/{id}/messages");
         let relay = Relay::start(core, remote, session, &id, message_id).await;
         asked = Some(id);
-        let reply: Result<PostMessageResponse> =
-            remote.execute(Method::POST, &path, &body, CHAT_TIMEOUT).await;
+        // Marked, so that only this server tells the user's phones of the reply.
+        let request = remote.request(Method::POST, &path).header(workers::FORWARDED, "1");
+        let reply = remote.send(request.json(&body).timeout(CHAT_TIMEOUT)).await;
+        let reply: Result<PostMessageResponse> = reply.and_then(|reply| remote.decode(reply));
         if let Some(relay) = relay {
             relay.finish().await;
         }

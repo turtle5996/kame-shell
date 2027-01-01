@@ -4,7 +4,7 @@
 use crate::{
     db,
     error::{AppError, Result},
-    google,
+    google, mesh, pair,
     remote::Remote,
     remote_exec::SESSION_SOURCE,
     store::{
@@ -56,6 +56,7 @@ pub fn routes() -> Router<AppState> {
         .route("/failover/resync-now", post(resync_now))
         .route("/failover/deleted-projects", post(receive_deleted))
         .route("/failover/main-host", get(get_main_host))
+        .route("/failover/servers", get(get_servers))
 }
 
 struct Contact {
@@ -410,6 +411,57 @@ fn is_later(a: &str, b: &str) -> bool {
 /// them. Only for those that may use this server anyway.
 async fn get_main_host(State(core): State<AppState>) -> Result<Json<Option<RemoteMainHost>>> {
     Ok(Json(find_remote_main_host(&core.store).await?))
+}
+
+#[derive(serde::Serialize)]
+struct Servers {
+    servers: Vec<Server>,
+}
+
+/// One that an app can turn to. Without its token, which the app has to have.
+#[derive(serde::Serialize)]
+struct Server {
+    node_id: String,
+    name: String,
+    url: String,
+    is_hub: bool,
+    online: bool,
+}
+
+/// This server and all others that we have access to, for apps that look for
+/// another one when theirs goes away.
+async fn get_servers(State(core): State<AppState>) -> Result<Json<Servers>> {
+    let nodes = core.store.nodes().await?;
+    let hub = main_host(&core, &nodes).await?;
+    let bound = core.address();
+    // Only apps of this machine can ask then, and use loopback addresses as well.
+    // Another machine would find itself there.
+    let local = bound.ip().is_loopback();
+    let own = if local { bound } else { pair::own_address(bound) };
+    let own = server_url(&own.to_string())?;
+    let mut servers = Vec::new();
+    for node in nodes {
+        let is_self = node.id == core.local_node_id;
+        let url = if is_self {
+            own.clone()
+        } else {
+            let address = node.address.as_deref().filter(|a| local || !mesh::is_loopback(a));
+            let Some(Ok(url)) = address.filter(|_| node.has_api_token).map(server_url) else {
+                continue;
+            };
+            url
+        };
+        servers.push(Server {
+            url,
+            is_hub: hub.as_ref() == Some(&node.id),
+            online: is_self || node.mode != NodeMode::Offline,
+            node_id: node.id,
+            name: node.name,
+        });
+    }
+    // In the order to try them.
+    servers.sort_by_key(|s| (!s.is_hub, !s.online));
+    Ok(Json(Servers { servers }))
 }
 
 async fn resync_now(State(core): State<AppState>) -> Result<Json<ResyncResult>> {

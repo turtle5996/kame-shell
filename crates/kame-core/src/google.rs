@@ -6,6 +6,8 @@
 
 mod data;
 
+pub(crate) use data::UNREAD;
+
 use crate::{
     bot_chat,
     discord::shorten,
@@ -483,7 +485,7 @@ fn just_after(time: &str) -> String {
 }
 
 /// Now, but newer than `old` even if that came from a server whose clock is ahead.
-fn now_after(old: &str) -> String {
+pub(crate) fn now_after(old: &str) -> String {
     just_after(old).max(now())
 }
 

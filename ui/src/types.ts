@@ -526,6 +526,19 @@ export interface SlackUpdate {
 }
 
 /** The Google account of the Main Host. */
+/** Firebase Cloud Messaging, for notifications on phones. */
+export interface PushStatus {
+  configured: boolean;
+  project_id: string | null;
+  device_count: number;
+}
+
+export interface PushReport {
+  sent: number;
+  failed: number;
+  errors: string[];
+}
+
 export interface GoogleAccount {
   client_id?: string | null;
   has_client_secret: boolean;

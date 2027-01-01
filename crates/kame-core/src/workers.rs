@@ -4,7 +4,7 @@
 use crate::{
     chat,
     error::{AppError, Result},
-    permissions,
+    permissions, push,
     remote::Remote,
     settings,
     store::{effort_level, is_synced, new_id, non_empty, now, required},
@@ -696,7 +696,10 @@ fn start(
             }
         }
         match find(&core.store, &id).await {
-            Ok(worker) => core.emit(ClientEvent::WorkerUpdated(worker)),
+            Ok(worker) => {
+                push::worker_ended(&core, &worker);
+                core.emit(ClientEvent::WorkerUpdated(worker));
+            }
             Err(error) => tracing::error!(%error, id, "cannot announce the end of a worker"),
         }
         core.workers.running.lock().unwrap().remove(&id);
