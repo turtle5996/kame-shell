@@ -87,8 +87,6 @@ const resumeAudio = (context: AudioContext) => {
   if (context.state !== "running" && context.state !== "closed") void context.resume().catch(() => {});
 };
 
-export type { LiveMusicState } from "./useMusicPlayer";
-
 interface Call {
   setDucking: (mode: MusicDuckingMode) => void;
   mute: (muted: boolean) => void;

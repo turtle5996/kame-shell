@@ -4320,13 +4320,12 @@ async fn music_playlist_advances_locally_and_saves_the_current_track() {
         client.send(msg.clone()).await;
         client.expect(msg).await;
     }
+    // What the client set about autoplay is not echoed, so the volume is answered first.
+    for autoplay in [true, false] {
+        client.send(json!({"type":"music", "action":"autoplay", "autoplay":autoplay})).await;
+    }
     client.send(json!({"type":"music", "action":"volume", "volume":0.5})).await;
     client.expect(json!({"type":"music", "action":"volume", "volume":0.5})).await;
-    for autoplay in [true, false] {
-        let msg = json!({"type":"music", "action":"autoplay", "autoplay":autoplay});
-        client.send(msg.clone()).await;
-        client.expect(msg).await;
-    }
     client.send(json!({"type":"audio","data":"AAA="})).await;
     assert_eq!(client.next().await.unwrap()["status"], "running");
     assert_eq!(client.next().await.unwrap()["status"], "done");

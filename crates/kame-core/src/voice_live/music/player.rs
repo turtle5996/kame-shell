@@ -97,11 +97,9 @@ impl Command {
             "pause" => Ok(Self::Pause),
             "resume" => Ok(Self::Resume),
             "stop" => Ok(Self::Stop),
-            "autoplay" => ["enabled", "autoplay"]
-                .into_iter()
-                .find_map(|key| {
-                    args[key].as_bool().or_else(|| text(key).to_ascii_lowercase().parse().ok())
-                })
+            "autoplay" => args["enabled"]
+                .as_bool()
+                .or_else(|| text("enabled").to_ascii_lowercase().parse().ok())
                 .map(Self::Autoplay)
                 .ok_or_else(|| {
                     AppError::bad_request("자동재생 여부를 true 또는 false로 지정하세요.")
@@ -434,8 +432,7 @@ mod tests {
         for (args, expected) in [
             (json!({"enabled": true}), true),
             (json!({"enabled": "false"}), false),
-            (json!({"autoplay": "True"}), true),
-            (json!({"autoplay": false}), false),
+            (json!({"enabled": "True"}), true),
         ] {
             let command = Command::tool("autoplay", &args).unwrap();
             assert!(matches!(command, Command::Autoplay(enabled) if enabled == expected));

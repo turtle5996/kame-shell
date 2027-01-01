@@ -748,12 +748,7 @@ impl Tool {
             .parameters
             .iter()
             .map(|(name, about, _)| {
-                let kind = match (*name, string) {
-                    ("enabled", "STRING") if self.name == MUSIC => "BOOLEAN",
-                    ("enabled", _) if self.name == MUSIC => "boolean",
-                    _ => string,
-                };
-                ((*name).to_owned(), json!({"type": kind, "description": about}))
+                ((*name).to_owned(), json!({"type": string, "description": about}))
             })
             .collect();
         let required: Vec<_> = self
@@ -1824,7 +1819,9 @@ async fn converse(
                         _ => continue,
                     };
                     last_activity = Instant::now();
-                    if let Some(applied) = player.apply(&core.store.db, command, None, cancel_music) {
+                    // The client knows what it set. Echoes of quick toggles would undo each other forever.
+                    let echo = !matches!(command, PlaybackCommand::Autoplay(_));
+                    if let Some(applied) = player.apply(&core.store.db, command, None, cancel_music).filter(|_| echo) {
                         let _ = tell(client, applied.message).await;
                     }
                     continue;

@@ -5,7 +5,7 @@ import { createMusicPlayer } from "./musicPlayer";
 import { getPreferences, setPreferences, usePreferences } from "./preferences";
 import type { MusicPlaylistTrack, ResolvedMusicTrack } from "./types";
 
-export interface LiveMusicState {
+interface LiveMusicState {
   trackId: string;
   title: string;
   channel: string | null;
