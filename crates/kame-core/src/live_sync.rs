@@ -3,7 +3,7 @@
 
 use crate::{
     error::{AppError, Result},
-    failover,
+    failover, periodic,
     remote::Remote,
     store::now,
     voice::LiveDefaults,
@@ -20,7 +20,7 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use std::{sync::Mutex, time::Duration};
-use tokio::{task::JoinSet, time::MissedTickBehavior};
+use tokio::task::JoinSet;
 
 /// Short, as the user waits for it when a call starts.
 const TIMEOUT: Duration = Duration::from_secs(3);
@@ -155,18 +155,11 @@ async fn receive_calls(
 
 /// Keeps catching up until the returned set is dropped.
 pub(crate) fn spawn_sync(core: AppState) -> JoinSet<()> {
-    let mut tasks = JoinSet::new();
-    tasks.spawn(async move {
-        let mut ticks = tokio::time::interval(INTERVAL);
-        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        loop {
-            ticks.tick().await;
-            if let Err(error) = sync(&core).await {
-                tracing::warn!(%error, "cannot sync the live calls");
-            }
+    periodic::spawn(core, INTERVAL, |core| async move {
+        if let Err(error) = sync(&core).await {
+            tracing::warn!(%error, "cannot sync the live calls");
         }
-    });
-    tasks
+    })
 }
 
 /// Fails only for reasons of this server; those of the Main Host are in the status.

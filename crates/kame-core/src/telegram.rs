@@ -2,7 +2,7 @@
 //! its node answer what the bot is sent.
 
 use crate::{
-    bot_chat::{self, changed_secret, Desk, Manager, FIRST_WAIT, MAX_ERROR_CHARS, MAX_WAIT},
+    bot_chat::{self, changed_secret, root_cause, Desk, Manager, FIRST_WAIT, MAX_ERROR_CHARS},
     discord::shorten,
     discord_gateway::split,
     error::{AppError, Result},
@@ -16,14 +16,11 @@ use axum::{
     Json, Router,
 };
 use kame_protocol::*;
-use reqwest::{redirect::Policy, Client};
+use reqwest::Client;
 use serde_json::{json, Value};
 use sqlx::{sqlite::SqliteRow, Row};
 use std::{convert::Infallible, fmt, sync::OnceLock, time::Duration};
-use tokio::{
-    sync::oneshot,
-    time::{interval, sleep},
-};
+use tokio::sync::oneshot;
 
 const API: &str = "https://api.telegram.org";
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -56,9 +53,7 @@ pub(crate) struct TelegramAdapter {
 
 impl TelegramAdapter {
     pub fn new() -> reqwest::Result<Self> {
-        // A redirect would hand the token to somebody else.
-        let client = Client::builder().redirect(Policy::none()).timeout(TIMEOUT).build()?;
-        Ok(Self { client, api: OnceLock::new() })
+        Ok(Self { client: bot_chat::http_client(TIMEOUT)?, api: OnceLock::new() })
     }
 
     pub fn set_api(&self, base_url: &str) {
@@ -77,7 +72,7 @@ impl TelegramAdapter {
         let reply = self.client.post(url).timeout(timeout).json(body).send().await;
         let reply = reply.map_err(|e| {
             // The URL holds the token.
-            let reason = if e.is_timeout() { "no answer in time".into() } else { cause(e) };
+            let reason = if e.is_timeout() { "no answer in time".into() } else { root_cause(e) };
             CallError { code: 0, message: format!("cannot reach Telegram: {reason}") }
         })?;
         let status = reply.status().as_u16();
@@ -90,15 +85,6 @@ impl TelegramAdapter {
         let message = format!("Telegram refused the request ({code}): {}", shorten(reason, 300));
         Err(CallError { code, message })
     }
-}
-
-fn cause(error: reqwest::Error) -> String {
-    let error = error.without_url();
-    let mut cause: &dyn std::error::Error = &error;
-    while let Some(source) = cause.source() {
-        cause = source;
-    }
-    cause.to_string()
 }
 
 // ---- bindings ----
@@ -237,10 +223,7 @@ async fn test(core: &Core, node_id: &str) -> Result<IntegrationTestResult> {
         core.telegram.call(&token, "sendMessage", &body, TIMEOUT).await.map_err(|e| e.message)?;
         Ok(format!("test message sent as @{who}"))
     };
-    Ok(match outcome.await {
-        Ok(message) => IntegrationTestResult { ok: true, message },
-        Err(message) => IntegrationTestResult { ok: false, message },
-    })
+    Ok(bot_chat::test_result(outcome.await))
 }
 
 // ---- routes ----
@@ -373,36 +356,22 @@ async fn run(core: AppState, bot: Bot, mut stop: oneshot::Receiver<Infallible>) 
                 tracing::warn!(node_id = bot.node_id, %error, "Telegram bot cannot poll");
             }
         }
-        tokio::select! {
-            _ = &mut stop => return,
-            () = sleep(wait) => {}
+        if !bot_chat::back_off(&mut wait, &mut stop).await {
+            return;
         }
-        wait = (wait * 2).min(MAX_WAIT);
     }
 }
 
 async fn respond(core: &AppState, bot: &Bot, question: Question) -> Result<(), String> {
     let chat = &question.chat_id;
-    let typing = async || {
+    let typing = || async {
         let body = json!({"chat_id": chat, "action": "typing"});
         // Only decoration, so it does not matter whether it works.
         let _ = core.telegram.call(&bot.token, "sendChatAction", &body, TIMEOUT).await;
     };
-    typing().await;
-    let keep_typing = async {
-        let mut tick = interval(TYPING_INTERVAL);
-        tick.tick().await;
-        loop {
-            tick.tick().await;
-            typing().await;
-        }
-    };
     let thread = format!("{SOURCE}:{}:{chat}", bot.node_id);
     let asked = bot_chat::ask(core, SOURCE, &bot.node_id, &thread, question.text.clone());
-    let reply = tokio::select! {
-        reply = asked => reply,
-        () = keep_typing => unreachable!("never ends"),
-    };
+    let reply = bot_chat::while_typing(TYPING_INTERVAL, typing, asked).await;
     let reply = reply.unwrap_or_else(|e| bot_chat::failure(&e));
     for (i, part) in split(&reply, MAX_REPLY_CHARS).into_iter().enumerate() {
         let mut body = json!({"chat_id": chat, "text": part});

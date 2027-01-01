@@ -26,6 +26,7 @@ mod live_sync;
 mod mesh;
 mod overview;
 mod pair;
+mod periodic;
 mod permissions;
 mod persona;
 mod ping;

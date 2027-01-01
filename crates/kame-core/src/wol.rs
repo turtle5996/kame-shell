@@ -61,8 +61,8 @@ pub(crate) fn normalize_mac(text: &str) -> Result<String> {
 
 pub(crate) fn build_magic_packet(mac: &[u8; 6]) -> [u8; 102] {
     let mut packet = [0xFF; 102];
-    for copy in packet[6..].chunks_exact_mut(6) {
-        copy.copy_from_slice(mac);
+    for (byte, value) in packet[6..].iter_mut().zip(mac.iter().cycle()) {
+        *byte = *value;
     }
     packet
 }

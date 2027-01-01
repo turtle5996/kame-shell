@@ -269,21 +269,14 @@ impl Relay {
         };
         let (stop, stopped) = oneshot::channel();
         let (ready, listening) = oneshot::channel();
-        let (core, session, task_remote) = (core.clone(), session.clone(), remote.clone());
-        let (remote_id, message_id) = (remote_id.to_owned(), message_id.to_owned());
-        let task = tokio::spawn(async move {
-            relay(
-                &core,
-                &task_remote,
-                url.as_str(),
-                &session,
-                &remote_id,
-                &message_id,
-                ready,
-                stopped,
-            )
-            .await;
-        });
+        let relayed = Relayed {
+            core: core.clone(),
+            remote: remote.clone(),
+            session: session.clone(),
+            remote_id: remote_id.to_owned(),
+            message_id: message_id.to_owned(),
+        };
+        let task = tokio::spawn(async move { relay(&relayed, url.as_str(), ready, stopped).await });
         let relay = Self { stop, task };
         if timeout(RELAY_CONNECT_TIMEOUT, listening).await.is_ok_and(|ready| ready.is_ok()) {
             return Some(relay);
@@ -299,16 +292,24 @@ impl Relay {
     }
 }
 
+/// The chat that a [`Relay`] is for.
+struct Relayed {
+    core: AppState,
+    remote: Remote,
+    session: Session,
+    /// The session as the remote calls it.
+    remote_id: String,
+    /// The reply as it is called here.
+    message_id: String,
+}
+
 async fn relay(
-    core: &Core,
-    remote: &Remote,
+    relayed: &Relayed,
     url: &str,
-    session: &Session,
-    remote_id: &str,
-    message_id: &str,
     ready: oneshot::Sender<()>,
     mut stopped: oneshot::Receiver<()>,
 ) {
+    let Relayed { core, remote, session, remote_id, message_id } = relayed;
     let connected = tokio::select! {
         _ = &mut stopped => return,
         connected = connect_async(url) => connected,
@@ -346,11 +347,11 @@ async fn relay(
         }
         // A newer server may have events that are unknown here.
         match serde_json::from_str(&text) {
-            Ok(ClientEvent::MessageDelta { session_id, text, .. }) if session_id == remote_id => {
+            Ok(ClientEvent::MessageDelta { session_id, text, .. }) if session_id == *remote_id => {
                 append_partial(core, &session.id, &text);
                 core.emit(ClientEvent::MessageDelta {
                     session_id: session.id.clone(),
-                    message_id: message_id.to_owned(),
+                    message_id: message_id.clone(),
                     text,
                 });
             }
@@ -362,7 +363,7 @@ async fn relay(
                 tool_name,
                 prompt,
                 created_at,
-            }) if session_id == remote_id => {
+            }) if session_id == *remote_id => {
                 let request = PermissionRequest {
                     id,
                     session_id,
@@ -567,6 +568,16 @@ impl RemoteFile {
         Ok(Self { remote, own_id, project_id, worktree_id, path })
     }
 
+    /// A request whose query tells which file is meant.
+    fn request(&self, method: Method, url: &str) -> RequestBuilder {
+        let query = [("project_id", &self.project_id), ("path", &self.path)];
+        let request = self.remote.request(method, url).query(&query);
+        match &self.worktree_id {
+            Some(id) => request.query(&[("worktree_id", id)]),
+            None => request,
+        }
+    }
+
     /// `operation` is the rest of the URL, e.g. `files/tree`.
     pub async fn call(
         &self,
@@ -575,11 +586,7 @@ impl RemoteFile {
         body: Option<&impl Serialize>,
     ) -> Result<Value> {
         let url = format!("/nodes/{}/{operation}", self.own_id);
-        let query = [("project_id", &self.project_id), ("path", &self.path)];
-        let mut request = self.remote.request(method, &url).query(&query).timeout(ACTION_TIMEOUT);
-        if let Some(id) = &self.worktree_id {
-            request = request.query(&[("worktree_id", id)]);
-        }
+        let mut request = self.request(method, &url).timeout(ACTION_TIMEOUT);
         if let Some(body) = body {
             request = request.json(body);
         }
@@ -590,22 +597,12 @@ impl RemoteFile {
     /// Uses `/transfers/content` for the main checkout so older servers work too.
     pub async fn download(&self) -> Result<(String, Vec<u8>)> {
         let max = kame_protocol::MAX_TRANSFER_BYTES as usize;
-        let request = match &self.worktree_id {
-            None => self
-                .remote
-                .request(Method::GET, "/transfers/content")
-                .query(&[("project_id", &self.project_id), ("path", &self.path)]),
-            Some(id) => {
-                let url = format!("/nodes/{}/files/download", self.own_id);
-                self.remote.request(Method::GET, &url).query(&[
-                    ("project_id", &self.project_id),
-                    ("path", &self.path),
-                    ("worktree_id", id),
-                ])
-            }
+        let url = match &self.worktree_id {
+            None => "/transfers/content".to_owned(),
+            Some(_) => format!("/nodes/{}/files/download", self.own_id),
         };
-        let (_headers, bytes) =
-            self.remote.fetch(request.timeout(Duration::from_secs(15 * 60)), max).await?;
+        let request = self.request(Method::GET, &url).timeout(Duration::from_secs(15 * 60));
+        let (_headers, bytes) = self.remote.fetch(request, max).await?;
         Ok((self.path.clone(), bytes))
     }
 
@@ -625,11 +622,7 @@ impl RemoteFile {
 
     pub async fn delete(&self) -> Result<()> {
         let url = format!("/nodes/{}/files", self.own_id);
-        let query = [("project_id", &self.project_id), ("path", &self.path)];
-        let mut request = self.remote.request(Method::DELETE, &url).query(&query);
-        if let Some(id) = &self.worktree_id {
-            request = request.query(&[("worktree_id", id)]);
-        }
-        self.remote.fetch(request.timeout(CHANGE_TIMEOUT), 4096).await.map(drop)
+        let request = self.request(Method::DELETE, &url).timeout(CHANGE_TIMEOUT);
+        self.remote.fetch(request, 4096).await.map(drop)
     }
 }

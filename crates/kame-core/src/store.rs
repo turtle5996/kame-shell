@@ -806,5 +806,4 @@ impl Store {
         .await?;
         Ok(result.rows_affected() > 0)
     }
-
 }

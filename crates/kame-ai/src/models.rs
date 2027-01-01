@@ -219,8 +219,8 @@ fn claude_cached_models() -> Result<Vec<String>> {
             badge_files.push((modified, path));
         }
     }
-    main_files.sort_by(|a, b| b.0.cmp(&a.0));
-    badge_files.sort_by(|a, b| b.0.cmp(&a.0));
+    main_files.sort_by_key(|file| std::cmp::Reverse(file.0));
+    badge_files.sort_by_key(|file| std::cmp::Reverse(file.0));
     for (_, path) in main_files.into_iter().chain(badge_files) {
         if let Ok(text) = std::fs::read_to_string(&path) {
             let models = parse_claude_catalog(&text);

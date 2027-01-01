@@ -2,7 +2,9 @@
 //! asked. Each bot is one task with one connection to Discord's Gateway.
 
 use crate::{
-    attachments, chat,
+    attachments,
+    bot_chat::{self, FIRST_WAIT, MAX_QUEUE, QUEUE_IDLE_TIMEOUT},
+    chat,
     discord::{self, shorten},
     discord_voice::{self, JoinVoice},
     error::{AppError, Result},
@@ -23,7 +25,7 @@ use tokio::{
     net::TcpStream,
     sync::{mpsc, oneshot},
     task::{JoinHandle, JoinSet},
-    time::{interval, interval_at, sleep, timeout, Instant, Interval},
+    time::{interval_at, timeout, Instant, Interval},
 };
 use tokio_tungstenite::{
     connect_async,
@@ -38,8 +40,6 @@ use tokio_tungstenite::{
 /// The last one has to be allowed in Discord's developer portal.
 const INTENTS: u64 = 1 | 1 << 7 | 1 << 9 | 1 << 12 | 1 << 15;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-const FIRST_WAIT: Duration = Duration::from_secs(2);
-const MAX_WAIT: Duration = Duration::from_secs(30);
 /// A connection that lasted this long was fine. Starting over after each short
 /// one would use up the bot's 1000 logins per day, and Discord revokes the token.
 const STABLE: Duration = Duration::from_secs(60);
@@ -47,10 +47,6 @@ const STABLE: Duration = Duration::from_secs(60);
 const TYPING_INTERVAL: Duration = Duration::from_secs(8);
 /// Discord allows 2000.
 const MAX_REPLY_CHARS: usize = 1950;
-const MAX_ERROR_CHARS: usize = 300;
-/// Unanswered messages per channel; more than that are ignored.
-const MAX_QUEUE: usize = 16;
-const QUEUE_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// What Discord sets for messages recorded in its apps: `IS_VOICE_MESSAGE`.
 const VOICE_MESSAGE: u64 = 1 << 13;
 /// Tells the AI, and whoever reads the chat, why the text may have odd words.
@@ -168,11 +164,9 @@ async fn run(core: AppState, bot: Bot, mut stop: oneshot::Receiver<Infallible>) 
         if started.elapsed() >= STABLE {
             wait = FIRST_WAIT;
         }
-        tokio::select! {
-            _ = &mut stop => return,
-            () = sleep(wait) => {}
+        if !bot_chat::back_off(&mut wait, &mut stop).await {
+            return;
         }
-        wait = (wait * 2).min(MAX_WAIT);
     }
 }
 
@@ -683,25 +677,14 @@ async fn respond(core: &AppState, bot: &Bot, question: Question) -> Result<(), S
         return Ok(());
     }
     let channel = format!("/channels/{}", question.channel_id);
-    let typing = async || {
+    let typing = || async {
         let path = format!("{channel}/typing");
         // Only decoration, so it does not matter whether it works.
         let _ = core.discord.call(&bot.token, Method::POST, &path, &json!({})).await;
     };
-    typing().await;
-    let keep_typing = async {
-        let mut tick = interval(TYPING_INTERVAL);
-        tick.tick().await;
-        loop {
-            tick.tick().await;
-            typing().await;
-        }
-    };
-    let reply = tokio::select! {
-        reply = answer(core, bot, &question) => reply,
-        () = keep_typing => unreachable!("never ends"),
-    };
-    let reply = reply.unwrap_or_else(|e| format!("⚠️ {}", shorten(&e.message, MAX_ERROR_CHARS)));
+    let asked = answer(core, bot, &question);
+    let reply = bot_chat::while_typing(TYPING_INTERVAL, typing, asked).await;
+    let reply = reply.unwrap_or_else(|e| bot_chat::failure(&e));
     for (i, part) in split(&reply, MAX_REPLY_CHARS).into_iter().enumerate() {
         let mut body = json!({
             "content": part,

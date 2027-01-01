@@ -4,7 +4,7 @@
 use crate::{
     chat,
     error::{AppError, Result},
-    remote,
+    periodic, remote,
     remote_exec::{RemoteProject, ACTION_TIMEOUT},
     store::{non_empty, now},
     AppState, Core, Store,
@@ -282,18 +282,16 @@ impl RepoIds {
 /// Keeps the worktrees and repository ids of every git project up to date, so that
 /// what changes in git shows in every app at once.
 pub(crate) fn spawn_watch(core: AppState) -> tokio::task::JoinSet<()> {
-    let mut tasks = tokio::task::JoinSet::new();
-    tasks.spawn(async move {
-        let mut ticks = tokio::time::interval(WATCH_INTERVAL);
-        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        for round in 0u64.. {
-            ticks.tick().await;
-            if let Err(error) = watch_once(&core, round % REMOTE_EVERY == 0).await {
+    let mut round = 0u64;
+    periodic::spawn(core, WATCH_INTERVAL, move |core| {
+        let with_remote = round.is_multiple_of(REMOTE_EVERY);
+        round += 1;
+        async move {
+            if let Err(error) = watch_once(&core, with_remote).await {
                 tracing::debug!(%error, "cannot look at the worktrees");
             }
         }
-    });
-    tasks
+    })
 }
 
 async fn watch_once(core: &Core, with_remote: bool) -> Result<()> {

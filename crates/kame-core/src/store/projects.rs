@@ -83,7 +83,7 @@ impl Store {
         }
         // Registering it again ends its deletion.
         let node_id = created.node_id.clone();
-        for path in Self::deleted_paths_in(&mut *tx, &node_id).await? {
+        for path in Self::deleted_paths_in(&mut tx, &node_id).await? {
             if same_path(&path, &created.root_path) {
                 sqlx::query("DELETE FROM deleted_projects WHERE node_id = ? AND root_path = ?")
                     .bind(&node_id)
@@ -283,5 +283,4 @@ impl Store {
         .await?;
         Ok(())
     }
-
 }

@@ -2,6 +2,7 @@
 //! that is its own bot, with a bot token.
 
 use crate::{
+    bot_chat::{self, root_cause},
     discord_gateway::Bot,
     error::{AppError, Result},
     settings::{mask, trimmed},
@@ -15,7 +16,7 @@ use axum::{
     Json, Router,
 };
 use kame_protocol::*;
-use reqwest::{redirect::Policy, Client, Method, RequestBuilder, Response, StatusCode, Url};
+use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sqlx::{sqlite::SqliteRow, Row};
@@ -83,9 +84,7 @@ pub(crate) struct DiscordAdapter {
 
 impl DiscordAdapter {
     pub fn new() -> reqwest::Result<Self> {
-        // A redirect would hand the token to somebody else.
-        let client = Client::builder().redirect(Policy::none()).timeout(TIMEOUT).build()?;
-        Ok(Self { client, api: OnceLock::new() })
+        Ok(Self { client: bot_chat::http_client(TIMEOUT)?, api: OnceLock::new() })
     }
 
     pub fn set_api(&self, base_url: &str) {
@@ -288,15 +287,6 @@ async fn checked(reply: Response) -> Result<Response, String> {
     let body: Value = reply.json().await.unwrap_or_default();
     let reason = body["message"].as_str().unwrap_or("no reason given");
     Err(format!("Discord refused the request ({status}): {}", shorten(reason, 300)))
-}
-
-fn root_cause(error: reqwest::Error) -> String {
-    let error = error.without_url();
-    let mut cause: &dyn std::error::Error = &error;
-    while let Some(source) = cause.source() {
-        cause = source;
-    }
-    cause.to_string()
 }
 
 fn payload(message: &OutgoingMessage) -> Value {

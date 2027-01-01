@@ -84,9 +84,9 @@ impl Updates {
 // ---- status ----
 
 #[derive(serde::Deserialize, Default)]
-struct StatusQuery {
+pub(crate) struct StatusQuery {
     #[serde(default)]
-    refresh: bool,
+    pub refresh: bool,
 }
 
 async fn own_status(
@@ -234,26 +234,13 @@ async fn remote_status(core: &Core, node: &Node, refresh: bool) -> NodeUpdateSta
         last_message: Some(message),
         release: None,
     };
-    let asked = async {
-        let remote = remote::of(core, &node.id)
-            .await?
-            .ok_or_else(|| AppError::not_found("node", &node.id))?;
-        let path = if refresh { "/update/status?refresh=true" } else { "/update/status" };
-        let request = remote.request(Method::GET, path).timeout(STATUS_TIMEOUT);
-        let response =
-            request.send().await.map_err(|_| remote.failed("응답이 없거나 연결할 수 없습니다."))?;
-        match response.status() {
-            StatusCode::OK => response.json().await.map_err(|_| remote.unrecognized()),
-            // It runs, but is too old to have this.
-            status @ StatusCode::NOT_FOUND => Ok(unknown(true, remote.refused(status).message)),
-            status => Err(remote.refused(status)),
-        }
-    };
-    match asked.await {
+    let path = if refresh { "/update/status?refresh=true" } else { "/update/status" };
+    match remote::node_status(core, &node.id, path, STATUS_TIMEOUT).await {
         // The remote knows itself by another id than we do.
-        Ok(status) => {
+        Ok(Ok(status)) => {
             NodeUpdateStatus { node_id: node.id.clone(), node_name: node.name.clone(), ..status }
         }
+        Ok(Err(reason)) => unknown(true, reason),
         Err(error) => unknown(false, error.message),
     }
 }

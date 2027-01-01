@@ -2,7 +2,7 @@
 //! has the AI of its node answer what the app is asked.
 
 use crate::{
-    bot_chat::{self, changed_secret, Desk, Manager, FIRST_WAIT, MAX_ERROR_CHARS, MAX_WAIT},
+    bot_chat::{self, changed_secret, Desk, Manager, FIRST_WAIT, MAX_ERROR_CHARS},
     discord::shorten,
     discord_gateway::split,
     error::{AppError, Result},
@@ -17,13 +17,13 @@ use axum::{
 };
 use futures::{SinkExt, StreamExt};
 use kame_protocol::*;
-use reqwest::{redirect::Policy, Client};
+use reqwest::Client;
 use serde_json::{json, Value};
 use sqlx::{sqlite::SqliteRow, Row};
 use std::{convert::Infallible, sync::OnceLock, time::Duration};
 use tokio::{
     sync::oneshot,
-    time::{sleep, timeout, Instant},
+    time::{timeout, Instant},
 };
 use tokio_tungstenite::{connect_async, tungstenite::Message as Frame};
 
@@ -58,9 +58,7 @@ impl CallError {
 
 impl SlackAdapter {
     pub fn new() -> reqwest::Result<Self> {
-        // A redirect would hand the token to somebody else.
-        let client = Client::builder().redirect(Policy::none()).timeout(TIMEOUT).build()?;
-        Ok(Self { client, api: OnceLock::new() })
+        Ok(Self { client: bot_chat::http_client(TIMEOUT)?, api: OnceLock::new() })
     }
 
     pub fn set_api(&self, base_url: &str) {
@@ -255,10 +253,7 @@ async fn test(core: &Core, node_id: &str) -> Result<IntegrationTestResult> {
         sent.map_err(CallError::message)?;
         Ok(format!("test message sent as {who}"))
     };
-    Ok(match outcome.await {
-        Ok(message) => IntegrationTestResult { ok: true, message },
-        Err(message) => IntegrationTestResult { ok: false, message },
-    })
+    Ok(bot_chat::test_result(outcome.await))
 }
 
 // ---- routes ----
@@ -327,6 +322,15 @@ enum End {
     Refused(String),
 }
 
+impl From<CallError> for End {
+    fn from(error: CallError) -> Self {
+        match error {
+            CallError::Refused(message) => Self::Refused(message),
+            CallError::Failed(message) => Self::Lost(message),
+        }
+    }
+}
+
 async fn run(core: AppState, bot: Bot, mut stop: oneshot::Receiver<Infallible>) {
     let mut desk = Desk::new();
     let mut wait = FIRST_WAIT;
@@ -351,11 +355,9 @@ async fn run(core: AppState, bot: Bot, mut stop: oneshot::Receiver<Infallible>) 
         if started.elapsed() >= STABLE {
             wait = FIRST_WAIT;
         }
-        tokio::select! {
-            _ = &mut stop => return,
-            () = sleep(wait) => {}
+        if !bot_chat::back_off(&mut wait, &mut stop).await {
+            return;
         }
-        wait = (wait * 2).min(MAX_WAIT);
     }
 }
 
@@ -364,15 +366,9 @@ async fn session(core: &AppState, bot: &Bot, desk: &mut Desk<Question>) -> End {
     let lost = |e: &dyn std::fmt::Display| End::Lost(e.to_string());
     let open = async {
         let me = core.slack.call(&bot.bot_token, "auth.test", &json!({})).await;
-        let me = me.map_err(|e| match e {
-            CallError::Refused(m) => End::Refused(m),
-            CallError::Failed(m) => End::Lost(m),
-        })?;
+        let me = me.map_err(End::from)?;
         let socket = core.slack.call(&bot.app_token, "apps.connections.open", &json!({})).await;
-        let socket = socket.map_err(|e| match e {
-            CallError::Refused(m) => End::Refused(m),
-            CallError::Failed(m) => End::Lost(m),
-        })?;
+        let socket = socket.map_err(End::from)?;
         let url = socket["url"].as_str().ok_or_else(|| End::Lost("no socket address".into()))?;
         let (socket, _) = connect_async(url).await.map_err(|e| lost(&e))?;
         Ok((socket, me["user_id"].as_str().unwrap_or_default().to_owned()))

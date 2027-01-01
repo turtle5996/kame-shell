@@ -375,7 +375,7 @@ pub async fn merge_finished_worktree(
         return kept(format!("프로젝트 폴더가 `{base}` 브랜치에 있지 않습니다"));
     }
     if root.is_merging().await? || root.count_changes().await? > 0 {
-        return kept(format!("프로젝트 폴더에 커밋되지 않은 변경 사항이 있습니다"));
+        return kept("프로젝트 폴더에 커밋되지 않은 변경 사항이 있습니다".to_owned());
     }
     match root.merge(&branch, base.clone(), true).await {
         Ok(_) => Ok(FinishedWork::Merged { target: base }),
