@@ -1,0 +1,114 @@
+import { act, type ReactNode } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { api } from "../api";
+import { LiveVoiceContext, type LiveVoice } from "../useLiveVoice";
+import type { Project } from "../types";
+import type { Transfers } from "../useTransfers";
+import PlaylistView from "./PlaylistView";
+import { RightPanel } from "./RightPanel";
+
+vi.mock("./FilePanel", () => ({ FilePanel: () => null }));
+vi.mock("../preferences", () => ({ usePreferences: () => ({ liveCallServer: "hub" }) }));
+
+const track = { id: "t", playlist_id: "b", title: "노래", channel: null, query: "url", duration_secs: null, position: 0, created_at: "" };
+const list = { id: "b", name: "목록 나", tracks: [track], created_at: "", updated_at: "" };
+const musicServer = { url: "https://call.test", token: "test" };
+const music = {
+  trackId: "t", title: "제목", channel: "가수", paused: false, url: "https://example.test/watch",
+  playlistId: "b", playlistName: list.name, queueIndex: 0, queueLen: 2,
+};
+let root: Root;
+let box: HTMLElement;
+let live: LiveVoice;
+
+beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  box = document.createElement("div");
+  document.body.append(box);
+  root = createRoot(box);
+  live = {
+    status: "live", musicServer, music, playPlaylist: vi.fn(), pauseMusic: vi.fn(),
+    resumeMusic: vi.fn(), nextMusic: vi.fn(), stopMusic: vi.fn(),
+  } as unknown as LiveVoice;
+  vi.spyOn(api, "ownNode").mockRejectedValue(new Error());
+  vi.spyOn(api, "listMusicPlaylists").mockResolvedValue([{ ...list, id: "a", name: "목록 가" }, list]);
+  vi.spyOn(api, "addMusicPlaylistTrack").mockResolvedValue(track);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  box.remove();
+  localStorage.removeItem("kame.rightPanelOpen");
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+const render = (view: ReactNode) => act(async () => {
+  root.render(<LiveVoiceContext value={live}>{view}</LiveVoiceContext>);
+});
+const button = (label: string) => Array.from(box.querySelectorAll("button"))
+  .find((b) => b.textContent === label || b.getAttribute("aria-label") === label || b.title === label)!;
+const click = (label: string) => act(async () => button(label).click());
+const panel = <RightPanel project={{} as Project} finderRoot={null} nodes={[]} transfers={{} as Transfers}
+  onOpenFile={vi.fn()} onRefreshFiles={vi.fn()} onOpenBrowserUrl={vi.fn()} />;
+
+test("PlaylistView edits tracks on the preferred server outside a call", async () => {
+  live = { ...live, status: "idle", musicServer: undefined, music: null };
+  vi.mocked(api.listMusicPlaylists).mockResolvedValue([list]);
+  vi.spyOn(api, "deleteMusicPlaylistTrack").mockResolvedValue();
+  await render(<PlaylistView onBack={vi.fn()} />);
+  expect(api.listMusicPlaylists).toHaveBeenCalledWith("hub");
+  expect(button("전체 재생").disabled).toBe(true);
+  expect(button("셔플 재생").disabled).toBe(true);
+  expect(box.textContent).toContain("라이브 통화 중");
+  await click("노래 삭제");
+  expect(api.deleteMusicPlaylistTrack).toHaveBeenCalledWith("b", "t", "hub");
+});
+
+test("PlaylistView plays the selected list in order or shuffled", async () => {
+  await render(<PlaylistView onBack={vi.fn()} />);
+  expect(api.listMusicPlaylists).toHaveBeenCalledWith(musicServer);
+  const select = box.querySelector("select")!;
+  await act(async () => {
+    select.value = "b";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await click("전체 재생");
+  await click("셔플 재생");
+  expect(live.playPlaylist).toHaveBeenCalledWith("b");
+  expect(live.playPlaylist).toHaveBeenCalledWith("b", true);
+});
+
+test("RightPanel expands from the music indicator and saves into the playing list", async () => {
+  localStorage.setItem("kame.rightPanelOpen", "0");
+  await render(panel);
+  expect(button("일시정지")).toBeUndefined();
+  await click("제목");
+  expect(box.textContent).toContain("목록 나 1/2");
+  await click("일시정지");
+  await click("다음 곡");
+  await click("정지");
+  expect(live.pauseMusic).toHaveBeenCalledOnce();
+  expect(live.nextMusic).toHaveBeenCalledOnce();
+  expect(live.stopMusic).toHaveBeenCalledOnce();
+  await click("+ 재생목록");
+  expect(api.addMusicPlaylistTrack).toHaveBeenCalledWith("b", { query: music.url, title: "제목", channel: "가수" }, musicServer);
+  expect(box.textContent).toContain("추가했습니다");
+});
+
+test("RightPanel hides idle controls and creates a default list for a standalone track", async () => {
+  live = { ...live, music: null };
+  await render(panel);
+  expect(button("정지")).toBeUndefined();
+  live = { ...live, music: { ...music, paused: true, playlistId: null } };
+  vi.mocked(api.listMusicPlaylists).mockResolvedValue([]);
+  vi.spyOn(api, "createMusicPlaylist").mockResolvedValue(list);
+  await render(panel);
+  expect(button("다음 곡")).toBeUndefined();
+  await click("이어듣기");
+  expect(live.resumeMusic).toHaveBeenCalledOnce();
+  await click("+ 재생목록");
+  expect(api.createMusicPlaylist).toHaveBeenCalledWith("기본 재생목록", musicServer);
+  expect(api.addMusicPlaylistTrack).toHaveBeenCalledOnce();
+});

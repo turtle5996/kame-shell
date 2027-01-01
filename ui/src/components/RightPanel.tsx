@@ -4,6 +4,8 @@ import { clampWidth, DEFAULT_WIDTH, loadWidth, maxWidth, MIN_WIDTH, saveWidth } 
 import type { TabTarget } from "../openTabs";
 import type { Node, Project } from "../types";
 import type { Transfers } from "../useTransfers";
+import { useLiveVoiceContext } from "../useLiveVoice";
+import { LiveMusicControls } from "./LiveMusicControls";
 import { FilePanel } from "./FilePanel";
 import { FolderIcon } from "./Icons";
 
@@ -34,6 +36,8 @@ interface Props {
 
 /** Next to an open workspace: the project's files. */
 export function RightPanel(props: Props) {
+  const live = useLiveVoiceContext();
+  const { music } = live;
   const { project, worktreeId, finderRoot, nodes, transfers, selectedPath, onOpenFile, onRefreshFiles, onOpenBrowserUrl } = props;
 
   /** The server this window talks to. It can only show pages from its own disk. */
@@ -113,6 +117,29 @@ export function RightPanel(props: Props) {
         >
           <FolderIcon />
         </button>
+        {music && (
+          <button
+            type="button"
+            title={music.title}
+            aria-label={`재생 컨트롤 열기 · ${music.title}`}
+            aria-expanded={false}
+            onClick={() => toggle(true)}
+            className="mt-auto flex w-8 flex-col items-center gap-1 rounded py-2 text-shell hover:bg-raised"
+          >
+            <span aria-hidden className="flex items-center gap-1">
+              <span className="text-lg">♫</span>
+              {music.paused ? "Ⅱ" : (
+                <span className="flex h-3 items-end gap-px">
+                  {[8, 12, 6].map((height, i) => (
+                    <span key={height} className="w-0.5 rounded bg-current motion-safe:animate-pulse"
+                      style={{ height, animationDelay: `${i * 300}ms` }} />
+                  ))}
+                </span>
+              )}
+            </span>
+            <span className={`h-0.5 w-6 rounded-full bg-current ${music.paused ? "opacity-30" : ""}`} />
+          </button>
+        )}
       </aside>
     );
   }
@@ -170,6 +197,7 @@ export function RightPanel(props: Props) {
           onOpenBrowserUrl={project.node_id === ownNodeId ? onOpenBrowserUrl : undefined}
         />
       </div>
+      {music && <LiveMusicControls key={music.trackId} live={live} />}
     </aside>
   );
 }

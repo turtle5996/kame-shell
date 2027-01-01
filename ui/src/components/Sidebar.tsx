@@ -92,6 +92,8 @@ interface Props {
   onOpenGoogle: () => void;
   /** The Google calendar/mail view is showing. */
   googleOpen: boolean;
+  playlistsOpen: boolean;
+  onOpenPlaylists: () => void;
   /** Tasks that are not done yet. */
   taskCount: number;
   /** Automations that are switched on. */
@@ -103,7 +105,7 @@ export function Sidebar(props: Props) {
   const { worktrees, activeWorktreeId, onCreateWorktree, onDeleteWorktree } = props;
   const { onTerminal, inFinder, pinnedIds, onPin } = props;
   const { onSettings, onAutomations, automationCount } = props;
-  const { onOpenHub, hubOpen, onOpenTasks, tasksOpen, onOpenGoogle, googleOpen, taskCount } = props;
+  const { onOpenHub, hubOpen, onOpenTasks, tasksOpen, onOpenGoogle, googleOpen, playlistsOpen, onOpenPlaylists, taskCount } = props;
   const statuses = useWorkspaceStatus();
   const [collapsed, setCollapsed] = useState(false);
   const [query, setQuery] = useState("");
@@ -205,6 +207,16 @@ export function Sidebar(props: Props) {
           }`}
         >
           캘린더 · 메일
+        </button>
+        <button
+          type="button"
+          aria-current={playlistsOpen ? "page" : undefined}
+          onClick={onOpenPlaylists}
+          className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 hover:text-text ${
+            playlistsOpen ? "bg-shell-deep/50 text-text" : "hover:bg-raised"
+          }`}
+        >
+          재생목록
         </button>
         <button
           type="button"

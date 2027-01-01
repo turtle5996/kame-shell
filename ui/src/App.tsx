@@ -17,6 +17,7 @@ import { Workspace } from "./components/Workspace";
 const TasksView = lazy(() =>
   import("./components/TasksView").then((m) => ({ default: m.TasksView })),
 );
+const PlaylistView = lazy(() => import("./components/PlaylistView"));
 const GoogleView = lazy(() =>
   import("./components/GoogleView").then((m) => ({ default: m.GoogleView })),
 );
@@ -75,10 +76,10 @@ export function App() {
   const [target, setTarget] = useState<Target | null>(null);
   // Outlives `target` so the workspace keeps its content while zooming out.
   const [shown, setShown] = useState<Target | null>(null);
-  /** The task board covers the hub; never open together with a workspace. */
-  const [tasksOpen, setTasksOpen] = useState(false);
-  /** The Google calendar/mail view covers the hub; never open together with a workspace. */
-  const [googleOpen, setGoogleOpen] = useState(false);
+  const [page, setPage] = useState<"tasks" | "google" | "playlists" | null>(null);
+  const tasksOpen = page === "tasks";
+  const googleOpen = page === "google";
+  const playlistsOpen = page === "playlists";
   /** Server whose terminal covers the hub. It keeps running behind a workspace or the task board. */
   const [terminalId, setTerminalId] = useState<string | null>(null);
   /** Open when set; `nodeId` is the server that is chosen at first. */
@@ -142,7 +143,7 @@ export function App() {
   const serverId = current?.node.id ?? null;
   const remote = systems.find((s) => s.node.id === remoteId && !s.node.is_main_host);
   const terminalNode = nodes.find((n) => n.id === terminalId);
-  const terminalShowing = terminalNode !== undefined && target === null && !tasksOpen && !googleOpen;
+  const terminalShowing = terminalNode !== undefined && target === null && !page;
   const remoteShowing = serverId !== null && serverId === remote?.node.id;
   liveContextRef.current.nodeId =
     target?.project?.node_id ?? current?.node.id ?? mainHost?.id ?? null;
@@ -177,8 +178,7 @@ export function App() {
   const enter = useCallback(
     (next: Target) => {
       if (next.project) rememberAi(next.project.id, next.worktree?.id ?? null, next.profileId);
-      setTasksOpen(false);
-      setGoogleOpen(false);
+      setPage(null);
       setTarget(next);
       setShown(next);
       // Coming from the sidebar: the way back leads to the server this AI is on.
@@ -191,27 +191,16 @@ export function App() {
   const leave = useCallback(() => setTarget(null), []);
   const openHub = useCallback(() => {
     setTarget(null);
-    setTasksOpen(false);
-    setGoogleOpen(false);
+    setPage(null);
     setTerminalId(null);
     visit(null);
   }, [visit]);
-  const openTasks = useCallback(() => {
+  const openHubPage = (next: NonNullable<typeof page>) => {
     setTarget(null);
-    setGoogleOpen(false);
-    setTasksOpen(true);
-  }, []);
-  const closeTasks = useCallback(() => {
-    setTasksOpen(false);
-    visit(null);
-  }, [visit]);
-  const openGoogle = useCallback(() => {
-    setTarget(null);
-    setTasksOpen(false);
-    setGoogleOpen(true);
-  }, []);
-  const closeGoogle = useCallback(() => {
-    setGoogleOpen(false);
+    setPage(next);
+  };
+  const closePage = useCallback(() => {
+    setPage(null);
     visit(null);
   }, [visit]);
   const openChat = useCallback(() => {
@@ -355,8 +344,7 @@ export function App() {
       if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
       // The settings cover the window and close themselves.
       if (settings || document.querySelector("dialog[open]")) return;
-      if (tasksOpen) closeTasks();
-      else if (googleOpen) closeGoogle();
+      if (page) closePage();
       else if (target) leave();
       // Closing it would end whatever runs there, so that takes its button.
       else if (terminalShowing) return;
@@ -365,7 +353,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [leave, visit, closeTasks, closeGoogle, target, tasksOpen, googleOpen, terminalShowing, chatOpen, settings]);
+  }, [leave, visit, closePage, target, page, terminalShowing, chatOpen, settings]);
 
   const profile = useMemo(
     () => core.profiles.find((p) => p.id === shown?.profileId),
@@ -402,16 +390,18 @@ export function App() {
             onSettings={openSettings}
             onAutomations={openAutomations}
             onOpenHub={openHub}
-            hubOpen={target === null && !tasksOpen && !googleOpen && !terminalShowing && serverId === null}
-            onOpenTasks={openTasks}
+            hubOpen={target === null && !page && !terminalShowing && serverId === null}
+            onOpenTasks={() => openHubPage("tasks")}
             tasksOpen={tasksOpen}
-            onOpenGoogle={openGoogle}
+            onOpenGoogle={() => openHubPage("google")}
             googleOpen={googleOpen}
+            playlistsOpen={playlistsOpen}
+            onOpenPlaylists={() => openHubPage("playlists")}
             taskCount={tasks.list?.filter((t) => columnOf(t) !== "done").length ?? 0}
             automationCount={core.automations.list?.filter((a) => a.enabled).length ?? 0}
           />
           <main className="relative min-w-0 flex-1 overflow-hidden">
-            <div className="contents" inert={tasksOpen || googleOpen || terminalShowing}>
+            <div className="contents" inert={!!page || terminalShowing}>
               <Hub
                 systems={systems}
                 projects={core.projects}
@@ -421,7 +411,7 @@ export function App() {
                 serverId={serverId}
                 focusId={target?.profileId ?? null}
                 chatOpen={chatOpen && (remoteShowing || Boolean(hostProfile))}
-                covered={settings !== null || tasksOpen || googleOpen || terminalShowing}
+                covered={settings !== null || !!page || terminalShowing}
                 onVisit={visit}
                 onOpen={openProfile}
                 onChat={openChat}
@@ -446,7 +436,7 @@ export function App() {
                   nodeId={mainHost?.id}
                   hostName={mainHost?.name ?? "Main Host"}
                   recipient="Main Host"
-                  active={target === null && !tasksOpen && !googleOpen && (serverId === null || serverId === mainHost?.id)}
+                  active={target === null && !page && (serverId === null || serverId === mainHost?.id)}
                   open={chatOpen}
                   onToggle={setChatOpen}
                   onPersona={openPersona}
@@ -463,7 +453,7 @@ export function App() {
                   nodeId={remote.node.id}
                   hostName={remote.node.name}
                   recipient={remote.sun.name}
-                  active={target === null && !tasksOpen && !googleOpen && remoteShowing && remote.node.mode !== "offline"}
+                  active={target === null && !page && remoteShowing && remote.node.mode !== "offline"}
                   open={chatOpen}
                   onToggle={setChatOpen}
                   onPersona={openPersona}
@@ -517,17 +507,22 @@ export function App() {
                   systems={systems}
                   projects={core.projects}
                   online={core.link === "online"}
-                  onBack={closeTasks}
+                  onBack={closePage}
                 />
+              </Suspense>
+            )}
+            {playlistsOpen && (
+              <Suspense fallback={null}>
+                <PlaylistView onBack={closePage} />
               </Suspense>
             )}
             {googleOpen && (
               <Suspense fallback={null}>
                 <GoogleView
                   online={core.link === "online"}
-                  onBack={closeGoogle}
+                  onBack={closePage}
                   onOpenGoogleSettings={() => {
-                    closeGoogle();
+                    closePage();
                     setSettings({ section: "google" });
                   }}
                 />
@@ -593,7 +588,7 @@ export function App() {
           onRefresh={core.refresh}
           onOpenGoogle={() => {
             closeSettings();
-            openGoogle();
+            openHubPage("google");
           }}
           onClose={closeSettings}
         />

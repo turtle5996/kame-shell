@@ -181,14 +181,7 @@ test("music volume and all ducking modes persist and reflect external changes", 
   expect(input.value).toBe("0");
 });
 
-test("now playing sends controls and saves the URL to the selected live playlist", async () => {
-  const { api } = await import("../api");
-  const metadata = { created_at: "", updated_at: "", tracks: [] };
-  const track = { id: "t", playlist_id: "b", title: "노래", channel: null, query: "url", duration_secs: null, position: 0, created_at: "" };
-  const playlists = vi.spyOn(api, "listMusicPlaylists").mockResolvedValue([
-    { ...metadata, id: "a", name: "목록 가" }, { ...metadata, id: "b", name: "목록 나", tracks: [track] },
-  ]);
-  const save = vi.spyOn(api, "addMusicPlaylistTrack").mockResolvedValue(track);
+test("volume settings exclude the player and playlists during playback", async () => {
   const musicServer = { url: "https://call.test", token: "test" };
   const live = makeLive({
     musicServer,
@@ -198,24 +191,7 @@ test("now playing sends controls and saves the URL to the selected live playlist
     },
   });
   await openVolume(live);
-  expect(box.textContent).toContain("제목");
-  expect(box.textContent).toContain("목록 가");
-  await clickText("일시정지");
-  await clickText("다음 곡");
-  await clickText("정지");
-  expect(live.pauseMusic).toHaveBeenCalledOnce();
-  expect(live.nextMusic).toHaveBeenCalledOnce();
-  expect(live.stopMusic).toHaveBeenCalledOnce();
-  await clickText("재생목록");
-  expect(playlists).toHaveBeenCalledWith(musicServer);
-  const select = box.querySelector("select")!;
-  await act(async () => {
-    select.value = "b";
-    select.dispatchEvent(new Event("change", { bubbles: true }));
-  });
-  await clickText("셔플 재생");
-  expect(live.playPlaylist).toHaveBeenCalledWith("b", true);
-  await clickText("+ 재생목록");
-  expect(save).toHaveBeenCalledWith("b", { query: live.music!.url, title: "제목", channel: "가수" }, musicServer);
-  vi.restoreAllMocks();
+  expect(box.textContent).not.toContain("제목");
+  expect(box.textContent).not.toContain("재생목록");
+  expect(box.querySelectorAll('input[type="range"]')).toHaveLength(3);
 });

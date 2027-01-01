@@ -7,7 +7,6 @@ import type { LiveVoice } from "../useLiveVoice";
 import { MicIcon, MicOffIcon, PhoneIcon } from "./Icons";
 import { NoteBadge } from "./NoteBadge";
 import { UnreadFiles } from "./UnreadFiles";
-import { LiveMusicControls } from "./LiveMusicControls";
 import { CallLines } from "./LiveCallHistory";
 
 /** How far each bar follows the level: the middle ones move the most. */
@@ -258,7 +257,6 @@ export function LiveCallBar({ live, onOpenFiles }: { live: LiveVoice; onOpenFile
   const voicePercent = Math.round(liveVoiceVolume * 100);
   const [showLog, setShowLog] = useState(false);
   const [showVolume, setShowVolume] = useState(false);
-  const [selectedPlaylist, setSelectedPlaylist] = useState("");
   const [collapsed, setCollapsed] = useState(false);
   const [pos, setPos] = useState<BarPos | null>(() => loadPos());
   const [pinned, setPinned] = useState<boolean>(() => loadPinned());
@@ -275,7 +273,6 @@ export function LiveCallBar({ live, onOpenFiles }: { live: LiveVoice; onOpenFile
   useEffect(() => {
     if (status === "idle") {
       setCollapsed(false);
-      setSelectedPlaylist("");
       setShowLog(false);
       setShowVolume(false);
     }
@@ -742,12 +739,6 @@ export function LiveCallBar({ live, onOpenFiles }: { live: LiveVoice; onOpenFile
               ))}
             </div>
           </div>
-          <LiveMusicControls
-            key={live.musicServer?.url}
-            live={live}
-            selected={selectedPlaylist}
-            setSelected={setSelectedPlaylist}
-          />
         </div>
       )}
       {showLog && (

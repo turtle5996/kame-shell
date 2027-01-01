@@ -489,7 +489,7 @@ export const addMusicPlaylistTrack = (
   server?: MusicServer | LiveCallServer,
 ) => playlistRequest<MusicPlaylistTrack>(server, "POST", `${playlistPath(playlistId)}/tracks`, body);
 
-export const removeMusicPlaylistTrack = (playlistId: string, trackId: string, server?: MusicServer | LiveCallServer) =>
+export const deleteMusicPlaylistTrack = (playlistId: string, trackId: string, server?: MusicServer | LiveCallServer) =>
   playlistRequest<void>(server, "DELETE", `${playlistPath(playlistId)}/tracks/${encodeURIComponent(trackId)}`);
 
 export const api = {
@@ -861,7 +861,7 @@ export const api = {
   createMusicPlaylist,
   deleteMusicPlaylist,
   addMusicPlaylistTrack,
-  removeMusicPlaylistTrack,
+  deleteMusicPlaylistTrack,
   /** Past live voice calls, the newest first. */
   liveCalls: () => call<LiveCallSummary[]>("GET", "/voice/live/calls"),
   liveCall: (id: string) => call<LiveCallDetail>("GET", `/voice/live/calls/${encodeURIComponent(id)}`),
