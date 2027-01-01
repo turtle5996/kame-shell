@@ -4230,3 +4230,90 @@ async fn stop_cancels_pending_music_lookup_and_audio_continues() {
     client.send(json!({"type": "audio", "data": "AQI="})).await;
     assert_eq!(client.next().await.unwrap()["data"], "AwQ=");
 }
+
+#[tokio::test]
+async fn music_playlist_advances_locally_and_saves_the_current_track() {
+    let server = Server::start().await;
+    server.configure("gemini_live").await;
+    let base = backend(
+        "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+        vec![
+            ("functionDeclarations", vec![json!({"setupComplete": {}})]),
+            (
+                r#""data":"AAA=""#,
+                vec![json!({"toolCall": {"functionCalls": [
+                    {"id": "1", "name": MUSIC, "args": {"action": "playlist_add", "playlist": "저장"}},
+                ]}})],
+            ),
+            ("추가했습니다", vec![]),
+            (r#""data":"AQI=""#, vec![answer_audio("AwQ=")]),
+        ],
+    ).await;
+    server.save_key(Provider::Google, base).await;
+    let db = &server.core.store.db;
+    let edit =
+        async |action, args: Value| music::playlists::edit(db, action, &args, None).await.unwrap();
+    edit("playlist_create", json!({"playlist": "재생"})).await;
+    edit("playlist_create", json!({"playlist": "저장"})).await;
+    let lists = music::playlists::load(db, None).await.unwrap();
+    let id = &lists.iter().find(|p| p.name == "재생").unwrap().id;
+    let tracks = format!("http://{}/api/v1/voice/live/playlists/{id}/tracks", server.address);
+    for meta in [
+        json!({"id":"one", "title":"첫 곡", "channel":"가수", "duration":123}),
+        json!({"id":"two", "title":"다음 곡", "webpage_url":"https://example.org/two"}),
+    ] {
+        let response = reqwest::Client::new()
+            .post(&tracks)
+            .bearer_auth("t")
+            .json(&json!({"query": format!("fixture:{meta}"), "title": meta["title"]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+    }
+    let mut client = server.open().await;
+    assert_eq!(client.next().await.unwrap()["type"], "ready");
+    client.send(json!({"type":"music", "action":"play_playlist", "playlist_id":id})).await;
+    let first = client.next().await.unwrap();
+    assert_eq!(first["action"], "play");
+    assert_eq!(first["playlist_id"], *id);
+    assert_eq!(first["playlist_name"], "재생");
+    assert_eq!(first["queue_index"], 0);
+    assert_eq!(first["queue_len"], 2);
+    assert_eq!(first["url"], "https://www.youtube.com/watch?v=one");
+    client.send(json!({"type":"music", "action":"ended", "track_id":"stale"})).await;
+    for action in ["pause", "resume"] {
+        let msg = json!({"type":"music", "action":action});
+        client.send(msg.clone()).await;
+        client.expect(msg).await;
+    }
+    client.send(json!({"type":"music", "action":"volume", "volume":0.5})).await;
+    client.expect(json!({"type":"music", "action":"volume", "volume":0.5})).await;
+    client.send(json!({"type":"audio","data":"AAA="})).await;
+    assert_eq!(client.next().await.unwrap()["status"], "running");
+    assert_eq!(client.next().await.unwrap()["status"], "done");
+    let saved = music::playlists::load(db, None).await.unwrap();
+    let item = &saved.iter().find(|p| p.name == "저장").unwrap().tracks[0];
+    assert_eq!(item.query, first["url"]);
+    assert_eq!(item.title, "첫 곡");
+    assert_eq!(item.channel.as_deref(), Some("가수"));
+    assert_eq!(item.duration_secs, Some(123));
+
+    let ended = json!({"type":"music", "action":"ended", "track_id":first["track_id"]});
+    client.send(ended.clone()).await;
+    let next = client.next().await.unwrap();
+    assert_eq!(next["action"], "play");
+    assert_eq!(next["queue_index"], 1);
+    assert_eq!(next["url"], "https://example.org/two");
+    assert_ne!(next["track_id"], first["track_id"]);
+    client.send(ended).await;
+    client.send(json!({"type":"music", "action":"ended"})).await;
+    client.expect(json!({"type":"music", "action":"stop"})).await;
+    client.send(json!({"type":"audio","data":"AQI="})).await;
+    assert_eq!(client.next().await.unwrap()["data"], "AwQ=");
+    assert!(edit("playlist_list", json!({})).await.contains("다음 곡"));
+    edit("playlist_remove", json!({"playlist":"재생", "query":"다음 곡"})).await;
+    assert!(!edit("playlist_list", json!({})).await.contains("다음 곡"));
+    edit("playlist_delete", json!({"playlist":"재생"})).await;
+    assert_eq!(music::playlists::load(db, Some(id)).await.unwrap().len(), 0);
+}

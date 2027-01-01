@@ -1,0 +1,299 @@
+//! One player per live call. The websocket and the model share the same queue.
+use super::{
+    playlists::{self, MusicPlaylist, NewTrack},
+    resolve_and_register, MusicTrack,
+};
+use crate::{
+    error::{AppError, Result},
+    voice_live::ToolCall,
+};
+use futures::future::BoxFuture;
+use kame_protocol::LiveServerMsg;
+use serde_json::Value;
+use sqlx::SqlitePool;
+use std::sync::Arc;
+use uuid::Uuid;
+
+#[derive(Clone)]
+struct Queue {
+    playlist_id: String,
+    playlist_name: String,
+    items: Arc<[String]>,
+    index: usize,
+    shuffle: bool,
+}
+
+impl Queue {
+    fn new(list: MusicPlaylist, shuffle: bool) -> Result<Self> {
+        let mut items: Vec<_> = list.tracks.into_iter().map(|track| track.query).collect();
+        if items.is_empty() {
+            return Err(AppError::bad_request("재생목록이 비어 있습니다."));
+        }
+        if shuffle {
+            items.sort_by_cached_key(|_| Uuid::new_v4());
+        }
+        Ok(Self {
+            playlist_id: list.id,
+            playlist_name: list.name,
+            items: items.into(),
+            index: 0,
+            shuffle,
+        })
+    }
+
+    fn next(&self) -> Option<Self> {
+        let index = self.index + 1;
+        (index < self.items.len()).then(|| Self { index, ..self.clone() })
+    }
+}
+
+struct Selection {
+    track: MusicTrack,
+    query: String,
+    queue: Option<Queue>,
+}
+
+async fn resolve(query: String, queue: Option<Queue>) -> Result<Selection> {
+    let track = resolve_and_register(&query).await?;
+    Ok(Selection { track, query, queue })
+}
+
+type Search = BoxFuture<'static, Result<Selection>>;
+
+#[derive(Default)]
+pub(in crate::voice_live) struct Player {
+    current: Option<(String, NewTrack)>,
+    queue: Option<Queue>,
+    paused: bool,
+    search: Option<(Option<ToolCall>, Search)>,
+}
+
+pub(in crate::voice_live) enum Command {
+    Play(String),
+    Playlist { key: String, shuffle: bool, by_id: bool },
+    Next,
+    Pause,
+    Resume,
+    Stop,
+    Volume(f32),
+}
+
+impl Command {
+    pub(in crate::voice_live) fn tool(action: &str, args: &Value) -> Result<Self> {
+        let text = |key: &str| args[key].as_str().unwrap_or_default().trim().to_owned();
+        match action {
+            "play" => Ok(Self::Play(text("query"))),
+            "playlist_play" => Ok(Self::Playlist {
+                key: text("playlist"),
+                shuffle: args["shuffle"]
+                    .as_bool()
+                    .unwrap_or_else(|| text("shuffle").eq_ignore_ascii_case("true")),
+                by_id: false,
+            }),
+            "next" => Ok(Self::Next),
+            "pause" => Ok(Self::Pause),
+            "resume" => Ok(Self::Resume),
+            "stop" => Ok(Self::Stop),
+            "volume" => args["volume"]
+                .as_f64()
+                .or_else(|| text("volume").trim_end_matches('%').parse().ok())
+                .filter(|v| v.is_finite())
+                .map(|v| Self::Volume((v.clamp(0.0, 100.0) / 100.0) as f32))
+                .ok_or_else(|| AppError::bad_request("volume은 0~100 사이의 숫자여야 합니다.")),
+            _ => Err(AppError::bad_request("알 수 없는 음악 명령입니다.")),
+        }
+    }
+}
+
+pub(in crate::voice_live) struct Applied {
+    pub message: LiveServerMsg,
+    pub text: String,
+    pub summary: String,
+}
+
+fn control(action: &str, volume: Option<f32>, text: &str, summary: &str) -> Applied {
+    Applied {
+        message: LiveServerMsg::Music {
+            action: action.into(),
+            volume,
+            track_id: None,
+            title: None,
+            channel: None,
+            duration_secs: None,
+            url: None,
+            playlist_id: None,
+            playlist_name: None,
+            queue_index: None,
+            queue_len: None,
+        },
+        text: text.into(),
+        summary: summary.into(),
+    }
+}
+
+impl Player {
+    pub(in crate::voice_live) fn current_track(&self) -> Option<NewTrack> {
+        self.current.as_ref().map(|(_, track)| track.clone())
+    }
+
+    pub(in crate::voice_live) fn ended(&self, id: Option<&str>) -> bool {
+        self.search.is_none()
+            && self.current.as_ref().is_some_and(|(current, _)| id.is_none_or(|id| current == id))
+    }
+
+    pub(in crate::voice_live) fn pending_call(&self) -> Option<&ToolCall> {
+        self.search.as_ref()?.0.as_ref()
+    }
+
+    pub(in crate::voice_live) fn cancel(&mut self) -> Option<ToolCall> {
+        self.search.take()?.0
+    }
+
+    // A new lookup supersedes the previous one. Keep the old playback until
+    // the new selection is ready, so a failed search doesn't lose the queue.
+    pub(in crate::voice_live) fn apply(
+        &mut self,
+        db: &SqlitePool,
+        command: Command,
+        call: Option<ToolCall>,
+        cancel: impl FnOnce(ToolCall),
+    ) -> Option<Applied> {
+        if !matches!(command, Command::Volume(_) | Command::Resume) {
+            if let Some(old) = self.cancel() {
+                cancel(old);
+            }
+        }
+        let search: Search = match command {
+            Command::Play(query) => Box::pin(resolve(query, None)),
+            Command::Playlist { key, shuffle, by_id } => {
+                let db = db.clone();
+                Box::pin(async move {
+                    let list = if by_id {
+                        playlists::load(&db, Some(&key))
+                            .await?
+                            .pop()
+                            .ok_or_else(|| AppError::not_found("playlist", &key))?
+                    } else {
+                        playlists::find(&db, &key).await?
+                    };
+                    let queue = Queue::new(list, shuffle)?;
+                    resolve(queue.items[0].clone(), Some(queue)).await
+                })
+            }
+            Command::Next => {
+                let Some(queue) = self.queue.as_ref().and_then(Queue::next) else {
+                    return Some(self.stop());
+                };
+                Box::pin(resolve(queue.items[queue.index].clone(), Some(queue)))
+            }
+            Command::Stop => return Some(self.stop()),
+            Command::Pause => {
+                self.paused = true;
+                return Some(control("pause", None, "음악을 일시 정지했습니다.", "음악 일시 정지"));
+            }
+            Command::Resume => {
+                self.paused = false;
+                return Some(control("resume", None, "음악을 다시 재생합니다.", "음악 다시 재생"));
+            }
+            Command::Volume(value) => {
+                let value = value.clamp(0.0, 1.0);
+                let pct = (value * 100.0).round();
+                return Some(control(
+                    "volume",
+                    Some(value),
+                    &format!("음악 볼륨을 {pct}%로 조절했습니다."),
+                    &format!("볼륨 {pct}%"),
+                ));
+            }
+        };
+        self.search = Some((call, search));
+        None
+    }
+
+    fn stop(&mut self) -> Applied {
+        self.current = None;
+        self.queue = None;
+        self.paused = false;
+        control("stop", None, "음악을 정지했습니다.", "음악 정지")
+    }
+
+    // Await in the session select loop so a microphone frame never has to
+    // wait for an external search. Dropping this wait keeps the lookup alive.
+    pub(in crate::voice_live) async fn wait(&mut self) -> (Option<ToolCall>, Result<Applied>) {
+        let Some((_, search)) = &mut self.search else { return std::future::pending().await };
+        let result = search.await;
+        let (call, _) = self.search.take().unwrap();
+        (call, result.map(|selection| self.play(selection)))
+    }
+
+    fn play(&mut self, Selection { track, query, queue }: Selection) -> Applied {
+        self.current = Some((track.id.clone(), NewTrack::from_track(&track, &query)));
+        self.paused = false;
+        self.queue = queue;
+        let queue = self.queue.as_ref();
+        let label = match &track.channel {
+            Some(ch) => format!("{} — {}", track.title, ch),
+            None => track.title.clone(),
+        };
+        let mode = if queue.is_some_and(|q| q.shuffle) { "무작위 재생" } else { "재생" };
+        Applied {
+            message: LiveServerMsg::Music {
+                action: "play".into(),
+                track_id: Some(track.id),
+                title: Some(track.title),
+                channel: track.channel,
+                duration_secs: track.duration_secs,
+                url: track.url,
+                volume: None,
+                playlist_id: queue.map(|q| q.playlist_id.clone()),
+                playlist_name: queue.map(|q| q.playlist_name.clone()),
+                queue_index: queue.map(|q| q.index),
+                queue_len: queue.map(|q| q.items.len()),
+            },
+            text: format!(
+                "'{label}' {mode}을 요청했습니다. 실제 재생 중 오류가 나면 화면에 표시됩니다."
+            ),
+            summary: label,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn music_tool_shuffles_once_and_next_exhausts_the_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::open(&dir.path().join("music.db")).await.unwrap();
+        let args = json!({"playlist":"Mix", "shuffle":"true"});
+        playlists::edit(&db, "playlist_create", &args, None).await.unwrap();
+        for title in ["A", "B", "C"] {
+            let meta = json!({"title": title});
+            let input = json!({"playlist":"Mix", "query":format!("fixture:{meta}")});
+            playlists::edit(&db, "playlist_add", &input, None).await.unwrap();
+        }
+        let mut player = Player::default();
+        let mut heard = Vec::new();
+        for (index, action) in ["playlist_play", "next", "next"].into_iter().enumerate() {
+            let command = Command::tool(action, &args).unwrap();
+            assert!(player.apply(&db, command, None, |_| unreachable!()).is_none());
+            let (_, result) = player.wait().await;
+            let msg = serde_json::to_value(result.unwrap().message).unwrap();
+            assert_eq!(msg["queue_index"], index);
+            assert_eq!(msg["queue_len"], 3);
+            assert!(player.queue.as_ref().unwrap().shuffle);
+            heard.push(msg["title"].as_str().unwrap().to_owned());
+        }
+        heard.sort();
+        assert_eq!(heard, ["A", "B", "C"]);
+        let stop = player.apply(&db, Command::Next, None, |_| unreachable!()).unwrap();
+        assert_eq!(
+            serde_json::to_value(stop.message).unwrap(),
+            json!({"type":"music","action":"stop"})
+        );
+        assert!(player.current_track().is_none() && player.queue.is_none());
+        assert!(!player.ended(None));
+    }
+}

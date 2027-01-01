@@ -38,6 +38,7 @@ use futures::{SinkExt, StreamExt};
 use kame_node::ProjectRoot;
 use kame_protocol::*;
 use kame_voice::ApiAccess;
+use music::PlaybackCommand;
 use notes::{NoteOutcome, VoiceNoteRecorder, NOTE_STARTED};
 use reqwest::Url;
 use serde::Deserialize;
@@ -728,13 +729,12 @@ const TOOLS: [Tool; 24] = [
     },
     Tool {
         name: MUSIC,
-        description:
-            "유튜브 뮤직(YouTube)에서 노래를 검색해 현재 통화 오디오와 같은 경로로 재생·제어한다. \
-             play: query에 곡 제목, 가수, 또는 유튜브 URL을 넣어 재생한다. \
-             pause: 일시 정지, resume: 다시 재생, stop: 정지, volume: 볼륨 조절(0~100).",
+        description: "통화 중 유튜브 음악과 서버에 저장된 재생목록을 제어한다. playlist_add에서 query를 생략하면 현재 곡을 저장한다. playlist_play는 마지막 곡까지 자동 재생한다.",
         parameters: &[
-            ("action", "play, pause, resume, stop, volume 중 하나", true),
-            ("query", "play: 검색할 곡 제목·가수 또는 YouTube/YouTube Music URL", false),
+            ("action", "play, pause, resume, stop, next, volume, playlist_list, playlist_create, playlist_add, playlist_remove, playlist_play, playlist_delete 중 하나", true),
+            ("query", "play·playlist_add의 곡 제목, 가수 또는 유튜브 URL. playlist_remove는 곡 제목이나 저장된 검색어", false),
+            ("playlist", "재생목록 이름 또는 ID. playlist_create는 새 이름", false),
+            ("shuffle", "playlist_play의 무작위 재생 여부(true 또는 false)", false),
             ("volume", "volume: 0~100 사이의 숫자", false),
         ],
     },
@@ -1566,7 +1566,8 @@ async fn instructions(
          호출한다. 곡은 현재 통화 서버에서 비로그인 검색·음원 추출(yt-dlp)로 가져와 같은 오디오 출력으로 \
          믹싱(말할 때 자동 덕킹)해 재생한다. 사용자의 YouTube Music 계정이나 유료(프리미엄) 계정은 \
          연결되어 있지 않으므로, 계정 연동 여부나 유료 계정을 묻는 질문에 절대 연결되었다고 답하지 않는다. \
-         (오디오만 추출해 재생하므로 일반 광고는 나오지 않으며, 개인 플레이리스트·시청 기록은 접근할 수 없다.) \
+         (오디오만 추출해 재생하므로 일반 광고는 나오지 않으며, 유튜브 계정의 재생목록·시청 기록은 접근할 수 없다.) \
+         서버에 저장된 재생목록은 {MUSIC}의 playlist_list로 확인하고 playlist_play로 재생한다. 다음 곡은 next를 쓴다. \
          화면에는 너의 캐릭터 아바타가 표시된다. 아바타나 화면이 없다고 말하지 말고, 대화하는 동안 \
          감정과 분위기에 맞춰 {SET_EXPRESSION} 도구로 표정을 자연스럽게 바꿔라(예: 반갑거나 칭찬할 때 \
          웃음·기쁨, 놀라운 소식에 놀람, 고민하거나 설명할 때 생각·진지, 농담·장난에 웃음·부끄러움, \
@@ -1650,9 +1651,7 @@ async fn converse(
     let mut in_flight = 0usize;
     // Frames of the screen are only passed on until then.
     let mut screen_stream_until: Option<Instant> = None;
-    // Keep polling microphone audio while the external music search runs.
-    type Search = futures::future::BoxFuture<'static, CoreResult<music::MusicTrack>>;
-    let mut search: Option<(ToolCall, Search)> = None;
+    let mut player = music::Player::default();
     let mut awaiting_frame: Option<ToolCall> = None;
     let mut last_interaction: Option<Instant> = None;
     // Written-out calls that are running, and whether the model said something along.
@@ -1663,6 +1662,9 @@ async fn converse(
         mpsc::unbounded_channel::<(ToolCall, ToolResult, Vec<PendingLiveImage>)>();
     // Dropping the sender when the call ends also cancels any pending live input.
     let (interrupt, _) = watch::channel(());
+    let cancel_music = |call| {
+        let _ = finished.send((call, Err("음악 검색이 취소됐습니다.".into()), vec![]));
+    };
     let mut events = core.events.subscribe();
     let mut next_worker_check = Instant::now() + WORKER_CHECK_INTERVAL;
     // Calls whose result is still to come.
@@ -1793,6 +1795,29 @@ async fn converse(
                     Some(Ok(_)) => continue,
                 };
                 let mut message = serde_json::from_str(&text).map_err(|e| e.to_string());
+                if let Ok(LiveClientMsg::Music { action, track_id, playlist_id, shuffle, volume }) = message {
+                    let command = match action.as_str() {
+                        "ended" if player.ended(track_id.as_deref()) => PlaybackCommand::Next,
+                        "next" => PlaybackCommand::Next,
+                        "pause" => PlaybackCommand::Pause,
+                        "resume" => PlaybackCommand::Resume,
+                        "stop" => PlaybackCommand::Stop,
+                        "volume" => {
+                            let Some(value) = volume else { continue };
+                            PlaybackCommand::Volume(value)
+                        }
+                        "play_playlist" => {
+                            let Some(key) = playlist_id else { continue };
+                            PlaybackCommand::Playlist { key, shuffle: shuffle.unwrap_or(false), by_id: true }
+                        }
+                        _ => continue,
+                    };
+                    last_activity = Instant::now();
+                    if let Some(applied) = player.apply(&core.store.db, command, None, cancel_music) {
+                        let _ = tell(client, applied.message).await;
+                    }
+                    continue;
+                }
                 if let Ok(LiveClientMsg::AvatarInteraction { kind }) = &message {
                     let Some(text) = interaction_note(kind) else { continue };
                     let too_soon = last_interaction.is_some_and(|at| at.elapsed() < INTERACTION_COOLDOWN);
@@ -1861,9 +1886,10 @@ async fn converse(
                 };
                 // Gemini can cancel a tool without sending a speech interruption.
                 if let Some(ids) = event["toolCallCancellation"]["ids"].as_array() {
-                    if search.as_ref().is_some_and(|(call, _)| ids.iter().any(|id| id == &call.id)) {
-                        let (call, _) = search.take().unwrap();
-                        let _ = finished.send((call, Err("음악 검색이 취소됐습니다.".into()), vec![]));
+                    if player.pending_call().is_some_and(|call| ids.iter().any(|id| id == &call.id)) {
+                        if let Some(call) = player.cancel() {
+                            cancel_music(call);
+                        }
                     }
                     if ids.iter().filter_map(Value::as_str).any(|id| pending.get(id).is_some_and(|tool| tool == QUICK_ACTION)) {
                         interrupt.send_replace(());
@@ -1996,95 +2022,35 @@ async fn converse(
                                 .map(str::trim)
                                 .unwrap_or_default()
                                 .to_ascii_lowercase();
-                            if matches!(action.as_str(), "play" | "stop" | "pause") {
-                                if let Some((old, _)) = search.take() {
-                                    let _ = finished.send((old, Err("음악 검색이 취소됐습니다.".into()), vec![]));
-                                }
-                            }
-                            if action == "play" {
-                                let query = call.arguments["query"].as_str().unwrap_or_default().trim().to_owned();
-                                in_flight += 1;
-                                pending.insert(call.id.clone(), call.name.clone());
-                                if recovered {
-                                    recovered_calls.insert(call.id.clone(), spoke);
-                                }
-                                search = Some((call, Box::pin(async move { music::resolve_and_register(&query).await })));
-                                let _ = tell(client, LiveServerMsg::ToolStatus {
-                                    name: MUSIC.into(), status: "running".into(), summary: None,
-                                }).await;
-                                continue;
-                            }
-                            let (result, summary, msg): (ToolResult, String, Option<LiveServerMsg>) = match action.as_str() {
-                                "pause" => (
-                                    Ok("음악을 일시 정지했습니다.".to_owned()),
-                                    "음악 일시 정지".to_owned(),
-                                    Some(LiveServerMsg::Music {
-                                        action: "pause".into(),
-                                        track_id: None,
-                                        title: None,
-                                        channel: None,
-                                        duration_secs: None,
-                                        volume: None,
-                                    }),
-                                ),
-                                "resume" => (
-                                    Ok("음악을 다시 재생합니다.".to_owned()),
-                                    "음악 다시 재생".to_owned(),
-                                    Some(LiveServerMsg::Music {
-                                        action: "resume".into(),
-                                        track_id: None,
-                                        title: None,
-                                        channel: None,
-                                        duration_secs: None,
-                                        volume: None,
-                                    }),
-                                ),
-                                "stop" => (
-                                    Ok("음악을 정지했습니다.".to_owned()),
-                                    "음악 정지".to_owned(),
-                                    Some(LiveServerMsg::Music {
-                                        action: "stop".into(),
-                                        track_id: None,
-                                        title: None,
-                                        channel: None,
-                                        duration_secs: None,
-                                        volume: None,
-                                    }),
-                                ),
-                                "volume" => {
-                                    let raw = call.arguments["volume"]
-                                        .as_f64()
-                                        .or_else(|| {
-                                            call.arguments["volume"]
-                                                .as_str()
-                                                .and_then(|s| s.trim().trim_end_matches('%').parse::<f64>().ok())
-                                        });
-                                    match raw {
-                                        Some(v) => {
-                                            let clamped = (v.clamp(0.0, 100.0) / 100.0) as f32;
-                                            let pct = (clamped * 100.0).round() as u32;
-                                            (
-                                                Ok(format!("음악 볼륨을 {pct}%로 조절했습니다.")),
-                                                format!("볼륨 {pct}%"),
-                                                Some(LiveServerMsg::Music {
-                                                    action: "volume".into(),
-                                                    track_id: None,
-                                                    title: None,
-                                                    channel: None,
-                                                    duration_secs: None,
-                                                    volume: Some(clamped),
-                                                }),
-                                            )
-                                        }
-                                        None => {
-                                            let err = "volume은 0~100 사이의 숫자여야 합니다.".to_owned();
-                                            (Err(err.clone()), err, None)
-                                        }
+                            let outcome = if action.starts_with("playlist_") && action != "playlist_play" {
+                                let db = core.store.db.clone();
+                                let current_track = player.current_track();
+                                let finished = finished.clone();
+                                let call = call.clone();
+                                tokio::spawn(async move {
+                                    let result = music::playlists::edit(&db, &action, &call.arguments, current_track)
+                                        .await.map_err(|e| e.message);
+                                    let _ = finished.send((call, result, vec![]));
+                                });
+                                None
+                            } else {
+                                PlaybackCommand::tool(&action, &call.arguments)
+                                    .map(|command| player.apply(&core.store.db, command, Some(call.clone()), cancel_music))
+                                    .transpose()
+                            };
+                            let (result, summary, msg) = match outcome {
+                                Some(Ok(applied)) => (Ok(applied.text), applied.summary, Some(applied.message)),
+                                Some(Err(e)) => (Err(e.message.clone()), e.message, None),
+                                None => {
+                                    in_flight += 1;
+                                    pending.insert(call.id.clone(), call.name.clone());
+                                    if recovered {
+                                        recovered_calls.insert(call.id.clone(), spoke);
                                     }
-                                }
-                                _ => {
-                                    let err = "action은 play, pause, resume, stop, volume 중 하나여야 합니다.".to_owned();
-                                    (Err(err.clone()), err, None)
+                                    let _ = tell(client, LiveServerMsg::ToolStatus {
+                                        name: MUSIC.into(), status: "running".into(), summary: None,
+                                    }).await;
+                                    continue;
                                 }
                             };
                             let (Ok(text) | Err(text)) = &result;
@@ -2199,27 +2165,19 @@ async fn converse(
                     spoke = false;
                 }
             }
-            found = async { search.as_mut().unwrap().1.as_mut().await }, if search.is_some() => {
-                let (call, _) = search.take().unwrap();
+            (call, found) = player.wait() => {
                 let result = match found {
-                    Ok(track) => {
-                        let label = match &track.channel {
-                            Some(ch) => format!("{} — {}", track.title, ch),
-                            None => track.title.clone(),
-                        };
-                        let _ = tell(client, LiveServerMsg::Music {
-                            action: "play".into(),
-                            track_id: Some(track.id),
-                            title: Some(track.title),
-                            channel: track.channel,
-                            duration_secs: track.duration_secs,
-                            volume: None,
-                        }).await;
-                        Ok(format!("'{label}'을(를) 찾았고 재생을 요청했습니다. 실제 재생 중 오류가 나면 화면에 표시됩니다."))
+                    Ok(applied) => {
+                        let _ = tell(client, applied.message).await;
+                        Ok(applied.text)
                     }
                     Err(err) => Err(err.message),
                 };
-                let _ = finished.send((call, result, vec![]));
+                if let Some(call) = call {
+                    let _ = finished.send((call, result, vec![]));
+                } else if let Err(message) = result {
+                    let _ = tell(client, LiveServerMsg::Error { message }).await;
+                }
             }
             Some((call, result, images)) = results.recv() => {
                 in_flight -= 1;

@@ -201,3 +201,86 @@ test('the API is asked with the token', async (t) => {
   });
   await assert.rejects(api('/busy', {}), { status: 409, message: 'busy' });
 });
+
+function testMixer(t) {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const onMusicEnded = t.mock.fn();
+  const mixer = lib.createAudioMixer({
+    onMusicEnded,
+    onStart: (stream) => stream.on('data', () => {}),
+  });
+  t.after(() => mixer.resetAll());
+  mixer.setMusicActive(true);
+  return { mixer, ended: () => onMusicEnded.mock.callCount(), tick: (ms) => t.mock.timers.tick(ms) };
+}
+
+test('music ends once after HTTP EOF and the last buffered frame, even with voice', (t) => {
+  const { mixer, ended, tick } = testMixer(t);
+  mixer.pushVoice(Buffer.alloc(48000));
+  mixer.pushMusic(Buffer.alloc(3840 + 4));
+  mixer.setMusicActive(false);
+  assert.equal(mixer.musicBufferedBytes, 3844);
+  tick(20);
+  assert.equal(ended(), 0);
+  tick(20);
+  assert.equal(ended(), 1);
+  assert.equal(mixer.hasMusic, false);
+  mixer.setMusicActive(false);
+  tick(100);
+  assert.equal(ended(), 1);
+});
+
+test('temporary underrun waits for EOF and manual stop never reports ended', (t) => {
+  const { mixer, ended, tick } = testMixer(t);
+  mixer.pushMusic(samples(1, 1));
+  tick(200);
+  assert.equal(ended(), 0);
+  mixer.setMusicActive(false);
+  assert.equal(ended(), 1);
+  for (const stop of [mixer.clearMusic, mixer.resetAll]) {
+    mixer.setMusicActive(true);
+    mixer.pushMusic(samples(2, 2));
+    mixer.setMusicActive(false);
+    stop();
+    tick(200);
+    assert.equal(ended(), 1);
+  }
+});
+
+test('music backpressure pauses above the high watermark and resumes below the low watermark', (t) => {
+  const { mixer, tick } = testMixer(t);
+  const source = { pause: t.mock.fn(), resume: t.mock.fn() };
+  mixer.pushMusic(Buffer.alloc(576 * 1024), source);
+  assert.equal(source.pause.mock.callCount(), 0);
+  mixer.pushMusic(samples(1, 1), source);
+  assert.equal(source.pause.mock.callCount(), 1);
+  mixer.setMusicPaused(true);
+  tick(4000);
+  assert.equal(mixer.musicBufferedBytes, 576 * 1024 + 4);
+  mixer.setMusicPaused(false);
+  tick(2040);
+  assert.ok(mixer.musicBufferedBytes >= 192 * 1024);
+  assert.equal(source.resume.mock.callCount(), 0);
+  tick(20);
+  assert.ok(mixer.musicBufferedBytes < 192 * 1024);
+  assert.equal(source.resume.mock.callCount(), 1);
+  tick(2000);
+  assert.equal(source.resume.mock.callCount(), 1);
+});
+
+test('stopped or replaced music never resumes an old HTTP response', (t) => {
+  const { mixer, ended, tick } = testMixer(t);
+  const source = { pause: t.mock.fn(), resume: t.mock.fn() };
+  mixer.pushMusic(Buffer.alloc(600 * 1024), source);
+  mixer.clearMusic();
+  mixer.setMusicActive(true);
+  mixer.pushMusic(samples(3, 3));
+  mixer.setMusicPaused(true);
+  mixer.setMusicActive(false);
+  tick(200);
+  assert.equal(ended(), 0);
+  mixer.setMusicPaused(false);
+  tick(200);
+  assert.equal(ended(), 1);
+  assert.equal(source.resume.mock.callCount(), 0);
+});
