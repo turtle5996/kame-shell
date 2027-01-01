@@ -3,7 +3,7 @@
 
 use crate::{
     error::{AppError, Result},
-    failover, ping,
+    failover, periodic, ping,
     remote::{self, Remote},
     store::{now, timestamp},
     AppState, Core, Store,
@@ -19,7 +19,7 @@ use futures::future::join_all;
 use kame_protocol::*;
 use reqwest::Method;
 use std::time::Duration;
-use tokio::{task::JoinSet, time::MissedTickBehavior};
+use tokio::task::JoinSet;
 
 /// All of it is sent with every turn, so this also limits what that costs.
 const MAX_BYTES: usize = 8 * 1024;
@@ -90,18 +90,11 @@ async fn accept(core: &Core, mut theirs: SharedMemory) -> Result<bool> {
 
 /// Keeps catching up until the returned set is dropped.
 pub(crate) fn spawn_sync(core: AppState) -> JoinSet<()> {
-    let mut tasks = JoinSet::new();
-    tasks.spawn(async move {
-        let mut ticks = tokio::time::interval(INTERVAL);
-        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        loop {
-            ticks.tick().await;
-            if let Err(error) = sync(&core).await {
-                tracing::warn!(%error, "cannot sync the shared memory");
-            }
+    periodic::spawn(core, INTERVAL, |core| async move {
+        if let Err(error) = sync(&core).await {
+            tracing::warn!(%error, "cannot sync the shared memory");
         }
-    });
-    tasks
+    })
 }
 
 /// Exchanges the memory with every server we have access to.

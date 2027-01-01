@@ -2,7 +2,7 @@
 
 use crate::{
     error::Result,
-    remote, settings,
+    periodic, remote, settings,
     store::{is_synced, Store},
     AppState, Core,
 };
@@ -10,10 +10,7 @@ use futures::future::join_all;
 use kame_ai::ProviderFactory;
 use kame_protocol::*;
 use std::{collections::HashSet, time::Duration};
-use tokio::{
-    task::JoinSet,
-    time::{interval_at, Instant, MissedTickBehavior},
-};
+use tokio::task::JoinSet;
 
 /// How soon an AI that was just installed shows up by itself.
 const WATCH_INTERVAL: Duration = Duration::from_secs(30);
@@ -240,17 +237,10 @@ async fn run_and_announce_with(core: &Core, prune: Prune) -> Result<DiscoveryRes
 
 /// Keeps looking for new AIs until the returned set is dropped.
 pub(crate) fn spawn_watch(core: AppState) -> JoinSet<()> {
-    let mut tasks = JoinSet::new();
-    tasks.spawn(async move {
-        // Not at once, as this machine was scanned when it started.
-        let mut ticks = interval_at(Instant::now() + WATCH_INTERVAL, WATCH_INTERVAL);
-        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        loop {
-            ticks.tick().await;
-            watch_once(&core).await;
-        }
-    });
-    tasks
+    // Not at once, as this machine was scanned when it started.
+    periodic::spawn_after(core, WATCH_INTERVAL, WATCH_INTERVAL, |core| async move {
+        watch_once(&core).await;
+    })
 }
 
 /// Scans this machine and copies what changed on the other nodes that are online.

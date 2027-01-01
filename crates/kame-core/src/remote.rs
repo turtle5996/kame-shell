@@ -9,6 +9,7 @@ use kame_protocol::{
     AiProfile, ClientEvent, DiscoveryResult, Node, NodeQuotasResponse, UpdateProviderConfig,
 };
 use reqwest::{redirect::Policy, Client, Method, RequestBuilder, Url};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::{sync::LazyLock, time::Duration};
 
@@ -41,6 +42,25 @@ static SHARED_CLIENT: LazyLock<Client> = LazyLock::new(|| {
         .build()
         .expect("HTTP client configuration is valid")
 });
+
+/// Asks a server for a status at `path`. The inner error is of one that runs, but is
+/// too old to have it.
+pub(crate) async fn node_status<T: DeserializeOwned>(
+    core: &Core,
+    node_id: &str,
+    path: &str,
+    timeout: Duration,
+) -> Result<Result<T, String>> {
+    let remote = of(core, node_id).await?.ok_or_else(|| AppError::not_found("node", node_id))?;
+    let request = remote.request(Method::GET, path).timeout(timeout);
+    let response =
+        request.send().await.map_err(|_| remote.failed("응답이 없거나 연결할 수 없습니다."))?;
+    match response.status() {
+        StatusCode::OK => response.json().await.map(Ok).map_err(|_| remote.unrecognized()),
+        status @ StatusCode::NOT_FOUND => Ok(Err(remote.refused(status).message)),
+        status => Err(remote.refused(status)),
+    }
+}
 
 impl Remote {
     pub async fn open(core: &Core, node: &Node) -> Result<Self> {

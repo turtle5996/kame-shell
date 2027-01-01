@@ -10,18 +10,79 @@ use crate::{
     transfer, AppState,
 };
 use axum::http::StatusCode;
+use kame_protocol::IntegrationTestResult;
+use reqwest::{redirect::Policy, Client};
 use std::{collections::HashMap, convert::Infallible, future::Future, sync::Mutex, time::Duration};
 use tokio::{
     sync::{mpsc, oneshot},
     task::{JoinHandle, JoinSet},
+    time::{interval, sleep},
 };
 
 /// Unanswered messages per chat; more than that are ignored.
-const MAX_QUEUE: usize = 16;
-const QUEUE_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+pub(crate) const MAX_QUEUE: usize = 16;
+pub(crate) const QUEUE_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 pub(crate) const FIRST_WAIT: Duration = Duration::from_secs(2);
-pub(crate) const MAX_WAIT: Duration = Duration::from_secs(30);
+const MAX_WAIT: Duration = Duration::from_secs(30);
 pub(crate) const MAX_ERROR_CHARS: usize = 300;
+
+/// For requests that carry a secret.
+pub(crate) fn http_client(timeout: Duration) -> reqwest::Result<Client> {
+    // A redirect would hand the secret to somebody else.
+    Client::builder().redirect(Policy::none()).timeout(timeout).build()
+}
+
+/// What lies behind an error, without the URL, which may hold a token.
+pub(crate) fn root_cause(error: reqwest::Error) -> String {
+    let error = error.without_url();
+    let mut cause: &dyn std::error::Error = &error;
+    while let Some(source) = cause.source() {
+        cause = source;
+    }
+    cause.to_string()
+}
+
+/// Waits before the next attempt to connect, and makes the wait after it longer.
+/// Returns whether the bot is to go on.
+pub(crate) async fn back_off(
+    wait: &mut Duration,
+    stop: &mut oneshot::Receiver<Infallible>,
+) -> bool {
+    tokio::select! {
+        _ = stop => return false,
+        () = sleep(*wait) => {}
+    }
+    *wait = (*wait * 2).min(MAX_WAIT);
+    true
+}
+
+/// Does `work` while calling `typing` at once and then once per `period`.
+pub(crate) async fn while_typing<T, F: Future<Output = ()>>(
+    period: Duration,
+    typing: impl Fn() -> F,
+    work: impl Future<Output = T>,
+) -> T {
+    typing().await;
+    let keep_typing = async {
+        let mut tick = interval(period);
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            typing().await;
+        }
+    };
+    tokio::select! {
+        done = work => done,
+        () = keep_typing => unreachable!("never ends"),
+    }
+}
+
+pub(crate) fn test_result(outcome: Result<String, String>) -> IntegrationTestResult {
+    match outcome {
+        Ok(message) => IntegrationTestResult { ok: true, message },
+        Err(message) => IntegrationTestResult { ok: false, message },
+    }
+}
 
 struct Running<B> {
     bot: B,

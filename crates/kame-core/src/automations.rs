@@ -3,7 +3,7 @@
 use crate::{
     chat, discord,
     error::{AppError, Result},
-    failover, mesh, ping,
+    failover, mesh, periodic, ping,
     remote::{known, Remote},
     settings::trimmed,
     store::{is_synced, new_id, now, parsed, required, timestamp},
@@ -22,7 +22,7 @@ use reqwest::{Method, RequestBuilder};
 use serde::Serialize;
 use serde_json::Value;
 use sqlx::{sqlite::SqliteRow, Row};
-use tokio::{task::JoinSet, time::MissedTickBehavior};
+use tokio::task::JoinSet;
 
 const TICK: std::time::Duration = std::time::Duration::from_secs(30);
 /// After this, a run counts as failed, so that a hanging AI does not stop an
@@ -554,18 +554,11 @@ async fn ask(core: &AppState, automation: &Automation) -> Result<String> {
 /// Starts what is due every 30 seconds, until the returned task is dropped.
 /// What came due while the server was off runs once when it is back.
 pub(crate) fn spawn_automation_scheduler(core: AppState) -> JoinSet<()> {
-    let mut task = JoinSet::new();
-    task.spawn(async move {
-        let mut tick = tokio::time::interval(TICK);
-        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        loop {
-            tick.tick().await;
-            if let Err(error) = run_due(&core).await {
-                tracing::warn!(%error, "cannot look for due automations");
-            }
+    periodic::spawn(core, TICK, |core| async move {
+        if let Err(error) = run_due(&core).await {
+            tracing::warn!(%error, "cannot look for due automations");
         }
-    });
-    task
+    })
 }
 
 async fn run_due(core: &AppState) -> Result<()> {

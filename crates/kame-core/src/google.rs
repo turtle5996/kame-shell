@@ -7,9 +7,10 @@
 mod data;
 
 use crate::{
+    bot_chat,
     discord::shorten,
     error::{AppError, Result, Silence},
-    failover,
+    failover, periodic,
     settings::trimmed,
     store::{now, timestamp},
     AppState, Core, Store,
@@ -26,7 +27,7 @@ use axum::{
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::{DateTime, TimeDelta};
 use kame_protocol::*;
-use reqwest::{redirect::Policy, Client, Url};
+use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -36,7 +37,7 @@ use std::{
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
-use tokio::{task::JoinSet, time::MissedTickBehavior};
+use tokio::task::JoinSet;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 /// For what the Main Host is asked, which itself asks Google several times.
@@ -210,10 +211,8 @@ pub(crate) struct GoogleAdapter {
 
 impl GoogleAdapter {
     pub fn new() -> reqwest::Result<Self> {
-        // A redirect would hand the token to somebody else.
-        let client = Client::builder().redirect(Policy::none()).timeout(TIMEOUT).build()?;
         Ok(Self {
-            client,
+            client: bot_chat::http_client(TIMEOUT)?,
             api: OnceLock::new(),
             pending: Mutex::default(),
             access: Default::default(),
@@ -469,16 +468,7 @@ fn not_connected() -> AppError {
 
 /// Keeps catching up until the returned set is dropped.
 pub(crate) fn spawn_sync(core: AppState) -> JoinSet<()> {
-    let mut tasks = JoinSet::new();
-    tasks.spawn(async move {
-        let mut ticks = tokio::time::interval(SYNC_INTERVAL);
-        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        loop {
-            ticks.tick().await;
-            catch_up(&core).await;
-        }
-    });
-    tasks
+    periodic::spawn(core, SYNC_INTERVAL, |core| async move { catch_up(&core).await })
 }
 
 /// Exchanges the account with the Main Host, if there is one. When that fails, a

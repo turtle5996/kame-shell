@@ -348,37 +348,32 @@ pub(crate) async fn build_system_prompt(
         let _ = write!(prompt, "\n# Shared memory (from the user, for all AIs)\n");
         let _ = writeln!(prompt, "{}", shared.content.trim());
     }
-    let memory = without_empty_headings(&persona.memory_md);
-    for (title, text, max) in [
-        ("Role", persona.role_description, MAX_PROMPT_SECTION),
-        (SOUL, persona.soul_md, MAX_PROMPT_SECTION),
-        (MEMORY, memory, MAX_MEMORY),
-    ] {
-        let text = text.trim();
-        if !text.is_empty() {
-            let text = kame_ai::truncate_middle(text.to_owned(), max);
-            let _ = write!(prompt, "\n# {title}\n{text}\n");
-        }
+    for (title, text) in sections(persona) {
+        let _ = write!(prompt, "\n# {title}\n{text}\n");
     }
     prompt.truncate(prompt.trim_end().len());
     Ok(prompt)
+}
+
+/// What is filled in of a persona, with titles and cut to size.
+fn sections(persona: ProfilePersona) -> impl Iterator<Item = (&'static str, String)> {
+    let memory = without_empty_headings(&persona.memory_md);
+    [
+        ("Role", persona.role_description, MAX_PROMPT_SECTION),
+        (SOUL, persona.soul_md, MAX_PROMPT_SECTION),
+        (MEMORY, memory, MAX_MEMORY),
+    ]
+    .into_iter()
+    .filter(|(_, text, _)| !text.trim().is_empty())
+    .map(|(title, text, max)| (title, kame_ai::truncate_middle(text.trim().to_owned(), max)))
 }
 
 /// Persona sections (Role, `SOUL.md`, `MEMORY.md`) formatted for live voice instructions.
 pub(crate) async fn live_context(state: &Core, profile_id: &str) -> Result<String> {
     let persona = load_persona(state, profile_id).await?;
     let mut out = String::new();
-    let memory = without_empty_headings(&persona.memory_md);
-    for (title, text, max) in [
-        ("Role", persona.role_description, MAX_PROMPT_SECTION),
-        (SOUL, persona.soul_md, MAX_PROMPT_SECTION),
-        (MEMORY, memory, MAX_MEMORY),
-    ] {
-        let text = text.trim();
-        if !text.is_empty() {
-            let text = kame_ai::truncate_middle(text.to_owned(), max);
-            let _ = write!(out, "\n\n# {title}\n{text}");
-        }
+    for (title, text) in sections(persona) {
+        let _ = write!(out, "\n\n# {title}\n{text}");
     }
     Ok(out)
 }
@@ -389,8 +384,8 @@ pub(crate) fn clean_title(title: &str) -> Option<String> {
     (!title.is_empty()).then_some(title)
 }
 
-/// Names must not be able to add lines to the prompt.
-fn one_line(text: &str) -> String {
+/// Names, and whatever others wrote, must not be able to add lines to a prompt.
+pub(crate) fn one_line(text: &str) -> String {
     let text: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }

@@ -2,7 +2,9 @@
 
 use crate::{
     error::{AppError, Result},
-    remote, AppState, Core,
+    remote,
+    update::StatusQuery,
+    AppState, Core,
 };
 use axum::{
     extract::{Path, Query, State},
@@ -17,7 +19,7 @@ use reqwest::{Client, Method};
 use std::{
     collections::HashMap,
     path::PathBuf,
-    process::Stdio,
+    process::{Output, Stdio},
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -122,12 +124,6 @@ pub(crate) struct AiUpdates {
     scanning: tokio::sync::Mutex<()>,
 }
 
-#[derive(serde::Deserialize, Default)]
-struct StatusQuery {
-    #[serde(default)]
-    refresh: bool,
-}
-
 /// Checks installed AI CLIs shortly after boot and once a day thereafter.
 pub(crate) fn spawn_check(core: AppState) -> JoinSet<()> {
     let mut tasks = JoinSet::new();
@@ -172,42 +168,29 @@ async fn remote_status(core: &Core, node: &Node, refresh: bool) -> NodeAiUpdateS
         clis: Vec::new(),
         error: Some(message),
     };
-    let asked = async {
-        let remote = remote::of(core, &node.id)
-            .await?
-            .ok_or_else(|| AppError::not_found("node", &node.id))?;
-        let path = if refresh { "/ai-updates/status?refresh=true" } else { "/ai-updates/status" };
-        let request = remote.request(Method::GET, path).timeout(REMOTE_TIMEOUT);
-        let response =
-            request.send().await.map_err(|_| remote.failed("응답이 없거나 연결할 수 없습니다."))?;
-        match response.status() {
-            StatusCode::OK => response.json().await.map_err(|_| remote.unrecognized()),
-            status @ StatusCode::NOT_FOUND => Ok(failed(true, remote.refused(status).message)),
-            status => Err(remote.refused(status)),
-        }
-    };
-    match asked.await {
-        Ok(status) => {
+    let path = if refresh { "/ai-updates/status?refresh=true" } else { "/ai-updates/status" };
+    match remote::node_status(core, &node.id, path, REMOTE_TIMEOUT).await {
+        Ok(Ok(status)) => {
             NodeAiUpdateStatus { node_id: node.id.clone(), node_name: node.name.clone(), ..status }
         }
+        Ok(Err(reason)) => failed(true, reason),
         Err(error) => failed(false, error.message),
     }
 }
 
 async fn check_local(core: &Core, force: bool) -> Result<NodeAiUpdateStatus> {
     let node = core.store.node(&core.local_node_id).await?;
-    if !force {
+    let recent = || {
         let guard = core.ai_updates.inner.lock().unwrap();
-        if guard.checked_instant.is_some_and(|at| at.elapsed() < CACHE_TTL) {
-            return Ok(snapshot(&node, &guard));
-        }
+        let fresh = guard.checked_instant.is_some_and(|at| at.elapsed() < CACHE_TTL);
+        (!force && fresh).then(|| snapshot(&node, &guard))
+    };
+    if let Some(recent) = recent() {
+        return Ok(recent);
     }
     let _scan = core.ai_updates.scanning.lock().await;
-    if !force {
-        let guard = core.ai_updates.inner.lock().unwrap();
-        if guard.checked_instant.is_some_and(|at| at.elapsed() < CACHE_TTL) {
-            return Ok(snapshot(&node, &guard));
-        }
+    if let Some(recent) = recent() {
+        return Ok(recent);
     }
 
     let client = Client::builder().timeout(PROBE_TIMEOUT).build().ok();
@@ -284,16 +267,18 @@ async fn find_program(core: &Core, provider: Provider) -> Option<PathBuf> {
     core.providers.detect_binary(provider)
 }
 
+/// Runs a command without a window or input. Dropping this ends it.
+async fn output_of(mut cmd: Command) -> std::io::Result<Output> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    cmd.output().await
+}
+
 async fn cli_version(program: &PathBuf) -> Option<String> {
     let mut cmd = Command::new(program);
-    cmd.arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000);
-    let output = timeout(PROBE_TIMEOUT, cmd.output()).await.ok()?.ok()?;
+    cmd.arg("--version");
+    let output = timeout(PROBE_TIMEOUT, output_of(cmd)).await.ok()?.ok()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     extract_version(&stdout).or_else(|| extract_version(&stderr))
@@ -389,7 +374,7 @@ async fn begin_local(core: AppState, provider: Provider) -> Result<TriggerAiUpda
 }
 
 async fn run_update(spec: &CliSpec, program: PathBuf) -> String {
-    let mut cmd = if spec.self_update {
+    let cmd = if spec.self_update {
         let mut c = Command::new(&program);
         c.arg("update");
         c
@@ -401,14 +386,8 @@ async fn run_update(spec: &CliSpec, program: PathBuf) -> String {
     } else {
         return format!("{}의 업데이트 명령이 정의되지 않았습니다.", spec.name);
     };
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000);
 
-    match timeout(UPDATE_TIMEOUT, cmd.output()).await {
+    match timeout(UPDATE_TIMEOUT, output_of(cmd)).await {
         Ok(Ok(output)) if output.status.success() => {
             let tail = output_tail(&output.stdout, &output.stderr);
             if tail.is_empty() {

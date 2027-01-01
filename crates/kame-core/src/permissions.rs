@@ -199,6 +199,16 @@ pub(crate) async fn request(core: &Core, session: &Session, prompt: &str, tools:
     }
 }
 
+/// A request of another machine as one of our session.
+fn owned_by(session: &Session, request: PermissionRequest) -> PermissionRequest {
+    PermissionRequest {
+        session_id: session.id.clone(),
+        node_id: session.node_id.clone(),
+        ai_profile_id: session.ai_profile_id.clone(),
+        ..request
+    }
+}
+
 /// Copies the open requests of a session on another machine to the one here that it
 /// belongs to. They keep their ids.
 pub(crate) async fn mirror(core: &Core, remote: &Remote, session: &Session, remote_id: &str) {
@@ -208,13 +218,7 @@ pub(crate) async fn mirror(core: &Core, remote: &Remote, session: &Session, remo
         let mut open: Vec<PermissionRequest> = remote.decode(remote.send(request).await?)?;
         open.retain(|r| r.status == "pending");
         for request in open.into_iter().rev() {
-            let own = PermissionRequest {
-                session_id: session.id.clone(),
-                node_id: session.node_id.clone(),
-                ai_profile_id: session.ai_profile_id.clone(),
-                ..request
-            };
-            add(core, own).await?;
+            add(core, owned_by(session, request)).await?;
         }
         Ok::<_, AppError>(())
     };
@@ -226,13 +230,7 @@ pub(crate) async fn mirror(core: &Core, remote: &Remote, session: &Session, remo
 
 /// Like [`mirror`], for a request that was just announced on the other machine.
 pub(crate) async fn adopt(core: &Core, session: &Session, request: PermissionRequest) {
-    let own = PermissionRequest {
-        session_id: session.id.clone(),
-        node_id: session.node_id.clone(),
-        ai_profile_id: session.ai_profile_id.clone(),
-        ..request
-    };
-    if let Err(error) = add(core, own).await {
+    if let Err(error) = add(core, owned_by(session, request)).await {
         tracing::warn!(%error, session_id = session.id, "cannot copy a permission request");
     }
 }

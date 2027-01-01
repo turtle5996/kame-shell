@@ -1,6 +1,7 @@
 //! Events, mail and files.
 
 use super::*;
+use crate::persona::one_line;
 use base64::{
     alphabet,
     engine::{
@@ -19,7 +20,14 @@ const MAX_CALENDARS: usize = 20;
 /// Fits a busy month.
 const MAX_EVENTS: usize = 250;
 const EVENT_FIELDS: &str = "nextPageToken,items(id,summary,start,end,location,description,htmlLink)";
-const MAIL_METADATA_FIELDS: &str = "id,labelIds,snippet,payload/headers";
+/// Asks for what is shown of a mail in a list.
+const MAIL_METADATA: [(&str, &str); 5] = [
+    ("format", "metadata"),
+    ("metadataHeaders", "From"),
+    ("metadataHeaders", "Subject"),
+    ("metadataHeaders", "Date"),
+    ("fields", "id,labelIds,snippet,payload/headers"),
+];
 pub(super) const DEFAULT_LISTED: u32 = 10;
 pub(super) const MAX_LISTED: u32 = 25;
 /// Of the files on a page.
@@ -599,13 +607,7 @@ fn gmail_batch_request(ids: &[String], boundary: &str) -> Result<String> {
         if let Ok(mut path) = url.path_segments_mut() {
             path.extend(["messages", id.as_str()]);
         }
-        url.query_pairs_mut().extend_pairs([
-            ("format", "metadata"),
-            ("metadataHeaders", "From"),
-            ("metadataHeaders", "Subject"),
-            ("metadataHeaders", "Date"),
-            ("fields", MAIL_METADATA_FIELDS),
-        ]);
+        url.query_pairs_mut().extend_pairs(MAIL_METADATA);
         let target = format!("{}?{}", url.path(), url.query().unwrap_or_default());
         let _ = write!(
             body,
@@ -785,15 +787,8 @@ fn includes_spam_or_trash(query: &str) -> bool {
 }
 
 async fn fetch_mail_metadata(core: &Core, ids: &[String]) -> Result<Vec<Value>> {
-    let wanted = [
-        ("format", "metadata"),
-        ("metadataHeaders", "From"),
-        ("metadataHeaders", "Subject"),
-        ("metadataHeaders", "Date"),
-        ("fields", MAIL_METADATA_FIELDS),
-    ];
     let found = join_all(ids.iter().map(async |id| {
-        Call::get(Service::Mail, &["messages", id], &wanted).json(core).await
+        Call::get(Service::Mail, &["messages", id], &MAIL_METADATA).json(core).await
     }));
     found.await.into_iter().collect()
 }
@@ -1440,12 +1435,6 @@ fn text(value: &Value) -> String {
 
 fn optional(value: &Value) -> Option<String> {
     trimmed(value.as_str())
-}
-
-/// Nobody else's text may look like a line of ours.
-fn one_line(text: &str) -> String {
-    let text: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
