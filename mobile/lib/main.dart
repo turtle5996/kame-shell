@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'app.dart';
@@ -16,6 +18,10 @@ Future<void> main() async {
     wsFactory: (conn) => KameWsClient(baseUrl: conn.url, token: conn.token),
     notificationService: notifications,
   );
-  await controller.initialize();
+  await controller.initialize(waitForRefresh: false);
   runApp(KameApp(controller: controller));
+  WidgetsBinding.instance.addPostFrameCallback((_) async {
+    await notifications.handleLaunch();
+    unawaited(controller.startPush(await storage.deviceId()));
+  });
 }

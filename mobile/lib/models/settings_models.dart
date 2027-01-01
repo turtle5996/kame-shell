@@ -1,15 +1,50 @@
+import 'package:flutter/foundation.dart';
+
+typedef ServerEndpoint = ({
+  String url,
+  String name,
+  String? nodeId,
+  bool isHub,
+});
+
+ServerEndpoint? parseEndpoint(Map<String, dynamic> data) {
+  final raw = data['url'];
+  if (raw is! String) return null;
+  final text = raw.trim().replaceFirst(RegExp(r'/+$'), '');
+  final uri = Uri.tryParse(text);
+  if (uri == null ||
+      !['http', 'https'].contains(uri.scheme) ||
+      uri.host.isEmpty ||
+      uri.userInfo.isNotEmpty ||
+      uri.hasQuery ||
+      uri.hasFragment) {
+    return null;
+  }
+  final name = data['name']?.toString().trim() ?? '';
+  return (
+    url: uri.toString(),
+    name: name.isEmpty ? uri.host : name,
+    nodeId: data['node_id']?.toString(),
+    isHub: data['is_hub'] == true,
+  );
+}
+
 class ServerConnection {
   const ServerConnection({
     required this.url,
     required this.token,
     this.name,
     this.os,
+    this.servers = const [],
+    this.removedUrls = const [],
   });
 
   final String url;
   final String token;
   final String? name;
   final String? os;
+  final List<ServerEndpoint> servers;
+  final List<String> removedUrls;
 
   bool get isConfigured => url.trim().isNotEmpty && token.trim().isNotEmpty;
 
@@ -18,11 +53,15 @@ class ServerConnection {
     String? token,
     String? name,
     String? os,
+    List<ServerEndpoint>? servers,
+    List<String>? removedUrls,
   }) => ServerConnection(
     url: url ?? this.url,
     token: token ?? this.token,
     name: name ?? this.name,
     os: os ?? this.os,
+    servers: servers ?? this.servers,
+    removedUrls: removedUrls ?? this.removedUrls,
   );
 
   factory ServerConnection.fromJson(Map<String, dynamic> json) =>
@@ -30,6 +69,14 @@ class ServerConnection {
         url: json['url'] is String ? json['url'] as String : '',
         token: json['token'] is String ? json['token'] as String : '',
         name: json['name'] is String ? json['name'] as String : null,
+        servers: (json['servers'] as List? ?? [])
+            .whereType<Map<String, dynamic>>()
+            .map(parseEndpoint)
+            .nonNulls
+            .toList(),
+        removedUrls: (json['removed_urls'] as List? ?? [])
+            .whereType<String>()
+            .toList(),
         os: json['os'] is String ? json['os'] as String : null,
       );
 
@@ -37,6 +84,17 @@ class ServerConnection {
     'url': url,
     'token': token,
     if (name != null) 'name': name,
+    if (servers.isNotEmpty)
+      'servers': [
+        for (final s in servers)
+          {
+            'url': s.url,
+            'name': s.name,
+            'node_id': s.nodeId,
+            'is_hub': s.isHub,
+          },
+      ],
+    if (removedUrls.isNotEmpty) 'removed_urls': removedUrls,
     if (os != null) 'os': os,
   };
 
@@ -46,10 +104,19 @@ class ServerConnection {
       other.url == url &&
       other.token == token &&
       other.name == name &&
-      other.os == os;
+      other.os == os &&
+      listEquals(other.servers, servers) &&
+      listEquals(other.removedUrls, removedUrls);
 
   @override
-  int get hashCode => Object.hash(url, token, name, os);
+  int get hashCode => Object.hash(
+    url,
+    token,
+    name,
+    os,
+    Object.hashAll(servers),
+    Object.hashAll(removedUrls),
+  );
 }
 
 /// Notification preferences matching all 7 toggles from the mobile mockup.
@@ -105,14 +172,18 @@ class NotificationPrefs {
 
   factory NotificationPrefs.fromJson(Map<String, dynamic> json) =>
       NotificationPrefs(
-        toolApproval:
-            json['tool_approval'] is bool ? json['tool_approval'] as bool : true,
-        replyDone:
-            json['reply_done'] is bool ? json['reply_done'] as bool : true,
-        workerResult:
-            json['worker_result'] is bool ? json['worker_result'] as bool : true,
-        nodeOffline:
-            json['node_offline'] is bool ? json['node_offline'] as bool : true,
+        toolApproval: json['tool_approval'] is bool
+            ? json['tool_approval'] as bool
+            : true,
+        replyDone: json['reply_done'] is bool
+            ? json['reply_done'] as bool
+            : true,
+        workerResult: json['worker_result'] is bool
+            ? json['worker_result'] as bool
+            : true,
+        nodeOffline: json['node_offline'] is bool
+            ? json['node_offline'] as bool
+            : true,
         lowQuota: json['low_quota'] is bool ? json['low_quota'] as bool : true,
         newMail: json['new_mail'] is bool ? json['new_mail'] as bool : false,
         calendarReminder: json['calendar_reminder'] is bool

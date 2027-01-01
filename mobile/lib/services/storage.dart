@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -61,6 +62,17 @@ class PrefsAppStorage implements AppStorage {
 
   Future<SharedPreferences> _instance() async =>
       _prefs ??= await SharedPreferences.getInstance();
+
+  Future<String> deviceId() async {
+    final prefs = await _instance();
+    const key = 'kame.push_device_id';
+    final saved = prefs.getString(key);
+    if (saved != null) return saved;
+    final random = Random.secure();
+    final id = base64UrlEncode(List.generate(18, (_) => random.nextInt(256)));
+    await prefs.setString(key, id);
+    return id;
+  }
 
   @override
   Future<ServerConnection?> loadConnection() async {

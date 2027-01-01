@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../services/kame_api.dart';
 import '../../state/app_controller.dart';
 import '../../theme/kame_theme.dart';
+import '../music/playlists_screen.dart';
 import 'calendar_pane.dart';
 import 'drive_pane.dart';
 import 'google_common.dart';
@@ -74,6 +75,7 @@ class _GoogleTabScreenState extends State<GoogleTabScreen> {
               ],
             ),
             actions: [
+              if (connectedServer) PlaylistsButton(widget.controller),
               if (connectedServer)
                 IconButton(
                   tooltip: '계정 새로고침',

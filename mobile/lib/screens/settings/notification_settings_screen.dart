@@ -52,17 +52,15 @@ class NotificationSettingsScreen extends StatelessWidget {
             title: '토큰 부족',
             subtitle: '남은 양이 20% 아래일 때',
             value: prefs.lowQuota,
-            onChanged: (bool v) => controller.updateNotificationPrefs(
-              prefs.copyWith(lowQuota: v),
-            ),
+            onChanged: (bool v) =>
+                controller.updateNotificationPrefs(prefs.copyWith(lowQuota: v)),
           ),
           (
             title: '새 메일',
             subtitle: '읽지 않은 기본 메일',
             value: prefs.newMail,
-            onChanged: (bool v) => controller.updateNotificationPrefs(
-              prefs.copyWith(newMail: v),
-            ),
+            onChanged: (bool v) =>
+                controller.updateNotificationPrefs(prefs.copyWith(newMail: v)),
           ),
           (
             title: '일정 미리 알림',
@@ -91,52 +89,58 @@ class NotificationSettingsScreen extends StatelessWidget {
                 keyboardDismissBehavior:
                     ScrollViewKeyboardDismissBehavior.onDrag,
                 padding: EdgeInsets.fromLTRB(14 + extra, 4, 14 + extra, 24),
-                itemCount: items.length,
+                itemCount: items.length + 1,
                 itemBuilder: (context, index) {
-              final item = items[index];
-              return Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 2,
-                  vertical: 10,
-                ),
-                decoration: const BoxDecoration(
-                  border: Border(bottom: BorderSide(color: KameColors.line)),
-                ),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            item.title,
-                            style: const TextStyle(
-                              color: KameColors.text,
-                              fontSize: 15,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            item.subtitle,
-                            style: const TextStyle(
-                              color: KameColors.muted,
-                              fontSize: 12,
-                            ),
-                          ),
-                        ],
+                  if (index == items.length) {
+                    return ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.notifications_outlined),
+                      title: Text(controller.pushStatus),
+                    );
+                  }
+                  final item = items[index];
+                  return Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 2,
+                      vertical: 10,
+                    ),
+                    decoration: const BoxDecoration(
+                      border: Border(
+                        bottom: BorderSide(color: KameColors.line),
                       ),
                     ),
-                    const SizedBox(width: 12),
-                    Switch(
-                      value: item.value,
-                      onChanged: item.onChanged,
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                item.title,
+                                style: const TextStyle(
+                                  color: KameColors.text,
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                item.subtitle,
+                                style: const TextStyle(
+                                  color: KameColors.muted,
+                                  fontSize: 12,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Switch(value: item.value, onChanged: item.onChanged),
+                      ],
                     ),
-                  ],
-                ),
+                  );
+                },
               );
-            },
-          );
             },
           ),
         );

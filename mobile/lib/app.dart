@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'screens/chat/chat_tab_screen.dart';
 import 'screens/chat/session_chat_screen.dart';
 import 'screens/google/google_tab_screen.dart';
+import 'screens/music/playlists_screen.dart';
 import 'screens/quotas/quotas_screen.dart';
 import 'screens/servers/server_list_screen.dart';
 import 'screens/settings/settings_screen.dart';
@@ -204,6 +205,7 @@ class _KameShellHomeState extends State<KameShellHome>
                 Expanded(
                   child: IndexedStack(index: _selectedIndex, children: pages),
                 ),
+                MiniPlayer(widget.controller),
                 if (!wide && liveCall.isActive)
                   ActiveLiveCallMiniBar(
                     liveCall: liveCall,

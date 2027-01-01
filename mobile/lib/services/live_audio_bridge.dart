@@ -32,11 +32,8 @@ class LiveAudioMicEvent {
   factory LiveAudioMicEvent.mic({
     required Uint8List pcm,
     required double level,
-  }) => LiveAudioMicEvent._(
-    type: 'mic',
-    pcm: pcm,
-    level: level.clamp(0.0, 1.0),
-  );
+  }) =>
+      LiveAudioMicEvent._(type: 'mic', pcm: pcm, level: level.clamp(0.0, 1.0));
 
   factory LiveAudioMicEvent.error(String message) =>
       LiveAudioMicEvent._(type: 'error', message: message);
@@ -82,7 +79,29 @@ abstract class LiveAudioBridge {
   void dispose();
 }
 
-class MethodChannelLiveAudioBridge implements LiveAudioBridge {
+typedef AudioOutput = ({int id, String label});
+
+abstract interface class AudioOutputRouter {
+  Future<List<AudioOutput>> listOutputs();
+  Future<bool> selectOutput(int id);
+}
+
+class MethodChannelLiveAudioBridge
+    implements LiveAudioBridge, AudioOutputRouter {
+  @override
+  Future<List<AudioOutput>> listOutputs() async {
+    final items = await _methodChannel.invokeListMethod<dynamic>('listOutputs');
+    return [
+      (id: 0, label: '자동 (미디어 출력)'),
+      for (final item in items ?? [])
+        (id: item['id'] as int, label: item['label'] as String),
+    ];
+  }
+
+  @override
+  Future<bool> selectOutput(int id) async =>
+      await _methodChannel.invokeMethod<bool>('selectOutput', id) ?? false;
+
   MethodChannelLiveAudioBridge({
     MethodChannel? methodChannel,
     EventChannel? eventChannel,
@@ -107,9 +126,13 @@ class MethodChannelLiveAudioBridge implements LiveAudioBridge {
           final rawPcm = event['pcm'];
           final pcm = rawPcm is Uint8List
               ? rawPcm
-              : (rawPcm is List<int> ? Uint8List.fromList(rawPcm) : Uint8List(0));
+              : (rawPcm is List<int>
+                    ? Uint8List.fromList(rawPcm)
+                    : Uint8List(0));
           final rawLevel = event['level'];
-          final level = rawLevel is num ? rawLevel.toDouble() : computePcm16Level(pcm);
+          final level = rawLevel is num
+              ? rawLevel.toDouble()
+              : computePcm16Level(pcm);
           return LiveAudioMicEvent.mic(pcm: pcm, level: level);
         }
         if (type == 'control') {
@@ -127,7 +150,9 @@ class MethodChannelLiveAudioBridge implements LiveAudioBridge {
 
   @override
   Future<bool> requestPermission() async {
-    final granted = await _methodChannel.invokeMethod<bool>('requestPermission');
+    final granted = await _methodChannel.invokeMethod<bool>(
+      'requestPermission',
+    );
     return granted ?? false;
   }
 

@@ -4,6 +4,8 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
+import '../models/settings_models.dart';
+
 /// Semantic notification categories matching all 7 [NotificationPrefs] toggles.
 enum KameNotificationKind {
   toolApproval,
@@ -40,6 +42,16 @@ class AppNotification {
   final String? sessionId;
   final DateTime timestamp;
 
+  bool enabledBy(NotificationPrefs prefs) => switch (kind) {
+    KameNotificationKind.toolApproval => prefs.toolApproval,
+    KameNotificationKind.replyDone => prefs.replyDone,
+    KameNotificationKind.workerResult => prefs.workerResult,
+    KameNotificationKind.nodeOffline => prefs.nodeOffline,
+    KameNotificationKind.lowQuota => prefs.lowQuota,
+    KameNotificationKind.newMail => prefs.newMail,
+    KameNotificationKind.calendarReminder => prefs.calendarReminder,
+  };
+
   String toPayload() => jsonEncode({
     'id': id,
     'kind': kind.name,
@@ -59,9 +71,7 @@ class AppNotification {
         (k) => k.name == kindName,
         orElse: () => KameNotificationKind.toolApproval,
       );
-      final targetTab = map['target_tab'] is int
-          ? map['target_tab'] as int
-          : 0;
+      final targetTab = map['target_tab'] is int ? map['target_tab'] as int : 0;
       return AppNotification(
         id: map['id'] is String ? map['id'] as String : '',
         kind: kind,
@@ -109,7 +119,6 @@ class LocalNotificationService implements NotificationService {
   bool _initialized = false;
   bool _pluginReady = false;
   bool _disposed = false;
-  int _nextId = 1;
 
   @override
   Stream<AppNotification> get banners => _bannerController.stream;
@@ -118,21 +127,21 @@ class LocalNotificationService implements NotificationService {
   Stream<AppNotification> get taps => _tapController.stream;
 
   @override
-  Future<void> initialize() async {
+  Future<void> initialize({bool requestPermission = true}) async {
     if (_initialized || _disposed) return;
     _initialized = true;
     try {
-      const settings = InitializationSettings(
-        android: AndroidInitializationSettings('@mipmap/ic_launcher'),
+      final settings = InitializationSettings(
+        android: const AndroidInitializationSettings('@mipmap/ic_launcher'),
         iOS: DarwinInitializationSettings(
-          requestAlertPermission: true,
-          requestBadgePermission: true,
-          requestSoundPermission: true,
+          requestAlertPermission: requestPermission,
+          requestBadgePermission: requestPermission,
+          requestSoundPermission: requestPermission,
         ),
         macOS: DarwinInitializationSettings(
-          requestAlertPermission: true,
-          requestBadgePermission: true,
-          requestSoundPermission: true,
+          requestAlertPermission: requestPermission,
+          requestBadgePermission: requestPermission,
+          requestSoundPermission: requestPermission,
         ),
       );
       await _plugin.initialize(
@@ -144,7 +153,9 @@ class LocalNotificationService implements NotificationService {
           }
         },
       );
-      if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+      if (requestPermission &&
+          !kIsWeb &&
+          defaultTargetPlatform == TargetPlatform.android) {
         try {
           await _plugin
               .resolvePlatformSpecificImplementation<
@@ -159,6 +170,20 @@ class LocalNotificationService implements NotificationService {
     } catch (e) {
       debugPrint('Local notifications unavailable: $e');
       _pluginReady = false;
+    }
+  }
+
+  Future<void> handleLaunch() async {
+    if (!_pluginReady) return;
+    try {
+      final launch = await _plugin.getNotificationAppLaunchDetails();
+      if (launch?.didNotificationLaunchApp != true) return;
+      final notification = AppNotification.fromPayload(
+        launch?.notificationResponse?.payload,
+      );
+      if (notification != null) emitTap(notification);
+    } catch (_) {
+      // A local launch lookup must not prevent Firebase setup.
     }
   }
 
@@ -182,7 +207,7 @@ class LocalNotificationService implements NotificationService {
         iOS: DarwinNotificationDetails(),
         macOS: DarwinNotificationDetails(),
       );
-      final id = _nextId++;
+      final id = notification.id.hashCode & 0x7fffffff;
       await _plugin.show(
         id: id,
         title: notification.title,

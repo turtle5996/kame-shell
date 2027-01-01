@@ -162,6 +162,12 @@ class ServerListScreen extends StatelessWidget {
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(14, 4, 14, 24),
         children: [
+          Text(
+            '${controller.linkLabel} · ${controller.connection?.url ?? ''}',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+          const SizedBox(height: 8),
           if (controller.error != null) ...[
             KameSectionCard(
               padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),

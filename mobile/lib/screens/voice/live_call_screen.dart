@@ -5,6 +5,7 @@ import '../../services/live_file_picker.dart';
 import '../../state/app_controller.dart';
 import '../../state/live_call_controller.dart';
 import '../../theme/kame_theme.dart';
+import '../music/playlists_screen.dart';
 import 'live_files_screen.dart';
 
 class LiveCallScreen extends StatefulWidget {
@@ -137,6 +138,46 @@ class _LiveCallScreenState extends State<LiveCallScreen> {
     );
   }
 
+  Future<void> _chooseOutput() async {
+    final call = widget.liveCall;
+    if (!call.hasOutputSelector) return call.toggleSpeakerphone();
+    try {
+      final outputs = await call.listOutputs();
+      if (!mounted) return;
+      final choice = await showModalBottomSheet<int>(
+        context: context,
+        showDragHandle: true,
+        builder: (context) => SafeArea(
+          child: ListView(
+            shrinkWrap: true,
+            children: [
+              const ListTile(title: Text('통화 음성 출력 기기')),
+              for (final item in outputs)
+                ListTile(
+                  selected: item.id == call.outputId,
+                  leading: Icon(
+                    item.id == call.outputId
+                        ? Icons.check_circle
+                        : Icons.radio_button_unchecked,
+                  ),
+                  title: Text(item.label),
+                  onTap: () => Navigator.pop(context, item.id),
+                ),
+            ],
+          ),
+        ),
+      );
+      if (choice == null || await call.selectOutput(choice)) return;
+    } catch (_) {
+      // A device can disappear between opening the picker and selecting it.
+    }
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('출력 기기를 선택할 수 없습니다. 연결을 확인하세요.')),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -152,8 +193,7 @@ class _LiveCallScreenState extends State<LiveCallScreen> {
 
         final statusText = switch (call.status) {
           LiveCallStatus.idle => '통화를 시작하려면 아래 버튼을 누르세요',
-          LiveCallStatus.connecting =>
-            call.reconnecting ? '재연결 중…' : '연결 중…',
+          LiveCallStatus.connecting => call.reconnecting ? '재연결 중…' : '연결 중…',
           LiveCallStatus.live =>
             call.muted
                 ? '마이크 음소거됨'
@@ -169,6 +209,8 @@ class _LiveCallScreenState extends State<LiveCallScreen> {
           appBar: AppBar(
             title: const Text('라이브 통화'),
             actions: [
+              if (widget.appController case final controller?)
+                PlaylistsButton(controller),
               IconButton(
                 key: const Key('live_call.files_button'),
                 tooltip: '라이브 보관함',
@@ -189,6 +231,9 @@ class _LiveCallScreenState extends State<LiveCallScreen> {
               ),
             ],
           ),
+          bottomNavigationBar: widget.appController == null
+              ? null
+              : SafeArea(top: false, child: MiniPlayer(widget.appController!)),
           body: Center(
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 560),
@@ -227,7 +272,8 @@ class _LiveCallScreenState extends State<LiveCallScreen> {
                                     fontWeight: FontWeight.w600,
                                   ),
                                 ),
-                                if (call.model != null && call.model!.isNotEmpty)
+                                if (call.model != null &&
+                                    call.model!.isNotEmpty)
                                   Text(
                                     call.model!,
                                     maxLines: 1,
@@ -315,10 +361,14 @@ class _LiveCallScreenState extends State<LiveCallScreen> {
                                     vertical: 5,
                                   ),
                                   decoration: BoxDecoration(
-                                    color: KameColors.deep.withValues(alpha: 0.45),
+                                    color: KameColors.deep.withValues(
+                                      alpha: 0.45,
+                                    ),
                                     borderRadius: BorderRadius.circular(14),
                                     border: Border.all(
-                                      color: KameColors.shell.withValues(alpha: 0.5),
+                                      color: KameColors.shell.withValues(
+                                        alpha: 0.5,
+                                      ),
                                     ),
                                   ),
                                   child: Text(
@@ -354,7 +404,9 @@ class _LiveCallScreenState extends State<LiveCallScreen> {
                                   Icon(
                                     Icons.graphic_eq,
                                     size: 36,
-                                    color: KameColors.muted.withValues(alpha: 0.6),
+                                    color: KameColors.muted.withValues(
+                                      alpha: 0.6,
+                                    ),
                                   ),
                                   const SizedBox(height: 8),
                                   const Text(
@@ -428,7 +480,9 @@ class _LiveCallScreenState extends State<LiveCallScreen> {
                                   ),
                                   const SizedBox(width: 8),
                                   IconButton.filled(
-                                    key: const Key('live_call.send_text_button'),
+                                    key: const Key(
+                                      'live_call.send_text_button',
+                                    ),
                                     tooltip: '전송',
                                     style: IconButton.styleFrom(
                                       backgroundColor: KameColors.deep,
@@ -484,13 +538,25 @@ class _LiveCallScreenState extends State<LiveCallScreen> {
                                 ),
                                 _ControlCircleButton(
                                   key: const Key('live_call.speaker_button'),
-                                  icon: call.speakerphone
+                                  icon: call.hasOutputSelector
+                                      ? Icons.speaker_group_outlined
+                                      : call.speakerphone
                                       ? Icons.volume_up
                                       : Icons.phone_in_talk,
-                                  label: call.speakerphone ? '스피커' : '수화기',
-                                  active: call.speakerphone,
+                                  label: call.hasOutputSelector
+                                      ? '출력 기기'
+                                      : call.speakerphone
+                                      ? '스피커'
+                                      : '수화기',
+                                  active: call.hasOutputSelector
+                                      ? call.outputId != 0
+                                      : call.speakerphone,
                                   activeColor: KameColors.shell,
-                                  onPressed: () => call.toggleSpeakerphone(),
+                                  onPressed:
+                                      call.hasOutputSelector &&
+                                          call.status != LiveCallStatus.live
+                                      ? null
+                                      : _chooseOutput,
                                 ),
                               ],
                             ),
@@ -567,12 +633,14 @@ class _VoiceLevelMeter extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final aiSpeaking = aiLevel >= micLevel && aiLevel > 0.02;
-    final level = active ? (aiSpeaking ? aiLevel : micLevel).clamp(0.0, 1.0) : 0.0;
+    final level = active
+        ? (aiSpeaking ? aiLevel : micLevel).clamp(0.0, 1.0)
+        : 0.0;
     final barColor = !active
         ? KameColors.line
         : (aiSpeaking
-            ? KameColors.shell
-            : (level > 0.02 ? Colors.white : KameColors.offlineStroke));
+              ? KameColors.shell
+              : (level > 0.02 ? Colors.white : KameColors.offlineStroke));
 
     return SizedBox(
       height: 52,
@@ -657,7 +725,9 @@ class _ControlCircleButton extends StatelessWidget {
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(
-              color: enabled ? KameColors.muted : KameColors.muted.withValues(alpha: 0.5),
+              color: enabled
+                  ? KameColors.muted
+                  : KameColors.muted.withValues(alpha: 0.5),
               fontSize: 11,
             ),
           ),
@@ -930,7 +1000,8 @@ class _CallHistorySheetState extends State<_CallHistorySheet> {
                         IconButton(
                           tooltip: '목록으로',
                           icon: const Icon(Icons.arrow_back, size: 20),
-                          onPressed: () => setState(() => _selectedDetail = null),
+                          onPressed: () =>
+                              setState(() => _selectedDetail = null),
                         )
                       else
                         const SizedBox(width: 8),
@@ -968,7 +1039,9 @@ class _CallHistorySheetState extends State<_CallHistorySheet> {
                 Expanded(
                   child: _loadingDetail
                       ? const Center(
-                          child: CircularProgressIndicator(color: KameColors.shell),
+                          child: CircularProgressIndicator(
+                            color: KameColors.shell,
+                          ),
                         )
                       : detail != null
                       ? _buildDetailView(detail)

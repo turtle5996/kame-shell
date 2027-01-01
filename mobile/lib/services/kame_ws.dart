@@ -47,11 +47,7 @@ Uri buildLiveVoiceWsUri(
       'project_id': projectId.trim(),
     if (callId != null && callId.trim().isNotEmpty) 'call_id': callId.trim(),
   };
-  return parsed.replace(
-    scheme: scheme,
-    path: path,
-    queryParameters: query,
-  );
+  return parsed.replace(scheme: scheme, path: path, queryParameters: query);
 }
 
 /// WebSocket client for `/ws/client?token=...` with exponential backoff reconnect.
@@ -81,6 +77,7 @@ class KameWsClient {
   StreamSubscription<dynamic>? _subscription;
   Timer? _retryTimer;
   Timer? _pingTimer;
+  bool _waitingForPong = false;
   Duration? _retryDelay;
   WsLinkState _linkState = WsLinkState.offline;
   bool _disposed = false;
@@ -98,6 +95,14 @@ class KameWsClient {
     _open();
   }
 
+  void _closeChannel() {
+    final channel = _channel;
+    _channel = null;
+    if (channel != null) {
+      unawaited(channel.sink.close().catchError((Object _) {}));
+    }
+  }
+
   void disconnect() {
     _active = false;
     _attempt++;
@@ -107,8 +112,7 @@ class KameWsClient {
     _pingTimer = null;
     _subscription?.cancel();
     _subscription = null;
-    _channel?.sink.close();
-    _channel = null;
+    _closeChannel();
     _setLinkState(WsLinkState.offline);
   }
 
@@ -138,7 +142,7 @@ class KameWsClient {
     _retryTimer?.cancel();
     _pingTimer?.cancel();
     _subscription?.cancel();
-    _channel?.sink.close();
+    _closeChannel();
 
     _setLinkState(WsLinkState.connecting);
 
@@ -152,6 +156,7 @@ class KameWsClient {
     _channel = channel;
 
     channel.ready
+        .timeout(const Duration(seconds: 8))
         .then((_) {
           if (_disposed || !_active || attempt != _attempt) return;
           _retryDelay = initialRetryDelay;
@@ -168,6 +173,7 @@ class KameWsClient {
         if (_disposed || !_active || attempt != _attempt) return;
         _setLinkState(WsLinkState.online);
         if (frame is! String) return;
+        _waitingForPong = false;
         if (frame == 'pong') return;
         try {
           final decoded = jsonDecode(frame);
@@ -196,9 +202,12 @@ class KameWsClient {
 
   void _startPing(int attempt, WebSocketChannel channel) {
     _pingTimer?.cancel();
+    _waitingForPong = false;
     _pingTimer = Timer.periodic(pingInterval, (_) {
       if (_disposed || !_active || attempt != _attempt) return;
       try {
+        if (_waitingForPong) return _scheduleRetry(attempt);
+        _waitingForPong = true;
         channel.sink.add('ping');
       } catch (_) {
         _scheduleRetry(attempt);
@@ -208,15 +217,14 @@ class KameWsClient {
 
   void _scheduleRetry(int attempt) {
     if (_disposed || !_active || attempt != _attempt) return;
+    _attempt++;
     _pingTimer?.cancel();
     _subscription?.cancel();
     _subscription = null;
-    _channel = null;
+    _closeChannel();
 
     final delay = _retryDelay ?? initialRetryDelay;
-    _setLinkState(
-      delay == initialRetryDelay ? WsLinkState.connecting : WsLinkState.offline,
-    );
+    _setLinkState(WsLinkState.offline);
 
     final nextMs = (delay.inMilliseconds * 2).clamp(
       initialRetryDelay.inMilliseconds,

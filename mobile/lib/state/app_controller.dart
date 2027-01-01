@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
@@ -8,7 +9,9 @@ import '../services/kame_ws.dart';
 import '../services/live_audio_bridge.dart';
 import '../services/notification_service.dart';
 import '../services/storage.dart';
+import '../services/push_service.dart';
 import 'live_call_controller.dart';
+import 'music_controller.dart';
 
 typedef KameApiFactory = KameApi Function(ServerConnection connection);
 typedef KameWsFactory = KameWsClient Function(ServerConnection connection);
@@ -33,15 +36,19 @@ class AppController extends ChangeNotifier {
     this._api,
     ServerConnection? initialConnection,
     NotificationService? notificationService,
+    PushService? pushService,
     LiveAudioBridge? liveAudioBridge,
     WsChannelConnector? liveWsConnector,
     DateTime Function()? clock,
   }) : _apiFactory = apiFactory ?? _defaultApiFactory,
        _connection = initialConnection,
+       _push = pushService ?? PushService(),
        _notificationService = notificationService ?? FakeNotificationService(),
        _ownsNotificationService = notificationService == null,
        _clock = clock ?? DateTime.now {
+    music = MusicController(() => _api, () => _connection);
     _liveCall = LiveCallController(
+      music: music,
       connectionProvider: () => _connection,
       apiProvider: () => _api,
       audioBridge: liveAudioBridge,
@@ -61,6 +68,7 @@ class AppController extends ChangeNotifier {
   final bool _ownsNotificationService;
   final DateTime Function() _clock;
 
+  late final MusicController music;
   late final LiveCallController _liveCall;
   LiveCallController get liveCall => _liveCall;
 
@@ -271,7 +279,8 @@ class AppController extends ChangeNotifier {
     var bestAt = epoch;
     for (final session in _sessions) {
       if (!test(session)) continue;
-      final at = DateTime.tryParse(session.updatedAt ?? '') ??
+      final at =
+          DateTime.tryParse(session.updatedAt ?? '') ??
           DateTime.tryParse(session.createdAt ?? '') ??
           epoch;
       if (best == null || at.isAfter(bestAt)) {
@@ -300,22 +309,248 @@ class AppController extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
-  Future<void> initialize() async {
+  final PushService _push;
+  String? _deviceId;
+  String? _pushToken;
+  String pushStatus = '로컬 알림 사용 중';
+  Future<void> _pushQueue = Future.value();
+
+  Future<void> startPush(String deviceId) {
+    _deviceId = deviceId;
+    return _push.initialize(
+      onToken: _onToken,
+      onMessage: _emitNotification,
+      onTap: _notificationService.emitTap,
+    );
+  }
+
+  void _onToken(String token) {
+    if (_disposed) return;
+    _pushToken = token;
+    unawaited(_syncPush());
+  }
+
+  Future<void> _syncPush() {
+    final client = _api;
+    final device = _deviceId;
+    final token = _pushToken;
+    if (client == null || device == null || token == null) {
+      return Future.value();
+    }
+    return _pushQueue = _pushQueue.then((_) async {
+      if (_disposed || client != _api || token != _pushToken) return;
+      try {
+        await client.registerPush(
+          token,
+          Platform.isIOS ? 'ios' : 'android',
+          device,
+          _notificationPrefs,
+        );
+        final configured = await client.pushConfigured();
+        if (client == _api) {
+          pushStatus = configured ? '푸시 알림 연결됨' : '서버 푸시 설정 필요';
+        }
+      } catch (_) {
+        if (client == _api) pushStatus = '푸시 등록 실패 · 다시 연결할 때 재시도';
+      }
+      _notify();
+    });
+  }
+
+  Future<void> _unregister() async {
+    final device = _deviceId;
+    final client = _api;
+    if (device == null || client == null || _pushToken == null) return;
+    await _safeLoad(
+      () => _pushQueue
+          .then((_) => client.unregisterPush(device))
+          .timeout(const Duration(seconds: 3)),
+    );
+  }
+
+  KameApi? _probing;
+  final _failedAt = <String, DateTime>{};
+  String get linkLabel => _probing != null
+      ? '대체 서버 확인 중'
+      : switch (_linkState) {
+          WsLinkState.connecting => '연결 중',
+          WsLinkState.online => '연결됨',
+          WsLinkState.offline => '오프라인',
+        };
+
+  Future<void> _storePool(
+    List<ServerEndpoint> servers,
+    List<String> removed,
+  ) async {
+    final current = _connection;
+    if (current == null) return;
+    final updated = current.copyWith(
+      servers: List.unmodifiable(servers),
+      removedUrls: List.unmodifiable(removed),
+    );
+    _connection = updated;
+    _notify();
+    await _storage.saveConnection(updated);
+  }
+
+  Future<void> addServer(ServerEndpoint server) async {
+    final current = _connection;
+    if (current == null || current.servers.any((s) => s.url == server.url)) {
+      return;
+    }
+    await _storePool([
+      ...current.servers,
+      server,
+    ], [...current.removedUrls]..remove(server.url));
+  }
+
+  Future<void> removeServer(String url) async {
+    final current = _connection;
+    if (current == null || current.url == url) return;
+    await _storePool(current.servers.where((s) => s.url != url).toList(), [
+      ...current.removedUrls,
+      url,
+    ]);
+  }
+
+  Future<void> moveServer(int from, int to) async {
+    final current = _connection;
+    if (current == null) return;
+    final list = [...current.servers];
+    list.insert(to, list.removeAt(from));
+    await _storePool(list, current.removedUrls);
+  }
+
+  Future<void> discoverServers() async {
+    final client = _api;
+    if (client == null) return;
+    await _safeLoad(() async {
+      final peers = await client.discoverServers();
+      final current = _connection;
+      if (_disposed || current == null || client != _api) return;
+      final known = {for (final s in current.servers) s.url: s};
+      for (final peer in peers) {
+        if (!current.removedUrls.contains(peer.url)) known[peer.url] = peer;
+      }
+      if (!listEquals(known.values.toList(), current.servers)) {
+        await _storePool(known.values.toList(), current.removedUrls);
+      }
+    });
+  }
+
+  Future<void> _failover(KameApi source) async {
+    final current = _connection;
+    if (_disposed ||
+        source != _api ||
+        current == null ||
+        _probing != null ||
+        current.servers.length < 2) {
+      return;
+    }
+    // A server can pass HTTP probes while its WebSocket keeps dropping.
+    // Let the normal socket backoff run instead of bouncing between peers.
+    _failedAt[current.url] = _clock();
+    _probing = source;
+    _notify();
+    try {
+      for (final server in current.servers) {
+        if (_disposed || source != _api) return;
+        if (server.url == current.url) continue;
+        final failed = _failedAt[server.url];
+        if (failed != null &&
+            _clock().difference(failed) < const Duration(seconds: 10)) {
+          continue;
+        }
+        final candidate = ServerConnection(
+          url: server.url,
+          name: server.name,
+          token: current.token,
+        );
+        final probe = _apiFactory(candidate);
+        try {
+          await probe.health().timeout(const Duration(seconds: 3));
+          final node = await probe.getOwnNode().timeout(
+            const Duration(seconds: 3),
+          );
+          if (node.id.isEmpty) continue;
+        } catch (_) {
+          continue;
+        } finally {
+          probe.close();
+        }
+        if (_disposed || source != _api) return;
+        final latest = _connection!;
+        if (!latest.servers.any((s) => s.url == server.url)) continue;
+        final next = candidate.copyWith(
+          servers: latest.servers,
+          removedUrls: latest.removedUrls,
+        );
+        _probing = null;
+        _activate(next);
+        await _storage.saveConnection(next);
+        await refreshAll();
+        return;
+      }
+    } finally {
+      if (_probing == source) _probing = null;
+      _notify();
+    }
+  }
+
+  void _activate(ServerConnection connection, {KameApi? existing}) {
+    _probing = null;
+    if (_api != existing) _api?.close();
+    _connection = connection;
+    final client = _api = existing ?? _apiFactory(connection);
+    if (client is HttpKameApi) {
+      client.onUnreachable = () => unawaited(_failover(client));
+    }
+    _ownNode = null;
+    _error = null;
+    _linkState = WsLinkState.connecting;
+    _pushQueue = Future.value();
+    _connectWs();
+    unawaited(discoverServers());
+    unawaited(_syncPush());
+    _notify();
+  }
+
+  ServerConnection _withActive(ServerConnection connection) {
+    final server = parseEndpoint({
+      'url': normalizeBaseUrl(connection.url),
+      'name': connection.name,
+    });
+    if (server == null) return connection;
+    if (connection.servers.any((s) => s.url == server.url)) {
+      return connection.copyWith(url: server.url);
+    }
+    return connection.copyWith(
+      url: server.url,
+      servers: [...connection.servers, server],
+      removedUrls: [...connection.removedUrls]..remove(server.url),
+    );
+  }
+
+  Future<void> initialize({bool waitForRefresh = true}) async {
     _notificationPrefs = await _storage.loadNotificationPrefs();
     _connection ??= await _storage.loadConnection();
     _initialized = true;
     _notify();
 
     if (isConfigured) {
-      _api ??= _apiFactory(_connection!);
-      _connectWs();
-      await refreshAll();
+      _activate(_withActive(_connection!), existing: _api);
+      if (waitForRefresh) {
+        await refreshAll();
+      } else {
+        unawaited(refreshAll());
+      }
     }
   }
 
   /// Called when the app returns to foreground.
   Future<void> handleAppResumed() async {
     if (!isConfigured) return;
+    unawaited(_push.refresh(_onToken));
     if (_wsFactory != null &&
         (_wsClient == null || _linkState == WsLinkState.offline)) {
       _connectWs();
@@ -336,12 +571,27 @@ class AppController extends ChangeNotifier {
     }
 
     final factory = _wsFactory;
-    if (factory == null) return;
+    if (factory == null) {
+      _linkState = WsLinkState.offline;
+      return;
+    }
 
     final client = factory(conn);
     _wsClient = client;
+    var reconnect = false;
     _wsLinkSub = client.linkStates.listen((state) {
+      if (client != _wsClient || _disposed) return;
+      final api = _api;
       _linkState = state;
+      if (state == WsLinkState.offline && api != null) {
+        reconnect = true;
+        unawaited(_failover(api));
+      }
+      if (state == WsLinkState.online && reconnect) {
+        reconnect = false;
+        unawaited(discoverServers());
+        unawaited(_syncPush());
+      }
       _notify();
     });
     _wsEventSub = client.events.listen(handleWsEvent);
@@ -362,52 +612,39 @@ class AppController extends ChangeNotifier {
     _notify();
 
     try {
-      final results = await Future.wait<void>([
-        _safeLoad(() async {
-          final info = await client.health();
-          _hubVersion = info.version;
-        }),
-        _safeLoad(() async {
-          _ownNode = await client.getOwnNode();
-        }),
+      Future<void> load<T>(Future<T> request, void Function(T) apply) =>
+          _safeLoad(() async {
+            final value = await request;
+            if (!_disposed && client == _api) apply(value);
+          });
+      await Future.wait<void>([
+        load(client.health(), (info) => _hubVersion = info.version),
+        load(client.getOwnNode(), (node) => _ownNode = node),
         client.listNodes().then((value) {
-          _applyNodesSnapshot(value);
+          if (!_disposed && client == _api) _applyNodesSnapshot(value);
         }),
-        _safeLoad(() async {
-          _applyWorkersSnapshot(await client.listWorkers());
+        load(client.listWorkers(), _applyWorkersSnapshot),
+        load(client.listProjects(), (v) => _projects = v),
+        load(client.listProfiles(), (v) => _profiles = v),
+        load(client.listSessions(), (v) => _sessions = v),
+        load(client.listPendingPermissions(), (v) {
+          _pendingPermissions = v;
+          _notifiedPermissionIds.addAll(v.map((p) => p.id));
         }),
-        _safeLoad(() async {
-          _projects = await client.listProjects();
-        }),
-        _safeLoad(() async {
-          _profiles = await client.listProfiles();
-        }),
-        _safeLoad(() async {
-          _sessions = await client.listSessions();
-        }),
-        _safeLoad(() async {
-          _pendingPermissions = await client.listPendingPermissions();
-          for (final p in _pendingPermissions) {
-            _notifiedPermissionIds.add(p.id);
-          }
-        }),
-        _safeLoad(() async {
-          _googleAccount = await client.getGoogleAccount();
-        }),
-        _safeLoad(() async {
-          _automations = await client.listAutomations();
-        }),
+        load(client.getGoogleAccount(), (v) => _googleAccount = v),
+        load(client.listAutomations(), (v) => _automations = v),
       ]);
-      // Consume results list.
-      results.length;
     } catch (e) {
-      _error = e is ApiException ? e.message : e.toString();
+      if (client == _api) _error = e is ApiException ? e.message : e.toString();
     } finally {
-      _loading = false;
-      _refreshing = false;
-      _notify();
+      if (client == _api) {
+        _loading = false;
+        _refreshing = false;
+        _notify();
+      }
     }
 
+    if (_disposed || client != _api) return;
     await refreshQuotas(force: false);
     if (_googleAccount?.connected == true &&
         (_notificationPrefs.newMail || _notificationPrefs.calendarReminder)) {
@@ -432,29 +669,33 @@ class AppController extends ChangeNotifier {
     _notify();
 
     try {
-      _quotas = await client.getQuotas(refresh: force);
+      final snapshot = await client.getQuotas(refresh: force);
+      if (client != _api || _disposed) return;
+      _quotas = snapshot;
       _checkLowQuotaNotifications(_quotas);
     } catch (e) {
-      _quotasError = e is ApiException ? e.message : e.toString();
+      if (client == _api) {
+        _quotasError = e is ApiException ? e.message : e.toString();
+      }
     } finally {
-      _quotasLoading = false;
-      _notify();
+      if (client == _api) {
+        _quotasLoading = false;
+        _notify();
+      }
     }
   }
 
-  bool _isPrefEnabled(KameNotificationKind kind) => switch (kind) {
-    KameNotificationKind.toolApproval => _notificationPrefs.toolApproval,
-    KameNotificationKind.replyDone => _notificationPrefs.replyDone,
-    KameNotificationKind.workerResult => _notificationPrefs.workerResult,
-    KameNotificationKind.nodeOffline => _notificationPrefs.nodeOffline,
-    KameNotificationKind.lowQuota => _notificationPrefs.lowQuota,
-    KameNotificationKind.newMail => _notificationPrefs.newMail,
-    KameNotificationKind.calendarReminder =>
-      _notificationPrefs.calendarReminder,
-  };
+  // FCM and the socket can deliver the same event while the app is open.
+  final _recentNotifications = <String, DateTime>{};
 
   void _emitNotification(AppNotification notification) {
-    if (_disposed || !_isPrefEnabled(notification.kind)) return;
+    if (_disposed || !notification.enabledBy(_notificationPrefs)) return;
+    final now = _clock();
+    _recentNotifications.removeWhere(
+      (_, when) => now.difference(when) > const Duration(minutes: 1),
+    );
+    if (_recentNotifications.containsKey(notification.id)) return;
+    _recentNotifications[notification.id] = now;
     unawaited(_notificationService.show(notification));
   }
 
@@ -789,8 +1030,9 @@ class AppController extends ChangeNotifier {
     _notify();
     try {
       await client.decidePermission(id, decision);
-      _pendingPermissions =
-          _pendingPermissions.where((p) => p.id != id).toList();
+      _pendingPermissions = _pendingPermissions
+          .where((p) => p.id != id)
+          .toList();
     } finally {
       _decidingPermissionIds.remove(id);
       _notify();
@@ -866,11 +1108,11 @@ class AppController extends ChangeNotifier {
   /// its server or project.
   Future<Session> startFreshSessionFor(Session current) =>
       _isSet(current.projectId)
-          ? createSession(
-              aiProfileId: current.aiProfileId,
-              projectId: current.projectId,
-            )
-          : _createServerSession(current.nodeId, current.aiProfileId);
+      ? createSession(
+          aiProfileId: current.aiProfileId,
+          projectId: current.projectId,
+        )
+      : _createServerSession(current.nodeId, current.aiProfileId);
 
   Future<Session> _openOrCreateMainChat({
     required String key,
@@ -1056,8 +1298,9 @@ class AppController extends ChangeNotifier {
       _streamingMessageIdBySession.remove(sessionId);
       final msgs = _messagesBySession[sessionId];
       if (msgs != null) {
-        _messagesBySession[sessionId] =
-            msgs.where((m) => m.id != tempId).toList();
+        _messagesBySession[sessionId] = msgs
+            .where((m) => m.id != tempId)
+            .toList();
       }
       _setSessionBusy(sessionId, false);
       rethrow;
@@ -1124,8 +1367,9 @@ class AppController extends ChangeNotifier {
     _cancelingSessionIds.remove(sessionId);
     _sessionErrors.remove(sessionId);
     _sessionLocalTitles.remove(sessionId);
-    _pendingPermissions =
-        _pendingPermissions.where((p) => p.sessionId != sessionId).toList();
+    _pendingPermissions = _pendingPermissions
+        .where((p) => p.sessionId != sessionId)
+        .toList();
     if (_activeSessionId == sessionId) {
       _activeSessionId = null;
     }
@@ -1168,7 +1412,9 @@ class AppController extends ChangeNotifier {
     return client.googleAction(body);
   }
 
-  Future<ConnectionTestResult> testConnection(ServerConnection candidate) async {
+  Future<ConnectionTestResult> testConnection(
+    ServerConnection candidate,
+  ) async {
     final normalized = candidate.copyWith(
       url: normalizeBaseUrl(candidate.url),
       token: candidate.token.trim(),
@@ -1203,10 +1449,21 @@ class AppController extends ChangeNotifier {
       url: normalizeBaseUrl(candidate.url),
       token: candidate.token.trim(),
     );
-    await _storage.saveConnection(normalized);
-    _connection = normalized;
-    _api?.close();
-    _api = _apiFactory(normalized);
+    final previous = _connection;
+    final sameToken = previous != null && previous.token == normalized.token;
+    if (!sameToken) {
+      music.stop();
+      await _unregister();
+    }
+    final next = _withActive(
+      sameToken
+          ? normalized.copyWith(
+              servers: previous.servers,
+              removedUrls: previous.removedUrls,
+            )
+          : normalized,
+    );
+    _failedAt.clear();
     _nodePings.clear();
     _messagesBySession.clear();
     _streamingMessageIdBySession.clear();
@@ -1222,12 +1479,13 @@ class AppController extends ChangeNotifier {
     _resetNotificationState();
     _error = null;
     _quotasError = null;
-    _connectWs();
-    _notify();
+    _activate(next);
+    await _storage.saveConnection(next);
     await refreshAll();
   }
 
   void _resetNotificationState() {
+    _recentNotifications.clear();
     _notifiedPermissionIds.clear();
     _notifiedReplyIds.clear();
     _replyNotifiedForRunningTurn.clear();
@@ -1242,7 +1500,10 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> clearConnection() async {
-    await _storage.clearConnection();
+    music.stop();
+    await _unregister();
+    _probing = null;
+    pushStatus = "로컬 알림 사용 중";
     _wsEventSub?.cancel();
     _wsLinkSub?.cancel();
     _wsClient?.dispose();
@@ -1250,6 +1511,9 @@ class AppController extends ChangeNotifier {
     _api?.close();
     _api = null;
     _connection = null;
+    _loading = false;
+    _refreshing = false;
+    await _storage.clearConnection();
     _linkState = WsLinkState.offline;
     _hubVersion = null;
     _ownNode = null;
@@ -1260,7 +1524,9 @@ class AppController extends ChangeNotifier {
     _sessions = const [];
     _pendingPermissions = const [];
     _quotas = null;
+    _quotasLoading = false;
     _googleAccount = null;
+    _failedAt.clear();
     _nodePings.clear();
     _messagesBySession.clear();
     _streamingMessageIdBySession.clear();
@@ -1283,6 +1549,7 @@ class AppController extends ChangeNotifier {
     _notificationPrefs = prefs;
     _notify();
     await _storage.saveNotificationPrefs(prefs);
+    await _syncPush();
   }
 
   void handleWsEvent(WsEvent event) {
@@ -1334,8 +1601,9 @@ class AppController extends ChangeNotifier {
       case 'permission.decided':
         final id = event.decidedPermissionId;
         if (id == null) return;
-        _pendingPermissions =
-            _pendingPermissions.where((p) => p.id != id).toList();
+        _pendingPermissions = _pendingPermissions
+            .where((p) => p.id != id)
+            .toList();
         _notify();
       case 'message.delta':
         final sessionId = event.sessionId;
@@ -1444,11 +1712,10 @@ class AppController extends ChangeNotifier {
           _replyNotifiedForRunningTurn.remove(sessionId);
         } else if (status == 'done') {
           _streamingMessageIdBySession.remove(sessionId);
-          final alreadyNotified =
-              _replyNotifiedForRunningTurn.remove(sessionId);
-          if (wasRunning &&
-              !alreadyNotified &&
-              _activeSessionId != sessionId) {
+          final alreadyNotified = _replyNotifiedForRunningTurn.remove(
+            sessionId,
+          );
+          if (wasRunning && !alreadyNotified && _activeSessionId != sessionId) {
             final turnKey =
                 'turn:$sessionId:${event.turnStartedAt ?? _clock().toIso8601String()}';
             if (_notifiedReplyIds.add(turnKey)) {
@@ -1485,8 +1752,10 @@ class AppController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _push.dispose();
     _liveCall.removeListener(_notify);
     _liveCall.dispose();
+    music.dispose();
     _wsEventSub?.cancel();
     _wsLinkSub?.cancel();
     _wsClient?.dispose();
