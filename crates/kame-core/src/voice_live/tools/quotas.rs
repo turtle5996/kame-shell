@@ -4,7 +4,10 @@ use crate::voice_live::MAX_ANSWER_BYTES;
 use kame_protocol::NodeQuotasResponse;
 
 /// Formats a node's CLI quota response into a short Korean summary for voice readout.
-pub(in crate::voice_live) fn format_quotas(node_name: &str, response: &NodeQuotasResponse) -> String {
+pub(in crate::voice_live) fn format_quotas(
+    node_name: &str,
+    response: &NodeQuotasResponse,
+) -> String {
     if response.providers.is_empty() {
         return format!("{node_name} 노드에 조회 가능한 AI CLI가 없습니다.");
     }

@@ -2,6 +2,7 @@
 
 use super::dialect::{Action, Dialect};
 use futures::{SinkExt, StreamExt};
+use kame_protocol::LiveClientMsg;
 use serde_json::Value;
 use std::time::Duration;
 use tokio::{
@@ -21,6 +22,7 @@ pub(super) type Upstream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 /// The connection to the backend. A failure is kept for the session to deal
 /// with, as it may be resumed on a new connection.
 pub(super) struct Link {
+    service: &'static str,
     pub(super) socket: Upstream,
     pub(super) lost: Option<String>,
     /// When input was last sent.
@@ -28,18 +30,32 @@ pub(super) struct Link {
 }
 
 impl Link {
-    pub(super) async fn open(service: &str, request: Request) -> Result<Self, String> {
+    pub(super) async fn open(service: &'static str, request: Request) -> Result<Self, String> {
         let (socket, _) = timeout(CONNECT_TIMEOUT, connect_async(request))
             .await
-            .map_err(|_| format!("{service}이(가) 제때 응답하지 않았습니다."))?
+            .map_err(|_| too_slow(service))?
             .map_err(|error| refused(service, &error))?;
-        Ok(Self { socket, lost: None, sent_at: Instant::now() })
+        Ok(Self { service, socket, lost: None, sent_at: Instant::now() })
     }
 
-    pub(super) async fn send(&mut self, service: &str, event: Value) {
+    pub(super) async fn send(&mut self, event: Value) {
         self.sent_at = Instant::now();
         if self.lost.is_none() {
-            self.lost = send(&mut self.socket, service, event).await.err();
+            self.lost = send(&mut self.socket, self.service, event).await.err();
+        }
+    }
+
+    pub(super) async fn send_all(&mut self, events: Vec<Value>) {
+        for event in events {
+            self.send(event).await;
+        }
+    }
+
+    /// Has the model hear something as if it was typed. `failure` is for the log.
+    pub(super) async fn inject(&mut self, dialect: &mut dyn Dialect, text: String, failure: &str) {
+        match dialect.on_client(LiveClientMsg::Text { text }) {
+            Ok(events) => self.send_all(events).await,
+            Err(error) => tracing::warn!(%error, "{failure}"),
         }
     }
 }
@@ -70,9 +86,7 @@ pub(super) async fn resume(
             }
         }
     };
-    timeout(CONNECT_TIMEOUT, attempt)
-        .await
-        .map_err(|_| format!("{service}이(가) 제때 응답하지 않았습니다."))?
+    timeout(CONNECT_TIMEOUT, attempt).await.map_err(|_| too_slow(service))?
 }
 
 async fn send(upstream: &mut Upstream, service: &str, event: Value) -> Result<(), String> {
@@ -103,6 +117,10 @@ pub(super) fn parse(
         Some(Err(error)) => Err(format!("{service} 연결이 끊어졌습니다: {error}")),
         None => Err(closed(service, None)),
     }
+}
+
+pub(super) fn too_slow(service: &str) -> String {
+    format!("{service}이(가) 제때 응답하지 않았습니다.")
 }
 
 fn closed(service: &str, reason: Option<&tungstenite::protocol::CloseFrame>) -> String {

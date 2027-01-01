@@ -1,9 +1,9 @@
 //! What the model is told at the start of a call.
 
-use super::{catalog::*, expressions::EXPRESSIONS, notes::NOTE_STARTED, LiveContext};
-use crate::{
-    error::Result as CoreResult, google, persona, store::is_synced, voice_live_log, Core,
+use super::{
+    catalog::*, expressions::EXPRESSIONS, notes::NOTE_STARTED, tools::runs_on, LiveContext,
 };
+use crate::{error::Result as CoreResult, google, persona, store::is_synced, voice_live_log, Core};
 use kame_protocol::{AiProfile, Node};
 
 /// Recent calls and transcript byte budget injected into new live sessions for continuity.
@@ -283,12 +283,10 @@ async fn node_lines(core: &Core, nodes: &[Node], profiles: &[AiProfile]) -> Core
         }
         let main = if node.is_main_host { ", 메인 호스트" } else { "" };
         let ais = if ais.is_empty() { "AI 없음".into() } else { ais.join(", ") };
-        lines.push(format!("- {}(ID {}, {}{main}, {}): {ais}", node.name, node.id, node.mode, node.os));
+        lines.push(format!(
+            "- {}(ID {}, {}{main}, {}): {ais}",
+            node.name, node.id, node.mode, node.os
+        ));
     }
     Ok(lines.join("\n"))
-}
-
-/// Profiles without a node run on the Main Host.
-fn runs_on(profile: &AiProfile, node: &Node) -> bool {
-    profile.default_node_id.as_ref().map_or(node.is_main_host, |id| *id == node.id)
 }

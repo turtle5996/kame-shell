@@ -21,10 +21,12 @@ pub(in crate::voice_live) fn computer_node<'a>(
 }
 
 /// Where a request goes when no node was named.
-pub(in crate::voice_live) fn default_node<'a>(nodes: &'a [Node], ctx: &LiveContext) -> Option<&'a Node> {
-    let known = |id: &Option<String>| {
-        id.as_deref().and_then(|id| nodes.iter().find(|n| n.id == id))
-    };
+pub(in crate::voice_live) fn default_node<'a>(
+    nodes: &'a [Node],
+    ctx: &LiveContext,
+) -> Option<&'a Node> {
+    let known =
+        |id: &Option<String>| id.as_deref().and_then(|id| nodes.iter().find(|n| n.id == id));
     known(&ctx.device_node_id)
         .or_else(|| known(&ctx.active_node_id))
         .or_else(|| nodes.iter().find(|n| n.is_main_host))
@@ -39,9 +41,7 @@ pub(in crate::voice_live) fn resolve_computer_use_ai(
 ) -> Option<String> {
     if let Some(wanted) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
         let key = plain_key(wanted);
-        let on_node = |p: &&AiProfile| {
-            p.default_node_id.as_ref().map_or(node.is_main_host, |id| id == &node.id)
-        };
+        let on_node = |p: &&AiProfile| runs_on(p, node);
         let matches = |p: &&AiProfile| {
             p.id == wanted
                 || p.name == wanted
@@ -68,23 +68,34 @@ pub(crate) fn plain_key(text: &str) -> String {
     text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
-/// Names are heard, not typed, so case, spaces and punctuation do not matter.
-pub(in crate::voice_live) fn find_node<'a>(nodes: &'a [Node], wanted: &str) -> CoreResult<&'a Node> {
-    let exact = nodes.iter().find(|n| n.id == wanted || n.name == wanted);
+/// The item with this id or name, or else the only one with such a name. Names
+/// are heard, not typed, so case, spaces and punctuation do not matter.
+fn named<'a, T>(items: &[&'a T], names: fn(&T) -> [&str; 2], wanted: &str) -> Option<&'a T> {
     let key = plain_key(wanted);
     let similar = |test: &dyn Fn(&str) -> bool| {
-        let mut found = nodes.iter().filter(|n| test(&plain_key(&n.name)) || test(&plain_key(&n.id)));
-        // Never a guess between several machines.
+        let mut found = items
+            .iter()
+            .copied()
+            .filter(|item| names(item).iter().any(|name| test(&plain_key(name))));
+        // Never a guess between several.
         found.next().filter(|_| found.next().is_none())
     };
+    let exact = items.iter().copied().find(|item| names(item).contains(&wanted));
     exact
         .or_else(|| similar(&|name| name == key))
         .or_else(|| similar(&|name| !key.is_empty() && name.contains(&key)))
-        .ok_or_else(|| {
-            let names: Vec<_> = nodes.iter().map(|n| n.name.as_str()).collect();
-            let names = names.join(", ");
-            AppError::bad_request(format!("no single node matches `{wanted}`; there are: {names}"))
-        })
+}
+
+pub(in crate::voice_live) fn find_node<'a>(
+    nodes: &'a [Node],
+    wanted: &str,
+) -> CoreResult<&'a Node> {
+    let all: Vec<_> = nodes.iter().collect();
+    named(&all, |n| [&n.id, &n.name], wanted).ok_or_else(|| {
+        let names: Vec<_> = nodes.iter().map(|n| n.name.as_str()).collect();
+        let names = names.join(", ");
+        AppError::bad_request(format!("no single node matches `{wanted}`; there are: {names}"))
+    })
 }
 
 /// Finds a project by spoken name or ID, preferring projects on `node_id` first.
@@ -93,28 +104,22 @@ pub(in crate::voice_live) fn find_project<'a>(
     node_id: Option<&str>,
     wanted: &str,
 ) -> CoreResult<&'a Project> {
-    let key = plain_key(wanted);
-    let match_in = |list: &[&'a Project]| -> Option<&'a Project> {
-        let exact = list.iter().copied().find(|p| p.id == wanted || p.name == wanted);
-        let similar = |test: &dyn Fn(&str) -> bool| {
-            let mut found =
-                list.iter().copied().filter(|p| test(&plain_key(&p.name)) || test(&plain_key(&p.id)));
-            found.next().filter(|_| found.next().is_none())
-        };
-        exact
-            .or_else(|| similar(&|name| name == key))
-            .or_else(|| similar(&|name| !key.is_empty() && name.contains(&key)))
-    };
+    let find = |list: &[&'a Project]| named(list, |p| [&p.id, &p.name], wanted);
     if let Some(node_id) = node_id {
         let on_node: Vec<_> = projects.iter().filter(|p| p.node_id == node_id).collect();
-        if let Some(found) = match_in(&on_node) {
+        if let Some(found) = find(&on_node) {
             return Ok(found);
         }
     }
     let all: Vec<_> = projects.iter().collect();
-    match_in(&all).ok_or_else(|| {
+    find(&all).ok_or_else(|| {
         let names: Vec<_> = projects.iter().map(|p| p.name.as_str()).collect();
         let names = names.join(", ");
         AppError::bad_request(format!("no single project matches `{wanted}`; there are: {names}"))
     })
+}
+
+/// Profiles without a node run on the Main Host.
+pub(in crate::voice_live) fn runs_on(profile: &AiProfile, node: &Node) -> bool {
+    profile.default_node_id.as_ref().map_or(node.is_main_host, |id| *id == node.id)
 }

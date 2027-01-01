@@ -5,15 +5,15 @@ use crate::{
     overview::{self, Names},
     voice_live::{
         catalog::{COMPUTER_TASK, SPAWN_WORKER},
-        client::{tell, WebSocket},
+        client::{tool_done, WebSocket},
         dialect::{Dialect, ToolResult},
         link::Link,
         MAX_ANSWER_BYTES, MAX_SUMMARY_CHARS,
     },
     voice_live_log::CallLog,
-    workers, AppState, Core,
+    workers, Core,
 };
-use kame_protocol::{LiveClientMsg, LiveServerMsg, WorkerInfo};
+use kame_protocol::WorkerInfo;
 use serde_json::json;
 use std::{
     collections::HashSet,
@@ -21,7 +21,11 @@ use std::{
 };
 
 /// A line about a worker; `full` gives more of its result.
-pub(in crate::voice_live) fn describe_worker(worker: &WorkerInfo, names: &Names, full: bool) -> String {
+pub(in crate::voice_live) fn describe_worker(
+    worker: &WorkerInfo,
+    names: &Names,
+    full: bool,
+) -> String {
     let WorkerInfo { id, title, status, .. } = worker;
     let mut about = vec![names.node(&worker.node_id)];
     about.extend(names.project(worker.project_id.as_deref()).map(|p| format!("프로젝트 {p}")));
@@ -81,7 +85,7 @@ pub(in crate::voice_live) fn background_result_message(tool: &str, result: &Tool
 
 /// Checks started workers directly in the DB in case a broadcast event was missed.
 pub(in crate::voice_live) async fn collect_finished_workers(
-    core: &AppState,
+    core: &Core,
     started_workers: &Arc<Mutex<HashSet<String>>>,
 ) -> Vec<WorkerInfo> {
     let ids: Vec<String> = started_workers.lock().unwrap().iter().cloned().collect();
@@ -103,37 +107,20 @@ pub(in crate::voice_live) async fn collect_finished_workers(
 }
 
 /// Sends a finished worker's report to both the client UI and the live session.
-/// Returns `Ok(false)` if the client disconnected.
 pub(in crate::voice_live) async fn report_worker_done(
-    core: &AppState,
+    core: &Core,
     worker: &WorkerInfo,
-    log: &mut CallLog,
+    log: &CallLog,
     client: &mut WebSocket,
     dialect: &mut dyn Dialect,
     upstream: &mut Link,
-    service: &str,
-) -> Result<bool, String> {
+) {
     let result = worker_report(core, worker).await;
-    let text = result.as_ref().map_or_else(|e| e.clone(), Clone::clone);
-    log.add("tool", Some("result"), Some(SPAWN_WORKER), &text).await;
-    let done = LiveServerMsg::ToolStatus {
-        name: SPAWN_WORKER.into(),
-        status: "done".into(),
-        summary: Some(shorten(&text, MAX_SUMMARY_CHARS)),
-    };
-    if tell(client, done).await.is_err() {
-        return Ok(false);
-    }
+    let (Ok(text) | Err(text)) = &result;
+    log.add("tool", Some("result"), Some(SPAWN_WORKER), text).await;
+    client.tell(tool_done(SPAWN_WORKER, text)).await;
     let note = background_result_message(SPAWN_WORKER, &result);
-    match dialect.on_client(LiveClientMsg::Text { text: note }) {
-        Ok(events) => {
-            for event in events {
-                upstream.send(service, event).await;
-            }
-        }
-        Err(error) => tracing::warn!(%error, "could not send worker result to live session"),
-    }
-    Ok(true)
+    upstream.inject(dialect, note, "could not send worker result to live session").await;
 }
 
 /// Formats an async tool result as JSON so untrusted screen/tool text cannot

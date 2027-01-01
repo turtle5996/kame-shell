@@ -3,6 +3,7 @@
 mod automations;
 pub(super) mod delegate;
 pub(super) mod files;
+mod google;
 mod lookup;
 mod quotas;
 mod report;
@@ -10,22 +11,21 @@ mod search;
 
 use super::{
     catalog::*,
-    dialect::{ToolCall, ToolResult},
+    dialect::{is_yes, ToolCall, ToolResult},
     fast_cu, LiveContext, PendingLiveImage,
 };
 use crate::{
     browse,
     error::{AppError, Result as CoreResult},
-    google,
     overview::{self, Names, OverviewFilter},
     project_copy, quota, remote, voice_live_log, workers, AppState,
 };
 use automations::{create_automation, delete_automation, list_automations};
+use delegate::computer_task;
 use files::live_file;
-use kame_protocol::{
-    ClientEvent, ComputerControl, CreateProject, GoogleEventChange, GoogleRequest,
-    SpawnWorkerRequest,
-};
+use kame_protocol::{ClientEvent, ComputerControl, CreateProject, SpawnWorkerRequest};
+use lookup::default_node;
+use report::describe_worker;
 use search::web_search;
 use serde_json::Value;
 use tokio::sync::{mpsc, watch};
@@ -33,15 +33,11 @@ use tokio::sync::{mpsc, watch};
 pub(super) use delegate::{ask_node, AiChoice};
 pub(crate) use delegate::{voice_session, COMPUTER_TASK_TAG, COMPUTER_THREAD_PREFIX};
 pub(crate) use lookup::plain_key;
-pub(super) use lookup::{computer_node, find_node, find_project};
+pub(super) use lookup::{computer_node, find_node, find_project, runs_on};
 pub(super) use quotas::format_quotas;
 pub(super) use report::{
-    background_result_message, background_result_note, collect_finished_workers,
-    report_worker_done,
+    background_result_message, background_result_note, collect_finished_workers, report_worker_done,
 };
-use delegate::computer_task;
-use lookup::default_node;
-use report::describe_worker;
 
 /// How many workers are listed when no one is asked about.
 const LISTED_WORKERS: usize = 5;
@@ -49,9 +45,11 @@ const LISTED_WORKERS: usize = 5;
 const LISTED_ITEMS: usize = 5;
 /// Room for a few lines of each kind, which all carry an id.
 const MAX_STATUS_BYTES: usize = 4000;
-const MAX_GOOGLE_BYTES: usize = 6000;
 const SEARCH_CALLS_LIMIT: i64 = 10;
 const MAX_SEARCH_CALLS_BYTES: usize = 2000;
+
+/// A call with its result and the images that came with it.
+pub(super) type Finished = (ToolCall, ToolResult, Vec<PendingLiveImage>);
 
 /// Runs apart from the session: work that was asked for is not left half done
 /// when the user hangs up, and the talk goes on meanwhile.
@@ -59,7 +57,7 @@ pub(super) fn start_tool(
     core: &AppState,
     call: ToolCall,
     mut ctx: LiveContext,
-    finished: mpsc::UnboundedSender<(ToolCall, ToolResult, Vec<PendingLiveImage>)>,
+    finished: mpsc::UnboundedSender<Finished>,
     mut interrupt: watch::Receiver<()>,
 ) {
     let core = core.clone();
@@ -76,40 +74,33 @@ pub(super) fn start_tool(
     });
 }
 
-pub(super) async fn run_tool(core: &AppState, call: &ToolCall, ctx: &LiveContext) -> CoreResult<String> {
-    let argument = |name: &str| {
-        let value = call.arguments[name].as_str().map(str::trim).filter(|v| !v.is_empty());
-        value.map(str::to_owned).ok_or_else(|| AppError::bad_request(format!("{name} is required")))
-    };
-    let optional = |name: &str| {
-        call.arguments[name]
-            .as_str()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned)
-    };
+pub(super) async fn run_tool(
+    core: &AppState,
+    call: &ToolCall,
+    ctx: &LiveContext,
+) -> CoreResult<String> {
     match call.name.as_str() {
         ASK_NODE => {
-            let choice = AiChoice::of(&optional);
+            let choice = AiChoice::of(call);
             let nodes = core.store.nodes().await?;
-            let node = computer_node(&nodes, ctx, optional("node").as_deref())?.name.clone();
-            ask_node(core, &node, optional("project"), argument("message")?, choice).await
+            let node = computer_node(&nodes, ctx, call.optional("node").as_deref())?.name.clone();
+            ask_node(core, &node, call.optional("project"), call.required("message")?, choice).await
         }
         SPAWN_WORKER => {
-            let AiChoice { ai, model, effort } = AiChoice::of(&optional);
+            let AiChoice { ai, model, effort } = AiChoice::of(call);
             let mut new = SpawnWorkerRequest {
-                title: optional("title"),
-                prompt: argument("prompt")?,
+                title: call.optional("title"),
+                prompt: call.required("prompt")?,
                 ai_profile_id: ai,
                 model,
                 effort,
-                worktree_name: optional("worktree"),
-                base_branch: optional("base_branch"),
+                worktree_name: call.optional("worktree"),
+                base_branch: call.optional("base_branch"),
                 ..Default::default()
             };
             let nodes = core.store.nodes().await?;
-            let wanted_project = optional("project");
-            if let Some(wanted) = optional("node") {
+            let wanted_project = call.optional("project");
+            if let Some(wanted) = call.optional("node") {
                 new.node_id = Some(find_node(&nodes, &wanted)?.id.clone());
             } else if wanted_project.is_none() {
                 new.node_id = default_node(&nodes, ctx).map(|n| n.id.clone());
@@ -130,7 +121,7 @@ pub(super) async fn run_tool(core: &AppState, call: &ToolCall, ctx: &LiveContext
             ))
         }
         WORKER_STATUS => {
-            if let Some(id) = optional("id") {
+            if let Some(id) = call.optional("id") {
                 let worker = workers::find_any(core, &id).await?;
                 return Ok(describe_worker(&worker, &Names::load(core).await?, true));
             }
@@ -146,7 +137,7 @@ pub(super) async fn run_tool(core: &AppState, call: &ToolCall, ctx: &LiveContext
             Ok(kame_ai::truncate_middle(lines.join("\n"), MAX_STATUS_BYTES))
         }
         CANCEL_WORKER => {
-            let worker = workers::cancel_any(core, &argument("id")?).await?;
+            let worker = workers::cancel_any(core, &call.required("id")?).await?;
             let names = Names::load(core).await?;
             let result = match worker.status.as_str() {
                 "canceled" => "워커가 취소되었습니다",
@@ -156,7 +147,7 @@ pub(super) async fn run_tool(core: &AppState, call: &ToolCall, ctx: &LiveContext
             Ok(format!("{result}: {}", describe_worker(&worker, &names, false)))
         }
         PROJECT_STATUS => {
-            let node = match optional("node") {
+            let node = match call.optional("node") {
                 Some(wanted) => {
                     let nodes = core.store.nodes().await?;
                     Some(find_node(&nodes, &wanted)?.id.clone())
@@ -166,12 +157,12 @@ pub(super) async fn run_tool(core: &AppState, call: &ToolCall, ctx: &LiveContext
             // Models may send a number in spite of the schema.
             let limit = match &call.arguments["limit"] {
                 Value::Number(limit) => limit.as_f64().map(|limit| limit as usize),
-                _ => optional("limit").and_then(|limit| limit.parse().ok()),
+                _ => call.optional("limit").and_then(|limit| limit.parse().ok()),
             };
             let filter = OverviewFilter {
                 node,
-                project: optional("project"),
-                status: optional("status"),
+                project: call.optional("project"),
+                status: call.optional("status"),
                 // The summary says how many more there are.
                 limit: Some(usize::MAX),
             };
@@ -180,10 +171,10 @@ pub(super) async fn run_tool(core: &AppState, call: &ToolCall, ctx: &LiveContext
             let summary = overview::format_korean_summary(&found, limit);
             Ok(kame_ai::truncate_middle(summary, MAX_STATUS_BYTES))
         }
-        WEB_SEARCH => web_search(core, &argument("query")?).await,
+        WEB_SEARCH => web_search(core, &call.required("query")?).await,
         QUICK_ACTION => {
             let nodes = core.store.nodes().await?;
-            let node = computer_node(&nodes, ctx, optional("node").as_deref())?;
+            let node = computer_node(&nodes, ctx, call.optional("node").as_deref())?;
             let mut states = ctx
                 .quick
                 .try_lock()
@@ -197,8 +188,8 @@ pub(super) async fn run_tool(core: &AppState, call: &ToolCall, ctx: &LiveContext
             Ok(summary)
         }
         COMPUTER_CONTROL => {
-            let control = match argument("action")?.as_str() {
-                "steer" => ComputerControl::Steer { instruction: argument("instruction")? },
+            let control = match call.required("action")?.as_str() {
+                "steer" => ComputerControl::Steer { instruction: call.required("instruction")? },
                 "abort" => ComputerControl::Abort,
                 "approve" => ComputerControl::Approve,
                 "reject" => ComputerControl::Reject,
@@ -209,9 +200,9 @@ pub(super) async fn run_tool(core: &AppState, call: &ToolCall, ctx: &LiveContext
                 }
             };
             let nodes = core.store.nodes().await?;
-            let mut node = computer_node(&nodes, ctx, optional("node").as_deref())?.id.clone();
+            let mut node = computer_node(&nodes, ctx, call.optional("node").as_deref())?.id.clone();
             // With one task running, that is the one meant.
-            if optional("node").is_none() && !core.computer_sessions.is_active(&node) {
+            if call.optional("node").is_none() && !core.computer_sessions.is_active(&node) {
                 if let [only] = core.computer_sessions.nodes().as_slice() {
                     node.clone_from(only);
                 }
@@ -222,123 +213,23 @@ pub(super) async fn run_tool(core: &AppState, call: &ToolCall, ctx: &LiveContext
             computer_task(
                 core,
                 ctx,
-                argument("goal")?,
-                optional("node"),
-                optional("project"),
-                AiChoice::of(&optional),
+                call.required("goal")?,
+                call.optional("node"),
+                call.optional("project"),
+                AiChoice::of(call),
             )
             .await
         }
-        CREATE_PROJECT => {
-            let name = argument("name")?;
-            let init_git = !optional("init_git").is_some_and(|v| v.eq_ignore_ascii_case("false"))
-                && call.arguments["init_git"] != false;
-            create_project(core, ctx, name, optional("node"), optional("path"), init_git).await
-        }
-        CREATE_AUTOMATION => {
-            create_automation(
-                core,
-                argument("name")?,
-                argument("prompt")?,
-                optional("cron"),
-                optional("once"),
-                optional("node"),
-                optional("ai"),
-                optional("discord").is_some_and(|v| {
-                    matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes")
-                }) || call.arguments["discord"] == true,
-            )
-            .await
-        }
+        CREATE_PROJECT => create_project(core, ctx, call).await,
+        CREATE_AUTOMATION => create_automation(core, call).await,
         LIST_AUTOMATIONS => list_automations(core).await,
-        DELETE_AUTOMATION => delete_automation(core, argument("id")?).await,
-        GOOGLE_LOOKUP => {
-            let number = |name: &str| match &call.arguments[name] {
-                Value::Number(n) => n.as_u64().and_then(|v| u32::try_from(v).ok()),
-                _ => optional(name).and_then(|s| s.parse().ok()),
-            };
-            let request = match argument("action")?.as_str() {
-                "brief" => GoogleRequest::Brief { days: number("days") },
-                "events" => GoogleRequest::Events {
-                    from: optional("from"),
-                    to: optional("to"),
-                    query: optional("query"),
-                },
-                "mail" => GoogleRequest::Mail { query: optional("query"), limit: number("limit") },
-                "read_mail" => GoogleRequest::ReadMail { id: argument("id")? },
-                "drive" => GoogleRequest::Drive {
-                    query: optional("query"),
-                    limit: number("limit"),
-                    folder_id: None,
-                    page_token: None,
-                },
-                "read_file" => GoogleRequest::ReadFile { id: argument("id")? },
-                _ => {
-                    return Err(AppError::bad_request(
-                        "action must be one of: brief, events, mail, read_mail, drive, read_file",
-                    ))
-                }
-            };
-            let reply = google::ask(core, request).await?;
-            Ok(kame_ai::truncate_middle(reply.text, MAX_GOOGLE_BYTES))
-        }
-        GOOGLE_EVENT => {
-            let change = GoogleEventChange {
-                title: optional("title"),
-                start: optional("start"),
-                end: optional("end"),
-                location: optional("location"),
-                description: optional("description"),
-            };
-            let calendar = optional("calendar");
-            let request = match argument("action")?.as_str() {
-                "create" => GoogleRequest::CreateEvent(change),
-                "update" => GoogleRequest::UpdateEvent { id: argument("id")?, calendar, change },
-                "delete" => GoogleRequest::DeleteEvent { id: argument("id")?, calendar },
-                _ => {
-                    return Err(AppError::bad_request(
-                        "action must be one of: create, update, delete",
-                    ))
-                }
-            };
-            Ok(google::ask(core, request).await?.text)
-        }
-        GOOGLE_MAIL => {
-            let action = argument("action")?;
-            let (starred, unread, archive, trash) = match action.as_str() {
-                "empty_trash" => {
-                    return Ok(google::ask(core, GoogleRequest::EmptyMailTrash).await?.text)
-                }
-                "trash" => (None, None, None, Some(true)),
-                "untrash" => (None, None, None, Some(false)),
-                "archive" => (None, None, Some(true), None),
-                "unarchive" => (None, None, Some(false), None),
-                "star" => (Some(true), None, None, None),
-                "unstar" => (Some(false), None, None, None),
-                "read" => (None, Some(false), None, None),
-                "unread" => (None, Some(true), None, None),
-                _ => {
-                    return Err(AppError::bad_request(
-                        "action must be one of: trash, untrash, empty_trash, archive, unarchive, star, unstar, read, unread",
-                    ))
-                }
-            };
-            let ids: Vec<String> = argument("id")?
-                .split(',')
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned)
-                .collect();
-            if ids.is_empty() {
-                return Err(AppError::bad_request("id is required"));
-            }
-            let id = String::new();
-            let request = GoogleRequest::ModifyMail { id, ids, starred, unread, archive, trash };
-            Ok(google::ask(core, request).await?.text)
-        }
+        DELETE_AUTOMATION => delete_automation(core, call.required("id")?).await,
+        GOOGLE_LOOKUP => google::lookup(core, call).await,
+        GOOGLE_EVENT => google::event(core, call).await,
+        GOOGLE_MAIL => google::mail(core, call).await,
         LIVE_FILE => live_file(core, call, ctx).await,
         SEARCH_CALLS => {
-            let query = argument("query")?;
+            let query = call.required("query")?;
             let found = voice_live_log::search_transcript(
                 &core.store.db,
                 &query,
@@ -354,9 +245,8 @@ pub(super) async fn run_tool(core: &AppState, call: &ToolCall, ctx: &LiveContext
         }
         CLI_QUOTA => {
             let nodes = core.store.nodes().await?;
-            let node = computer_node(&nodes, ctx, optional("node").as_deref())?;
-            let refresh = optional("refresh")
-                .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+            let node = computer_node(&nodes, ctx, call.optional("node").as_deref())?;
+            let refresh = call.optional("refresh").is_some_and(|v| is_yes(&v));
             let response = match remote::of(core, &node.id).await? {
                 Some(remote) => remote.quotas(refresh).await?,
                 None => quota::local(core, refresh).await?,
@@ -367,21 +257,17 @@ pub(super) async fn run_tool(core: &AppState, call: &ToolCall, ctx: &LiveContext
     }
 }
 
-pub(super) async fn create_project(
-    core: &AppState,
-    ctx: &LiveContext,
-    name: String,
-    node_name: Option<String>,
-    path: Option<String>,
-    init_git: bool,
-) -> CoreResult<String> {
+async fn create_project(core: &AppState, ctx: &LiveContext, call: &ToolCall) -> CoreResult<String> {
+    let name = call.required("name")?;
+    let init_git = !call.optional("init_git").is_some_and(|v| v.eq_ignore_ascii_case("false"))
+        && call.arguments["init_git"] != false;
     // The name becomes a folder of its own.
     if name.contains(['/', '\\']) || name.contains("..") || name == "." {
         return Err(AppError::bad_request(format!("`{name}` cannot be a project name")));
     }
     let nodes = core.store.nodes().await?;
-    let node = computer_node(&nodes, ctx, node_name.as_deref())?;
-    let root_path = match path {
+    let node = computer_node(&nodes, ctx, call.optional("node").as_deref())?;
+    let root_path = match call.optional("path") {
         Some(path) => path,
         None => match remote::of(core, &node.id).await? {
             // Only that machine knows which of these it has.

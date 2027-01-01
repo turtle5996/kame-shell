@@ -3,8 +3,8 @@
 //! Runs directly on whichever `kame-core` handles the `/ws/voice/live` session,
 //! so music playback keeps working even when the hub/main server is offline.
 
-pub(crate) mod playlists;
 mod player;
+pub(crate) mod playlists;
 pub(super) use player::{Command as PlaybackCommand, Player};
 
 use crate::{
@@ -152,9 +152,7 @@ fn yt_dlp() -> CoreResult<Command> {
 fn is_youtube_url(query: &str) -> bool {
     let lower = query.trim().to_ascii_lowercase();
     (lower.starts_with("https://") || lower.starts_with("http://"))
-        && (lower.contains("youtube.com/")
-            || lower.contains("youtu.be/")
-            || lower.contains("music.youtube.com/"))
+        && (lower.contains("youtube.com/") || lower.contains("youtu.be/"))
 }
 
 fn valid_video_id(id: &str) -> bool {
@@ -255,8 +253,7 @@ fn prune_tracks(map: &mut HashMap<String, MusicTrack>) {
     let now = Instant::now();
     map.retain(|_, track| now.duration_since(track.created_at) < TRACK_TTL);
     if map.len() >= MAX_TRACKS {
-        let mut entries: Vec<_> =
-            map.iter().map(|(id, t)| (id.clone(), t.created_at)).collect();
+        let mut entries: Vec<_> = map.iter().map(|(id, t)| (id.clone(), t.created_at)).collect();
         entries.sort_by_key(|(_, created)| *created);
         let remove_count = map.len() - MAX_TRACKS + 1;
         for (id, _) in entries.into_iter().take(remove_count) {
@@ -290,10 +287,7 @@ pub(crate) async fn resolve_and_register(query: &str) -> CoreResult<MusicTrack> 
         .await
         .map_err(|_| AppError::new(StatusCode::GATEWAY_TIMEOUT, "곡 검색 시간이 초과되었습니다."))?
         .map_err(|e| {
-            AppError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("yt-dlp 실행 실패: {e}"),
-            )
+            AppError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("yt-dlp 실행 실패: {e}"))
         })?;
 
     if !output.status.success() {
@@ -320,18 +314,11 @@ pub(crate) async fn resolve_and_register(query: &str) -> CoreResult<MusicTrack> 
 
 fn register(query: &str, first_line: String) -> CoreResult<MusicTrack> {
     let meta: Value = serde_json::from_str(&first_line).map_err(|e| {
-        AppError::new(
-            StatusCode::BAD_GATEWAY,
-            format!("yt-dlp 응답을 읽지 못했습니다: {e}"),
-        )
+        AppError::new(StatusCode::BAD_GATEWAY, format!("yt-dlp 응답을 읽지 못했습니다: {e}"))
     })?;
 
-    let title = meta["title"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(query)
-        .to_owned();
+    let title =
+        meta["title"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(query).to_owned();
     let channel = meta["channel"]
         .as_str()
         .or_else(|| meta["uploader"].as_str())
@@ -340,11 +327,10 @@ fn register(query: &str, first_line: String) -> CoreResult<MusicTrack> {
         .map(str::to_owned);
     let duration_secs = meta["duration"].as_f64().filter(|d| *d > 0.0).map(|d| d as u64);
 
-    let url = meta["webpage_url"]
-        .as_str()
-        .filter(|url| !url.is_empty())
-        .map(str::to_owned)
-        .or_else(|| meta["id"].as_str().map(|id| format!("https://www.youtube.com/watch?v={id}")));
+    let url =
+        meta["webpage_url"].as_str().filter(|url| !url.is_empty()).map(str::to_owned).or_else(
+            || meta["id"].as_str().map(|id| format!("https://www.youtube.com/watch?v={id}")),
+        );
 
     let track = MusicTrack {
         url,
@@ -476,7 +462,9 @@ async fn stream_track(
         prune_tracks(&mut map);
         map.get(&id).cloned()
     }
-    .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "곡 정보를 찾을 수 없거나 만료되었습니다."))?;
+    .ok_or_else(|| {
+        AppError::new(StatusCode::NOT_FOUND, "곡 정보를 찾을 수 없거나 만료되었습니다.")
+    })?;
 
     let is_pcm = query.format.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("pcm"));
     let title = track.title.clone();
@@ -495,7 +483,12 @@ async fn stream_track(
             let dl_err = download_err.await.unwrap_or_default();
             let cv_err = convert_err.await.unwrap_or_default();
             let message = summarize_stream_failure(&dl_err, &cv_err);
-            tracing::warn!(title, download_stderr = dl_err, convert_stderr = cv_err, "music stream produced 0 bytes");
+            tracing::warn!(
+                title,
+                download_stderr = dl_err,
+                convert_stderr = cv_err,
+                "music stream produced 0 bytes"
+            );
             return Err(AppError::new(StatusCode::BAD_GATEWAY, message));
         }
         Ok(Err(err)) => {
@@ -561,10 +554,7 @@ async fn stream_track(
 
     let content_type = if is_pcm { "application/octet-stream" } else { "audio/mpeg" };
     Ok((
-        [
-            (header::CONTENT_TYPE, content_type),
-            (header::CACHE_CONTROL, "no-store"),
-        ],
+        [(header::CONTENT_TYPE, content_type), (header::CACHE_CONTROL, "no-store")],
         Body::from_stream(byte_stream),
     )
         .into_response())

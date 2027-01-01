@@ -141,6 +141,10 @@ impl DiscordVoiceManager {
         let _ = self.bridge_dir.set(dir.to_owned());
     }
 
+    fn set_install_state(&self, state: InstallState) {
+        *self.install_state.lock().unwrap() = state;
+    }
+
     /// Ends all calls when the server ends.
     pub fn clear(&self) {
         self.calls.lock().unwrap().clear();
@@ -257,7 +261,7 @@ pub(crate) async fn ensure_bridge_installed(core: &Core) -> Result<(PathBuf, Pat
         unpack(&dir).await.map_err(AppError::internal)?;
     }
     if is_installed(&dir) {
-        *core.discord_voice.install_state.lock().unwrap() = InstallState::Idle;
+        core.discord_voice.set_install_state(InstallState::Idle);
         return Ok((dir, node));
     }
 
@@ -266,17 +270,17 @@ pub(crate) async fn ensure_bridge_installed(core: &Core) -> Result<(PathBuf, Pat
         unpack(&dir).await.map_err(AppError::internal)?;
     }
     if is_installed(&dir) {
-        *core.discord_voice.install_state.lock().unwrap() = InstallState::Idle;
+        core.discord_voice.set_install_state(InstallState::Idle);
         return Ok((dir, node));
     }
 
     let Some(npm) = find_npm(&node) else {
         let msg = "npm not found; install Node.js 22.12 or newer (includes npm).".to_owned();
-        *core.discord_voice.install_state.lock().unwrap() = InstallState::Failed(msg.clone());
+        core.discord_voice.set_install_state(InstallState::Failed(msg.clone()));
         return Err(AppError::bad_request(msg));
     };
 
-    *core.discord_voice.install_state.lock().unwrap() = InstallState::Installing;
+    core.discord_voice.set_install_state(InstallState::Installing);
     let subcommand = if dir.join("package-lock.json").is_file() { "ci" } else { "install" };
     tracing::info!(dir = %dir.display(), subcommand, "installing Discord voice bridge dependencies");
 
@@ -287,11 +291,11 @@ pub(crate) async fn ensure_bridge_installed(core: &Core) -> Result<(PathBuf, Pat
         .output()
         .await;
 
-    match output {
+    let problem = match output {
         Ok(out) if out.status.success() && is_installed(&dir) => {
-            *core.discord_voice.install_state.lock().unwrap() = InstallState::Idle;
+            core.discord_voice.set_install_state(InstallState::Idle);
             tracing::info!(dir = %dir.display(), "installed Discord voice bridge dependencies");
-            Ok((dir, node))
+            return Ok((dir, node));
         }
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -300,21 +304,14 @@ pub(crate) async fn ensure_bridge_installed(core: &Core) -> Result<(PathBuf, Pat
                 .rev()
                 .find(|l| !l.trim().is_empty())
                 .unwrap_or("npm exited with an error");
-            let msg = shorten(
-                &format!("Failed to install Discord voice bridge ({}): {detail}", out.status),
-                MAX_ERROR_CHARS,
-            );
-            tracing::warn!(dir = %dir.display(), error = %msg, "Discord voice bridge install failed");
-            *core.discord_voice.install_state.lock().unwrap() = InstallState::Failed(msg.clone());
-            Err(AppError::new(StatusCode::BAD_GATEWAY, msg))
+            format!("Failed to install Discord voice bridge ({}): {detail}", out.status)
         }
-        Err(e) => {
-            let msg = shorten(&format!("Failed to run npm: {e}"), MAX_ERROR_CHARS);
-            tracing::warn!(dir = %dir.display(), error = %msg, "Discord voice bridge install failed");
-            *core.discord_voice.install_state.lock().unwrap() = InstallState::Failed(msg.clone());
-            Err(AppError::new(StatusCode::BAD_GATEWAY, msg))
-        }
-    }
+        Err(e) => format!("Failed to run npm: {e}"),
+    };
+    let problem = shorten(&problem, MAX_ERROR_CHARS);
+    tracing::warn!(dir = %dir.display(), error = %problem, "Discord voice bridge install failed");
+    core.discord_voice.set_install_state(InstallState::Failed(problem.clone()));
+    Err(AppError::new(StatusCode::BAD_GATEWAY, problem))
 }
 
 /// Starts a background install if the voice bridge is not yet installed.
@@ -352,18 +349,12 @@ pub(crate) async fn join(
 ) -> Result<VoiceStatus> {
     core.store.node(node_id).await?;
     let JoinVoice { guild_id, channel_id, text_channel_id } = request;
-    let guild_id = guild_id
-        .filter(|id| !id.trim().is_empty())
-        .map(|id| snowflake("guild_id", &id))
-        .transpose()?;
-    let channel_id = channel_id
-        .filter(|id| !id.trim().is_empty())
-        .map(|id| snowflake("channel_id", &id))
-        .transpose()?;
-    let text_channel_id = text_channel_id
-        .filter(|id| !id.trim().is_empty())
-        .map(|id| snowflake("text_channel_id", &id))
-        .transpose()?;
+    let given = |name: &str, id: Option<String>| {
+        id.filter(|id| !id.trim().is_empty()).map(|id| snowflake(name, &id)).transpose()
+    };
+    let guild_id = given("guild_id", guild_id)?;
+    let channel_id = given("channel_id", channel_id)?;
+    let text_channel_id = given("text_channel_id", text_channel_id)?;
 
     let bot = discord::voice_bot(&core.store, node_id).await?.ok_or_else(|| {
         AppError::bad_request(
@@ -371,24 +362,15 @@ pub(crate) async fn join(
         )
     })?;
 
-    let guild_id = match guild_id {
-        Some(id) => id,
+    let or_saved = |name: &str, given: Option<String>, saved: Option<&str>| match given {
+        Some(id) => Ok(id),
         None => snowflake(
-            "guild_id",
-            bot.voice_guild_id
-                .as_deref()
-                .ok_or_else(|| AppError::bad_request("guild_id is required"))?,
-        )?,
+            name,
+            saved.ok_or_else(|| AppError::bad_request(format!("{name} is required")))?,
+        ),
     };
-    let channel_id = match channel_id {
-        Some(id) => id,
-        None => snowflake(
-            "channel_id",
-            bot.voice_channel_id
-                .as_deref()
-                .ok_or_else(|| AppError::bad_request("channel_id is required"))?,
-        )?,
-    };
+    let guild_id = or_saved("guild_id", guild_id, bot.voice_guild_id.as_deref())?;
+    let channel_id = or_saved("channel_id", channel_id, bot.voice_channel_id.as_deref())?;
 
     let (dir, node) = ensure_bridge_installed(core).await?;
     let text_channel_id = text_channel_id.or(bot.channel_id).unwrap_or_else(|| channel_id.clone());
@@ -658,9 +640,9 @@ async fn get_channels(
     UrlPath(node_id): UrlPath<String>,
 ) -> Result<Json<discord::VoiceChannelsResponse>> {
     core.store.node(&node_id).await?;
-    let bot = discord::voice_bot_any(&core.store, &node_id).await?.ok_or_else(|| {
-        AppError::bad_request("This node has no Discord bot token saved.")
-    })?;
+    let bot = discord::voice_bot_any(&core.store, &node_id)
+        .await?
+        .ok_or_else(|| AppError::bad_request("This node has no Discord bot token saved."))?;
     let guilds = core
         .discord
         .voice_channels(&bot.token)

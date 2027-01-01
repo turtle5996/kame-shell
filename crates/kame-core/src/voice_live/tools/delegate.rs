@@ -4,7 +4,7 @@ use super::{computer_node, find_node, find_project, lookup::resolve_computer_use
 use crate::{
     chat,
     error::{AppError, Result as CoreResult},
-    voice_live::{fast_cu, LiveContext, MAX_ANSWER_BYTES},
+    voice_live::{dialect::ToolCall, fast_cu, LiveContext, MAX_ANSWER_BYTES},
     workers, AppState, Core,
 };
 use kame_protocol::{Node, Project, SwitchModel};
@@ -31,11 +31,11 @@ pub(in crate::voice_live) struct AiChoice {
 }
 
 impl AiChoice {
-    pub(in crate::voice_live) fn of(optional: &impl Fn(&str) -> Option<String>) -> Self {
+    pub(in crate::voice_live) fn of(call: &ToolCall) -> Self {
         Self {
-            ai: optional("ai"),
-            model: optional("model"),
-            effort: optional("effort").map(|effort| effort.to_lowercase()),
+            ai: call.optional("ai"),
+            model: call.optional("model"),
+            effort: call.optional("effort").map(|effort| effort.to_lowercase()),
         }
     }
 }
@@ -101,11 +101,7 @@ pub(in crate::voice_live) async fn ask_node(
             node.name
         ));
     };
-    let answer = reply?.assistant_message.content;
-    if kame_ai::is_blank(&answer) {
-        return Err(AppError::bad_request(format!("{} sent an empty reply", node.name)));
-    }
-    Ok(kame_ai::truncate_middle(answer, MAX_ANSWER_BYTES))
+    for_call(node, reply?.assistant_message.content)
 }
 
 /// Runs a computer-use / browser / CLI task in a separate thread session so screenshots never
@@ -162,8 +158,8 @@ pub(in crate::voice_live) async fn computer_task(
     let (ai, saved_model) = match choice.ai.as_deref().filter(|ai| *ai != fast_cu::DIRECT_AI) {
         Some(wanted) => {
             let ai = workers::pick_ai(node, &profiles, Some(wanted))?.id.clone();
-            let same = usual.as_ref() == Some(&ai)
-                && saved_ai.as_deref() != Some(fast_cu::DIRECT_AI);
+            let same =
+                usual.as_ref() == Some(&ai) && saved_ai.as_deref() != Some(fast_cu::DIRECT_AI);
             (ai, setting(&ctx.computer_use_model).filter(|_| same))
         }
         None => {
@@ -212,7 +208,11 @@ pub(in crate::voice_live) async fn computer_task(
             "아직 작업을 진행 중입니다. 결과는 나중에 {where_text}에서 볼 수 있습니다."
         ));
     };
-    let answer = reply?.assistant_message.content;
+    for_call(node, reply?.assistant_message.content)
+}
+
+/// An answer as the model gets it.
+fn for_call(node: &Node, answer: String) -> CoreResult<String> {
     if kame_ai::is_blank(&answer) {
         return Err(AppError::bad_request(format!("{} sent an empty reply", node.name)));
     }

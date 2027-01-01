@@ -19,20 +19,17 @@ const LISTED_FILES: usize = 20;
 const MAX_LIVE_IMAGE_READ_BYTES: usize = 4 * 1024 * 1024;
 
 /// Lists, reads and adds to the files of the Live Box.
-pub(in crate::voice_live) async fn live_file(core: &AppState, call: &ToolCall, ctx: &LiveContext) -> CoreResult<String> {
-    let optional = |name: &str| {
-        let value = call.arguments[name].as_str().map(str::trim).filter(|v| !v.is_empty());
-        value.map(str::to_owned)
-    };
-    let required = |name: &str| {
-        optional(name).ok_or_else(|| AppError::bad_request(format!("{name} is required")))
-    };
+pub(super) async fn live_file(
+    core: &AppState,
+    call: &ToolCall,
+    ctx: &LiveContext,
+) -> CoreResult<String> {
     let added = |item: LiveFileItem| {
         let text = format!("라이브 박스에 {} 파일을 올렸습니다 (ID {}).", item.name, item.id);
         ctx.shared_files.lock().unwrap().push(item);
         text
     };
-    match required("action")?.to_lowercase().as_str() {
+    match call.required("action")?.to_lowercase().as_str() {
         "list" => {
             let items = voice_live_files::list(core, LISTED_FILES).await?;
             if items.is_empty() {
@@ -42,13 +39,17 @@ pub(in crate::voice_live) async fn live_file(core: &AppState, call: &ToolCall, c
             Ok(kame_ai::truncate_middle(lines.join("\n"), MAX_FILES_BYTES))
         }
         "read" => {
-            let wanted = optional("id")
-                .or_else(|| optional("name"))
+            let wanted = call
+                .optional("id")
+                .or_else(|| call.optional("name"))
                 .ok_or_else(|| AppError::bad_request("id or name is required"))?;
             let LiveFileDetail { item, text } = find_file(core, &wanted).await?;
             let about = describe_file(&item);
             if let Some(text) = text {
-                return Ok(format!("{about}\n\n{}", kame_ai::truncate_middle(text, MAX_FILE_TEXT_BYTES)));
+                return Ok(format!(
+                    "{about}\n\n{}",
+                    kame_ai::truncate_middle(text, MAX_FILE_TEXT_BYTES)
+                ));
             }
             let base_mime = base_mime_type(&item.mime_type);
             if is_inline_live_image(base_mime) {
@@ -83,19 +84,19 @@ pub(in crate::voice_live) async fn live_file(core: &AppState, call: &ToolCall, c
             )))
         }
         "save" => {
-            let mut name = required("name")?;
+            let mut name = call.required("name")?;
             if !name.contains('.') {
                 name.push_str(".md");
             }
-            required("content")?;
+            call.required("content")?;
             let content = call.arguments["content"].as_str().unwrap_or_default();
             if content.len() > voice_live_files::MAX_TEXT_BYTES {
                 return Err(AppError::bad_request("content must not be larger than 512 KB"));
             }
             let new = NewFile {
                 name,
-                mime_type: optional("mime_type").unwrap_or_default(),
-                title: optional("title"),
+                mime_type: call.optional("mime_type").unwrap_or_default(),
+                title: call.optional("title"),
                 source: "ai",
                 ..Default::default()
             };
@@ -107,9 +108,10 @@ pub(in crate::voice_live) async fn live_file(core: &AppState, call: &ToolCall, c
             voice_live_files::save(core, new, content.as_bytes().to_vec()).await.map(added)
         }
         "share_path" => {
-            let path = required("path")?;
+            let path = call.required("path")?;
             let projects = core.store.projects().await?;
-            let wanted = optional("project")
+            let wanted = call
+                .optional("project")
                 .or_else(|| ctx.active_project_id.clone())
                 .ok_or_else(|| AppError::bad_request("project is required"))?;
             let project = find_project(&projects, Some(&core.local_node_id), &wanted)?;
@@ -124,7 +126,7 @@ pub(in crate::voice_live) async fn live_file(core: &AppState, call: &ToolCall, c
             let bytes = root.read_bytes(&path, attachments::MAX_BYTES as u64).await?;
             let new = NewFile {
                 name: path,
-                title: optional("title"),
+                title: call.optional("title"),
                 source: "ai",
                 project: Some(project.name.clone()),
                 node: Some(node.name),
@@ -174,7 +176,8 @@ async fn find_file(core: &Core, wanted: &str) -> CoreResult<LiveFileDetail> {
     let key = plain_key(wanted);
     let similar = |test: &dyn Fn(&str) -> bool| {
         items.iter().find(|item| {
-            test(&plain_key(&item.name)) || item.title.as_deref().is_some_and(|t| test(&plain_key(t)))
+            test(&plain_key(&item.name))
+                || item.title.as_deref().is_some_and(|t| test(&plain_key(t)))
         })
     };
     let found = items

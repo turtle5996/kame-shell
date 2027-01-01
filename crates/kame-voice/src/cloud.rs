@@ -11,6 +11,8 @@ use std::time::Duration;
 const OPENAI: &str = "https://api.openai.com/v1";
 const GOOGLE: &str = "https://generativelanguage.googleapis.com";
 const GEMINI_MODEL: &str = "gemini-flash-latest";
+/// What errors call the server of the user.
+const CUSTOM: &str = "the custom TTS server";
 const TIMEOUT: Duration = Duration::from_secs(120);
 const PROMPT: &str = "Transcribe this audio accurately. Return only the transcription.";
 
@@ -76,7 +78,11 @@ pub fn check_speech_url(url: &str) -> Result<()> {
 fn speech_url(url: &str) -> Result<Url> {
     let url = url.trim().trim_end_matches('/');
     let url = if url.ends_with("/v1") { format!("{url}/audio/speech") } else { url.to_owned() };
-    Url::parse(&url)
+    http_url(&url)
+}
+
+fn http_url(url: &str) -> Result<Url> {
+    Url::parse(url)
         .ok()
         .filter(|url| matches!(url.scheme(), "http" | "https"))
         .ok_or_else(|| VoiceError::Invalid("custom_tts_url must be an http(s) address".into()))
@@ -90,21 +96,24 @@ fn custom_base_url(url: &str) -> Result<Url> {
         .or_else(|| trimmed.strip_suffix("/audio/speech"))
         .or_else(|| trimmed.strip_suffix("/v1"))
         .unwrap_or(trimmed);
-    Url::parse(base)
-        .ok()
-        .filter(|u| matches!(u.scheme(), "http" | "https"))
-        .ok_or_else(|| VoiceError::Invalid("custom_tts_url must be an http(s) address".into()))
+    http_url(base)
+}
+
+/// The address of something below `/v1/voices` of a custom TTS server.
+fn voices_url(url: &str, path: &str) -> Result<String> {
+    let base = custom_base_url(url)?;
+    Ok(format!("{}/v1/voices{path}", base.as_str().trim_end_matches('/')))
 }
 
 /// Lists voices offered by a custom HTTP TTS server's `/v1/voices` endpoint.
 /// Returns an empty list if the server does not support `/v1/voices`.
 pub async fn custom_voices(url: &str) -> Vec<kame_protocol::VoiceOption> {
-    let Ok(base) = custom_base_url(url) else { return Vec::new() };
-    let Ok(http) = Client::builder().redirect(Policy::none()).timeout(Duration::from_secs(5)).build()
+    let Ok(endpoint) = voices_url(url, "") else { return Vec::new() };
+    let Ok(http) =
+        Client::builder().redirect(Policy::none()).timeout(Duration::from_secs(5)).build()
     else {
         return Vec::new();
     };
-    let endpoint = format!("{}/v1/voices", base.as_str().trim_end_matches('/'));
     let Ok(resp) = http.get(endpoint).send().await else { return Vec::new() };
     if !resp.status().is_success() {
         return Vec::new();
@@ -141,9 +150,7 @@ pub async fn custom_clone(
     filename: Option<&str>,
     language: Option<&str>,
 ) -> Result<kame_protocol::VoiceOption> {
-    const NAME: &str = "the custom TTS server";
-    let base = custom_base_url(url)?;
-    let endpoint = format!("{}/v1/voices/clone", base.as_str().trim_end_matches('/'));
+    let endpoint = voices_url(url, "/clone")?;
     let body = json!({
         "name": name,
         "audio_base64": audio_base64,
@@ -151,13 +158,13 @@ pub async fn custom_clone(
         "language": language.unwrap_or("ko"),
     });
     let request = client()?.post(endpoint).json(&body);
-    let reply = json_body(send(request, NAME).await?, NAME).await?;
+    let reply = json_body(send(request, CUSTOM).await?, CUSTOM).await?;
     let v = reply.get("voice").unwrap_or(&reply);
     let id = v
         .get("id")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| VoiceError::Failed(format!("{NAME} returned no voice id")))?;
+        .ok_or_else(|| VoiceError::Failed(format!("{CUSTOM} returned no voice id")))?;
     Ok(kame_protocol::VoiceOption {
         id: id.to_owned(),
         name: v.get("name").and_then(Value::as_str).unwrap_or(name).to_owned(),
@@ -171,27 +178,23 @@ pub async fn custom_clone(
 
 /// Deletes a cloned voice on a custom HTTP TTS server.
 pub async fn custom_delete_voice(url: &str, id: &str) -> Result<()> {
-    const NAME: &str = "the custom TTS server";
-    let base = custom_base_url(url)?;
-    let endpoint = format!("{}/v1/voices/{}", base.as_str().trim_end_matches('/'), id);
+    let endpoint = voices_url(url, &format!("/{id}"))?;
     let request = client()?.delete(endpoint);
-    send(request, NAME).await.map(drop)
+    send(request, CUSTOM).await.map(drop)
 }
 
 /// Fetches a preview clip for a voice on a custom HTTP TTS server.
 pub async fn custom_voice_preview(url: &str, id: &str) -> Result<(String, Vec<u8>)> {
-    const NAME: &str = "the custom TTS server";
-    let base = custom_base_url(url)?;
-    let endpoint = format!("{}/v1/voices/{}/preview", base.as_str().trim_end_matches('/'), id);
+    let endpoint = voices_url(url, &format!("/{id}/preview"))?;
     let request = client()?.get(endpoint);
-    let reply = send(request, NAME).await?;
+    let reply = send(request, CUSTOM).await?;
     let given = reply
         .headers()
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("audio/wav")
         .to_owned();
-    let audio = reply.bytes().await.map_err(|e| unreachable(NAME, e))?;
+    let audio = reply.bytes().await.map_err(|e| unreachable(CUSTOM, e))?;
     Ok((given, audio.into()))
 }
 
@@ -202,12 +205,11 @@ pub async fn custom_speak(
     voice: Option<&str>,
     rate: f32,
 ) -> Result<(String, Vec<u8>)> {
-    const NAME: &str = "the custom TTS server";
     let request = client()?.post(speech_url(url)?).json(&speech_body(text, voice, rate));
-    let reply = send(request, NAME).await?;
+    let reply = send(request, CUSTOM).await?;
     let given = reply.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok());
     let given = given.unwrap_or("application/octet-stream").to_owned();
-    let audio = reply.bytes().await.map_err(|e| unreachable(NAME, e))?;
+    let audio = reply.bytes().await.map_err(|e| unreachable(CUSTOM, e))?;
     let mime_type = if given.starts_with("audio/") {
         given
     } else if let Some(found) = audio_type(&audio) {
@@ -215,7 +217,7 @@ pub async fn custom_speak(
     } else if given.starts_with("application/octet-stream") {
         "audio/mpeg".to_owned()
     } else {
-        return Err(VoiceError::Failed(format!("{NAME} sent {given} instead of audio")));
+        return Err(VoiceError::Failed(format!("{CUSTOM} sent {given} instead of audio")));
     };
     Ok((mime_type, audio.into()))
 }

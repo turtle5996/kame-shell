@@ -33,7 +33,7 @@ use axum::{
     response::Response,
 };
 use calls::Seat;
-use client::{tell, WebSocket};
+use client::WebSocket;
 use converse::converse;
 use expressions::parse_expressions;
 use instructions::instructions;
@@ -153,7 +153,7 @@ async fn serve_call(
     if let Err(message) = run(&core, &mut client, ctx, speech, &mut seat).await {
         tracing::warn!(message, "live voice ended");
         // Fails if it is the client who is gone.
-        let _ = tell(&mut client, LiveServerMsg::Error { message }).await;
+        client.tell(LiveServerMsg::Error { message }).await;
     }
     drop(seat);
     client.send(ClientFrame::Close(None)).await;
@@ -194,8 +194,7 @@ async fn run(
     .await
     .map_err(text)?;
     let mut log = CallLog::new(&core.store.db);
-    let result =
-        converse(core, client, seat, session, speaker, &instructions, &ctx, &mut log).await;
+    let result = converse(client, seat, session, speaker, &instructions, &ctx, &mut log).await;
     log.end(result.as_ref().err()).await;
     result
 }

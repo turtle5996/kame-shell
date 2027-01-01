@@ -4,7 +4,7 @@
 use super::{
     catalog::TOOLS,
     dialect::{
-        socket_url, speech, transcript, Action, Dialect, ToolCall, ToolResult, OUTPUT_RATE,
+        mime_or, socket_url, speech, transcript, Action, Dialect, ToolCall, ToolResult, OUTPUT_RATE,
     },
     session::is_quota_error,
 };
@@ -108,7 +108,7 @@ impl OpenAi {
     }
 
     fn image_item(mime_type: &str, data: &str, name: Option<&str>) -> Value {
-        let mime = if mime_type.trim().is_empty() { "image/png" } else { mime_type.trim() };
+        let mime = mime_or(mime_type, "image/png");
         let url = format!("data:{mime};base64,{data}");
         let mut content = vec![json!({"type": "input_image", "image_url": url})];
         if let Some(n) = name.filter(|s| !s.trim().is_empty()) {

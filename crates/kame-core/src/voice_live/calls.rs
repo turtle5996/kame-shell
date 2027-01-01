@@ -106,7 +106,7 @@ impl LiveSessionStore {
 
 /// The place of a call among the others, given up when dropped.
 pub(super) struct Seat {
-    core: AppState,
+    pub(super) core: AppState,
     pub(super) serial: u64,
     /// Whether the client can come back, as it named the call.
     pub(super) named: bool,
@@ -117,7 +117,10 @@ pub(super) struct Seat {
 
 impl Seat {
     /// A new place, or else the way to the call that already has this id.
-    pub(super) fn claim(core: &AppState, call_id: Option<&str>) -> Result<Self, mpsc::Sender<ClientSocket>> {
+    pub(super) fn claim(
+        core: &AppState,
+        call_id: Option<&str>,
+    ) -> Result<Self, mpsc::Sender<ClientSocket>> {
         let (reattach_tx, reattach_rx) = mpsc::channel(1);
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (done_tx, done_rx) = watch::channel(false);

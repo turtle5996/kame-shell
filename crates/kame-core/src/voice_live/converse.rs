@@ -3,23 +3,23 @@
 use super::{
     calls::Seat,
     catalog::*,
-    client::{tell, WebSocket},
-    dialect::{Action, Dialect, ToolCall, ToolResult, OUTPUT_RATE},
+    client::{tool_done, tool_running, WebSocket},
+    dialect::{Action, Dialect, ToolCall, ToolResult},
     expressions::resolve_expression,
     gemini,
     instructions::interaction_note,
-    link::{parse, resume, CONNECT_TIMEOUT},
+    link::{parse, resume, too_slow, CONNECT_TIMEOUT},
     music::{self, PlaybackCommand},
     notes::{NoteOutcome, VoiceNoteRecorder},
     session::{is_quota_error, open, Session, Turns},
     speaker::Speaker,
     tools::{
         background_result_message, background_result_note, collect_finished_workers,
-        report_worker_done, start_tool,
+        report_worker_done, start_tool, Finished,
     },
-    LiveContext, PendingLiveImage, MAX_SUMMARY_CHARS,
+    LiveContext,
 };
-use crate::{discord::shorten, voice_live_log::CallLog, AppState};
+use crate::voice_live_log::CallLog;
 use axum::extract::ws::Message as ClientFrame;
 use futures::StreamExt;
 use kame_protocol::{ClientEvent, LiveClientMsg, LiveServerMsg, Role};
@@ -61,9 +61,7 @@ const HANG_UP_DELAY: Duration =
 const HANG_UP_WAIT: Duration = Duration::from_secs(13);
 
 /// Passes everything on until one side leaves. An error ends the session.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn converse(
-    core: &AppState,
     client: &mut WebSocket,
     seat: &mut Seat,
     session: Session,
@@ -72,16 +70,16 @@ pub(super) async fn converse(
     ctx: &LiveContext,
     log: &mut CallLog,
 ) -> Result<(), String> {
+    let core = &seat.core.clone();
     let Session { service, idle, mut models, mut current } = session;
     let backend = models.backend;
-    let too_slow = || format!("{service}이(가) 제때 응답하지 않았습니다.");
     let mut upstream = open(service, &mut models, &mut current, &core.live_sessions).await?;
     let mut deadline = Instant::now() + CONNECT_TIMEOUT;
     // Those of the start of the call, until another model takes it over.
     let base_instructions = instructions;
     let mut instructions = base_instructions.to_owned();
     let mut turns = Turns::default();
-    upstream.send(service, current.dialect.setup(&instructions)).await;
+    upstream.send(current.dialect.setup(&instructions)).await;
     let mut keepalive = current.dialect.keepalive_event();
     // Set while the client is away: when the call is given up.
     let mut parked_until: Option<Instant> = None;
@@ -91,28 +89,24 @@ pub(super) async fn converse(
     let mut last_activity = Instant::now();
     // Set when the AI calls `END_CALL`; gives a short grace period for a farewell.
     let mut hang_up_at: Option<Instant> = None;
-    // Tools still running, during which the call is not idle.
-    let mut in_flight = 0usize;
+    let mut running = Running::default();
     // Frames of the screen are only passed on until then.
     let mut screen_stream_until: Option<Instant> = None;
     let mut player = music::Player::default();
     let mut awaiting_frame: Option<ToolCall> = None;
     let mut last_interaction: Option<Instant> = None;
-    // Written-out calls that are running, and whether the model said something along.
-    let mut recovered_calls = HashMap::new();
+    // Whether the model said something in this turn.
     let mut spoke = false;
     let mut notes = VoiceNoteRecorder::default();
-    let (finished, mut results) =
-        mpsc::unbounded_channel::<(ToolCall, ToolResult, Vec<PendingLiveImage>)>();
+    let (finished, mut results) = mpsc::unbounded_channel::<Finished>();
     // Dropping the sender when the call ends also cancels any pending live input.
     let (interrupt, _) = watch::channel(());
-    let cancel_music = |call| {
-        let _ = finished.send((call, Err("음악 검색이 취소됐습니다.".into()), vec![]));
+    let finish = |call: ToolCall, result: ToolResult| {
+        let _ = finished.send((call, result, vec![]));
     };
+    let cancel_music = |call| finish(call, Err("음악 검색이 취소됐습니다.".into()));
     let mut events = core.events.subscribe();
     let mut next_worker_check = Instant::now() + WORKER_CHECK_INTERVAL;
-    // Calls whose result is still to come.
-    let mut pending = HashMap::<String, String>::new();
     // Set by `goAway`: when the connection is replaced at the latest.
     let mut go_away: Option<Instant> = None;
     // Reconnects since the session last got anywhere.
@@ -134,7 +128,7 @@ pub(super) async fn converse(
         if let Some(at) = go_away {
             let due = Instant::now() >= at;
             if ready && hang_up_at.is_none() && current.dialect.can_resume() {
-                if due || (in_flight == 0 && current.dialect.safe_to_resume()) {
+                if due || (running.count == 0 && current.dialect.safe_to_resume()) {
                     upstream
                         .lost
                         .get_or_insert_with(|| format!("{service}이(가) 연결을 닫습니다."));
@@ -145,7 +139,7 @@ pub(super) async fn converse(
         }
         if let Some(mut error) = upstream.lost.take() {
             if hang_up_at.is_some() {
-                let _ = tell(client, LiveServerMsg::Ended).await;
+                client.tell(LiveServerMsg::Ended).await;
                 break;
             }
             if !ready {
@@ -153,7 +147,7 @@ pub(super) async fn converse(
                 models.after_failure(&mut current, &error, cache)?;
                 upstream = open(service, &mut models, &mut current, cache).await?;
                 deadline = Instant::now() + CONNECT_TIMEOUT;
-                upstream.send(service, current.dialect.setup(&instructions)).await;
+                upstream.send(current.dialect.setup(&instructions)).await;
                 keepalive = current.dialect.keepalive_event();
                 continue;
             }
@@ -173,13 +167,11 @@ pub(super) async fn converse(
                     }
                     log.add("transcript", Some(role.as_str()), None, text).await;
                 }
-                let _ = tell(client, message).await;
+                client.tell(message).await;
             }
             // The new connection knows nothing of these calls, so their results
             // are told in words.
-            for id in pending.keys() {
-                recovered_calls.entry(String::clone(id)).or_insert(false);
-            }
+            running.detach();
             let mut switched = false;
             upstream.socket = loop {
                 give_up |= is_quota_error(&error) || reconnects >= MAX_RECONNECTS;
@@ -201,7 +193,8 @@ pub(super) async fn converse(
                     core.live_sessions.remember(current.fingerprint.as_ref(), dialect);
                 };
                 let request = current.request.clone();
-                match resume(service, request, &mut *current.dialect, &instructions, remember).await {
+                match resume(service, request, &mut *current.dialect, &instructions, remember).await
+                {
                     Ok(socket) => break socket,
                     Err(failed) => {
                         tracing::warn!(service, attempt = reconnects, error = %failed, "could not resume live session");
@@ -217,11 +210,9 @@ pub(super) async fn converse(
             if switched {
                 reconnects = 0;
                 keepalive = current.dialect.keepalive_event();
-                let (backend, model) = (backend.to_owned(), current.model.clone());
-                let message = LiveServerMsg::Ready { backend, model, sample_rate: OUTPUT_RATE };
-                let _ = tell(client, message).await;
+                client.tell(current.ready(backend)).await;
                 if let Some(message) = notes.recording() {
-                    let _ = tell(client, message).await;
+                    client.tell(message).await;
                 }
             }
         }
@@ -239,32 +230,13 @@ pub(super) async fn converse(
                     Some(Ok(_)) => continue,
                 };
                 let mut message = serde_json::from_str(&text).map_err(|e| e.to_string());
-                if let Ok(LiveClientMsg::Music { action, track_id, playlist_id, shuffle, volume, autoplay }) = message {
-                    let command = match action.as_str() {
-                        "ended" if player.ended(track_id.as_deref()) => PlaybackCommand::Next,
-                        "next" => PlaybackCommand::Next,
-                        "autoplay" => {
-                            let Some(enabled) = autoplay else { continue };
-                            PlaybackCommand::Autoplay(enabled)
-                        }
-                        "pause" => PlaybackCommand::Pause,
-                        "resume" => PlaybackCommand::Resume,
-                        "stop" => PlaybackCommand::Stop,
-                        "volume" => {
-                            let Some(value) = volume else { continue };
-                            PlaybackCommand::Volume(value)
-                        }
-                        "play_playlist" => {
-                            let Some(key) = playlist_id else { continue };
-                            PlaybackCommand::Playlist { key, shuffle: shuffle.unwrap_or(false), by_id: true }
-                        }
-                        _ => continue,
-                    };
+                if let Ok(music @ LiveClientMsg::Music { .. }) = message {
+                    let Some(command) = playback_command(&player, music) else { continue };
                     last_activity = Instant::now();
                     // The client knows what it set. Echoes of quick toggles would undo each other forever.
                     let echo = !matches!(command, PlaybackCommand::Autoplay(_));
                     if let Some(applied) = player.apply(&core.store.db, command, None, cancel_music).filter(|_| echo) {
-                        let _ = tell(client, applied.message).await;
+                        client.tell(applied.message).await;
                     }
                     continue;
                 }
@@ -289,16 +261,14 @@ pub(super) async fn converse(
                 }
                 if let Ok(LiveClientMsg::Text { text }) = &message {
                     speaker.new_turn();
-                    if !text.trim_start().starts_with("[라이브 보관함 파일 공유]") {
-                        notes.heard(text).await;
-                    }
+                    notes.heard(text).await;
                 }
                 let frame = matches!(&message, Ok(LiveClientMsg::VideoFrame { data, .. }) if !data.is_empty());
                 match &message {
                     Ok(LiveClientMsg::ScreenStream { active: false }) => {
                         screen_stream_until = None;
                         if let Some(call) = awaiting_frame.take() {
-                            let _ = finished.send((call, Err("첫 화면을 받기 전에 공유가 중단됐습니다.".into()), vec![]));
+                            finish(call, Err("첫 화면을 받기 전에 공유가 중단됐습니다.".into()));
                         }
                     }
                     // Frames that were on their way when sharing stopped.
@@ -307,20 +277,18 @@ pub(super) async fn converse(
                 }
                 match message.and_then(|message| current.dialect.on_client(message)) {
                     Ok(events) => {
-                        for event in events {
-                            upstream.send(service, event).await;
-                        }
+                        upstream.send_all(events).await;
                         if frame && upstream.lost.is_none() {
                             if let Some(call) = awaiting_frame.take() {
                                 screen_stream_until = Some(Instant::now() + SCREEN_STREAM_MAX_DURATION);
-                                let _ = finished.send((call, Ok("화면 공유 시작".into()), vec![]));
+                                finish(call, Ok("화면 공유 시작".into()));
                             }
                         }
                     }
                     // Its own mistake, which does not have to end the talk.
                     Err(error) => {
                         let message = format!("잘못된 메시지입니다: {error}");
-                        let _ = tell(client, LiveServerMsg::Error { message }).await;
+                        client.tell(LiveServerMsg::Error { message }).await;
                     }
                 }
             }
@@ -341,7 +309,7 @@ pub(super) async fn converse(
                             cancel_music(call);
                         }
                     }
-                    if ids.iter().filter_map(Value::as_str).any(|id| pending.get(id).is_some_and(|tool| tool == QUICK_ACTION)) {
+                    if ids.iter().filter_map(Value::as_str).any(|id| running.is(id, QUICK_ACTION)) {
                         interrupt.send_replace(());
                     }
                 }
@@ -361,8 +329,7 @@ pub(super) async fn converse(
                             ready = true;
                             next_ping = Instant::now() + CLIENT_PING_INTERVAL;
                             log.start(backend, &current.model).await;
-                            let (backend, model) = (backend.to_owned(), current.model.clone());
-                            LiveServerMsg::Ready { backend, model, sample_rate: OUTPUT_RATE }
+                            current.ready(backend)
                         }
                         Action::Tell(message) => {
                             if message == LiveServerMsg::Interrupted {
@@ -385,7 +352,7 @@ pub(super) async fn converse(
                             continue;
                         }
                         Action::Reply(event) => {
-                            upstream.send(service, event).await;
+                            upstream.send(event).await;
                             continue;
                         }
                         Action::Call(call) if call.name == SET_EXPRESSION => {
@@ -394,9 +361,7 @@ pub(super) async fn converse(
                                 &ctx.avatar_expressions,
                             );
                             let ack = format!("표정을 {expression}(으)로 바꿨습니다.");
-                            for event in answer(&mut *current.dialect, &call, &Ok(ack), recovered) {
-                                upstream.send(service, event).await;
-                            }
+                            upstream.send_all(answer(&mut *current.dialect, &call, &Ok(ack), recovered)).await;
                             LiveServerMsg::Expression { expression }
                         }
                         Action::Expression(raw) => {
@@ -408,15 +373,9 @@ pub(super) async fn converse(
                             let summary = "통화를 종료합니다.".to_owned();
                             log.add("tool", Some("call"), Some(END_CALL), &asked(&call)).await;
                             log.add("tool", Some("result"), Some(END_CALL), &summary).await;
-                            for event in answer(&mut *current.dialect, &call, &Ok(summary.clone()), recovered) {
-                                upstream.send(service, event).await;
-                            }
+                            upstream.send_all(answer(&mut *current.dialect, &call, &Ok(summary.clone()), recovered)).await;
                             hang_up_at.get_or_insert_with(|| Instant::now() + HANG_UP_DELAY);
-                            LiveServerMsg::ToolStatus {
-                                name: END_CALL.into(),
-                                status: "done".into(),
-                                summary: Some(summary),
-                            }
+                            tool_done(END_CALL, &summary)
                         }
                         Action::Call(call) if call.name == LIVE_STREAM => {
                             log.add("tool", Some("call"), Some(LIVE_STREAM), &asked(&call)).await;
@@ -432,13 +391,9 @@ pub(super) async fn converse(
                                 // A request to share does not mean the device can capture the screen.
                                 let wait = if cfg!(test) { Duration::from_secs(1) } else { Duration::from_secs(12) };
                                 screen_stream_until = Some(Instant::now() + wait);
-                                in_flight += 1;
-                                pending.insert(call.id.clone(), call.name.clone());
-                                if recovered {
-                                    recovered_calls.insert(call.id.clone(), spoke);
-                                }
+                                running.start(&call, recovered.then_some(spoke));
                                 awaiting_frame = Some(call);
-                                let _ = tell(client, LiveServerMsg::ScreenStream { active: true }).await;
+                                client.tell(LiveServerMsg::ScreenStream { active: true }).await;
                                 continue;
                             }
                             let (result, summary) = match wanted {
@@ -449,21 +404,15 @@ pub(super) async fn converse(
                             };
                             let (Ok(text) | Err(text)) = &result;
                             log.add("tool", Some("result"), Some(LIVE_STREAM), text).await;
-                            for event in answer(&mut *current.dialect, &call, &result, recovered) {
-                                upstream.send(service, event).await;
-                            }
+                            upstream.send_all(answer(&mut *current.dialect, &call, &result, recovered)).await;
                             if wanted == Ok(false) {
                                 screen_stream_until = None;
                                 if let Some(start) = awaiting_frame.take() {
-                                    let _ = finished.send((start, Err("화면 공유 시작이 취소됐습니다.".into()), vec![]));
+                                    finish(start, Err("화면 공유 시작이 취소됐습니다.".into()));
                                 }
-                                let _ = tell(client, LiveServerMsg::ScreenStream { active: false }).await;
+                                client.tell(LiveServerMsg::ScreenStream { active: false }).await;
                             }
-                            LiveServerMsg::ToolStatus {
-                                name: LIVE_STREAM.into(),
-                                status: "done".into(),
-                                summary: Some(summary.into()),
-                            }
+                            tool_done(LIVE_STREAM, summary)
                         }
                         Action::Call(call) if call.name == MUSIC => {
                             log.add("tool", Some("call"), Some(MUSIC), &asked(&call)).await;
@@ -492,103 +441,62 @@ pub(super) async fn converse(
                                 Some(Ok(applied)) => (Ok(applied.text), applied.summary, Some(applied.message)),
                                 Some(Err(e)) => (Err(e.message.clone()), e.message, None),
                                 None => {
-                                    in_flight += 1;
-                                    pending.insert(call.id.clone(), call.name.clone());
-                                    if recovered {
-                                        recovered_calls.insert(call.id.clone(), spoke);
-                                    }
-                                    let _ = tell(client, LiveServerMsg::ToolStatus {
-                                        name: MUSIC.into(), status: "running".into(), summary: None,
-                                    }).await;
+                                    running.start(&call, recovered.then_some(spoke));
+                                    client.tell(tool_running(MUSIC)).await;
                                     continue;
                                 }
                             };
                             let (Ok(text) | Err(text)) = &result;
                             log.add("tool", Some("result"), Some(MUSIC), text).await;
-                            for event in answer(&mut *current.dialect, &call, &result, recovered) {
-                                upstream.send(service, event).await;
-                            }
+                            upstream.send_all(answer(&mut *current.dialect, &call, &result, recovered)).await;
                             if let Some(message) = msg {
-                                let _ = tell(client, message).await;
+                                client.tell(message).await;
                             }
-                            LiveServerMsg::ToolStatus {
-                                name: MUSIC.into(),
-                                status: "done".into(),
-                                summary: Some(shorten(&summary, MAX_SUMMARY_CHARS)),
-                            }
+                            tool_done(MUSIC, &summary)
                         }
                         Action::Call(call) if call.name == VOICE_NOTE => {
                             log.add("tool", Some("call"), Some(VOICE_NOTE), &asked(&call)).await;
                             let NoteOutcome { result, summary, recording, file, dispatch } =
                                 notes.handle(core, &call, ctx).await;
-                            for event in answer(&mut *current.dialect, &call, &result, recovered) {
-                                upstream.send(service, event).await;
-                            }
+                            upstream.send_all(answer(&mut *current.dialect, &call, &result, recovered)).await;
                             // It gets no tool result, but has to know what it cannot have told yet.
                             if recovered
                                 && (!spoke || result.is_err() || call.arguments["action"] == "status")
                             {
                                 let text = background_result_message(VOICE_NOTE, &result);
-                                match current.dialect.on_client(LiveClientMsg::Text { text }) {
-                                    Ok(events) => for event in events {
-                                        upstream.send(service, event).await;
-                                    },
-                                    Err(error) => tracing::warn!(%error, "could not send tool result to live session"),
-                                }
+                                upstream.inject(&mut *current.dialect, text, "could not send tool result to live session").await;
                             }
                             let file = file.map(|file| LiveServerMsg::FileAdded { file });
                             for message in recording.into_iter().chain(file) {
-                                let _ = tell(client, message).await;
+                                client.tell(message).await;
                             }
                             if let Some(dispatch) = dispatch {
-                                in_flight += 1;
+                                running.count += 1;
                                 dispatch.start(core, call, finished.clone());
-                                LiveServerMsg::ToolStatus {
-                                    name: VOICE_NOTE.into(),
-                                    status: "running".into(),
-                                    summary: None,
-                                }
+                                tool_running(VOICE_NOTE)
                             } else {
                                 log.add("tool", Some("result"), Some(VOICE_NOTE), &summary).await;
-                                LiveServerMsg::ToolStatus {
-                                    name: VOICE_NOTE.into(),
-                                    status: "done".into(),
-                                    summary: Some(shorten(&summary, MAX_SUMMARY_CHARS)),
-                                }
+                                tool_done(VOICE_NOTE, &summary)
                             }
                         }
                         Action::Call(call) if call.name == COMPUTER_TASK => {
                             log.add("tool", Some("call"), Some(COMPUTER_TASK), &asked(&call)).await;
                             let ack = "작업을 시작했고 아직 끝나지 않았습니다. 이미 한마디 했다면 덧붙이지 말고 결과를 기다리세요.".to_owned();
-                            for event in answer(&mut *current.dialect, &call, &Ok(ack), recovered) {
-                                upstream.send(service, event).await;
-                            }
-                            in_flight += 1;
-                            pending.insert(call.id.clone(), call.name.clone());
-                            if recovered {
-                                recovered_calls.insert(call.id.clone(), spoke);
-                            }
+                            upstream.send_all(answer(&mut *current.dialect, &call, &Ok(ack), recovered)).await;
+                            running.start(&call, recovered.then_some(spoke));
                             start_tool(core, call, ctx.clone(), finished.clone(), interrupt.subscribe());
-                            LiveServerMsg::ToolStatus {
-                                name: COMPUTER_TASK.into(),
-                                status: "running".into(),
-                                summary: None,
-                            }
+                            tool_running(COMPUTER_TASK)
                         }
                         Action::Call(call) => {
                             let name = call.name.clone();
                             log.add("tool", Some("call"), Some(&name), &asked(&call)).await;
-                            in_flight += 1;
-                            pending.insert(call.id.clone(), call.name.clone());
-                            if recovered {
-                                recovered_calls.insert(call.id.clone(), spoke);
-                            }
+                            running.start(&call, recovered.then_some(spoke));
                             if name == QUICK_ACTION && (parked_until.is_some() || hang_up_at.is_some()) {
-                                let _ = finished.send((call, Err("통화가 끊겨 조작을 취소했습니다.".into()), vec![]));
+                                finish(call, Err("통화가 끊겨 조작을 취소했습니다.".into()));
                             } else {
                                 start_tool(core, call, ctx.clone(), finished.clone(), interrupt.subscribe());
                             }
-                            LiveServerMsg::ToolStatus { name, status: "running".into(), summary: None }
+                            tool_running(&name)
                         }
                         Action::RecoveredCall(_) => unreachable!("handled as a call"),
                         Action::GoAway(left) => {
@@ -609,7 +517,7 @@ pub(super) async fn converse(
                             }
                         }
                     };
-                    let _ = tell(client, message).await;
+                    client.tell(message).await;
                 }
                 if event["serverContent"]["turnComplete"] == true {
                     spoke = false;
@@ -618,54 +526,43 @@ pub(super) async fn converse(
             (call, found) = player.wait() => {
                 let result = match found {
                     Ok(applied) => {
-                        let _ = tell(client, applied.message).await;
+                        client.tell(applied.message).await;
                         Ok(applied.text)
                     }
                     Err(err) => Err(err.message),
                 };
                 if let Some(call) = call {
-                    let _ = finished.send((call, result, vec![]));
+                    finish(call, result);
                 } else if let Err(message) = result {
-                    let _ = tell(client, LiveServerMsg::Error { message }).await;
+                    client.tell(LiveServerMsg::Error { message }).await;
                 }
             }
             Some((call, result, images)) = results.recv() => {
-                in_flight -= 1;
-                pending.remove(&call.id);
+                let recovered = running.finish(&call.id);
                 last_activity = Instant::now();
                 let (Ok(text) | Err(text)) = &result;
                 log.add("tool", Some("result"), Some(&call.name), text).await;
                 let shared = std::mem::take(&mut *ctx.shared_files.lock().unwrap());
                 for file in shared {
-                    let _ = tell(client, LiveServerMsg::FileAdded { file }).await;
+                    client.tell(LiveServerMsg::FileAdded { file }).await;
                 }
                 for image in images {
-                    for event in current.dialect.show_image(
+                    let events = current.dialect.show_image(
                         &image.mime_type,
                         &image.data,
-                        image.name.as_deref(),
-                    ) {
-                        upstream.send(service, event).await;
-                    }
+                        image.name.as_deref(),);
+                    upstream.send_all(events).await;
                 }
-                let done = LiveServerMsg::ToolStatus {
-                    name: call.name.clone(),
-                    status: "done".into(),
-                    summary: Some(shorten(text, MAX_SUMMARY_CHARS)),
-                };
-                let _ = tell(client, done).await;
+                client.tell(tool_done(&call.name, text)).await;
                 if call.name == VOICE_NOTE {
                     notes.finished(&call.id, result.is_ok());
                 }
-                let recovered = recovered_calls.remove(&call.id);
                 let note = match (recovered, &result) {
                     _ if [COMPUTER_TASK, VOICE_NOTE].contains(&call.name.as_str()) => {
                         Some(background_result_message(&call.name, &result))
                     }
                     (None, _) => {
-                        for event in current.dialect.tool_result(&call, &result) {
-                            upstream.send(service, event).await;
-                        }
+                        upstream.send_all(current.dialect.tool_result(&call, &result)).await;
                         None
                     }
                     (Some(_), Err(_)) => Some(format!(
@@ -679,12 +576,7 @@ pub(super) async fn converse(
                         .then(|| background_result_message(&call.name, &result)),
                 };
                 if let Some(text) = note {
-                    match current.dialect.on_client(LiveClientMsg::Text { text }) {
-                        Ok(events) => for event in events {
-                            upstream.send(service, event).await;
-                        },
-                        Err(error) => tracing::warn!(%error, "could not send tool result to live session"),
-                    }
+                    upstream.inject(&mut *current.dialect, text, "could not send tool result to live session").await;
                 }
             }
             event = events.recv(), if ready => {
@@ -703,22 +595,15 @@ pub(super) async fn converse(
                     }) if state == "confirming" => {
                         last_activity = Instant::now();
                         let text = confirmation_note(&node_id, &prompt);
-                        match current.dialect.on_client(LiveClientMsg::Text { text }) {
-                            Ok(events) => for event in events {
-                                upstream.send(service, event).await;
-                            },
-                            Err(error) => tracing::warn!(%error, "could not ask the live session to confirm"),
-                        }
+                        upstream.inject(&mut *current.dialect, text, "could not ask the live session to confirm").await;
                         continue;
                     }
                     _ => continue,
                 };
                 for worker in done_workers {
                     last_activity = Instant::now();
-                    report_worker_done(
-                        core, &worker, log, client, &mut *current.dialect, &mut upstream, service,
-                    )
-                    .await?;
+                    report_worker_done(core, &worker, log, client, &mut *current.dialect, &mut upstream)
+                    .await;
                 }
             }
             () = sleep_until(next_worker_check),
@@ -727,16 +612,14 @@ pub(super) async fn converse(
                 next_worker_check = Instant::now() + WORKER_CHECK_INTERVAL;
                 for worker in collect_finished_workers(core, &ctx.started_workers).await {
                     last_activity = Instant::now();
-                    report_worker_done(
-                        core, &worker, log, client, &mut *current.dialect, &mut upstream, service,
-                    )
-                    .await?;
+                    report_worker_done(core, &worker, log, client, &mut *current.dialect, &mut upstream)
+                    .await;
                 }
             }
             Some(said) = speaker.next(), if speaker.busy() => {
                 last_activity = Instant::now();
                 let Some(message) = said else { continue };
-                let _ = tell(client, message).await;
+                client.tell(message).await;
             }
             Some(socket) = seat.reattach_rx.recv() => {
                 tracing::info!(service, "live client is back");
@@ -747,11 +630,9 @@ pub(super) async fn converse(
                 next_ping = Instant::now() + CLIENT_PING_INTERVAL;
                 // Otherwise it is told when the backend is ready.
                 if ready {
-                    let (backend, model) = (backend.to_owned(), current.model.clone());
-                    let message = LiveServerMsg::Ready { backend, model, sample_rate: OUTPUT_RATE };
-                    let _ = tell(client, message).await;
+                    client.tell(current.ready(backend)).await;
                     if let Some(message) = notes.recording() {
-                        let _ = tell(client, message).await;
+                        client.tell(message).await;
                     }
                 }
             }
@@ -766,10 +647,10 @@ pub(super) async fn converse(
                 if ready && hang_up_at.is_none() && keepalive.is_some() =>
             {
                 if let Some(event) = &keepalive {
-                    upstream.send(service, event.clone()).await;
+                    upstream.send(event.clone()).await;
                 }
             }
-            () = sleep_until(deadline), if !ready => upstream.lost = Some(too_slow()),
+            () = sleep_until(deadline), if !ready => upstream.lost = Some(too_slow(service)),
             // Looked at again at the top of the loop.
             () = sleep_until(go_away.unwrap_or_else(Instant::now)), if go_away.is_some() && ready => {}
             () = sleep_until(screen_stream_until.unwrap_or_else(Instant::now)),
@@ -777,26 +658,26 @@ pub(super) async fn converse(
             {
                 screen_stream_until = None;
                 if let Some(call) = awaiting_frame.take() {
-                    let _ = finished.send((call, Err("첫 화면을 받지 못했습니다. 화면 공유 권한을 확인하세요.".into()), vec![]));
+                    finish(call, Err("첫 화면을 받지 못했습니다. 화면 공유 권한을 확인하세요.".into()));
                 } else {
                     let summary = "시간이 지나 화면 공유를 자동으로 중지했습니다.";
                     log.add("tool", Some("result"), Some(LIVE_STREAM), summary).await;
                 }
                 let message = LiveServerMsg::ScreenStream { active: false };
-                let _ = tell(client, message).await;
+                client.tell(message).await;
             }
             () = sleep_until(hang_up.unwrap_or_else(Instant::now)),
                 if hang_up.is_some() =>
             {
-                let _ = tell(client, LiveServerMsg::Ended).await;
+                client.tell(LiveServerMsg::Ended).await;
                 break;
             }
             () = sleep_until(last_activity + idle.unwrap_or_default()),
-                if ready && idle.is_some() && in_flight == 0 && !speaker.busy() =>
+                if ready && idle.is_some() && running.count == 0 && !speaker.busy() =>
             {
                 let message: String = "오랫동안 대화가 없어 라이브 통화를 자동으로 종료했습니다.".into();
                 log.end_reason = Some(message.clone());
-                let _ = tell(client, LiveServerMsg::Error { message }).await;
+                client.tell(LiveServerMsg::Error { message }).await;
                 break;
             }
         }
@@ -804,6 +685,68 @@ pub(super) async fn converse(
     seat.retire();
     let _ = upstream.socket.close(None).await;
     Ok(())
+}
+
+/// The tools that are still running, during which the call is not idle.
+#[derive(Default)]
+struct Running {
+    count: usize,
+    /// The names of those that the backend waits for, by the id of their call.
+    pending: HashMap<String, String>,
+    /// Written-out calls, and whether the model said something along.
+    recovered: HashMap<String, bool>,
+}
+
+impl Running {
+    /// `recovered` is set for a written-out call.
+    fn start(&mut self, call: &ToolCall, recovered: Option<bool>) {
+        self.count += 1;
+        self.pending.insert(call.id.clone(), call.name.clone());
+        if let Some(spoke) = recovered {
+            self.recovered.insert(call.id.clone(), spoke);
+        }
+    }
+
+    /// Gives back what `recovered` was.
+    fn finish(&mut self, id: &str) -> Option<bool> {
+        self.count -= 1;
+        self.pending.remove(id);
+        self.recovered.remove(id)
+    }
+
+    fn is(&self, id: &str, tool: &str) -> bool {
+        self.pending.get(id).is_some_and(|name| name == tool)
+    }
+
+    /// Treats all calls as written-out ones, as the backend forgot them.
+    fn detach(&mut self) {
+        for id in self.pending.keys() {
+            self.recovered.entry(id.clone()).or_insert(false);
+        }
+    }
+}
+
+/// What the client's music controls ask for, if that makes sense now.
+fn playback_command(player: &music::Player, message: LiveClientMsg) -> Option<PlaybackCommand> {
+    let LiveClientMsg::Music { action, track_id, playlist_id, shuffle, volume, autoplay } = message
+    else {
+        return None;
+    };
+    Some(match action.as_str() {
+        "ended" if player.ended(track_id.as_deref()) => PlaybackCommand::Next,
+        "next" => PlaybackCommand::Next,
+        "autoplay" => PlaybackCommand::Autoplay(autoplay?),
+        "pause" => PlaybackCommand::Pause,
+        "resume" => PlaybackCommand::Resume,
+        "stop" => PlaybackCommand::Stop,
+        "volume" => PlaybackCommand::Volume(volume?),
+        "play_playlist" => PlaybackCommand::Playlist {
+            key: playlist_id?,
+            shuffle: shuffle.unwrap_or(false),
+            by_id: true,
+        },
+        _ => return None,
+    })
 }
 
 /// The reply to a call, if it was really made: the backend knows no id of a

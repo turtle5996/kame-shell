@@ -1,5 +1,6 @@
 //! Live actions are decisions about one frame. Never replay them in a queue.
 use super::*;
+use crate::voice_live::dialect::is_yes;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use kame_protocol::{Node, Os};
 use tokio::time::{sleep, Instant};
@@ -122,10 +123,7 @@ async fn input(
     }
     state.frame = None;
     routes::computer_action(core, id, &action).await?;
-    let capture = args["capture"] == true
-        || args["capture"].as_str().is_some_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")
-        });
+    let capture = args["capture"] == true || args["capture"].as_str().is_some_and(is_yes);
     if !click && !capture {
         return Ok(("입력을 보냈습니다. 결과는 확인하지 않았습니다.".into(), None));
     }

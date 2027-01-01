@@ -2,12 +2,12 @@
 
 use super::{
     calls::{Fingerprint, LiveSessionStore},
-    dialect::Dialect,
+    dialect::{Dialect, OUTPUT_RATE},
     gemini,
     link::Link,
     openai,
 };
-use kame_protocol::{Role, VoiceSettings};
+use kame_protocol::{LiveServerMsg, Role, VoiceSettings};
 use kame_voice::ApiAccess;
 use std::{
     collections::VecDeque,
@@ -40,6 +40,14 @@ pub(super) struct Candidate {
     pub(super) fingerprint: Option<Fingerprint>,
     /// Whether the setup asks to go on with the session of an earlier call.
     pub(super) used_cached_handle: bool,
+}
+
+impl Candidate {
+    /// What the client is told once it can talk.
+    pub(super) fn ready(&self, backend: &str) -> LiveServerMsg {
+        let (backend, model) = (backend.to_owned(), self.model.clone());
+        LiveServerMsg::Ready { backend, model, sample_rate: OUTPUT_RATE }
+    }
 }
 
 /// Whom to call: a model, and the key and server to reach it with.
@@ -292,7 +300,7 @@ impl Turns {
 
 /// Connects to the current candidate, or else to what is left to try.
 pub(super) async fn open(
-    service: &str,
+    service: &'static str,
     models: &mut Models,
     current: &mut Candidate,
     cache: &LiveSessionStore,

@@ -1,18 +1,31 @@
 use super::{
-    calls::*, catalog::*, client::*, converse::*, dialect::*, expressions::*, gemini::Gemini,
-    instructions::*, link::*, notes::*, openai::OpenAi,
-    session::{Session, *}, tools::{delegate::SESSION_SOURCE, files::MAX_FILE_TEXT_BYTES, *}, *,
+    calls::*,
+    catalog::*,
+    client::*,
+    converse::*,
+    dialect::*,
+    expressions::*,
+    gemini::Gemini,
+    instructions::*,
+    link::*,
+    notes::*,
+    openai::OpenAi,
+    session::{Session, *},
+    tools::{delegate::SESSION_SOURCE, files::MAX_FILE_TEXT_BYTES, *},
+    *,
 };
 use crate::{
-    chat, discord::shorten, persona,
+    chat,
+    discord::shorten,
+    persona,
     voice_live_files::{self, NewFile},
     workers, Core,
 };
 use async_trait::async_trait;
 use axum::{extract::Request, routing::any, Router};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use kame_ai::{AiProvider, ProviderFactory, ProviderSettings};
 use futures::{SinkExt, StreamExt};
+use kame_ai::{AiProvider, ProviderFactory, ProviderSettings};
 use kame_protocol::*;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -1045,7 +1058,8 @@ async fn tools_take_an_ai_model_and_effort() {
     };
 
     let text = instructions(&server.core, &ctx, None, None, None).await.unwrap();
-    let line = format!("- {}(ID {}, {}, 메인 호스트, {}): ", node.name, node.id, node.mode, node.os);
+    let line =
+        format!("- {}(ID {}, {}, 메인 호스트, {}): ", node.name, node.id, node.mode, node.os);
     let line = text.lines().find(|l| l.starts_with(&line)).expect(&text);
     assert!(line.contains(&format!("{}(ID {}, 기본 모델 ", other.name, other.id)), "{line}");
     assert_eq!(line.matches("메인 AI").count(), 1, "{line}");
@@ -1923,9 +1937,7 @@ async fn live_model_receives_click_frame_before_choosing_its_next_action() {
     let (core, dir) = with_desktop(&desktop).await;
     let server = Server { address: serve(crate::router(core.clone())).await, core, _dir: dir };
     server.configure("gemini_live").await;
-    let quick = |id, args| {
-        json!({"toolCall":{"functionCalls":[{"id":id,"name":QUICK_ACTION,"args":args}]}})
-    };
+    let quick = |id, args| json!({"toolCall":{"functionCalls":[{"id":id,"name":QUICK_ACTION,"args":args}]}});
     let base = backend(
         "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
         vec![
@@ -1947,7 +1959,14 @@ async fn live_model_receives_click_frame_before_choosing_its_next_action() {
     }
     assert_eq!(
         desktop.done(),
-        ["find 이어하기", "screenshot", "click 103 251", "find 이어하기", "screenshot", "hotkey space"]
+        [
+            "find 이어하기",
+            "screenshot",
+            "click 103 251",
+            "find 이어하기",
+            "screenshot",
+            "hotkey space"
+        ]
     );
 }
 
@@ -3490,18 +3509,10 @@ async fn with_fallback_key(scripts: Vec<Script>, fallback_model: &str) -> (Serve
                 let mut client = WebSocket::new(socket);
                 let (speaker, ctx) = (Speaker::default(), LiveContext::default());
                 let mut log = CallLog::new(&core.store.db);
-                let end = converse(
-                    &core,
-                    &mut client,
-                    &mut seat,
-                    session,
-                    speaker,
-                    "be brief",
-                    &ctx,
-                    &mut log,
-                );
+                let end =
+                    converse(&mut client, &mut seat, session, speaker, "be brief", &ctx, &mut log);
                 if let Err(message) = end.await {
-                    let _ = tell(&mut client, LiveServerMsg::Error { message }).await;
+                    client.tell(LiveServerMsg::Error { message }).await;
                 }
                 client.send(ClientFrame::Close(None)).await;
             })
@@ -3793,11 +3804,15 @@ async fn sent(core: &Core, project: &Project) -> String {
 
 #[tokio::test]
 async fn dictation_is_written_down_and_sent_to_the_project() {
-    let heard = |text: &str| json!({"serverContent": {"inputTranscription": {"text": text},
-        "turnComplete": true}});
-    let note = |id: &str, args: Value| json!({"toolCall": {"functionCalls": [
-        {"id": id, "name": VOICE_NOTE, "args": args},
-    ]}});
+    let heard = |text: &str| {
+        json!({"serverContent": {"inputTranscription": {"text": text},
+        "turnComplete": true}})
+    };
+    let note = |id: &str, args: Value| {
+        json!({"toolCall": {"functionCalls": [
+            {"id": id, "name": VOICE_NOTE, "args": args},
+        ]}})
+    };
     let mut script = accepting("h1");
     script.extend([
         (r#""text":"go""#, vec![note("1", json!({"action": "start", "project": "Kame Shell"}))]),
@@ -3942,7 +3957,9 @@ async fn pre_start_chatter_is_never_sent_and_pause_resume_work() {
     // Start records only what follows, skipping file-share system notices.
     note(&mut notes, &server, &ctx, json!({"action": "start"})).await;
     notes.heard("DB는 캐시로 저장").await;
-    notes.heard("[라이브 보관함 파일 공유] spec.md (id: f1, text/markdown, 10 bytes)\n\n내용").await;
+    notes
+        .heard("[라이브 보관함 파일 공유] spec.md (id: f1, text/markdown, 10 bytes)\n\n내용")
+        .await;
 
     // Pause stops recording while keeping the note intact; later chatter is excluded.
     let paused = note(&mut notes, &server, &ctx, json!({"action": "pause"})).await;
@@ -3972,7 +3989,9 @@ async fn pre_start_chatter_is_never_sent_and_pause_resume_work() {
     assert_eq!(files.len(), 1);
     assert!(files[0].1.contains("] DB는 캐시로 저장\n"), "{files:?}");
     assert!(files[0].1.contains("] 데이터 안 지워지게 맞춰 줘\n"), "{files:?}");
-    for excluded in ["작업 언제 끝나려나", "라이브 보관함 파일 공유", "잠깐 마이크 꺼 줘", "이제 전달해 줘"] {
+    for excluded in
+        ["작업 언제 끝나려나", "라이브 보관함 파일 공유", "잠깐 마이크 꺼 줘", "이제 전달해 줘"]
+    {
         assert!(!files[0].1.contains(excluded), "{files:?}");
     }
     assert!(sent(&server.core, &project).await.ends_with(&files[0].1));
@@ -3994,7 +4013,8 @@ async fn an_unknown_target_does_not_lose_the_note() {
     let server = Server::start().await;
     let (_project, _dir) = add_project(&server, "kame-shell").await;
     let (ctx, mut notes) = (LiveContext::default(), VoiceNoteRecorder::default());
-    let started = note(&mut notes, &server, &ctx, json!({"action": "start", "title": "로그인"})).await;
+    let started =
+        note(&mut notes, &server, &ctx, json!({"action": "start", "title": "로그인"})).await;
     assert!(started.result.unwrap().contains(NOTE_STARTED));
     notes.heard("중요한 말").await;
     for wrong in [
@@ -4063,7 +4083,10 @@ async fn the_model_uses_the_live_box() {
     let server = Server::start().await;
     let ctx = LiveContext::default();
     let list = json!({"action": "list"});
-    assert_eq!(live_file(&server, &ctx, list.clone()).await.unwrap(), "라이브 박스가 비어 있습니다.");
+    assert_eq!(
+        live_file(&server, &ctx, list.clone()).await.unwrap(),
+        "라이브 박스가 비어 있습니다."
+    );
 
     let args = json!({"action": "save", "name": "회의 정리", "content": "# 회의\n\n결론: 배포"});
     live_file(&server, &ctx, args).await.unwrap();
@@ -4073,7 +4096,8 @@ async fn the_model_uses_the_live_box() {
 
     let listed = live_file(&server, &ctx, list).await.unwrap();
     assert!(listed.contains("회의_정리.md") && listed.contains(&saved.id), "{listed}");
-    for args in [json!({"id": saved.id}), json!({"name": "회의 정리.md"}), json!({"name": "회의"})] {
+    for args in [json!({"id": saved.id}), json!({"name": "회의 정리.md"}), json!({"name": "회의"})]
+    {
         let mut args = args;
         args["action"] = json!("read");
         assert!(live_file(&server, &ctx, args).await.unwrap().contains("결론: 배포"));
@@ -4115,7 +4139,10 @@ async fn project_files_are_shared_without_leaving_the_project() {
     let read = live_file(&server, &ctx, json!({"action": "read", "id": shared.id})).await.unwrap();
     assert!(read.contains("chart.png"), "{read}");
     let pending = ctx.pending_images.lock().unwrap().pop().unwrap();
-    assert_eq!((pending.mime_type.as_str(), pending.name.as_deref()), ("image/png", Some("chart.png")));
+    assert_eq!(
+        (pending.mime_type.as_str(), pending.name.as_deref()),
+        ("image/png", Some("chart.png"))
+    );
 
     // Non-image binary files cannot be viewed directly in live calls.
     std::fs::write(dir.path().join("docs/archive.zip"), b"PK\x03\x04").unwrap();
@@ -4130,7 +4157,9 @@ async fn project_files_are_shared_without_leaving_the_project() {
     assert!(live_file(&server, &ctx, args).await.is_ok());
     ctx.shared_files.lock().unwrap().clear();
     let name = outside.path().file_name().unwrap().to_str().unwrap();
-    for path in [format!("../{name}"), outside.path().display().to_string(), "docs".into(), "no".into()] {
+    for path in
+        [format!("../{name}"), outside.path().display().to_string(), "docs".into(), "no".into()]
+    {
         let args = json!({"action": "share_path", "project": "kame-shell", "path": path});
         assert!(live_file(&server, &ctx, args).await.is_err(), "{path}");
     }
@@ -4150,7 +4179,9 @@ async fn the_client_is_told_of_files_from_the_model() {
     let args = json!({"action": "save", "name": "plan.md", "content": "# Plan\nsecret words"});
     script.push((
         r#""text":"go""#,
-        vec![json!({"toolCall": {"functionCalls": [{"id": "1", "name": LIVE_FILE, "args": args}]}})],
+        vec![
+            json!({"toolCall": {"functionCalls": [{"id": "1", "name": LIVE_FILE, "args": args}]}}),
+        ],
     ));
     script.push(("plan.md", vec![]));
     let (server, _) = resumable(vec![script]).await;
@@ -4201,7 +4232,12 @@ async fn reading_a_live_box_image_sends_it_to_gemini_before_tool_response() {
     let (server, _) = resumable(vec![script]).await;
     let saved = voice_live_files::save(
         &server.core,
-        NewFile { name: "screen.png".into(), mime_type: "image/png".into(), source: "user", ..Default::default() },
+        NewFile {
+            name: "screen.png".into(),
+            mime_type: "image/png".into(),
+            source: "user",
+            ..Default::default()
+        },
         b"\x89PNG".to_vec(),
     )
     .await
@@ -4233,10 +4269,7 @@ async fn stop_cancels_pending_music_lookup_and_audio_continues() {
             ),
             ("음악을 정지했습니다", vec![]),
             ("음악 검색이 취소됐습니다", vec![]),
-            (
-                r#""data":"AQI=""#,
-                vec![answer_audio("AwQ=")],
-            ),
+            (r#""data":"AQI=""#, vec![answer_audio("AwQ=")]),
         ],
     );
     server.save_key(Provider::Google, base.await).await;
@@ -4278,7 +4311,8 @@ async fn music_can_be_resolved_and_recommended_without_a_call() {
         let expected = json!({"title":"첫 곡", "channel":"가수", "duration_secs":123, "url":url});
         assert_eq!(track, expected);
     }
-    let seen = json!({"url": format!("fixture_rec:{meta}"), "exclude_urls": ["https://youtu.be/one"]});
+    let seen =
+        json!({"url": format!("fixture_rec:{meta}"), "exclude_urls": ["https://youtu.be/one"]});
     assert_eq!(post("next-recommended", seen).await.0, 404);
     assert_eq!(post("next-recommended", json!({})).await.0, 404);
     assert_eq!(post("resolve", json!({"query": " "})).await.0, 400);

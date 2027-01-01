@@ -1,5 +1,6 @@
 //! Web search with an AI CLI.
 
+use super::runs_on;
 use crate::{
     error::{AppError, Result as CoreResult},
     Core,
@@ -18,7 +19,7 @@ const MAX_SEARCH_ANSWER_BYTES: usize = 4000;
 const SEARCH_ALLOWED_TOOLS: [&str; 2] = ["WebSearch", "WebFetch"];
 
 /// Runs a one-shot web search through this node's AI CLI without touching any chat thread.
-pub(in crate::voice_live) async fn web_search(core: &Core, query: &str) -> CoreResult<String> {
+pub(super) async fn web_search(core: &Core, query: &str) -> CoreResult<String> {
     let nodes = core.store.nodes().await?;
     let node = nodes
         .iter()
@@ -26,17 +27,16 @@ pub(in crate::voice_live) async fn web_search(core: &Core, query: &str) -> CoreR
         .or_else(|| nodes.first())
         .ok_or_else(|| AppError::bad_request("no local node is configured for web search"))?;
     let profiles = core.store.profiles().await?;
-    let own: Vec<_> = profiles
-        .iter()
-        .filter(|p| p.default_node_id.as_ref().map_or(node.is_main_host, |id| *id == node.id))
-        .collect();
+    let own: Vec<_> = profiles.iter().filter(|p| runs_on(p, node)).collect();
     let profile = own
         .iter()
         .copied()
         .find(|p| Some(&p.id) == node.primary_ai_profile_id.as_ref())
         .or_else(|| own.iter().copied().find(|p| p.backend_type == BackendType::Cli))
         .or_else(|| own.first().copied())
-        .ok_or_else(|| AppError::bad_request(format!("{} has no AI configured for web search", node.name)))?;
+        .ok_or_else(|| {
+            AppError::bad_request(format!("{} has no AI configured for web search", node.name))
+        })?;
     let mut profile = profile.clone();
     let mut saved = core.store.provider_settings(profile.provider).await?;
     profile.model = kame_ai::effective_model(&profile, &saved);
@@ -84,11 +84,10 @@ pub(in crate::voice_live) async fn web_search(core: &Core, query: &str) -> CoreR
         let (result, ()) = tokio::join!(provider.stream_chat(request, tx), collect);
         result
     };
-    let result = timeout(SEARCH_TIMEOUT, run)
+    timeout(SEARCH_TIMEOUT, run)
         .await
         .map_err(|_| AppError::bad_request("web search timed out"))?
         .map_err(|e| AppError::bad_request(format!("web search failed: {e:#}")))?;
-    let _ = result;
     if kame_ai::is_blank(&reply) {
         if !denied.is_empty() {
             return Err(AppError::bad_request(format!(

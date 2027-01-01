@@ -1,5 +1,6 @@
 //! What the backends have in common.
 
+use crate::error::{AppError, Result as CoreResult};
 use kame_protocol::{LiveClientMsg, LiveServerMsg, Role};
 use reqwest::Url;
 use serde_json::Value;
@@ -69,6 +70,28 @@ pub(super) struct ToolCall {
     pub(super) id: String,
     pub(super) name: String,
     pub(super) arguments: Value,
+}
+
+impl ToolCall {
+    /// A text argument, unless it is missing or blank.
+    pub(super) fn optional(&self, name: &str) -> Option<String> {
+        let value = self.arguments[name].as_str().map(str::trim).filter(|v| !v.is_empty());
+        value.map(str::to_owned)
+    }
+
+    pub(super) fn required(&self, name: &str) -> CoreResult<String> {
+        self.optional(name).ok_or_else(|| AppError::bad_request(format!("{name} is required")))
+    }
+}
+
+/// Whether a text argument, as all of them should be, switches something on.
+pub(super) fn is_yes(text: &str) -> bool {
+    matches!(text.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+}
+
+/// The type as given, or else the usual one.
+pub(super) fn mime_or<'a>(given: &'a str, usual: &'a str) -> &'a str {
+    Some(given.trim()).filter(|given| !given.is_empty()).unwrap_or(usual)
 }
 
 pub(super) type ToolResult = Result<String, String>;
