@@ -197,7 +197,7 @@ export function RightPanel(props: Props) {
           onOpenBrowserUrl={project.node_id === ownNodeId ? onOpenBrowserUrl : undefined}
         />
       </div>
-      {music && <LiveMusicControls key={music.trackId} live={live} />}
+      {(music || live.musicLoading || live.musicError) && <LiveMusicControls key={music?.trackId} live={live} />}
     </aside>
   );
 }

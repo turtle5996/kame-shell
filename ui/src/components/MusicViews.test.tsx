@@ -5,11 +5,11 @@ import { api } from "../api";
 import { LiveVoiceContext, type LiveVoice } from "../useLiveVoice";
 import type { Project } from "../types";
 import type { Transfers } from "../useTransfers";
+import { getPreferences, setPreferences } from "../preferences";
 import PlaylistView from "./PlaylistView";
 import { RightPanel } from "./RightPanel";
 
 vi.mock("./FilePanel", () => ({ FilePanel: () => null }));
-vi.mock("../preferences", () => ({ usePreferences: () => ({ liveCallServer: "hub" }) }));
 
 const track = { id: "t", playlist_id: "b", title: "노래", channel: null, query: "url", duration_secs: null, position: 0, created_at: "" };
 const list = { id: "b", name: "목록 나", tracks: [track], created_at: "", updated_at: "" };
@@ -24,11 +24,12 @@ let live: LiveVoice;
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  setPreferences({ liveCallServer: "hub", liveMusicAutoplay: false, liveMusicVolume: 0.6 });
   box = document.createElement("div");
   document.body.append(box);
   root = createRoot(box);
   live = {
-    status: "live", musicServer, music, playPlaylist: vi.fn(), pauseMusic: vi.fn(),
+    status: "live", musicServer, music, playMusic: vi.fn(async () => {}), playPlaylist: vi.fn(), pauseMusic: vi.fn(),
     resumeMusic: vi.fn(), nextMusic: vi.fn(), stopMusic: vi.fn(),
   } as unknown as LiveVoice;
   vi.spyOn(api, "ownNode").mockRejectedValue(new Error());
@@ -50,6 +51,11 @@ const render = (view: ReactNode) => act(async () => {
 const button = (label: string) => Array.from(box.querySelectorAll("button"))
   .find((b) => b.textContent === label || b.getAttribute("aria-label") === label || b.title === label)!;
 const click = (label: string) => act(async () => button(label).click());
+const type = (label: string, value: string) => act(async () => {
+  const input = box.querySelector<HTMLInputElement>(`[aria-label="${label}"]`)!;
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+});
 const panel = <RightPanel project={{} as Project} finderRoot={null} nodes={[]} transfers={{} as Transfers}
   onOpenFile={vi.fn()} onRefreshFiles={vi.fn()} onOpenBrowserUrl={vi.fn()} />;
 
@@ -59,9 +65,15 @@ test("PlaylistView edits tracks on the preferred server outside a call", async (
   vi.spyOn(api, "deleteMusicPlaylistTrack").mockResolvedValue();
   await render(<PlaylistView onBack={vi.fn()} />);
   expect(api.listMusicPlaylists).toHaveBeenCalledWith("hub");
-  expect(button("전체 재생").disabled).toBe(true);
-  expect(button("셔플 재생").disabled).toBe(true);
-  expect(box.textContent).toContain("라이브 통화 중");
+  await click("전체 재생");
+  expect(live.playPlaylist).toHaveBeenCalledWith("b");
+  await click("셔플 재생");
+  expect(live.playPlaylist).toHaveBeenCalledWith("b", true);
+  await click("노래 재생");
+  expect(live.playMusic).toHaveBeenCalledWith("url");
+  await type("바로 재생할 곡", "가수 신곡");
+  await click("곡 바로 재생");
+  expect(live.playMusic).toHaveBeenCalledWith("가수 신곡");
   await click("노래 삭제");
   expect(api.deleteMusicPlaylistTrack).toHaveBeenCalledWith("b", "t", "hub");
 });
@@ -111,4 +123,28 @@ test("RightPanel hides idle controls and creates a default list for a standalone
   await click("+ 재생목록");
   expect(api.createMusicPlaylist).toHaveBeenCalledWith("기본 재생목록", musicServer);
   expect(api.addMusicPlaylistTrack).toHaveBeenCalledOnce();
+});
+
+test("LiveMusicControls toggles autoplay and sets the volume outside a call", async () => {
+  live = { ...live, status: "idle", music: { ...music, playlistId: null } };
+  await render(panel);
+  expect(button("다음 곡")).toBeUndefined();
+  expect(button("자동재생 OFF").getAttribute("aria-pressed")).toBe("false");
+  await click("자동재생 OFF");
+  expect(getPreferences().liveMusicAutoplay).toBe(true);
+  expect(button("자동재생 ON").getAttribute("aria-pressed")).toBe("true");
+  await click("다음 곡");
+  expect(live.nextMusic).toHaveBeenCalledOnce();
+  await type("음악 볼륨", "25");
+  expect(getPreferences().liveMusicVolume).toBe(0.25);
+});
+
+test("RightPanel can cancel a loading track and shows playback errors", async () => {
+  live = { ...live, music: null, musicLoading: true };
+  await render(panel);
+  await click("정지");
+  expect(live.stopMusic).toHaveBeenCalledOnce();
+  live = { ...live, musicLoading: false, musicError: "재생 실패" };
+  await render(panel);
+  expect(box.querySelector('[role="alert"]')?.textContent).toBe("재생 실패");
 });

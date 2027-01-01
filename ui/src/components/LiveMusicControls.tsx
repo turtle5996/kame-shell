@@ -1,12 +1,12 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
-import { usePreferences } from "../preferences";
+import { setPreferences, usePreferences } from "../preferences";
 import type { LiveVoice } from "../useLiveVoice";
 
 const button = "shrink-0 rounded-lg border border-line px-2 py-1 hover:bg-line disabled:opacity-40";
 export function LiveMusicControls({ live }: { live: LiveVoice }) {
-  const { music, musicServer } = live;
-  const { liveCallServer } = usePreferences();
+  const { music, musicServer, musicLoading, musicError } = live;
+  const { liveCallServer, liveMusicAutoplay, liveMusicVolume } = usePreferences();
   const server = musicServer ?? liveCallServer;
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
@@ -46,6 +46,12 @@ export function LiveMusicControls({ live }: { live: LiveVoice }) {
 
   return (
     <div className="flex min-w-0 flex-col gap-2 border-t border-line p-2 text-xs">
+      {!music && musicLoading && (
+        <div className="flex items-center gap-2">
+          <span role="status" className="mr-auto text-muted">곡을 불러오는 중…</span>
+          <button type="button" className={button} onClick={live.stopMusic}>정지</button>
+        </div>
+      )}
       {music && (
         <div className="flex flex-col gap-2 rounded-xl bg-raised p-2">
           <div className="flex items-center gap-2">
@@ -61,16 +67,30 @@ export function LiveMusicControls({ live }: { live: LiveVoice }) {
             <button type="button" className={button} onClick={music.paused ? live.resumeMusic : live.pauseMusic}>
               {music.paused ? "이어듣기" : "일시정지"}
             </button>
-            {music.playlistId && <button type="button" className={button} onClick={live.nextMusic}>다음 곡</button>}
+            {(music.playlistId || liveMusicAutoplay) && <button type="button" className={button} onClick={live.nextMusic}>다음 곡</button>}
             <button type="button" className={button} onClick={live.stopMusic}>정지</button>
             <button type="button" className={`${button} ml-auto text-shell`} disabled={busy}
               title="현재 곡을 재생목록에 추가"
               onClick={() => void run(saveCurrent)}>+ 재생목록</button>
           </div>
+          <div className="flex items-center gap-2">
+            <button type="button" aria-pressed={liveMusicAutoplay} title="재생이 끝나면 추천곡을 이어서 재생"
+              className={`shrink-0 rounded-lg border px-2 py-1 ${liveMusicAutoplay
+                ? "border-shell/40 bg-shell/10 text-shell" : "border-line text-muted hover:bg-line"}`}
+              onClick={() => setPreferences({ liveMusicAutoplay: !liveMusicAutoplay })}>
+              자동재생 {liveMusicAutoplay ? "ON" : "OFF"}
+            </button>
+            <input type="range" min={0} max={100} step={1} aria-label="음악 볼륨"
+              className="min-w-0 flex-1 accent-shell"
+              value={Math.round(liveMusicVolume * 100)}
+              onChange={(e) => setPreferences({ liveMusicVolume: Number(e.target.value) / 100 })} />
+            <span className="w-8 text-right tabular-nums text-muted">{Math.round(liveMusicVolume * 100)}%</span>
+          </div>
         </div>
       )}
 
       {notice && <p role="status" className="break-words text-shell">{notice}</p>}
+      {musicError && <p role="alert" className="break-words text-danger">{musicError}</p>}
       {error && <p role="alert" className="break-words text-danger">{error}</p>}
     </div>
   );

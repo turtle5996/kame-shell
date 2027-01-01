@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { liveVoiceUrl, type LiveVoiceContextParams, type MusicServer } from "./api";
+import { liveVoiceUrl, type LiveVoiceContextParams } from "./api";
 import {
   decodeFile,
   decodePcm,
@@ -21,8 +21,9 @@ import {
   type LiveEvent,
   type TranscriptLine,
 } from "./liveAudio";
-import { createMusicPlayer, releaseSource } from "./musicPlayer";
-import { getPreferences, setPreferences, usePreferences, type MusicDuckingMode } from "./preferences";
+import { useMusicPlayer } from "./useMusicPlayer";
+import { releaseSource } from "./musicPlayer";
+import { getPreferences, usePreferences, type MusicDuckingMode } from "./preferences";
 import { loadLive2DExpressions } from "./characterStore";
 import { liveFileNotice } from "./liveFiles";
 import { shareScreen } from "./screenShare";
@@ -86,26 +87,9 @@ const resumeAudio = (context: AudioContext) => {
   if (context.state !== "running" && context.state !== "closed") void context.resume().catch(() => {});
 };
 
-export interface LiveMusicState {
-  trackId: string;
-  title: string;
-  channel: string | null;
-  url: string | null;
-  paused: boolean;
-  playlistId: string | null;
-  playlistName: string | null;
-  queueIndex: number | null;
-  queueLen: number | null;
-}
-
-type MusicCommand =
-  | { action: "pause" | "resume" | "stop" | "next" }
-  | { action: "play_playlist"; playlist_id: string; shuffle: boolean }
-  | { action: "ended"; track_id: string };
+export type { LiveMusicState } from "./useMusicPlayer";
 
 interface Call {
-  musicCommand: (command: MusicCommand) => void;
-  setMusicVolume: (volume: number) => void;
   setDucking: (mode: MusicDuckingMode) => void;
   mute: (muted: boolean) => void;
   setMicVolume: (volume: number) => void;
@@ -121,9 +105,7 @@ interface Handlers {
   context?: LiveVoiceContextParams;
   onEvent: (event: LiveEvent) => void;
   onScreenShare: (active: boolean, error?: string) => void;
-  onMusic: (music: LiveMusicState | null) => void;
-  onServer: (server: MusicServer | undefined) => void;
-  onMusicError?: (message: string) => void;
+  music: ReturnType<typeof useMusicPlayer>["controller"];
   /** The server ended the call cleanly. */
   onEnd: () => void;
   /** The connection was lost and is being restored, or is back. */
@@ -217,7 +199,7 @@ function createPlayer(context: AudioContext, initialVolume: number, onSpeaking: 
 }
 
 /** Call it from a click: browsers keep audio that starts by itself silent. */
-function openCall({ context, onEvent, onScreenShare, onMusic, onServer, onMusicError, onEnd, onReconnecting, onFail }: Handlers): Call {
+function openCall({ context, onEvent, onScreenShare, music, onEnd, onReconnecting, onFail }: Handlers): Call {
   // At the rate of the answers, so that no piece is resampled on its own, which would click.
   let output: AudioContext;
   try {
@@ -232,32 +214,7 @@ function openCall({ context, onEvent, onScreenShare, onMusic, onServer, onMusicE
   let socket: WebSocket | undefined;
   /** The server has said `ready` on the current socket. */
   let socketReady = false;
-  let currentMusic: LiveMusicState | null = null;
-  const showMusic = (state: LiveMusicState | null) => {
-    currentMusic = state;
-    onMusic(state);
-  };
-  const sendMusic = (command: MusicCommand) => {
-    if (socketReady && socket?.readyState === WebSocket.OPEN) {
-      socket.send(JSON.stringify({ type: "music", ...command }));
-    }
-  };
-  const music = createMusicPlayer({
-    speakerDeviceId: initialPrefs.speakerDeviceId,
-    volume: initialPrefs.liveMusicVolume,
-    onEnded(trackId) {
-      showMusic(null);
-      sendMusic({ action: "ended", track_id: trackId });
-    },
-    onError(message) {
-      showMusic(null);
-      onMusicError?.(message);
-    },
-  });
-  const controlMusic = (action: "pause" | "resume" | "stop") => {
-    music[action]();
-    if (currentMusic) showMusic(action === "stop" ? null : { ...currentMusic, paused: action === "pause" });
-  };
+  music.prepare();
   let mode = initialPrefs.liveMusicDucking;
   let detectSpeech = musicDucker(mode);
   let aiSpeaking = false;
@@ -329,9 +286,7 @@ function openCall({ context, onEvent, onScreenShare, onMusic, onServer, onMusicE
     if (workletUrl) URL.revokeObjectURL(workletUrl);
     stream?.getTracks().forEach((track) => track.stop());
     player.stop();
-    music.close();
-    showMusic(null);
-    onServer(undefined);
+    music.disconnect();
     socket?.close(1000, "user_hangup");
     void input?.close();
     void output.close();
@@ -441,7 +396,7 @@ function openCall({ context, onEvent, onScreenShare, onMusic, onServer, onMusicE
     const parsed = new URL(socketUrl);
     parsed.protocol = parsed.protocol === "wss:" ? "https:" : "http:";
     const server = { url: parsed.origin, token: parsed.searchParams.get("token") ?? "" };
-    onServer(server);
+    music.setServer(server);
     socket = ws;
     // The first `ready` may take longer; only the handshake is limited.
     if (!everReady) {
@@ -464,29 +419,7 @@ function openCall({ context, onEvent, onScreenShare, onMusic, onServer, onMusicE
       if (event.type === "audio") player.play(decodePcm(event.data), event.sample_rate);
       else if (event.type === "speech") player.playFile(event.data);
       else if (event.type === "interrupted") player.stop();
-      else if (event.type === "music") {
-        if (event.action === "play" && event.track_id) {
-          const streamUrl = new URL(
-            `${server.url}/api/v1/voice/live/music/${encodeURIComponent(event.track_id)}/stream`,
-          );
-          if (server.token) streamUrl.searchParams.set("token", server.token);
-          streamUrl.searchParams.set("format", "pcm");
-          const title = event.title || "음악";
-          showMusic({
-            trackId: event.track_id, title, channel: event.channel ?? null, url: event.url ?? null, paused: false,
-            playlistId: event.playlist_id ?? null, playlistName: event.playlist_name ?? null,
-            queueIndex: event.queue_index ?? null, queueLen: event.queue_len ?? null,
-          });
-          music.play(streamUrl.toString(), event.track_id, title);
-        } else if (event.action === "volume") {
-          if (typeof event.volume === "number") {
-            music.setVolume(event.volume);
-            setPreferences({ liveMusicVolume: event.volume });
-          }
-        } else if (event.action === "pause" || event.action === "resume" || event.action === "stop") {
-          controlMusic(event.action);
-        }
-      }
+      else if (event.type === "music") music.receive(event, server);
       else if (event.type === "screen_stream") {
         if (event.active) startSharing();
         else stopSharing();
@@ -494,6 +427,11 @@ function openCall({ context, onEvent, onScreenShare, onMusic, onServer, onMusicE
       else if (event.type === "ready" && !socketReady) {
         clearTimeout(connectTimer);
         socketReady = true;
+        music.connect((command) => {
+          if (!socketReady || ws.readyState !== WebSocket.OPEN) return false;
+          ws.send(JSON.stringify({ type: "music", ...command }));
+          return true;
+        });
         retries = 0;
         if (!everReady) {
           everReady = true;
@@ -560,12 +498,6 @@ function openCall({ context, onEvent, onScreenShare, onMusic, onServer, onMusicE
       muted = next;
       applyMute();
     },
-    musicCommand(command) {
-      const { action } = command;
-      if (action === "pause" || action === "resume" || action === "stop") controlMusic(action);
-      sendMusic(command);
-    },
-    setMusicVolume: music.setVolume,
     setDucking(next) {
       if (next === mode) return;
       mode = next;
@@ -614,9 +546,9 @@ function openCall({ context, onEvent, onScreenShare, onMusic, onServer, onMusicE
 export function useLiveVoice(context?: LiveVoiceContextParams) {
   const contextRef = useRef(context);
   contextRef.current = context;
-  const { micVolume, liveVoiceVolume, liveMusicVolume, liveMusicDucking } = usePreferences();
-  const [music, setMusic] = useState<LiveMusicState | null>(null);
-  const [musicServer, setMusicServer] = useState<MusicServer>();
+  const { micVolume, liveVoiceVolume, liveMusicDucking } = usePreferences();
+  const { controller, playback } = useMusicPlayer();
+  const { musicError } = playback;
   const [status, setStatus] = useState<LiveStatus>("idle");
   /** `status` is "connecting" again after the connection of a live call was lost. */
   const [reconnecting, setReconnecting] = useState(false);
@@ -692,9 +624,7 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
           setScreenSharing(active);
           if (error) setError(error);
         },
-        onMusic: setMusic,
-        onServer: setMusicServer,
-        onMusicError: (message) => setError(message),
+        music: controller,
         onEnd: () => {
           call.current = null;
           setStatus("idle");
@@ -756,7 +686,7 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
     } catch (e) {
       onFail((e as Error).message);
     }
-  }, [clearNote]);
+  }, [clearNote, controller]);
 
   const toggleMute = useCallback(() => {
     setMuted(!muted);
@@ -812,18 +742,9 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
     [],
   );
 
-  const musicControls = useMemo(() => ({
-    pauseMusic: () => call.current?.musicCommand({ action: "pause" }),
-    resumeMusic: () => call.current?.musicCommand({ action: "resume" }),
-    stopMusic: () => call.current?.musicCommand({ action: "stop" }),
-    nextMusic: () => call.current?.musicCommand({ action: "next" }),
-    playPlaylist: (playlistId: string, shuffle = false) =>
-      call.current?.musicCommand({ action: "play_playlist", playlist_id: playlistId, shuffle }),
-  }), []);
-
   useEffect(() => {
-    call.current?.setMusicVolume(liveMusicVolume);
-  }, [liveMusicVolume]);
+    if (musicError && call.current) setError(musicError);
+  }, [musicError]);
 
   useEffect(() => {
     call.current?.setDucking(liveMusicDucking);
@@ -851,8 +772,8 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
     return () => setLiveCallActive(false);
   }, [active]);
   return useMemo(
-    () => ({ music, musicServer, ...musicControls, status, reconnecting, active, muted, backend, transcript, log, toolStatus, error, expression, level, levels, start, stop, toggleMute, sendText, sendInteraction, screenSharing, stopScreenShare, noteRecording, noteTarget, unreadFiles, latestFile, clearUnreadFiles, sendLiveFile }),
-    [music, musicServer, musicControls, status, reconnecting, active, muted, backend, transcript, log, toolStatus, error, expression, level, levels, start, stop, toggleMute, sendText, sendInteraction, screenSharing, stopScreenShare, noteRecording, noteTarget, unreadFiles, latestFile, clearUnreadFiles, sendLiveFile],
+    () => ({ ...playback, status, reconnecting, active, muted, backend, transcript, log, toolStatus, error, expression, level, levels, start, stop, toggleMute, sendText, sendInteraction, screenSharing, stopScreenShare, noteRecording, noteTarget, unreadFiles, latestFile, clearUnreadFiles, sendLiveFile }),
+    [playback, status, reconnecting, active, muted, backend, transcript, log, toolStatus, error, expression, level, levels, start, stop, toggleMute, sendText, sendInteraction, screenSharing, stopScreenShare, noteRecording, noteTarget, unreadFiles, latestFile, clearUnreadFiles, sendLiveFile],
   );
 }
 

@@ -17,6 +17,7 @@ export default function PlaylistView({ onBack }: { onBack: () => void }) {
   const [deleting, setDeleting] = useState(false);
   const [name, setName] = useState("");
   const [query, setQuery] = useState("");
+  const [playQuery, setPlayQuery] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
@@ -72,6 +73,16 @@ export default function PlaylistView({ onBack }: { onBack: () => void }) {
       </header>
       <div className="min-h-0 flex-1 overflow-y-auto p-4">
         <div className="mx-auto max-w-2xl space-y-3 text-sm">
+          <form className="flex gap-1" onSubmit={(e) => {
+            e.preventDefault();
+            if (playQuery.trim()) void live.playMusic(playQuery.trim());
+          }}>
+            <input className={field} aria-label="바로 재생할 곡" placeholder="유튜브 주소 또는 곡명·가수"
+              value={playQuery} onChange={(e) => setPlayQuery(e.target.value)} />
+            <button className={`${button} text-shell`} disabled={!playQuery.trim()}>곡 바로 재생</button>
+          </form>
+          {live.musicLoading && <p role="status" className="text-muted">곡을 불러오는 중…</p>}
+          {live.musicError && <p role="alert" className="text-danger">{live.musicError}</p>}
           {error && <p role="alert" className="text-danger">{error}</p>}
           {loading ? <p className="text-muted">불러오는 중…</p> : (
             <fieldset disabled={busy} className="flex min-w-0 flex-col gap-4 rounded-xl border border-line bg-panel p-4 disabled:opacity-60">
@@ -115,12 +126,11 @@ export default function PlaylistView({ onBack }: { onBack: () => void }) {
                   )}
                   <div className="flex items-center gap-1">
                     <span className="mr-auto text-muted">{list.tracks.length}곡</span>
-                    <button type="button" className={`${button} text-shell`} disabled={!list.tracks.length || live.status !== "live"}
+                    <button type="button" className={`${button} text-shell`} disabled={!list.tracks.length}
                       onClick={() => live.playPlaylist(list.id)}>전체 재생</button>
-                    <button type="button" className={button} disabled={!list.tracks.length || live.status !== "live"}
+                    <button type="button" className={button} disabled={!list.tracks.length}
                       onClick={() => live.playPlaylist(list.id, true)}>셔플 재생</button>
                   </div>
-                  {live.status !== "live" && <p className="text-xs text-muted">라이브 통화 중에만 재생할 수 있습니다.</p>}
                   <form className="flex gap-1" onSubmit={(e) => {
                     e.preventDefault();
                     if (!query.trim()) return;
@@ -138,6 +148,8 @@ export default function PlaylistView({ onBack }: { onBack: () => void }) {
                   <ol className="divide-y divide-line overflow-y-auto">
                     {list.tracks.map((track) => (
                       <li key={track.id} className="flex items-center gap-2 py-3">
+                        <button type="button" className="p-1 text-shell hover:text-text" aria-label={`${track.title} 재생`}
+                          onClick={() => void live.playMusic(track.query)}>▶</button>
                         <div className="min-w-0 flex-1">
                           <p className="truncate" title={track.title}>{track.title}</p>
                           {track.channel && <p className="truncate text-[11px] text-muted">{track.channel}</p>}

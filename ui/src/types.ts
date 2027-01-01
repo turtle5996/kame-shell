@@ -818,6 +818,14 @@ export interface VoiceTestResult {
   tts_message: string;
 }
 
+export interface ResolvedMusicTrack {
+  track_id: string;
+  title: string;
+  channel?: string | null;
+  duration_secs?: number | null;
+  url?: string | null;
+}
+
 export interface MusicPlaylistTrack {
   id: string;
   playlist_id: string;

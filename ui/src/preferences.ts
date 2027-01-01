@@ -45,6 +45,7 @@ export interface Preferences {
   micVolume: number;
   /** Output gain for live voice (Gemini Live / OpenAI Realtime) playback (0 to MAX_AUDIO_GAIN). */
   liveVoiceVolume: number;
+  liveMusicAutoplay: boolean;
   liveMusicVolume: number;
   liveMusicDucking: MusicDuckingMode;
   /** Where live calls run. */
@@ -135,6 +136,7 @@ const DEFAULTS: Preferences = {
   speakerDeviceId: "",
   micVolume: 1,
   liveVoiceVolume: 1,
+  liveMusicAutoplay: false,
   liveMusicVolume: 0.6,
   liveMusicDucking: "smart",
   liveCallServer: "auto",
@@ -196,6 +198,7 @@ function load(): Preferences {
       speakerDeviceId: typeof stored.speakerDeviceId === "string" ? stored.speakerDeviceId : "",
       micVolume: clampAudioGain(stored.micVolume),
       liveVoiceVolume: clampAudioGain(stored.liveVoiceVolume),
+      liveMusicAutoplay: stored.liveMusicAutoplay === true,
       liveMusicVolume: clampMusicVolume(stored.liveMusicVolume),
       liveMusicDucking: musicDuckingMode(stored.liveMusicDucking),
       liveCallServer:

@@ -328,6 +328,9 @@ export function createMusicPlayer({ onEnded, onError, speakerDeviceId, volume = 
       volume = clampMusicVolume(value);
       updateGain();
     },
+    setSpeaker(id: string) {
+      void output.setSinkId?.(id).catch(() => {});
+    },
     setDucked(value: boolean) {
       ducked = value;
       updateGain();

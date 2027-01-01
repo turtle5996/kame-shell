@@ -243,7 +243,8 @@ export type LiveEvent =
   /** Controls the separate stereo music stream. */
   | {
       type: "music";
-      action: "play" | "pause" | "resume" | "stop" | "volume";
+      action: "play" | "pause" | "resume" | "stop" | "volume" | "autoplay";
+      autoplay?: boolean;
       track_id?: string;
       url?: string;
       playlist_id?: string;

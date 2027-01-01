@@ -1,0 +1,251 @@
+import { useEffect, useMemo, useState } from "react";
+import { api, musicConnection, type MusicServer } from "./api";
+import type { LiveEvent } from "./liveAudio";
+import { createMusicPlayer } from "./musicPlayer";
+import { getPreferences, setPreferences, usePreferences } from "./preferences";
+import type { MusicPlaylistTrack, ResolvedMusicTrack } from "./types";
+
+export interface LiveMusicState {
+  trackId: string;
+  title: string;
+  channel: string | null;
+  url: string | null;
+  paused: boolean;
+  playlistId: string | null;
+  playlistName: string | null;
+  queueIndex: number | null;
+  queueLen: number | null;
+}
+
+type MusicCommand =
+  | { action: "autoplay"; autoplay: boolean }
+  | { action: "pause" | "resume" | "stop" | "next" }
+  | { action: "play_playlist"; playlist_id: string; shuffle: boolean }
+  | { action: "ended"; track_id: string };
+
+type Queue = { playlistId: string; playlistName: string; tracks: MusicPlaylistTrack[]; index: number };
+type MusicEvent = Extract<LiveEvent, { type: "music" }>;
+
+function createController(
+  setMusic: (value: LiveMusicState | null) => void,
+  setServer: (value?: MusicServer) => void,
+  setLoading: (value: boolean) => void,
+  setError: (message: string) => void,
+) {
+  let player: ReturnType<typeof createMusicPlayer> | undefined;
+  let send: ((command: MusicCommand) => boolean) | undefined;
+  let callServer: MusicServer | undefined;
+  let current: LiveMusicState | null = null;
+  let source: "live" | "standalone" = "standalone";
+  let server: MusicServer;
+  let queue: Queue | undefined;
+  let history: string[] = [];
+  let request = 0;
+  /** Stops the server has yet to echo. What it says about playback until then is outdated. */
+  let pendingStops = 0;
+
+  function stopServer() {
+    if (send?.({ action: "stop" })) pendingStops++;
+  }
+
+  function show(value: LiveMusicState | null) {
+    current = value;
+    setMusic(value);
+  }
+
+  function reset(message = "") {
+    request++;
+    player?.stop();
+    queue = undefined;
+    source = "standalone";
+    show(null);
+    setLoading(false);
+    setError(message);
+  }
+
+  /** Keeps a track of a call playing once its server no longer knows about it. */
+  function detach() {
+    pendingStops = 0;
+    if (source !== "live") return;
+    source = "standalone";
+    if (current) show({ ...current, playlistId: null, playlistName: null, queueIndex: null, queueLen: null });
+  }
+
+  // Create the audio context in a user gesture and keep it until provider teardown.
+  function prepare() {
+    const prefs = getPreferences();
+    player ??= createMusicPlayer({
+      speakerDeviceId: prefs.speakerDeviceId,
+      volume: prefs.liveMusicVolume,
+      onError: reset,
+      onEnded(trackId) {
+        if (current?.trackId !== trackId) return;
+        if (source === "live" && send?.({ action: "ended", track_id: trackId })) {
+          show(null);
+          return;
+        }
+        nextMusic();
+      },
+    });
+    return player;
+  }
+
+  function play(track: ResolvedMusicTrack, target: MusicServer, event?: MusicEvent) {
+    server = target;
+    source = event ? "live" : "standalone";
+    const url = new URL(`${server.url}/api/v1/voice/live/music/${encodeURIComponent(track.track_id)}/stream`);
+    if (server.token) url.searchParams.set("token", server.token);
+    url.searchParams.set("format", "pcm");
+    if (track.url) history = [...history, track.url].slice(-30);
+    show({
+      trackId: track.track_id, title: track.title, channel: track.channel ?? null, url: track.url ?? null,
+      paused: false, playlistId: event?.playlist_id ?? queue?.playlistId ?? null,
+      playlistName: event?.playlist_name ?? queue?.playlistName ?? null,
+      queueIndex: event?.queue_index ?? queue?.index ?? null, queueLen: event?.queue_len ?? queue?.tracks.length ?? null,
+    });
+    prepare().play(url.toString(), track.track_id, track.title);
+  }
+
+  async function load(
+    resolve: (target: MusicServer, id: number) => Promise<ResolvedMusicTrack | undefined>,
+    target?: MusicServer,
+    pendingQueue?: Queue,
+  ) {
+    stopServer();
+    reset();
+    const id = request;
+    setLoading(true);
+    try {
+      prepare();
+      const connection = target ?? callServer ?? await musicConnection(getPreferences().liveCallServer);
+      if (id !== request) return;
+      const track = await resolve(connection, id);
+      if (id !== request || !track) return;
+      if (pendingQueue) queue = pendingQueue;
+      play(track, connection);
+    } catch (error) {
+      if (id === request) reset(error instanceof Error ? error.message : "음악을 재생하지 못했습니다.");
+    } finally {
+      if (id === request) setLoading(false);
+    }
+  }
+
+  function nextMusic() {
+    if (source === "live" && send?.({ action: "next" })) return;
+    const index = (queue?.index ?? -1) + 1;
+    const next = queue?.tracks[index];
+    if (queue && next) {
+      void load((target) => api.resolveMusicTrack(next.query, target), server, { ...queue, index });
+    } else if (current && getPreferences().liveMusicAutoplay) {
+      const { url, title, channel } = current;
+      void load((target) => api.recommendNextMusicTrack({
+        url: url ?? undefined, title, channel: channel ?? undefined, exclude_urls: history,
+      }, target), server);
+    } else reset();
+  }
+
+  function playPlaylist(playlistId: string, shuffle = false) {
+    if (send?.({ action: "play_playlist", playlist_id: playlistId, shuffle })) {
+      request++;
+      setLoading(false);
+      setError("");
+      return;
+    }
+    void load(async (target, id) => {
+      const lists = await api.listMusicPlaylists(target);
+      if (request !== id) return;
+      const list = lists.find((item) => item.id === playlistId);
+      if (!list?.tracks.length) throw new Error("재생할 곡이 없습니다.");
+      const tracks = [...list.tracks];
+      if (shuffle) {
+        for (let i = tracks.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1));
+          [tracks[i], tracks[j]] = [tracks[j]!, tracks[i]!];
+        }
+      }
+      queue = { playlistId, playlistName: list.name, tracks, index: 0 };
+      return api.resolveMusicTrack(tracks[0]!.query, target);
+    });
+  }
+
+  function control(action: "pause" | "resume" | "stop", remote = false) {
+    if (action === "stop") {
+      if (!remote) stopServer();
+      return reset();
+    }
+    if (!remote && source === "live") send?.({ action });
+    player?.[action]();
+    if (current) show({ ...current, paused: action === "pause" });
+  }
+
+  return {
+    controls: {
+      playMusic: (query: string) => load((target) => api.resolveMusicTrack(query, target)),
+      playPlaylist, nextMusic,
+      stopMusic: () => control("stop"),
+      pauseMusic: () => control("pause"),
+      resumeMusic: () => control("resume"),
+    },
+    prepare,
+    setDucked: (value: boolean) => player?.setDucked(value),
+    setVolume: (value: number) => player?.setVolume(value),
+    setSpeaker: (id: string) => player?.setSpeaker(id),
+    setAutoplay: (autoplay: boolean) => send?.({ action: "autoplay", autoplay }),
+    setServer(target: MusicServer) {
+      callServer = target;
+      setServer(target);
+    },
+    connect(sender: typeof send) {
+      // Each connection has a new player on the server.
+      detach();
+      send = sender;
+      send?.({ action: "autoplay", autoplay: getPreferences().liveMusicAutoplay });
+    },
+    disconnect() {
+      player?.setDucked(false);
+      send = undefined;
+      callServer = undefined;
+      setServer(undefined);
+      detach();
+    },
+    receive(event: MusicEvent, target: MusicServer) {
+      if (pendingStops && event.action !== "volume" && event.action !== "autoplay") {
+        if (event.action === "stop") pendingStops--;
+        return;
+      }
+      if (event.action === "play" && event.track_id) {
+        reset();
+        play({ ...event, track_id: event.track_id, title: event.title || "음악" }, target, event);
+      } else if (event.action === "volume" && typeof event.volume === "number") {
+        setPreferences({ liveMusicVolume: event.volume });
+      } else if (event.action === "autoplay" && typeof event.autoplay === "boolean") {
+        setPreferences({ liveMusicAutoplay: event.autoplay });
+      } else if (event.action === "pause" || event.action === "resume" || event.action === "stop") {
+        control(event.action, true);
+      }
+    },
+    close() {
+      request++;
+      player?.close();
+      player = undefined;
+    },
+  };
+}
+
+export function useMusicPlayer() {
+  const [music, setMusic] = useState<LiveMusicState | null>(null);
+  const [musicServer, setServer] = useState<MusicServer>();
+  const [musicLoading, setLoading] = useState(false);
+  const [musicError, setError] = useState("");
+  const [controller] = useState(() => createController(setMusic, setServer, setLoading, setError));
+  const { liveMusicAutoplay, liveMusicVolume, speakerDeviceId } = usePreferences();
+  useEffect(() => controller.close, [controller]);
+  useEffect(() => { controller.setVolume(liveMusicVolume); }, [controller, liveMusicVolume]);
+  useEffect(() => { controller.setSpeaker(speakerDeviceId); }, [controller, speakerDeviceId]);
+  useEffect(() => { controller.setAutoplay(liveMusicAutoplay); }, [controller, liveMusicAutoplay]);
+  const playback = useMemo(
+    () => ({ music, musicServer, musicLoading, musicError, ...controller.controls }),
+    [controller, music, musicServer, musicLoading, musicError],
+  );
+  return { controller, playback };
+}
