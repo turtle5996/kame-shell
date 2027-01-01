@@ -1,6 +1,6 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { api } from "../api";
-import { diffGutters, diffRuns, type DiffKind } from "../diff";
+import { DIFF_STYLES, diffGutters, diffRuns } from "../diff";
 import { mediaPreview, type MediaPreviewKind } from "../fileKind";
 import { FILE_MANAGER, joinProjectPath, revealInFinder } from "../finder";
 import type { OpenTab } from "../openTabs";
@@ -217,14 +217,6 @@ function VideoPreview({ url, bytes, active }: { url: string; bytes: number; acti
     </div>
   );
 }
-
-const DIFF_STYLES: Record<DiffKind, string> = {
-  meta: "text-muted",
-  hunk: "bg-cyan-400/10 text-cyan-300/80",
-  add: "bg-shell/15 text-shell",
-  remove: "bg-danger/15 text-danger",
-  context: "",
-};
 
 function Diff({ text }: { text: string }) {
   const runs = useMemo(() => diffRuns(text), [text]);

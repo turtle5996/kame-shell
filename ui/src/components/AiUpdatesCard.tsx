@@ -1,12 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type AiCliStatus, type ClusterAiUpdateStatus, type NodeAiUpdateStatus } from "../api";
 import { RefreshIcon } from "./Icons";
-import { BUTTON, Block, Card, Empty, LoadError, formatTime } from "./SettingsParts";
+import { AMBER, BUTTON, Block, Card, Empty, GREEN, LoadError, PILL, formatTime } from "./SettingsParts";
 
 const POLL_MS = 3_000;
-const PILL = "shrink-0 rounded-full border px-2 text-[11px] leading-4.5 whitespace-nowrap";
-const GREEN = "border-emerald-400/30 bg-emerald-400/10 text-emerald-300";
-const AMBER = "border-amber-400/30 bg-amber-400/10 text-amber-300";
 
 interface Props {
   online: boolean;

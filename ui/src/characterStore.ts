@@ -18,7 +18,7 @@ export interface CharacterLibrary {
 const isWindows = () => typeof navigator !== "undefined" && /windows/i.test(navigator.userAgent ?? "");
 
 /** Where the app serves the characters from. */
-export const protocolBase = (): string => (isWindows() ? "http://kamechar.localhost" : "kamechar://localhost");
+const protocolBase = (): string => (isWindows() ? "http://kamechar.localhost" : "kamechar://localhost");
 
 let coreVersion = 0;
 const coreListeners = new Set<() => void>();
@@ -32,7 +32,7 @@ export const subscribeCubismCore = (listener: () => void): (() => void) => {
   };
 };
 
-export function notifyCubismCoreChanged(): void {
+function notifyCubismCoreChanged(): void {
   coreVersion += 1;
   for (const listener of coreListeners) listener();
 }

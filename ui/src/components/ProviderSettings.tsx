@@ -43,10 +43,6 @@ const FAMILIES: Family[] = [
   },
   { name: "Local LLM", color: "#a855f7", providers: [["ollama", "local"]], matches: /./ },
 ];
-/** The color of the AI that a provider belongs to. */
-export const familyColor = (provider: string) =>
-  FAMILIES.find((f) => f.matches.test(provider.toLowerCase()))!.color;
-
 /** Servers still report these, but Antigravity is offered in their place. */
 const HIDDEN = /gemini|google/;
 const LOCAL_NAMES: Record<string, string> = {

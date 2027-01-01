@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { api } from "../api";
+import { dayFormat } from "../google";
 import type { GoogleAccount, GoogleEvent, GoogleReply } from "../types";
+import { DayButtons } from "./GoogleSelection";
 import { openExternal } from "./Markdown";
 import {
   BUTTON,
@@ -270,15 +272,8 @@ function AccountCard({ account, online, active, onChange }: AccountProps) {
   );
 }
 
-const DAYS = [
-  [1, "오늘"],
-  [7, "7일"],
-  [30, "30일"],
-] as const;
-
 /** The day in the zone the event is given in, not in that of this device. */
 const dayOf = (e: GoogleEvent) => e.start.slice(0, 10);
-const dayFormat = new Intl.DateTimeFormat("ko", { month: "long", day: "numeric", weekday: "short", timeZone: "UTC" });
 
 function timeOf(e: GoogleEvent) {
   if (e.all_day) return e.start === e.end ? "종일" : `종일 · ${e.end.slice(5).replace("-", "/")}까지`;
@@ -348,17 +343,7 @@ function ScheduleCard({ online, active }: Props) {
       keywords="스케줄 캘린더 일정 추가"
       action={
         <div className="flex gap-1.5">
-          {DAYS.map(([n, label]) => (
-            <button
-              key={n}
-              type="button"
-              aria-pressed={days === n}
-              onClick={() => setDays(n)}
-              className={`${BUTTON} ${days === n ? "border-shell/70 text-shell" : ""}`}
-            >
-              {label}
-            </button>
-          ))}
+          <DayButtons days={days} onChange={setDays} />
           <button type="button" aria-expanded={adding} onClick={() => setAdding((on) => !on)} className={BUTTON}>
             {adding ? "취소" : "일정 추가"}
           </button>

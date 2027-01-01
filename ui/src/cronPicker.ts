@@ -8,7 +8,7 @@ export interface PickedSchedule {
   days: number[];
 }
 
-export const DAY_NAMES = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"] as const;
+const DAY_NAMES = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"] as const;
 export const DAY_LABELS = ["일", "월", "화", "수", "목", "금", "토"] as const;
 
 export function toCron(p: PickedSchedule): string {

@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
+import { useEffect, useState } from "react";
 import { api } from "../api";
 import { clampWidth, DEFAULT_WIDTH, loadWidth, maxWidth, MIN_WIDTH, saveWidth } from "../panelWidth";
 import type { TabTarget } from "../openTabs";
 import type { Node, Project } from "../types";
 import type { Transfers } from "../useTransfers";
 import { useLiveVoiceContext } from "../useLiveVoice";
+import { useWidthDrag } from "../useWidthDrag";
 import { LiveMusicControls } from "./LiveMusicControls";
 import { FilePanel } from "./FilePanel";
 import { FolderIcon } from "./Icons";
@@ -65,44 +66,19 @@ export function RightPanel(props: Props) {
   const [preferred, setPreferred] = useState(loadWidth);
   const [windowWidth, setWindowWidth] = useState(window.innerWidth);
   const width = clampWidth(preferred, windowWidth);
-  const [dragging, setDragging] = useState(false);
-  const drag = useRef<{ x: number; from: number; width: number } | null>(null);
   useEffect(() => {
     const onResize = () => setWindowWidth(window.innerWidth);
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
-  const choose = (next: number) => {
-    setPreferred(next);
-    saveWidth(next);
-  };
-  const startResize = (e: PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
-    drag.current = { x: e.clientX, from: width, width };
-    setDragging(true);
-  };
-  const resize = (e: PointerEvent<HTMLDivElement>) => {
-    if (!drag.current) return;
-    const next = clampWidth(drag.current.from + drag.current.x - e.clientX, window.innerWidth);
-    if (next === drag.current.width) return;
-    drag.current.width = next;
-    setPreferred(next);
-  };
-  const endResize = () => {
-    const done = drag.current;
-    if (!done) return;
-    drag.current = null;
-    setDragging(false);
-    if (done.width !== done.from) saveWidth(done.width);
-  };
-  const onResizeKey = (e: KeyboardEvent) => {
-    const step = { ArrowLeft: 24, ArrowRight: -24 }[e.key];
-    if (!step) return;
-    e.preventDefault();
-    choose(clampWidth(width + step, windowWidth));
-  };
+  const { dragging, choose, handlers } = useWidthDrag({
+    width,
+    direction: -1,
+    clamp: (next) => clampWidth(next, window.innerWidth),
+    onPreview: setPreferred,
+    onSave: saveWidth,
+  });
 
   if (!open) {
     return (
@@ -159,12 +135,8 @@ export function RightPanel(props: Props) {
         aria-valuemax={maxWidth(windowWidth)}
         tabIndex={0}
         title="드래그하여 너비 조절 · 더블클릭하면 기본 너비"
-        onPointerDown={startResize}
-        onPointerMove={resize}
-        onPointerUp={endResize}
-        onPointerCancel={endResize}
+        {...handlers}
         onDoubleClick={() => choose(DEFAULT_WIDTH)}
-        onKeyDown={onResizeKey}
         className="group absolute inset-y-0 -left-1 z-20 flex w-2 cursor-ew-resize touch-none justify-center select-none"
       >
         <span

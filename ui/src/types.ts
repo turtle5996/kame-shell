@@ -801,10 +801,6 @@ export interface VoiceInfo {
   has_preview?: boolean;
 }
 
-export interface CloneVoiceResponse {
-  voice: VoiceInfo;
-}
-
 export interface VoiceList {
   voices: VoiceInfo[];
   /** Where the server looks for Piper voices. */

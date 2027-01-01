@@ -3,7 +3,7 @@ import { api, onConnectionChange, onEvent } from "./api";
 import type { Message, PermissionDecision, PermissionRequest, WorkerInfo } from "./types";
 
 /** How long a finished worker stays listed. */
-export const RECENT_MS = 3 * 60_000;
+const RECENT_MS = 3 * 60_000;
 /** How often the list is looked at again while only finished workers are shown. */
 const FINISHED_TICK_MS = 5000;
 /** While an AI replies it may start workers at any time. */

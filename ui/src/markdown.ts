@@ -33,8 +33,8 @@ export type Block =
 /** Deeper nesting is left as text, so no message can exhaust the stack. */
 const MAX_DEPTH = 12;
 
-export const isImagePath = (path: string) => /\.(svg|png|jpe?g|webp|gif)$/i.test(path);
-export const isPagePath = (path: string) => /\.html?$/i.test(path);
+const isImagePath = (path: string) => /\.(svg|png|jpe?g|webp|gif)$/i.test(path);
+const isPagePath = (path: string) => /\.html?$/i.test(path);
 
 function decode(text: string): string {
   try {
@@ -273,7 +273,7 @@ const ITEM = /^( *)([-*+]|\d{1,9}[.)])( +)(.*)$/;
 const indentOf = (line: string) => line.length - line.trimStart().length;
 
 /** The cells of a table row. A pipe inside a cell is written `\|`. */
-export function splitRow(line: string): string[] {
+function splitRow(line: string): string[] {
   const cells = line
     .trim()
     .replace(/^\|/, "")

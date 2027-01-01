@@ -65,19 +65,6 @@ export interface OverlayAttachment {
 /** What the user did to the character, for the AI to react to. */
 export type AvatarInteraction = "drag_start" | "click";
 
-export const INTERACTION_COOLDOWN_MS = 6000;
-
-/** Lets one call through per `ms`. */
-export function cooldown(ms: number, now: () => number = Date.now): () => boolean {
-  let last = -Infinity;
-  return () => {
-    const at = now();
-    if (at - last < ms) return false;
-    last = at;
-    return true;
-  };
-}
-
 export type OverlayCmd =
   | { type: "start" }
   | { type: "stop" }

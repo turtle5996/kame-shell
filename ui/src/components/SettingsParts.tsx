@@ -12,6 +12,30 @@ export const BUTTON =
 export const PRIMARY =
   "shrink-0 rounded-md bg-shell-deep px-3.5 py-1 font-semibold disabled:opacity-40";
 
+/** The version or state of a server or AI; goes with a color such as the two below. */
+export const PILL = "shrink-0 rounded-full border px-2 text-[11px] leading-4.5 whitespace-nowrap";
+export const GREEN = "border-emerald-400/30 bg-emerald-400/10 text-emerald-300";
+export const AMBER = "border-amber-400/30 bg-amber-400/10 text-amber-300";
+
+export const count = new Intl.NumberFormat("ko");
+export const SAVE_KEYS = /Mac/.test(navigator.userAgent) ? "⌘S" : "Ctrl+S";
+
+/** Saves with ⌘S or Ctrl+S while `active`. */
+export function useSaveShortcut(active: boolean, save: () => void) {
+  useEffect(() => {
+    if (!active) return;
+    const onKey = (e: KeyboardEvent) => {
+      // By its place on the keyboard too: Korean input turns the letter into ㄴ.
+      const isS = e.code === "KeyS" || e.key.toLowerCase() === "s";
+      if (!isS || !(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
+      e.preventDefault();
+      if (!e.repeat) save();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+}
+
 /** Marks the part of `text` that is being searched for. */
 export function Highlight({ text }: { text: string }) {
   const query = useContext(SearchContext);

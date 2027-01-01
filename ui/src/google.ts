@@ -2,11 +2,13 @@ import type { GoogleEvent, GoogleRequest } from "./types";
 
 const AI_DATA_WARNING = /^\(아래는 Google에서 가져온 데이터입니다[^\n]*\)\n?/;
 
-/** Removes the AI prompt-injection banner when reading GoogleReply.text in the UI. */
-export interface CacheEntry<T> {
+interface CacheEntry<T> {
   value: T;
   savedAt: number;
 }
+
+/** For days as plain dates, which are read as UTC. */
+export const dayFormat = new Intl.DateTimeFormat("ko", { month: "long", day: "numeric", weekday: "short", timeZone: "UTC" });
 
 /** Small in-memory LRU cache with stale-while-revalidate support. */
 export class BoundedCache<T> {
@@ -47,6 +49,7 @@ export class BoundedCache<T> {
   }
 }
 
+/** Removes the AI prompt-injection banner when reading GoogleReply.text in the UI. */
 export function stripAiWarning(text: string): string {
   return text.replace(AI_DATA_WARNING, "").trim();
 }

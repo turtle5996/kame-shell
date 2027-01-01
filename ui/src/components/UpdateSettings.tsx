@@ -9,7 +9,7 @@ import {
 import { AiUpdatesCard } from "./AiUpdatesCard";
 import { AppUpdate } from "./AppUpdate";
 import { RefreshIcon } from "./Icons";
-import { BUTTON, Block, Card, Empty, LoadError, PRIMARY, Row, formatTime } from "./SettingsParts";
+import { AMBER, BUTTON, Block, Card, Empty, GREEN, LoadError, PILL, PRIMARY, Row, formatTime } from "./SettingsParts";
 
 const CHECK_MS = 60_000;
 /** While a server is updating, or has just been told to. */
@@ -24,7 +24,7 @@ export const outdatedCount = (status?: ClusterUpdateStatus): number =>
   status?.nodes.filter((n) => n.update_available).length ?? 0;
 
 /** Whether an update would interrupt an AI on this server. */
-export const isBusy = (node: Pick<NodeUpdateStatus, "busy_turns" | "running_workers">): boolean =>
+const isBusy = (node: Pick<NodeUpdateStatus, "busy_turns" | "running_workers">): boolean =>
   node.busy_turns > 0 || node.running_workers > 0;
 
 /** Why a server cannot be updated right now; undefined when it can. */
@@ -291,10 +291,6 @@ export function UpdateSettings({ updates, mainHostId, online, active }: Props) {
 const shortSha = (sha: string) => sha.slice(0, 8) || "알 수 없음";
 /** Shows what it cannot read as it is. */
 const buildTime = (at?: string) => (at && Number.isNaN(Date.parse(at)) ? at : formatTime(at));
-
-const PILL = "shrink-0 rounded-full border px-2 text-[11px] leading-4.5 whitespace-nowrap";
-const GREEN = "border-emerald-400/30 bg-emerald-400/10 text-emerald-300";
-const AMBER = "border-amber-400/30 bg-amber-400/10 text-amber-300";
 
 interface NodeRowProps {
   node: NodeUpdateStatus;

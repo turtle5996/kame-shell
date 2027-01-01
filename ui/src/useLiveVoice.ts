@@ -584,16 +584,21 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
     setNoteTarget(null);
   }, []);
 
-  const stop = useCallback(() => {
-    call.current?.end();
+  /** The call is over; only the log stays. */
+  const settle = useCallback((next: "idle" | "error", message = "") => {
     call.current = null;
-    setStatus("idle");
+    setStatus(next);
     setReconnecting(false);
     setTools([]);
-    setError("");
+    setError(message);
     setExpression(null);
     clearNote();
   }, [clearNote]);
+
+  const stop = useCallback(() => {
+    call.current?.end();
+    settle("idle");
+  }, [settle]);
 
   const start = useCallback((wanted: LiveBackend) => {
     if (call.current) return;
@@ -606,15 +611,7 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
     setError("");
     setExpression(null);
     clearNote();
-    const onFail = (message: string) => {
-      call.current = null;
-      setStatus("error");
-      setReconnecting(false);
-      setTools([]);
-      setError(message);
-      setExpression(null);
-      clearNote();
-    };
+    const onFail = (message: string) => settle("error", message);
     try {
       call.current = openCall({
         context: contextRef.current,
@@ -623,15 +620,7 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
           if (error) setError(error);
         },
         music: controller,
-        onEnd: () => {
-          call.current = null;
-          setStatus("idle");
-          setReconnecting(false);
-          setTools([]);
-          setError("");
-          setExpression(null);
-          clearNote();
-        },
+        onEnd: () => settle("idle"),
         onFail,
         onReconnecting: (lost) => {
           setReconnecting(lost);
@@ -684,7 +673,7 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
     } catch (e) {
       onFail((e as Error).message);
     }
-  }, [clearNote, controller]);
+  }, [clearNote, controller, settle]);
 
   const toggleMute = useCallback(() => {
     setMuted(!muted);

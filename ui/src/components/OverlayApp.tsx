@@ -358,7 +358,7 @@ function SharingBadge({ className = "" }: { className?: string }) {
 }
 
 /** Places mute and screen-share badges side by side above the collapsed character. */
-export function OverlayTopBadges({
+function OverlayTopBadges({
   muted,
   screenSharing,
   className = "",

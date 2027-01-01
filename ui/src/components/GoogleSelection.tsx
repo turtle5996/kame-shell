@@ -9,6 +9,45 @@ export function toggled(set: ReadonlySet<string>, id: string): Set<string> {
   return next;
 }
 
+const DAYS = [
+  [1, "오늘"],
+  [7, "7일"],
+  [30, "30일"],
+] as const;
+
+/** How many days of events to list. */
+export const DayButtons = ({ days, onChange }: { days: number; onChange: (days: number) => void }) =>
+  DAYS.map(([n, label]) => (
+    <button
+      key={n}
+      type="button"
+      aria-pressed={days === n}
+      onClick={() => onChange(n)}
+      className={`${BUTTON} ${days === n ? "border-shell/70 text-shell" : ""}`}
+    >
+      {label}
+    </button>
+  ));
+
+/** The Google account was connected without the rights to change anything. */
+export const ReconnectBar = ({ text, onOpenSettings }: { text: string; onOpenSettings: () => void }) => (
+  <div className="flex items-center justify-between gap-2 border-b border-line bg-raised/60 px-4 py-1.5 text-xs text-muted">
+    <span>{text}</span>
+    <button type="button" onClick={onOpenSettings} className={BUTTON}>
+      계정 설정
+    </button>
+  </div>
+);
+
+export const ActionErrorBar = ({ error, onClose }: { error: string; onClose: () => void }) => (
+  <div className="flex items-center justify-between gap-2 border-b border-danger/30 bg-danger/10 px-4 py-1.5 text-xs text-danger">
+    <span>{error}</span>
+    <button type="button" onClick={onClose} className="hover:underline">
+      닫기
+    </button>
+  </div>
+);
+
 /** "Select all" above a list; the bulk actions show once something is picked. */
 export function SelectionBar({
   total,

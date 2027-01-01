@@ -3,6 +3,7 @@ import { api, onEvent } from "../api";
 import { useMotion } from "../preferences";
 import type { AiProfile, Node, WorkerActivity, WorkerInfo } from "../types";
 import { useSessionTurns } from "../useChat";
+import { useFollowedLog } from "../useFollowedLog";
 import { usePermissions, workerElapsed, workerState, type WorkerState } from "../useWorkers";
 import { Bubble, Spinner } from "./Chat";
 import { StopIcon } from "./Icons";
@@ -164,20 +165,8 @@ export function WorkerTabView({ workerId, title, active, profiles, nodes }: Prop
   const pending = activity?.permissions ?? [];
 
   // Follow the reply unless the user has scrolled up to read.
-  const log = useRef<HTMLDivElement>(null);
-  const content = useRef<HTMLDivElement>(null);
-  const following = useRef(true);
-  const follow = () => {
-    const el = log.current;
-    if (el && following.current) el.scrollTop = el.scrollHeight;
-  };
+  const { log, content, follow, onScroll } = useFollowedLog();
   useLayoutEffect(follow, [activity, partial, active]);
-  useEffect(() => {
-    if (!content.current) return;
-    const observer = new ResizeObserver(follow);
-    observer.observe(content.current);
-    return () => observer.disconnect();
-  }, []);
 
   const profile = profiles.find((p) => p.id === worker?.ai_profile_id);
   const color = profile?.color ?? "var(--color-shell)";
@@ -233,12 +222,7 @@ export function WorkerTabView({ workerId, title, active, profiles, nodes }: Prop
         className="selectable min-h-0 flex-1 overflow-y-auto"
         // Images take up room only once they have loaded.
         onLoadCapture={follow}
-        onScroll={(e) => {
-          const el = e.currentTarget;
-          // Hidden, it has no size that would tell where the reader is.
-          if (el.clientHeight === 0) return;
-          following.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
-        }}
+        onScroll={onScroll}
       >
         <div ref={content} className="mx-auto flex max-w-3xl flex-col gap-5 px-6 py-6">
           {!activity && !loadError && <p className="text-muted">불러오는 중…</p>}

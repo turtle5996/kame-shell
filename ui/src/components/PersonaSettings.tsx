@@ -3,7 +3,7 @@ import { api } from "../api";
 import type { System } from "../systems";
 import type { AiProfile, PersonaUpdate } from "../types";
 import { Badge, RoleBadge } from "./Badge";
-import { Block, BUTTON, Card, Empty, FIELD, Labeled, LoadError, Row, Segmented } from "./SettingsParts";
+import { Block, BUTTON, Card, count, Empty, FIELD, Labeled, LoadError, Row, SAVE_KEYS, Segmented, useSaveShortcut } from "./SettingsParts";
 
 const ROLES = ["총괄 지휘", "홈서버 집사", "코드 구현", "코드 리뷰", "리서치", "문서 정리"];
 /** What the editor of an AI changes. The memory is the server's, edited on its own. */
@@ -15,11 +15,9 @@ const PERMISSIONS = [
   ["auto_approve", "전체 액세스"],
 ] as const;
 
-const count = new Intl.NumberFormat("ko");
 /** A memory is sent whole on every turn, so the server keeps it small. */
 const MAX_MEMORY = 8 * 1024;
 const bytes = (text: string) => new TextEncoder().encode(text).length;
-const SAVE_KEYS = /Mac/.test(navigator.userAgent) ? "⌘S" : "Ctrl+S";
 
 /** Only the fields that differ from what the server has stored. */
 type Draft = Partial<PersonaUpdate>;
@@ -328,18 +326,7 @@ function Editor({ profile, loaded = {}, draft = {}, online, active, onDraft, onR
     }
   };
 
-  useEffect(() => {
-    if (!active) return;
-    const onKey = (e: KeyboardEvent) => {
-      // By its place on the keyboard too: Korean input turns the letter into ㄴ.
-      const isS = e.code === "KeyS" || e.key.toLowerCase() === "s";
-      if (!isS || !(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
-      e.preventDefault();
-      if (!e.repeat) void save();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  });
+  useSaveShortcut(active, () => void save());
 
   if (!stored || !value) {
     // Never an empty form: saving one would erase what is on the server.

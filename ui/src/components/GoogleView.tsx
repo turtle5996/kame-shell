@@ -3,6 +3,7 @@ import { api } from "../api";
 import {
   buildEventRequest,
   buildMonthGrid,
+  dayFormat,
   eventDay,
   eventFormDefaults,
   eventsForDay,
@@ -14,6 +15,7 @@ import {
 import type { GoogleAccount, GoogleEvent, GoogleReply } from "../types";
 import { DrivePane } from "./GoogleDrive";
 import { MailPane } from "./GoogleMail";
+import { DayButtons } from "./GoogleSelection";
 import { openExternal } from "./Markdown";
 import { BUTTON, Empty, FIELD, Labeled, LoadError, OutcomeText, PRIMARY, useJob } from "./SettingsParts";
 
@@ -24,19 +26,6 @@ const TABS: readonly { id: Tab; label: string }[] = [
   { id: "mail", label: "메일" },
   { id: "drive", label: "드라이브" },
 ];
-
-const DAYS = [
-  [1, "오늘"],
-  [7, "7일"],
-  [30, "30일"],
-] as const;
-
-const dayFormat = new Intl.DateTimeFormat("ko", {
-  month: "long",
-  day: "numeric",
-  weekday: "short",
-  timeZone: "UTC",
-});
 
 function formatEventDay(day: string): string {
   const ms = Date.parse(day);
@@ -409,17 +398,7 @@ function CalendarPane({ online }: { online: boolean }) {
           </div>
         ) : (
           <div className="flex gap-1.5">
-            {DAYS.map(([n, label]) => (
-              <button
-                key={n}
-                type="button"
-                aria-pressed={days === n}
-                onClick={() => setDays(n)}
-                className={`${BUTTON} ${days === n ? "border-shell/70 text-shell" : ""}`}
-              >
-                {label}
-              </button>
-            ))}
+            <DayButtons days={days} onChange={setDays} />
           </div>
         )}
         <form

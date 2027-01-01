@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useWidthDrag } from "../useWidthDrag";
 
 interface Props {
   /** Where the width is kept in `localStorage`. */
@@ -45,41 +46,14 @@ export function SplitPane({ storageKey, left, right, defaultWidth = 340, minWidt
       // Without storage it lasts until the view closes.
     }
   };
-  const choose = (next: number) => {
-    setPreferred(next);
-    save(next);
-  };
-
-  const [dragging, setDragging] = useState(false);
-  const drag = useRef<{ x: number; from: number; width: number } | null>(null);
-  const startResize = (e: PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return;
-    e.currentTarget.setPointerCapture(e.pointerId);
-    drag.current = { x: e.clientX, from: width, width };
-    setDragging(true);
-    onDraggingChange?.(true);
-  };
-  const resize = (e: PointerEvent<HTMLDivElement>) => {
-    if (!drag.current) return;
-    const next = clamp(drag.current.from + e.clientX - drag.current.x);
-    if (next === drag.current.width) return;
-    drag.current.width = next;
-    setPreferred(next);
-  };
-  const endResize = () => {
-    const done = drag.current;
-    if (!done) return;
-    drag.current = null;
-    setDragging(false);
-    onDraggingChange?.(false);
-    if (done.width !== done.from) save(done.width);
-  };
-  const onResizeKey = (e: KeyboardEvent) => {
-    const step = { ArrowLeft: -24, ArrowRight: 24 }[e.key];
-    if (!step) return;
-    e.preventDefault();
-    choose(clamp(width + step));
-  };
+  const { dragging, choose, end, handlers } = useWidthDrag({
+    width,
+    direction: 1,
+    clamp,
+    onPreview: setPreferred,
+    onSave: save,
+    onDraggingChange,
+  });
 
   return (
     <div
@@ -99,13 +73,9 @@ export function SplitPane({ storageKey, left, right, defaultWidth = 340, minWidt
         aria-valuemax={max}
         tabIndex={0}
         title="드래그하여 너비 조절 · 더블클릭하면 기본 너비"
-        onPointerDown={startResize}
-        onPointerMove={resize}
-        onPointerUp={endResize}
-        onPointerCancel={endResize}
-        onLostPointerCapture={endResize}
+        {...handlers}
+        onLostPointerCapture={end}
         onDoubleClick={() => choose(defaultWidth)}
-        onKeyDown={onResizeKey}
         className="group relative z-10 -mx-1 hidden w-2 shrink-0 cursor-ew-resize touch-none justify-center select-none md:flex"
       >
         <span

@@ -1,3 +1,4 @@
+import { blobToBase64 } from "./api";
 import type { LiveFileItem } from "./types";
 
 export const MAX_LIVE_FILE_BYTES = 100 * 1024 * 1024;
@@ -38,19 +39,11 @@ export interface LiveImage {
 
 const base64Of = (url: string) => url.slice(url.indexOf(",") + 1);
 
-const readBase64 = (blob: Blob) =>
-  new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(base64Of(reader.result as string));
-    reader.onerror = () => reject(new Error("이미지를 읽지 못했습니다."));
-    reader.readAsDataURL(blob);
-  });
-
 /** A picture as a call can take it, made smaller if needed; null if it cannot be shown. */
 export async function toLiveImage(blob: Blob, mimeType: string): Promise<LiveImage | null> {
   if (blob.size > MAX_LIVE_FILE_BYTES) return null;
   if (INLINE_IMAGES.has(mimeType) && (blob.size * 4) / 3 <= MAX_INLINE_BASE64) {
-    return { imageBase64: await readBase64(blob), mimeType };
+    return { imageBase64: await blobToBase64(blob, "이미지를 읽지 못했습니다."), mimeType };
   }
   const url = URL.createObjectURL(blob);
   try {

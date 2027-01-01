@@ -376,13 +376,16 @@ export async function findSession(id: string): Promise<Session | undefined> {
 
 const MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024;
 
-export function readBase64(file: Blob, name: string): Promise<string> {
+export const readBase64 = (file: Blob, name: string) => blobToBase64(file, `'${name}' 파일을 읽지 못했습니다.`);
+
+/** Fails with `problem` as its message. */
+export function blobToBase64(blob: Blob, problem: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     // A data URL: everything after the comma is the content.
     reader.onload = () => resolve((reader.result as string).split(",")[1] ?? "");
-    reader.onerror = () => reject(new Error(`'${name}' 파일을 읽지 못했습니다.`));
-    reader.readAsDataURL(file);
+    reader.onerror = () => reject(new Error(problem));
+    reader.readAsDataURL(blob);
   });
 }
 
@@ -479,30 +482,30 @@ async function musicRequest<T>(server: MusicServer | LiveCallServer = "auto", me
   return request<T>(target, method, path, body);
 }
 
-export const resolveMusicTrack = (query: string, server?: MusicServer | LiveCallServer) =>
+const resolveMusicTrack = (query: string, server?: MusicServer | LiveCallServer) =>
   musicRequest<ResolvedMusicTrack>(server, "POST", "/voice/live/music/resolve", { query });
 
-export const recommendNextMusicTrack = (
+const recommendNextMusicTrack = (
   body: { url?: string; title?: string; channel?: string; exclude_urls?: string[] },
   server?: MusicServer | LiveCallServer,
 ) => musicRequest<ResolvedMusicTrack>(server, "POST", "/voice/live/music/next-recommended", body);
 
-export const listMusicPlaylists = (server?: MusicServer | LiveCallServer) =>
+const listMusicPlaylists = (server?: MusicServer | LiveCallServer) =>
   musicRequest<MusicPlaylist[]>(server, "GET", playlistsPath);
 
-export const createMusicPlaylist = (name: string, server?: MusicServer | LiveCallServer) =>
+const createMusicPlaylist = (name: string, server?: MusicServer | LiveCallServer) =>
   musicRequest<MusicPlaylist>(server, "POST", playlistsPath, { name });
 
-export const deleteMusicPlaylist = (id: string, server?: MusicServer | LiveCallServer) =>
+const deleteMusicPlaylist = (id: string, server?: MusicServer | LiveCallServer) =>
   musicRequest<void>(server, "DELETE", playlistPath(id));
 
-export const addMusicPlaylistTrack = (
+const addMusicPlaylistTrack = (
   playlistId: string,
   body: { query: string; title?: string; channel?: string | null; duration_secs?: number | null },
   server?: MusicServer | LiveCallServer,
 ) => musicRequest<MusicPlaylistTrack>(server, "POST", `${playlistPath(playlistId)}/tracks`, body);
 
-export const deleteMusicPlaylistTrack = (playlistId: string, trackId: string, server?: MusicServer | LiveCallServer) =>
+const deleteMusicPlaylistTrack = (playlistId: string, trackId: string, server?: MusicServer | LiveCallServer) =>
   musicRequest<void>(server, "DELETE", `${playlistPath(playlistId)}/tracks/${encodeURIComponent(trackId)}`);
 
 export const api = {

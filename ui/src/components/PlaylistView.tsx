@@ -3,8 +3,8 @@ import { api } from "../api";
 import { usePreferences } from "../preferences";
 import type { MusicPlaylist } from "../types";
 import { useLiveVoiceContext } from "../useLiveVoice";
+import { MUSIC_BUTTON } from "./LiveMusicControls";
 
-const button = "shrink-0 rounded-lg border border-line px-2 py-1 hover:bg-line disabled:opacity-40";
 const field = "min-w-0 flex-1 rounded-lg border border-line bg-ink px-2 py-1.5";
 
 export default function PlaylistView({ onBack }: { onBack: () => void }) {
@@ -79,7 +79,7 @@ export default function PlaylistView({ onBack }: { onBack: () => void }) {
           }}>
             <input className={field} aria-label="바로 재생할 곡" placeholder="유튜브 주소 또는 곡명·가수"
               value={playQuery} onChange={(e) => setPlayQuery(e.target.value)} />
-            <button className={`${button} text-shell`} disabled={!playQuery.trim()}>곡 바로 재생</button>
+            <button className={`${MUSIC_BUTTON} text-shell`} disabled={!playQuery.trim()}>곡 바로 재생</button>
           </form>
           {live.musicLoading && <p role="status" className="text-muted">곡을 불러오는 중…</p>}
           {live.musicError && <p role="alert" className="text-danger">{live.musicError}</p>}
@@ -100,8 +100,8 @@ export default function PlaylistView({ onBack }: { onBack: () => void }) {
                 }}>
                   <input className={field} aria-label="재생목록 이름" placeholder="새 재생목록 이름"
                     value={name} onChange={(e) => setName(e.target.value)} />
-                  <button className={button} disabled={!name.trim()}>만들기</button>
-                  {list && <button type="button" className={button} onClick={() => setCreating(false)}>취소</button>}
+                  <button className={MUSIC_BUTTON} disabled={!name.trim()}>만들기</button>
+                  {list && <button type="button" className={MUSIC_BUTTON} onClick={() => setCreating(false)}>취소</button>}
                 </form>
               ) : (
                 <>
@@ -110,14 +110,14 @@ export default function PlaylistView({ onBack }: { onBack: () => void }) {
                       onChange={(e) => { setSelected(e.target.value); setDeleting(false); }}>
                       {lists.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
                     </select>
-                    <button type="button" className={button} onClick={() => { setCreating(true); setDeleting(false); }}>새 목록</button>
-                    <button type="button" className={`${button} text-danger`} onClick={() => setDeleting(!deleting)}>삭제</button>
+                    <button type="button" className={MUSIC_BUTTON} onClick={() => { setCreating(true); setDeleting(false); }}>새 목록</button>
+                    <button type="button" className={`${MUSIC_BUTTON} text-danger`} onClick={() => setDeleting(!deleting)}>삭제</button>
                   </div>
                   {deleting && (
                     <div className="flex items-center gap-1">
                       <span className="mr-auto">목록을 삭제할까요?</span>
-                      <button type="button" className={button} onClick={() => setDeleting(false)}>취소</button>
-                      <button type="button" className={`${button} text-danger`} onClick={() => void run(async () => {
+                      <button type="button" className={MUSIC_BUTTON} onClick={() => setDeleting(false)}>취소</button>
+                      <button type="button" className={`${MUSIC_BUTTON} text-danger`} onClick={() => void run(async () => {
                         await api.deleteMusicPlaylist(list.id, server);
                         setDeleting(false);
                         await refresh();
@@ -126,9 +126,9 @@ export default function PlaylistView({ onBack }: { onBack: () => void }) {
                   )}
                   <div className="flex items-center gap-1">
                     <span className="mr-auto text-muted">{list.tracks.length}곡</span>
-                    <button type="button" className={`${button} text-shell`} disabled={!list.tracks.length}
+                    <button type="button" className={`${MUSIC_BUTTON} text-shell`} disabled={!list.tracks.length}
                       onClick={() => live.playPlaylist(list.id)}>전체 재생</button>
-                    <button type="button" className={button} disabled={!list.tracks.length}
+                    <button type="button" className={MUSIC_BUTTON} disabled={!list.tracks.length}
                       onClick={() => live.playPlaylist(list.id, true)}>셔플 재생</button>
                   </div>
                   <form className="flex gap-1" onSubmit={(e) => {
@@ -142,7 +142,7 @@ export default function PlaylistView({ onBack }: { onBack: () => void }) {
                   }}>
                     <input className={field} aria-label="추가할 곡" placeholder="유튜브 주소 또는 곡명·가수"
                       value={query} onChange={(e) => setQuery(e.target.value)} />
-                    <button className={button} disabled={!query.trim()}>곡 추가</button>
+                    <button className={MUSIC_BUTTON} disabled={!query.trim()}>곡 추가</button>
                   </form>
                   {!list.tracks.length && <p className="py-6 text-center text-muted">첫 곡을 추가해 보세요.</p>}
                   <ol className="divide-y divide-line overflow-y-auto">

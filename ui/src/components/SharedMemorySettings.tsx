@@ -1,10 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import type { SharedMemory } from "../types";
-import { BUTTON, Card, formatTime, LoadError, OutcomeText, Row, useJob } from "./SettingsParts";
+import { BUTTON, Card, count, formatTime, LoadError, OutcomeText, Row, SAVE_KEYS, useJob, useSaveShortcut } from "./SettingsParts";
 
-const count = new Intl.NumberFormat("ko");
-const SAVE_KEYS = /Mac/.test(navigator.userAgent) ? "⌘S" : "Ctrl+S";
 const PLACEHOLDER = `예:
 - 항상 한국어로 답하기
 - 커밋하기 전에 테스트 실행하기`;
@@ -70,17 +68,8 @@ export function SharedMemorySettings({ online, active }: Props) {
       };
     });
 
-  useEffect(() => {
-    if (!active) return;
-    const onKey = (e: KeyboardEvent) => {
-      // By its place on the keyboard too: Korean input turns the letter into ㄴ.
-      const isS = e.code === "KeyS" || e.key.toLowerCase() === "s";
-      if (!isS || !(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
-      e.preventDefault();
-      if (!e.repeat && canSave) void save();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+  useSaveShortcut(active, () => {
+    if (canSave) void save();
   });
 
   if (!stored) {

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { api } from "../api";
-import { diffRuns, type DiffKind } from "../diff";
+import { DIFF_STYLES, diffRuns } from "../diff";
 import type { CheckpointInfo } from "../types";
 import { formatTime, OutcomeText, useJob } from "./SettingsParts";
 
@@ -201,14 +201,6 @@ export function CheckpointPanel({ projectId, worktreeId, revision, onRestored }:
     </section>
   );
 }
-
-const DIFF_STYLES: Record<DiffKind, string> = {
-  meta: "text-muted",
-  hunk: "bg-cyan-400/10 text-cyan-300/80",
-  add: "bg-shell/15 text-shell",
-  remove: "bg-danger/15 text-danger",
-  context: "",
-};
 
 interface DiffProps {
   projectId: string;

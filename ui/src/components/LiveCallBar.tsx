@@ -1,5 +1,5 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { LIVE_NAMES } from "../liveAudio";
 import { formatShortcut } from "../overlayProtocol";
 import { MAX_AUDIO_GAIN, setPreferences, usePreferences } from "../preferences";
@@ -88,11 +88,12 @@ function GripIcon() {
   );
 }
 
-function CollapseIcon() {
+/** Bolder than those of `Icons.tsx`. */
+function LineIcon({ size = 14, children }: { size?: number; children: ReactNode }) {
   return (
     <svg
-      width="14"
-      height="14"
+      width={size}
+      height={size}
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
@@ -102,91 +103,55 @@ function CollapseIcon() {
       aria-hidden
       className="shrink-0"
     >
-      <path d="M5 12h14" />
+      {children}
     </svg>
+  );
+}
+
+function CollapseIcon() {
+  return (
+    <LineIcon>
+      <path d="M5 12h14" />
+    </LineIcon>
   );
 }
 
 function ExpandIcon() {
   return (
-    <svg
-      width="14"
-      height="14"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden
-      className="shrink-0"
-    >
+    <LineIcon>
       <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" />
-    </svg>
+    </LineIcon>
   );
 }
 
 function OverlayIcon() {
   return (
-    <svg
-      width="14"
-      height="14"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden
-      className="shrink-0"
-    >
+    <LineIcon>
       <rect x="3" y="4" width="18" height="14" rx="2" />
       <rect x="11" y="10" width="8" height="6" rx="1" fill="currentColor" fillOpacity="0.25" />
-    </svg>
+    </LineIcon>
   );
 }
 
 function PinIcon() {
   return (
-    <svg
-      width="13"
-      height="13"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden
-      className="shrink-0"
-    >
+    <LineIcon size={13}>
       <path d="M12 17v5" />
       <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
-    </svg>
+    </LineIcon>
   );
 }
 
 function MoveIcon() {
   return (
-    <svg
-      width="13"
-      height="13"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden
-      className="shrink-0"
-    >
+    <LineIcon size={13}>
       <path d="m5 9-3 3 3 3" />
       <path d="m9 5 3-3 3 3" />
       <path d="m15 19-3 3-3-3" />
       <path d="m19 9 3 3-3 3" />
       <path d="M2 12h20" />
       <path d="M12 2v20" />
-    </svg>
+    </LineIcon>
   );
 }
 
@@ -225,18 +190,7 @@ function Meter({ levels }: { levels: LiveVoice["levels"] }) {
 
 function VolumeIcon({ muted }: { muted?: boolean }) {
   return (
-    <svg
-      width="14"
-      height="14"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden
-      className="shrink-0"
-    >
+    <LineIcon>
       <path d="M11 5 6 9H2v6h4l5 4V5Z" />
       {muted ? (
         <path d="m22 9-6 6M16 9l6 6" />
@@ -246,7 +200,7 @@ function VolumeIcon({ muted }: { muted?: boolean }) {
           <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
         </>
       )}
-    </svg>
+    </LineIcon>
   );
 }
 

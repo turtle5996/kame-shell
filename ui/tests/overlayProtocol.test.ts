@@ -118,14 +118,3 @@ test("scaleFromDrag handles both top-left and bottom-right grips", async () => {
   assert.equal(scaleFromDrag("top-left", 1, 500, 500, base, 0.5, 10), 0.5);
   assert.equal(scaleFromDrag("top-left", 9.5, -500, -500, base, 0.5, 10), 10);
 });
-
-test("cooldown lets one call through per period", async () => {
-  const { cooldown } = await import("../src/overlayProtocol.ts");
-  let now = 0;
-  const may = cooldown(6000, () => now);
-  assert.equal(may(), true);
-  now = 5999;
-  assert.equal(may(), false);
-  now = 6000;
-  assert.equal(may(), true);
-});

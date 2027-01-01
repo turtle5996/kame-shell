@@ -41,7 +41,7 @@ export function groupProjects(projects: readonly Project[]): ProjectGroup[] {
 }
 
 /** Why projects of the same name are shown apart; undefined when the name is not shared. */
-export function namesakeNote(group: ProjectGroup, all: readonly ProjectGroup[]): string | undefined {
+function namesakeNote(group: ProjectGroup, all: readonly ProjectGroup[]): string | undefined {
   const name = group.members[0]?.name;
   if (all.filter((g) => g.members[0]?.name === name).length < 2) return undefined;
   return group.members[0]?.repo_id

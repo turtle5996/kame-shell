@@ -4,7 +4,7 @@ import { useEffect, useRef } from "react";
 export const MIN_FONT_SCALE = 80;
 export const MAX_FONT_SCALE = 150;
 export const DEFAULT_FONT_SCALE = 100;
-export const FONT_SCALE_STEP = 10;
+const FONT_SCALE_STEP = 10;
 
 const ROOT_PX = 16;
 

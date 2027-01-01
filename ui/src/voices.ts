@@ -66,7 +66,7 @@ export function sortVoices(voices: VoiceInfo[]): VoiceInfo[] {
 
 const MAX_LIVE_VOICE_AGE = 40;
 
-export function liveVoiceAge(description?: string | null): number | null {
+function liveVoiceAge(description?: string | null): number | null {
   const match = /\b(\d+)-year-old\b/.exec(description ?? "");
   return match ? Number(match[1]) : null;
 }

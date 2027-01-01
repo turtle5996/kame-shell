@@ -18,7 +18,7 @@ function stripActions(text: string): string {
 }
 
 /** The same rules as the server's: code stays on the screen, only prose is read out. */
-export function cleanForSpeech(markdown: string): string {
+function cleanForSpeech(markdown: string): string {
   return stripActions(markdown.replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1"))
     .replace(/https?:\/\/[^\s)>\]]+/g, "")
     .replace(/^[ \t]*(?:#{1,6}|>|[-*+])[ \t]+/gm, "")

@@ -80,7 +80,6 @@ const turns = new Map<string, Turn>();
 const turnListeners = new Map<string, Set<(delta: boolean) => void>>();
 let lastSeq = 0;
 
-export const getLiveTurn = (sessionId: string): Turn | undefined => turns.get(sessionId);
 
 function subscribeTurn(sessionId: string, listener: (delta: boolean) => void) {
   let set = turnListeners.get(sessionId);
@@ -331,7 +330,7 @@ const queues = new Map<string, Queued[]>();
 const clearedAts = new Map<string, string>();
 let queuedSeq = 0;
 
-export const queueKey = (profileId: string, projectId: string | null, worktreeId: string | null) =>
+const queueKey = (profileId: string, projectId: string | null, worktreeId: string | null) =>
   `${profileId}\n${projectId ? workspaceKey(projectId, worktreeId) : ""}`;
 
 /** Moves the queued message with `id` to the front, preserving the order of the rest. */

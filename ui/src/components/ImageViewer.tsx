@@ -367,6 +367,26 @@ export function ZoomableImage({
   );
 }
 
+const DOWNLOAD_TEXT = { idle: "다운로드", saving: "저장 중…", saved: "저장됨", error: "실패" };
+
+/** Saves what a viewer shows, with the text of the button for it. */
+export function useDownload(url: string | undefined, name: string) {
+  const [status, setStatus] = useState<keyof typeof DOWNLOAD_TEXT>("idle");
+  const save = async () => {
+    if (!url || status === "saving") return;
+    setStatus("saving");
+    try {
+      await downloadFile(url, name);
+      setStatus("saved");
+      setTimeout(() => setStatus("idle"), 2000);
+    } catch {
+      setStatus("error");
+      setTimeout(() => setStatus("idle"), 2500);
+    }
+  };
+  return { save, text: DOWNLOAD_TEXT[status] };
+}
+
 /** Full-screen modal viewer for chat/markdown images with zoom, pan, fit, and download. */
 export function ImageLightboxModal({
   src,
@@ -382,25 +402,12 @@ export function ImageLightboxModal({
   onClose: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const [status, setStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
+  const download = useDownload(downloadUrl, downloadName || label || "image");
 
   useEffect(() => {
     const el = dialog.current;
     if (el && !el.open) el.showModal();
   }, []);
-
-  const save = async () => {
-    if (!downloadUrl || status === "saving") return;
-    setStatus("saving");
-    try {
-      await downloadFile(downloadUrl, downloadName || label || "image");
-      setStatus("saved");
-      setTimeout(() => setStatus("idle"), 2000);
-    } catch {
-      setStatus("error");
-      setTimeout(() => setStatus("idle"), 2500);
-    }
-  };
 
   return (
     <dialog
@@ -431,18 +438,10 @@ export function ImageLightboxModal({
                 aria-label="다운로드"
                 title="다운로드 폴더에 저장"
                 className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line bg-raised/90 px-2.5 text-xs text-text backdrop-blur hover:bg-raised"
-                onClick={() => void save()}
+                onClick={() => void download.save()}
               >
                 <DownloadIcon size={14} />
-                <span>
-                  {status === "saving"
-                    ? "저장 중…"
-                    : status === "saved"
-                      ? "저장됨"
-                      : status === "error"
-                        ? "실패"
-                        : "다운로드"}
-                </span>
+                <span>{download.text}</span>
               </button>
             )}
             <button

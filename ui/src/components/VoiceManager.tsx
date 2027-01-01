@@ -1,5 +1,5 @@
 import { type ChangeEvent, type DragEvent, useEffect, useMemo, useRef, useState } from "react";
-import { api } from "../api";
+import { api, blobToBase64 } from "../api";
 import type { VoiceInfo } from "../types";
 import { playThroughSpeaker } from "../useVoice";
 import { isKorean } from "../voices";
@@ -50,19 +50,6 @@ const formatLang = (code: string) => LANG_LABELS[code.toLowerCase()] ?? (code ||
 
 const formatSeconds = (sec: number) =>
   `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
-
-function fileToBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = String(reader.result ?? "");
-      const idx = result.indexOf(",");
-      resolve(idx >= 0 ? result.slice(idx + 1) : result);
-    };
-    reader.onerror = () => reject(new Error("오디오 파일을 읽지 못했습니다."));
-    reader.readAsDataURL(blob);
-  });
-}
 
 interface Props {
   voices: VoiceInfo[];
@@ -237,7 +224,7 @@ export function VoiceManager({
   const submitClone = () => {
     if (!sampleBlob || !cloneName.trim()) return;
     void cloning.run("clone", async () => {
-      const audio_base64 = await fileToBase64(sampleBlob);
+      const audio_base64 = await blobToBase64(sampleBlob, "오디오 파일을 읽지 못했습니다.");
       const res = await api.cloneVoice({
         name: cloneName.trim(),
         audio_base64,

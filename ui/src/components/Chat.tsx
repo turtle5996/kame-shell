@@ -12,6 +12,7 @@ import type { Attachment, Message, WorkerInfo } from "../types";
 import { replyDuration, useSessionTurns, type Chat } from "../useChat";
 import { isImage } from "../useAttachments";
 import { formatDispatchPrompt, mergeChatTimeline, useDispatches, type Dispatch } from "../useDispatches";
+import { useFollowedLog } from "../useFollowedLog";
 import { useLiveVoiceContext } from "../useLiveVoice";
 import { useVoiceContext } from "../useVoice";
 import { formatElapsed, usePermissions, useWorkerChecks } from "../useWorkers";
@@ -220,8 +221,7 @@ interface LogProps {
 export function MessageLog(props: LogProps) {
   const { chat, color, intro, visible = true, projectId, nodeId, className, onReset, onOpenPersona, onOpenLink, onOpenWorker } = props;
   const { messages, partial, busy, startedAt, durations, error, ready } = chat;
-  const log = useRef<HTMLDivElement>(null);
-  const content = useRef<HTMLDivElement>(null);
+  const { log, content, following, follow, onScroll } = useFollowedLog();
 
   /** Remembered, so that a new conversation still shows them before it has its session. */
   const [sessionProject, setSessionProject] = useState<string | null>();
@@ -274,23 +274,11 @@ export function MessageLog(props: LogProps) {
   }, [firstId]);
 
   // Follow the reply unless the user has scrolled up to read.
-  const following = useRef(true);
   const asked = messages.at(-1)?.role === "user";
   useLayoutEffect(() => {
     if (asked) following.current = true;
   }, [asked]);
-  const follow = () => {
-    const el = log.current;
-    if (el && following.current) el.scrollTop = el.scrollHeight;
-  };
   useLayoutEffect(follow, [messages, partial, busy, error, chat.compacting, visible, dispatches, liveDispatchText]);
-  // Cards at the end come, go and unfold on their own.
-  useEffect(() => {
-    if (!content.current) return;
-    const observer = new ResizeObserver(follow);
-    observer.observe(content.current);
-    return () => observer.disconnect();
-  }, []);
 
   const [menu, setMenu] = useState<MenuState>();
   const [copyFailed, setCopyFailed] = useState(false);
@@ -349,12 +337,7 @@ export function MessageLog(props: LogProps) {
         className="selectable min-h-0 flex-1 overflow-y-auto"
         // Images take up room only once they have loaded.
         onLoadCapture={follow}
-        onScroll={(e) => {
-          const el = e.currentTarget;
-          // Hidden, it has no size that would tell where the reader is.
-          if (el.clientHeight === 0) return;
-          following.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
-        }}
+        onScroll={onScroll}
       >
         <div ref={content} className={`flex flex-col ${className}`}>
           {ready && timeline.length === 0 && !error && <p className="text-muted">{intro}</p>}

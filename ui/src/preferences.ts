@@ -86,8 +86,8 @@ export const POINTER_SHAPES: readonly PointerShape[] = ["arrow", "clover", "dot"
 
 export const MIN_VOLUME = 0.1;
 export const MAX_AUDIO_GAIN = 2;
-export const DEFAULT_OVERLAY_OPACITY = 0.9;
-export const DEFAULT_OVERLAY_SCALE = 1.2;
+const DEFAULT_OVERLAY_OPACITY = 0.9;
+const DEFAULT_OVERLAY_SCALE = 1.2;
 export const MIN_OVERLAY_SCALE = 0.5;
 export const MAX_OVERLAY_SCALE = 10;
 
@@ -97,7 +97,7 @@ export function clampOverlayScale(value: unknown, fallback = DEFAULT_OVERLAY_SCA
     : fallback;
 }
 
-export function clampOverlayOpacity(value: unknown, fallback = DEFAULT_OVERLAY_OPACITY): number {
+function clampOverlayOpacity(value: unknown, fallback = DEFAULT_OVERLAY_OPACITY): number {
   return typeof value === "number" && Number.isFinite(value)
     ? Math.min(1, Math.max(0, value))
     : fallback;
@@ -111,7 +111,7 @@ function musicDuckingMode(value: unknown): MusicDuckingMode {
   return value === "ai_only" || value === "off" ? value : "smart";
 }
 
-export function clampAudioGain(value: unknown, fallback = 1): number {
+function clampAudioGain(value: unknown, fallback = 1): number {
   return typeof value === "number" && Number.isFinite(value)
     ? Math.min(MAX_AUDIO_GAIN, Math.max(0, value))
     : fallback;

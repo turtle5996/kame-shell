@@ -1,5 +1,13 @@
 export type DiffKind = "meta" | "hunk" | "add" | "remove" | "context";
 
+export const DIFF_STYLES: Record<DiffKind, string> = {
+  meta: "text-muted",
+  hunk: "bg-cyan-400/10 text-cyan-300/80",
+  add: "bg-shell/15 text-shell",
+  remove: "bg-danger/15 text-danger",
+  context: "",
+};
+
 /** Adjacent lines of one kind share a run, which keeps large diffs cheap to draw. */
 export function diffRuns(text: string): { kind: DiffKind; lines: string[] }[] {
   const runs: { kind: DiffKind; lines: string[] }[] = [];

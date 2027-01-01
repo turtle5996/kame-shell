@@ -12,7 +12,7 @@ import {
 import type { GoogleMail, GoogleMailAttachment } from "../types";
 import { BlobDownload } from "./BlobDownload";
 import { ArchiveIcon, InboxIcon, RestoreIcon, StarIcon, TrashIcon } from "./Icons";
-import { EmptyTrashBar, SelectionBar, toggled } from "./GoogleSelection";
+import { ActionErrorBar, EmptyTrashBar, ReconnectBar, SelectionBar, toggled } from "./GoogleSelection";
 import { ImageLightboxModal } from "./ImageViewer";
 import { MailHtml } from "./MailHtml";
 import { openExternal } from "./Markdown";
@@ -340,21 +340,12 @@ export function MailPane({ online, canModify, canDelete, onOpenSettings }: MailP
         </button>
       </div>
       {!canModify && (
-        <div className="flex items-center justify-between gap-2 border-b border-line bg-raised/60 px-4 py-1.5 text-xs text-muted">
-          <span>별표·보관함·휴지통 기능을 사용하려면 계정 설정에서 Google을 다시 연결해 주세요.</span>
-          <button type="button" onClick={onOpenSettings} className={BUTTON}>
-            계정 설정
-          </button>
-        </div>
+        <ReconnectBar
+          text="별표·보관함·휴지통 기능을 사용하려면 계정 설정에서 Google을 다시 연결해 주세요."
+          onOpenSettings={onOpenSettings}
+        />
       )}
-      {actionError && (
-        <div className="flex items-center justify-between gap-2 border-b border-danger/30 bg-danger/10 px-4 py-1.5 text-xs text-danger">
-          <span>{actionError}</span>
-          <button type="button" onClick={() => setActionError("")} className="hover:underline">
-            닫기
-          </button>
-        </div>
-      )}
+      {actionError && <ActionErrorBar error={actionError} onClose={() => setActionError("")} />}
 
       {inTrash && (
         <EmptyTrashBar
