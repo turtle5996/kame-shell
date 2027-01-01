@@ -203,16 +203,53 @@ test('the API is asked with the token', async (t) => {
 });
 
 function testMixer(t) {
-  t.mock.timers.enable({ apis: ['setInterval'] });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
   const onMusicEnded = t.mock.fn();
   const mixer = lib.createAudioMixer({
+    nowNs: () => BigInt(Date.now()) * 1_000_000n,
     onMusicEnded,
     onStart: (stream) => stream.on('data', () => {}),
   });
   t.after(() => mixer.resetAll());
   mixer.setMusicActive(true);
-  return { mixer, ended: () => onMusicEnded.mock.callCount(), tick: (ms) => t.mock.timers.tick(ms) };
+  const tick = (ms) => {
+    for (let elapsed = 0; elapsed < ms; elapsed += 20) {
+      t.mock.timers.tick(Math.min(20, ms - elapsed));
+    }
+  };
+  return { mixer, ended: () => onMusicEnded.mock.callCount(), tick };
 }
+
+test('music buffers four frames at startup and after an underrun', (t) => {
+  const { mixer, tick } = testMixer(t);
+  mixer.pushMusic(Buffer.alloc(3 * 3840));
+  tick(60);
+  assert.equal(mixer.musicBufferedBytes, 3 * 3840);
+  mixer.pushMusic(Buffer.alloc(3840 + 4));
+  tick(100);
+  assert.equal(mixer.musicBufferedBytes, 4);
+  mixer.pushMusic(Buffer.alloc(3840));
+  tick(20);
+  assert.equal(mixer.musicBufferedBytes, 3844);
+  mixer.pushMusic(Buffer.alloc(3 * 3840));
+  tick(20);
+  assert.equal(mixer.musicBufferedBytes, 3 * 3840 + 4);
+});
+
+test('late ticks retain the original deadline and long stalls emit at most two frames', (t) => {
+  const { mixer, tick } = testMixer(t);
+  mixer.pushMusic(Buffer.alloc(10 * 3840));
+  t.mock.timers.tick(27);
+  tick(12);
+  assert.equal(mixer.musicBufferedBytes, 9 * 3840);
+  tick(1);
+  assert.equal(mixer.musicBufferedBytes, 8 * 3840);
+  t.mock.timers.tick(1000);
+  tick(19);
+  assert.equal(mixer.musicBufferedBytes, 6 * 3840);
+  tick(1);
+  assert.equal(mixer.musicBufferedBytes, 5 * 3840);
+});
 
 test('music ends once after HTTP EOF and the last buffered frame, even with voice', (t) => {
   const { mixer, ended, tick } = testMixer(t);
@@ -236,6 +273,8 @@ test('temporary underrun waits for EOF and manual stop never reports ended', (t)
   tick(200);
   assert.equal(ended(), 0);
   mixer.setMusicActive(false);
+  assert.equal(ended(), 0);
+  tick(20);
   assert.equal(ended(), 1);
   for (const stop of [mixer.clearMusic, mixer.resetAll]) {
     mixer.setMusicActive(true);

@@ -15,10 +15,11 @@ export const LIVE_PREBUFFER_FLUSH_MS = 160;
 
 const FACTOR = DISCORD_RATE / SPEECH_RATE;
 const BYTES_PER_FRAME = 4;
-const FRAME_MS = 20;
+const FRAME_NS = 20_000_000n;
 const MUSIC_HIGH_WATER = 576 * 1024;
 const MUSIC_LOW_WATER = 192 * 1024;
 const FRAME_BYTES = (DISCORD_RATE / 50) * BYTES_PER_FRAME;
+const MUSIC_PREBUFFER_BYTES = 4 * FRAME_BYTES;
 const AGC_TARGET_RMS = 0.12;
 const AGC_NOISE_FLOOR = 0.002;
 const AGC_MIN_GAIN = 0.5;
@@ -279,6 +280,7 @@ export function createAudioMixer({
   prebufferMs = LIVE_PREBUFFER_MS,
   duckLevel = 0.22,
   initialMusicVolume = 0.6,
+  nowNs = process.hrtime.bigint,
 }) {
   const prebufferBytes = Math.ceil((prebufferMs / 1000) * DISCORD_RATE * BYTES_PER_FRAME);
   const voice = new PcmFifo();
@@ -286,6 +288,7 @@ export function createAudioMixer({
   let stream = null;
   let timer = null;
   let voiceStarted = false;
+  let musicReady = false;
   let musicPaused = false;
   let musicActive = false;
   let musicStarted = false;
@@ -303,7 +306,7 @@ export function createAudioMixer({
 
   const stopStream = () => {
     if (timer) {
-      clearInterval(timer);
+      clearTimeout(timer);
       timer = null;
     }
     voiceStarted = false;
@@ -318,6 +321,7 @@ export function createAudioMixer({
   const finishMusic = () => {
     if (!musicStarted || musicActive || music.bytes !== 0) return;
     musicStarted = false;
+    musicReady = false;
     onMusicEnded?.();
   };
 
@@ -326,6 +330,7 @@ export function createAudioMixer({
     musicActive = false;
     musicStarted = false;
     musicPaused = false;
+    musicReady = false;
     music.clear();
   };
 
@@ -334,7 +339,11 @@ export function createAudioMixer({
     const voiceChunk = voiceStarted ? voice.pull(FRAME_BYTES) : null;
     if (!voiceChunk && voiceStarted && voice.bytes === 0) voiceStarted = false;
 
-    const musicChunk = !musicPaused && music.bytes > 0 ? music.pull(FRAME_BYTES) : null;
+    // Keep partial frames queued until more input arrives, except at EOF.
+    if (music.bytes >= MUSIC_PREBUFFER_BYTES) musicReady = true;
+    if (music.bytes < FRAME_BYTES) musicReady = false;
+    const canDrain = musicActive ? musicReady : music.bytes > 0;
+    const musicChunk = !musicPaused && canDrain ? music.pull(FRAME_BYTES) : null;
     const hasVoice = Boolean(voiceChunk && voiceChunk.length > 0);
     const hasMusic = Boolean(musicChunk && musicChunk.length > 0);
 
@@ -374,8 +383,25 @@ export function createAudioMixer({
 
   const ensureTimer = () => {
     if (timer) return;
-    timer = setInterval(tick, FRAME_MS);
-    timer.unref?.();
+    let deadline = nowNs() + FRAME_NS;
+    const schedule = () => {
+      const delay = Math.ceil(Number(deadline - nowNs()) / 1e6);
+      timer = setTimeout(run, Math.max(1, delay));
+      timer.unref?.();
+    };
+    const run = () => {
+      const current = timer;
+      // Recover one missed frame, then discard any remaining clock debt.
+      for (let i = 0; i < 2 && nowNs() >= deadline; i++) {
+        tick();
+        if (timer !== current) return;
+        deadline += FRAME_NS;
+      }
+      const now = nowNs();
+      if (deadline <= now) deadline = now + FRAME_NS;
+      schedule();
+    };
+    schedule();
   };
 
   return {
@@ -399,6 +425,7 @@ export function createAudioMixer({
       if (!active) {
         pausedSource = null;
         // HTTP EOF may arrive several seconds before the last sample plays.
+        if (!musicPaused && music.bytes > 0) ensureTimer();
         finishMusic();
       }
     },
