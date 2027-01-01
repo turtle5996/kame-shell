@@ -4,9 +4,9 @@ import 'package:file_picker/file_picker.dart';
 import 'package:mime/mime.dart';
 
 /// The most the server takes for one file.
-const int maxLiveFileBytes = 15 * 1024 * 1024;
+const int maxLiveFileBytes = 100 * 1024 * 1024;
 
-const String liveFileTooLargeMessage = '15MB 이하의 파일만 올릴 수 있습니다.';
+const String liveFileTooLargeMessage = '100MB 이하의 파일만 올릴 수 있습니다.';
 
 class PickedLocalFile {
   const PickedLocalFile({

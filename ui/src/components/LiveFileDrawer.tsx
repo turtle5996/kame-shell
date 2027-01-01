@@ -133,7 +133,7 @@ function Drawer({ onClose, live, projects, nodes }: Omit<Props, "open">) {
     for (const file of files) {
       try {
         if (file.size > MAX_LIVE_FILE_BYTES) {
-          throw new Error(`'${file.name}' 파일이 너무 큽니다. 15MB 이하의 파일만 올릴 수 있습니다.`);
+          throw new Error(`'${file.name}' 파일이 너무 큽니다. 100MB 이하의 파일만 올릴 수 있습니다.`);
         }
         const item = await api.uploadLiveFile({
           name: file.name,
@@ -329,7 +329,7 @@ function Drawer({ onClose, live, projects, nodes }: Omit<Props, "open">) {
           <div className="pointer-events-none absolute inset-2 z-10 grid place-items-center rounded-2xl border-2 border-dashed border-shell bg-ink/85 text-shell">
             <p className="text-center">
               여기에 놓아 파일 올리기
-              <span className="mt-1 block text-xs text-muted">파일당 최대 15MB</span>
+              <span className="mt-1 block text-xs text-muted">파일당 최대 100MB</span>
             </p>
           </div>
         )}

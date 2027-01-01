@@ -371,7 +371,7 @@ export async function findSession(id: string): Promise<Session | undefined> {
   return lookup;
 }
 
-const MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024;
+const MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024;
 
 export function readBase64(file: Blob, name: string): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -612,7 +612,7 @@ export const api = {
     ),
   uploadAttachment: async (file: File) => {
     if (file.size > MAX_ATTACHMENT_BYTES) {
-      throw new Error(`'${file.name}' 파일이 너무 큽니다. 15MB 이하의 파일만 첨부할 수 있습니다.`);
+      throw new Error(`'${file.name}' 파일이 너무 큽니다. 100MB 이하의 파일만 첨부할 수 있습니다.`);
     }
     return call<Attachment>("POST", "/attachments", {
       name: file.name,

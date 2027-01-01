@@ -33,7 +33,7 @@ use std::{
 use tokio::sync::broadcast::error::RecvError;
 
 /// Fits the largest file in Base64.
-const MAX_BODY: usize = 24 * 1024 * 1024;
+const MAX_BODY: usize = attachments::MAX_BODY;
 /// The largest text that is shown, edited or put into a message.
 pub(crate) const MAX_TEXT_BYTES: usize = 512 * 1024;
 const MAX_LISTED: usize = 200;

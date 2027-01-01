@@ -322,7 +322,7 @@ AI에게 작업을 맡겨 백그라운드에서 여러 개를 동시에 실행�
 
 ### 1.16 첨부 파일 · 인라인 미리보기
 
-- **`POST /attachments`**: `{"name", "mime_type", "data_base64"}` → `201`과 `{"id", "name", "mime_type", "size_bytes", "path"}`. 최대 15MB이며 메시지당 20개까지 첨부할 수 있습니다. 메시지를 보낼 때는 이 객체를 `attachments`에 넣으며, 서버는 `id`만 신뢰합니다.
+- **`POST /attachments`**: `{"name", "mime_type", "data_base64"}` → `201`과 `{"id", "name", "mime_type", "size_bytes", "path"}`. 최대 100MB이며 메시지당 20개까지 첨부할 수 있습니다. 메시지를 보낼 때는 이 객체를 `attachments`에 넣으며, 서버는 `id`만 신뢰합니다.
 - **`GET /attachments/:id`**: 저장된 MIME 타입으로 파일 원본을 반환합니다.
 - **`GET /preview?path=...`**: 요청을 받은 서버의 HTML · SVG · PNG · JPEG · WebP · GIF 파일을 최대 10MB까지 반환합니다. 링크를 따라간 실제 경로가 홈 폴더나 임시 폴더 안이어야 하며, 그 외에는 `403`입니다. `Content-Security-Policy: sandbox allow-scripts`를 적용하므로 HTML의 스크립트는 API와 다른 출처로 실행됩니다.
 

@@ -1,6 +1,6 @@
 import type { LiveFileItem } from "./types";
 
-export const MAX_LIVE_FILE_BYTES = 15 * 1024 * 1024;
+export const MAX_LIVE_FILE_BYTES = 100 * 1024 * 1024;
 /** Target base64 size for inline call images; larger images are resized to JPEG first. */
 const MAX_INLINE_BASE64 = 1200 * 1024;
 /** All of it stays in the context of the call, which is paid for. */

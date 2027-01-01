@@ -23,9 +23,9 @@ use std::{
 };
 use tokio::fs;
 
-pub(crate) const MAX_BYTES: usize = 15 * 1024 * 1024;
+pub(crate) const MAX_BYTES: usize = 100 * 1024 * 1024;
 /// Fits the largest file in Base64.
-const MAX_BODY: usize = 24 * 1024 * 1024;
+pub(crate) const MAX_BODY: usize = MAX_BYTES.div_ceil(3) * 4 + 1024 * 1024;
 /// More than that is a mistake, and each one costs tokens.
 const MAX_PER_MESSAGE: usize = 20;
 /// Leaves room for the id, as file systems allow 255 bytes.

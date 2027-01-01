@@ -2633,7 +2633,7 @@ async fn attachments_are_stored_and_served() {
     let url = format!("http://{}/api/v1/attachments/{id}", server.address);
     assert_eq!(server.client.get(url).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
 
-    const LIMIT: usize = 15 * 1024 * 1024;
+    const LIMIT: usize = 100 * 1024 * 1024;
     assert_eq!(server.attach("a", "", &vec![1; LIMIT]).await.0, StatusCode::CREATED);
     let too_large = server.attach("a", "", &vec![1; LIMIT + 1]).await;
     assert_eq!(too_large.0, StatusCode::PAYLOAD_TOO_LARGE);
@@ -4726,7 +4726,7 @@ async fn live_files_are_stored_edited_and_deleted() {
 #[tokio::test]
 async fn live_files_have_limits() {
     let server = Server::start().await;
-    const LIMIT: usize = 15 * 1024 * 1024;
+    const LIMIT: usize = 100 * 1024 * 1024;
     assert_eq!(server.put_in_box("a", "", &vec![0; LIMIT]).await.0, StatusCode::CREATED);
     let too_large = server.put_in_box("a", "", &vec![0; LIMIT + 1]).await;
     assert_eq!(too_large.0, StatusCode::PAYLOAD_TOO_LARGE);

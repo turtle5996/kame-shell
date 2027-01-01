@@ -186,11 +186,11 @@ test("shows a small picture itself to the call", async () => {
   );
 });
 
-test("refuses a file over 15 MB", async () => {
+test("refuses a file over 100 MB", async () => {
   const upload = vi.spyOn(api, "uploadLiveFile");
   await render();
   const big = new File(["x"], "big.bin");
-  Object.defineProperty(big, "size", { value: 15 * 1024 * 1024 + 1 });
+  Object.defineProperty(big, "size", { value: 100 * 1024 * 1024 + 1 });
   await pick(big);
   expect(box.querySelector('[role="alert"]')!.textContent).toContain("'big.bin' 파일이 너무 큽니다");
   expect(upload).not.toHaveBeenCalled();
