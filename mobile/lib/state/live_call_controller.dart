@@ -10,6 +10,7 @@ import '../models/models.dart';
 import '../services/kame_api.dart';
 import '../services/kame_ws.dart';
 import '../services/live_audio_bridge.dart';
+import 'music_controller.dart';
 
 enum LiveCallStatus { idle, connecting, live, error }
 
@@ -77,6 +78,7 @@ class LiveCallController extends ChangeNotifier {
     required this._connectionProvider,
     required this._apiProvider,
     LiveAudioBridge? audioBridge,
+    this.music,
     WsChannelConnector? wsConnector,
     DateTime Function()? clock,
     this.reconnectDelays = const [
@@ -119,6 +121,8 @@ class LiveCallController extends ChangeNotifier {
   final DateTime Function() _clock;
 
   WebSocketChannel? _channel;
+  final MusicController? music;
+  ServerConnection? _callServer;
   StreamSubscription<dynamic>? _wsSub;
   StreamSubscription<LiveAudioMicEvent>? _micSub;
   Timer? _elapsedTimer;
@@ -151,6 +155,23 @@ class LiveCallController extends ChangeNotifier {
   bool _micReceiving = false;
   bool _callNotificationShown = false;
   bool _speakerphone = true;
+  int outputId = 0;
+  bool get hasOutputSelector =>
+      defaultTargetPlatform == TargetPlatform.android &&
+      _audioBridge is AudioOutputRouter;
+  Future<List<AudioOutput>> listOutputs() =>
+      (_audioBridge as AudioOutputRouter).listOutputs();
+
+  Future<bool> selectOutput(int id) async {
+    if (!isActive ||
+        !await (_audioBridge as AudioOutputRouter).selectOutput(id)) {
+      return false;
+    }
+    outputId = id;
+    _notify();
+    return true;
+  }
+
   Duration _elapsed = Duration.zero;
   double _micLevel = 0.0;
   double _aiLevel = 0.0;
@@ -308,6 +329,7 @@ class LiveCallController extends ChangeNotifier {
       return;
     }
     _channel = channel;
+    _callServer = conn;
     _connectTimer?.cancel();
     _connectTimer = Timer(connectTimeout, drop);
 
@@ -321,13 +343,10 @@ class LiveCallController extends ChangeNotifier {
     );
 
     unawaited(
-      channel.ready.then(
-        (_) {
-          // The first `ready` may take longer; a reconnect has to get there.
-          if (!stale() && !_everReady) _connectTimer?.cancel();
-        },
-        onError: (Object _) => drop(),
-      ),
+      channel.ready.then((_) {
+        // The first `ready` may take longer; a reconnect has to get there.
+        if (!stale() && !_everReady) _connectTimer?.cancel();
+      }, onError: (Object _) => drop()),
     );
   }
 
@@ -361,6 +380,8 @@ class LiveCallController extends ChangeNotifier {
     _wsSub = null;
     final channel = _channel;
     _channel = null;
+    music?.detach();
+    _callServer = null;
     if (channel != null) {
       unawaited(channel.sink.close(code, reason).catchError((Object _) {}));
     }
@@ -386,7 +407,15 @@ class LiveCallController extends ChangeNotifier {
 
     final type = msg['type'] as String? ?? '';
     switch (type) {
+      case 'music':
+        music?.receive(msg);
       case 'ready':
+        if (_callServer != null) {
+          music?.attach(
+            _callServer!,
+            (command) => _sendJson({'type': 'music', ...command}),
+          );
+        }
         final first = !_everReady;
         _ready = true;
         _everReady = true;
@@ -516,7 +545,11 @@ class LiveCallController extends ChangeNotifier {
 
       case 'error':
         final message = msg['message'] as String? ?? '라이브 통화 오류가 발생했습니다.';
-        _fail(gen, message);
+        if (music?.waitingForLiveTrack == true) {
+          music!.liveError(message);
+        } else {
+          _fail(gen, message);
+        }
 
       default:
         break;
@@ -592,7 +625,10 @@ class LiveCallController extends ChangeNotifier {
     while (offset + pcmChunkBytes <= all.length) {
       final chunk = Uint8List.sublistView(all, offset, offset + pcmChunkBytes);
       offset += pcmChunkBytes;
-      final payload = jsonEncode({'type': 'audio', 'data': base64Encode(chunk)});
+      final payload = jsonEncode({
+        'type': 'audio',
+        'data': base64Encode(chunk),
+      });
       _queuedMicBytes += payload.length;
       try {
         _channel?.sink.add(payload);
@@ -610,6 +646,9 @@ class LiveCallController extends ChangeNotifier {
 
   void _handleControl(String? action) {
     switch (action) {
+      case 'output_reset':
+        outputId = 0;
+        _notify();
       case 'toggle_mute':
         unawaited(toggleMute());
       case 'end_call':
@@ -681,6 +720,7 @@ class LiveCallController extends ChangeNotifier {
   }
 
   void _teardownResources() {
+    outputId = 0;
     unawaited(cancelCallNotification());
     _ready = false;
     _reconnecting = false;

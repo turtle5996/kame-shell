@@ -5,6 +5,38 @@ import 'package:kame_mobile/services/kame_api.dart';
 
 /// The live box in memory, for the API fakes of the tests.
 mixin FakeLiveFiles implements KameApi {
+  @override
+  Future<List<ServerEndpoint>> discoverServers() async => [];
+  @override
+  Future<void> registerPush(
+    String token,
+    String platform,
+    String deviceId,
+    NotificationPrefs prefs,
+  ) => throw UnimplementedError();
+  @override
+  Future<void> unregisterPush(String deviceId) => throw UnimplementedError();
+  @override
+  Future<bool> pushConfigured() => throw UnimplementedError();
+  @override
+  Future<MusicTrack> resolveMusic(String query) => throw UnimplementedError();
+  @override
+  Future<MusicTrack> recommendMusic(MusicTrack track, List<String> exclude) =>
+      throw UnimplementedError();
+  @override
+  Future<List<MusicPlaylist>> playlists() async => [];
+  @override
+  Future<MusicPlaylist> createPlaylist(String name) =>
+      throw UnimplementedError();
+  @override
+  Future<void> deletePlaylist(String id) => throw UnimplementedError();
+  @override
+  Future<MusicTrack> addTrack(String playlistId, String query) =>
+      throw UnimplementedError();
+  @override
+  Future<void> removeTrack(String playlistId, String trackId) =>
+      throw UnimplementedError();
+
   final List<LiveFileItem> liveFiles = [];
   final Map<String, String> liveTexts = {};
   final Map<String, Uint8List> liveBytes = {};

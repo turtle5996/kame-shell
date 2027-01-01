@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:io';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -19,8 +21,9 @@ class ApiException implements Exception {
   final int? statusCode;
 
   @override
-  String toString() =>
-      statusCode != null ? 'ApiException($statusCode): $message' : 'ApiException: $message';
+  String toString() => statusCode != null
+      ? 'ApiException($statusCode): $message'
+      : 'ApiException: $message';
 }
 
 /// Normalizes a server URL (trims, adds http:// when omitted, drops trailing slashes).
@@ -37,6 +40,23 @@ String normalizeBaseUrl(String raw) {
 }
 
 abstract class KameApi {
+  Future<List<ServerEndpoint>> discoverServers();
+  Future<void> registerPush(
+    String token,
+    String platform,
+    String deviceId,
+    NotificationPrefs prefs,
+  );
+  Future<void> unregisterPush(String deviceId);
+  Future<bool> pushConfigured();
+  Future<MusicTrack> resolveMusic(String query);
+  Future<MusicTrack> recommendMusic(MusicTrack track, List<String> exclude);
+  Future<List<MusicPlaylist>> playlists();
+  Future<MusicPlaylist> createPlaylist(String name);
+  Future<void> deletePlaylist(String id);
+  Future<MusicTrack> addTrack(String playlistId, String query);
+  Future<void> removeTrack(String playlistId, String trackId);
+
   Future<HealthInfo> health();
   Future<Node> getOwnNode();
   Future<List<Node>> listNodes();
@@ -121,13 +141,35 @@ class HttpKameApi implements KameApi {
     required String baseUrl,
     required this.token,
     http.Client? client,
+    this.requestTimeout = const Duration(seconds: 12),
   }) : baseUrl = normalizeBaseUrl(baseUrl),
        _client = client ?? http.Client(),
        _ownsClient = client == null;
 
   final String baseUrl;
   final String token;
+  final Duration requestTimeout;
+  void Function()? onUnreachable;
   final http.Client _client;
+
+  Future<http.Response> _request(
+    Future<http.Response> request, {
+    bool slow = false,
+  }) async {
+    try {
+      return await request.timeout(
+        slow ? const Duration(seconds: 90) : requestTimeout,
+      );
+    } catch (e) {
+      if (e is TimeoutException ||
+          e is SocketException ||
+          e is http.ClientException) {
+        onUnreachable?.call();
+      }
+      throw ApiException('서버에 연결할 수 없습니다: $e');
+    }
+  }
+
   final bool _ownsClient;
 
   Map<String, String> _headers({bool hasBody = false}) => {
@@ -154,31 +196,25 @@ class HttpKameApi implements KameApi {
     }
     final uri = _uri(path, query);
     final headers = skipAuth
-        ? (body != null ? {'Content-Type': 'application/json'} : <String, String>{})
+        ? (body != null
+              ? {'Content-Type': 'application/json'}
+              : <String, String>{})
         : _headers(hasBody: body != null);
     final encodedBody = body != null ? jsonEncode(body) : null;
 
-    http.Response response;
-    try {
+    final response = await _request(
       switch (method) {
-        case 'GET':
-          response = await _client.get(uri, headers: headers);
-        case 'POST':
-          response = await _client.post(uri, headers: headers, body: encodedBody);
-        case 'PUT':
-          response = await _client.put(uri, headers: headers, body: encodedBody);
-        case 'PATCH':
-          response = await _client.patch(uri, headers: headers, body: encodedBody);
-        case 'DELETE':
-          response = await _client.delete(uri, headers: headers, body: encodedBody);
-        default:
-          throw ApiException('지원하지 않는 HTTP 메서드입니다: $method');
-      }
-    } on ApiException {
-      rethrow;
-    } catch (e) {
-      throw ApiException('서버에 연결할 수 없습니다: $e');
-    }
+        'GET' => _client.get(uri, headers: headers),
+        'POST' => _client.post(uri, headers: headers, body: encodedBody),
+        'PUT' => _client.put(uri, headers: headers, body: encodedBody),
+        'PATCH' => _client.patch(uri, headers: headers, body: encodedBody),
+        'DELETE' => _client.delete(uri, headers: headers, body: encodedBody),
+        _ => throw ApiException('지원하지 않는 HTTP 메서드입니다: $method'),
+      },
+      slow:
+          (method != 'GET' && !path.startsWith('/push/')) ||
+          (path.startsWith('/quotas') && query != null),
+    );
 
     if (response.statusCode < 200 || response.statusCode >= 300) {
       String message = '요청 실패 (HTTP ${response.statusCode})';
@@ -204,14 +240,117 @@ class HttpKameApi implements KameApi {
     return jsonDecode(text);
   }
 
-  Map<String, dynamic> _asMap(dynamic data) =>
-      data is Map<String, dynamic>
-          ? data
-          : (data is Map ? Map<String, dynamic>.from(data) : <String, dynamic>{});
+  Map<String, dynamic> _asMap(dynamic data) => data is Map<String, dynamic>
+      ? data
+      : (data is Map ? Map<String, dynamic>.from(data) : <String, dynamic>{});
 
   List<Map<String, dynamic>> _asList(dynamic data) {
     if (data is! List) return const [];
     return data.map(_asMap).toList();
+  }
+
+  @override
+  Future<List<ServerEndpoint>> discoverServers() async {
+    final data = _asMap(await _send('GET', '/failover/servers'));
+    return _asList(data['servers']).map(parseEndpoint).nonNulls.toList();
+  }
+
+  @override
+  Future<void> registerPush(
+    String token,
+    String platform,
+    String deviceId,
+    NotificationPrefs prefs,
+  ) async {
+    await _send(
+      'POST',
+      '/push/register',
+      body: {
+        'token': token,
+        'platform': platform,
+        'device_id': deviceId,
+        'prefs': {
+          'permissions': prefs.toolApproval,
+          'reply_done': prefs.replyDone,
+          'worker_done': prefs.workerResult,
+          'node_offline': prefs.nodeOffline,
+          'google': prefs.newMail || prefs.calendarReminder,
+        },
+      },
+    );
+  }
+
+  @override
+  Future<void> unregisterPush(String deviceId) async {
+    await _send('DELETE', '/push/register', body: {'device_id': deviceId});
+  }
+
+  @override
+  Future<bool> pushConfigured() async =>
+      _asMap(await _send('GET', '/push/status'))['configured'] == true;
+
+  @override
+  Future<MusicTrack> resolveMusic(String query) async => MusicTrack.fromJson(
+    _asMap(
+      await _send('POST', '/voice/live/music/resolve', body: {'query': query}),
+    ),
+  );
+
+  @override
+  Future<MusicTrack> recommendMusic(
+    MusicTrack track,
+    List<String> exclude,
+  ) async => MusicTrack.fromJson(
+    _asMap(
+      await _send(
+        'POST',
+        '/voice/live/music/next-recommended',
+        body: {
+          if (track.query.startsWith('http')) 'url': track.query,
+          'title': track.title,
+          if (track.channel != null) 'channel': track.channel,
+          'exclude_urls': exclude,
+        },
+      ),
+    ),
+  );
+
+  static const _lists = '/voice/live/playlists';
+  String _playlist(String id) => '$_lists/${Uri.encodeComponent(id)}';
+
+  @override
+  Future<List<MusicPlaylist>> playlists() async =>
+      _asList(await _send('GET', _lists)).map(MusicPlaylist.fromJson).toList();
+
+  @override
+  Future<MusicPlaylist> createPlaylist(String name) async =>
+      MusicPlaylist.fromJson(
+        _asMap(await _send('POST', _lists, body: {'name': name})),
+      );
+
+  @override
+  Future<void> deletePlaylist(String id) async {
+    await _send('DELETE', _playlist(id));
+  }
+
+  @override
+  Future<MusicTrack> addTrack(String playlistId, String query) async =>
+      MusicTrack.fromJson(
+        _asMap(
+          await _send(
+            'POST',
+            '${_playlist(playlistId)}/tracks',
+            body: {'query': query},
+          ),
+        ),
+      );
+
+  @override
+  Future<void> removeTrack(String playlistId, String trackId) async {
+    await _send(
+      'DELETE',
+      '${_playlist(playlistId)}/tracks/${Uri.encodeComponent(trackId)}',
+    );
   }
 
   @override
@@ -278,7 +417,10 @@ class HttpKameApi implements KameApi {
   }
 
   @override
-  Future<List<Session>> listSessions({String? projectId, String? nodeId}) async {
+  Future<List<Session>> listSessions({
+    String? projectId,
+    String? nodeId,
+  }) async {
     final query = <String, String>{
       if (projectId != null && projectId.isNotEmpty) 'project_id': projectId,
     };
@@ -437,14 +579,10 @@ class HttpKameApi implements KameApi {
       throw const ApiException('서버 주소가 설정되지 않았습니다.');
     }
     final uri = _uri(path, query);
-    http.Response response;
-    try {
-      response = await _client.get(uri, headers: _headers());
-    } on ApiException {
-      rethrow;
-    } catch (e) {
-      throw ApiException('서버에 연결할 수 없습니다: $e');
-    }
+    final response = await _request(
+      _client.get(uri, headers: _headers()),
+      slow: true,
+    );
     if (response.statusCode < 200 || response.statusCode >= 300) {
       String message = '다운로드 실패 (HTTP ${response.statusCode})';
       final raw = utf8.decode(response.bodyBytes, allowMalformed: true).trim();
@@ -462,8 +600,7 @@ class HttpKameApi implements KameApi {
       }
       throw ApiException(message, statusCode: response.statusCode);
     }
-    final ct =
-        response.headers['content-type'] ?? 'application/octet-stream';
+    final ct = response.headers['content-type'] ?? 'application/octet-stream';
     return MediaPayload(bytes: response.bodyBytes, contentType: ct);
   }
 
@@ -478,7 +615,9 @@ class HttpKameApi implements KameApi {
     String? mimeType,
   }) => _downloadBytes(
     '/google/mail/${Uri.encodeComponent(mailId)}/attachments/${Uri.encodeComponent(attachmentId)}',
-    query: (mimeType != null && mimeType.isNotEmpty) ? {'mime': mimeType} : null,
+    query: (mimeType != null && mimeType.isNotEmpty)
+        ? {'mime': mimeType}
+        : null,
   );
 
   @override

@@ -3,10 +3,12 @@ import 'package:flutter/services.dart';
 
 import '../../models/models.dart';
 import '../../services/kame_api.dart';
+import '../../services/kame_ws.dart';
 import '../../services/storage.dart';
 import '../../state/app_controller.dart';
 import '../../theme/kame_theme.dart';
 import 'automations_screen.dart';
+import 'failover_screen.dart';
 import 'notification_settings_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
@@ -233,7 +235,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               width: 8,
                               height: 8,
                               decoration: BoxDecoration(
-                                color: widget.controller.error == null
+                                color: widget.controller.linkState == WsLinkState.online
                                     ? KameColors.shell
                                     : KameColors.danger,
                                 shape: BoxShape.circle,
@@ -257,7 +259,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                     ),
                                   ),
                                   Text(
-                                    conn.url,
+                                    '${widget.controller.linkLabel} · ${conn.url}',
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(
@@ -289,6 +291,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             ),
                           ],
                         ),
+                      ),
+                      TextButton.icon(
+                        onPressed: () => Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => FailoverScreen(
+                              controller: widget.controller,
+                            ),
+                          ),
+                        ),
+                        icon: const Icon(Icons.swap_vert),
+                        label: Text('자동 서버 전환 · ${conn.servers.length}대'),
                       ),
                     ],
                     const SizedBox(height: 12),
@@ -372,6 +385,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       onTap: () {
                         setState(() {
                           _showManual = !_showManual;
+                          if (_showManual && conn != null) {
+                            _urlController.text = conn.url;
+                            _tokenController.text = conn.token;
+                          }
                         });
                       },
                       child: Padding(

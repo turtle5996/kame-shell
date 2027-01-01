@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
@@ -67,8 +68,16 @@ class LiveAudioBridge(
     // A short loss (a notification sound) must not end or pause a call.
     private val focusListener = AudioManager.OnAudioFocusChangeListener { }
 
-    private var savedAudioMode: Int? = null
-    private var savedSpeakerphoneOn: Boolean? = null
+    @Volatile
+    private var output: AudioDeviceInfo? = null
+    private val devicesChanged = object : AudioDeviceCallback() {
+        override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) {
+            if (running.get() && removed.any { it.id == output?.id }) {
+                route(null)
+                emitControl("output_reset")
+            }
+        }
+    }
 
     private var inputSampleRate = DEFAULT_INPUT_RATE
     private var outputSampleRate = DEFAULT_OUTPUT_RATE
@@ -127,9 +136,8 @@ class LiveAudioBridge(
             "start" -> {
                 val inRate = call.argument<Int>("inputSampleRate") ?: DEFAULT_INPUT_RATE
                 val outRate = call.argument<Int>("outputSampleRate") ?: DEFAULT_OUTPUT_RATE
-                val speakerphone = call.argument<Boolean>("speakerphone") ?: true
                 try {
-                    startInternal(inRate, outRate, speakerphone)
+                    startInternal(inRate, outRate)
                     result.success(null)
                 } catch (e: Exception) {
                     stopInternal()
@@ -162,10 +170,13 @@ class LiveAudioBridge(
                 if (running.get()) LiveCallForegroundService.setMuted(isMuted)
                 result.success(null)
             }
-            "setSpeakerphone" -> {
-                val enabled = call.arguments as? Boolean ?: true
-                applySpeakerphone(enabled)
-                result.success(null)
+            "listOutputs" -> result.success(outputs().map { device ->
+                mapOf("id" to device.id, "label" to label(device))
+            })
+            "selectOutput" -> {
+                val id = call.arguments as? Int ?: 0
+                val device = outputs().firstOrNull { it.id == id }
+                result.success(running.get() && (id == 0 || device != null) && route(device))
             }
             "stop" -> {
                 stopInternal()
@@ -193,7 +204,7 @@ class LiveAudioBridge(
         )
     }
 
-    private fun startInternal(inRate: Int, outRate: Int, speakerphone: Boolean) {
+    private fun startInternal(inRate: Int, outRate: Int) {
         stopInternal()
 
         val hasPermission = ContextCompat.checkSelfPermission(
@@ -212,11 +223,9 @@ class LiveAudioBridge(
         LiveCallForegroundService.start(activity, ::emitControl)
         requestAudioFocus()
 
-        savedAudioMode = audioManager.mode
-        @Suppress("DEPRECATION")
-        savedSpeakerphoneOn = audioManager.isSpeakerphoneOn
-        audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-        applySpeakerphone(speakerphone)
+        // Keep Android media routing. Communication mode can force Bluetooth SCO
+        // even for other players. Capture locally and let media use A2DP.
+        audioManager.registerAudioDeviceCallback(devicesChanged, mainHandler)
 
         val minBuf = AudioRecord.getMinBufferSize(
             inputSampleRate,
@@ -230,7 +239,7 @@ class LiveAudioBridge(
         val recordBufSize = maxOf(minBuf * 2, chunkBytes * 2)
 
         val record = AudioRecord(
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            MediaRecorder.AudioSource.MIC,
             inputSampleRate,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
@@ -327,7 +336,7 @@ class LiveAudioBridge(
             val track = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build(),
                 )
@@ -345,6 +354,7 @@ class LiveAudioBridge(
                 track.release()
                 return null
             }
+            track.setPreferredDevice(output)
             track.play()
             audioTrack = track
             audioTrackSampleRate = sampleRate
@@ -425,10 +435,12 @@ class LiveAudioBridge(
                 val player = MediaPlayer().apply {
                     setAudioAttributes(
                         AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
                             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                             .build(),
                     )
+                    // MediaPlayer only implements AudioRouting from API 28.
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) setPreferredDevice(output)
                     setDataSource(tempFile.absolutePath)
                     setOnCompletionListener {
                         synchronized(fileLock) {
@@ -513,29 +525,33 @@ class LiveAudioBridge(
         }
     }
 
-    private fun applySpeakerphone(enabled: Boolean) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            if (enabled) {
-                val speaker = audioManager.availableCommunicationDevices.firstOrNull {
-                    it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+    private fun label(device: AudioDeviceInfo): String? = when (device.type) {
+        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "스피커"
+        AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "수화기"
+        AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> "유선 이어폰"
+        AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_DEVICE -> "USB · ${device.productName}"
+        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLE_HEADSET,
+        AudioDeviceInfo.TYPE_BLE_SPEAKER, AudioDeviceInfo.TYPE_HEARING_AID -> "블루투스 · ${device.productName}"
+        else -> null
+    }
+
+    private fun outputs() = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        .filter { label(it) != null }
+
+    private fun route(device: AudioDeviceInfo?): Boolean {
+        synchronized(trackLock) {
+            if (audioTrack?.setPreferredDevice(device) == false) return false
+            synchronized(fileLock) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                    mediaPlayer?.setPreferredDevice(device) == false
+                ) {
+                    audioTrack?.setPreferredDevice(output)
+                    return false
                 }
-                if (speaker != null) {
-                    audioManager.setCommunicationDevice(speaker)
-                }
-            } else {
-                val earpiece = audioManager.availableCommunicationDevices.firstOrNull {
-                    it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
-                }
-                if (earpiece != null) {
-                    audioManager.setCommunicationDevice(earpiece)
-                } else {
-                    audioManager.clearCommunicationDevice()
-                }
+                output = device
             }
-        } else {
-            @Suppress("DEPRECATION")
-            audioManager.isSpeakerphoneOn = enabled
         }
+        return true
     }
 
     private fun requestAudioFocus() {
@@ -543,7 +559,7 @@ class LiveAudioBridge(
             val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
                 .setAudioAttributes(
                     AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build(),
                 )
@@ -555,7 +571,7 @@ class LiveAudioBridge(
             @Suppress("DEPRECATION")
             audioManager.requestAudioFocus(
                 focusListener,
-                AudioManager.STREAM_VOICE_CALL,
+                AudioManager.STREAM_MUSIC,
                 AudioManager.AUDIOFOCUS_GAIN_TRANSIENT,
             )
         }
@@ -613,21 +629,8 @@ class LiveAudioBridge(
             isPlayingFile = false
         }
 
-        savedAudioMode?.let { mode ->
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                try {
-                    audioManager.clearCommunicationDevice()
-                } catch (_: Exception) {
-                }
-            }
-            savedSpeakerphoneOn?.let { prevSpeaker ->
-                @Suppress("DEPRECATION")
-                audioManager.isSpeakerphoneOn = prevSpeaker
-            }
-            audioManager.mode = mode
-        }
-        savedAudioMode = null
-        savedSpeakerphoneOn = null
+        audioManager.unregisterAudioDeviceCallback(devicesChanged)
+        output = null
     }
 
     private fun computeLevel(pcm: ByteArray): Double {
