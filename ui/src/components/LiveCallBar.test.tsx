@@ -18,6 +18,13 @@ import { LiveCallBar } from "./LiveCallBar";
 function makeLive(more: Partial<LiveVoice> = {}): LiveVoice {
   return {
     status: "live",
+    music: null,
+    musicServer: undefined,
+    pauseMusic: vi.fn(),
+    resumeMusic: vi.fn(),
+    stopMusic: vi.fn(),
+    nextMusic: vi.fn(),
+    playPlaylist: vi.fn(),
     active: true,
     reconnecting: false,
     backend: "gemini_live",
@@ -136,4 +143,79 @@ test("error state renders readable alert in status strip with retry and close co
   expect(controls?.textContent).toContain("다시 걸기");
   expect(controls?.textContent).toContain("닫기");
   expect(status?.querySelector('[role="alert"]')?.textContent).toContain("연결이 끊어졌습니다");
+});
+
+const clickText = (text: string) => {
+  const button = Array.from(box.querySelectorAll("button")).find((item) => item.textContent === text);
+  if (!button) throw new Error(`Missing button ${text}`);
+  return act(async () => button.click());
+};
+
+async function openVolume(live: LiveVoice) {
+  await act(async () => root.render(<LiveCallBar live={live} />));
+  await act(async () => box.querySelector<HTMLButtonElement>('button[aria-label="볼륨 조절"]')!.click());
+}
+
+test("music volume and all ducking modes persist and reflect external changes", async () => {
+  const { getPreferences, setPreferences } = await import("../preferences");
+  setPreferences({ liveMusicVolume: 0.6, liveMusicDucking: "smart" });
+  await openVolume(makeLive());
+  expect(box.querySelectorAll('input[type="range"]')).toHaveLength(3);
+  const input = box.querySelector<HTMLInputElement>('[aria-label="음악 볼륨"]')!;
+  expect(input.value).toBe("60");
+  expect(input.max).toBe("100");
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "37");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(getPreferences().liveMusicVolume).toBe(0.37);
+  for (const [label, mode] of [["AI만", "ai_only"], ["끄기", "off"], ["스마트", "smart"]]) {
+    await clickText(label!);
+    expect(getPreferences().liveMusicDucking).toBe(mode);
+    expect(box.querySelector('[aria-label="덕킹 모드"] [aria-pressed="true"]')?.textContent).toBe(label);
+    expect(JSON.parse(localStorage.getItem("kame.preferences")!).liveMusicDucking).toBe(mode);
+  }
+  await act(async () => setPreferences({ liveMusicVolume: 1.5 }));
+  expect(input.value).toBe("100");
+  await act(async () => setPreferences({ liveMusicVolume: -1 }));
+  expect(input.value).toBe("0");
+});
+
+test("now playing sends controls and saves the URL to the selected live playlist", async () => {
+  const { api } = await import("../api");
+  const metadata = { created_at: "", updated_at: "", tracks: [] };
+  const track = { id: "t", playlist_id: "b", title: "노래", channel: null, query: "url", duration_secs: null, position: 0, created_at: "" };
+  const playlists = vi.spyOn(api, "listMusicPlaylists").mockResolvedValue([
+    { ...metadata, id: "a", name: "목록 가" }, { ...metadata, id: "b", name: "목록 나", tracks: [track] },
+  ]);
+  const save = vi.spyOn(api, "addMusicPlaylistTrack").mockResolvedValue(track);
+  const musicServer = { url: "https://call.test", token: "test" };
+  const live = makeLive({
+    musicServer,
+    music: {
+      trackId: "t", title: "제목", channel: "가수", paused: false, url: "https://example.test/watch",
+      playlistId: "a", playlistName: "목록 가", queueIndex: 0, queueLen: 2,
+    },
+  });
+  await openVolume(live);
+  expect(box.textContent).toContain("제목");
+  expect(box.textContent).toContain("목록 가");
+  await clickText("일시정지");
+  await clickText("다음 곡");
+  await clickText("정지");
+  expect(live.pauseMusic).toHaveBeenCalledOnce();
+  expect(live.nextMusic).toHaveBeenCalledOnce();
+  expect(live.stopMusic).toHaveBeenCalledOnce();
+  await clickText("재생목록");
+  expect(playlists).toHaveBeenCalledWith(musicServer);
+  const select = box.querySelector("select")!;
+  await act(async () => {
+    select.value = "b";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await clickText("셔플 재생");
+  expect(live.playPlaylist).toHaveBeenCalledWith("b", true);
+  await clickText("+ 재생목록");
+  expect(save).toHaveBeenCalledWith("b", { query: live.music!.url, title: "제목", channel: "가수" }, musicServer);
+  vi.restoreAllMocks();
 });

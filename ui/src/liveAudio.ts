@@ -1,3 +1,4 @@
+import type { MusicDuckingMode } from "./preferences";
 import type { LiveFileItem } from "./types";
 
 /** What both live backends take from the microphone. */
@@ -16,17 +17,43 @@ export const isLiveBackend = (value: unknown): value is LiveBackend =>
   typeof value === "string" && Object.hasOwn(LIVE_NAMES, value);
 
 /** Use the echo-cancelled mic only to control playback. Never gate outgoing audio. */
-export function musicDucker() {
+export function musicDucker(mode: MusicDuckingMode = "smart") {
   let floor = 0.005;
   let holdUntil = -1;
   let lastTime = 0;
-  return (level: number, now: number) => {
+  let active = 0;
+  let consonants = 0;
+  return (level: number, now: number, samples?: Float32Array, sampleRate = MIC_RATE, aiSpeaking = false) => {
+    if (mode === "off") return false;
+    if (mode === "ai_only") return aiSpeaking;
     // Follow sustained speaker bleed slowly, so a new voice stands out.
     const elapsed = Math.max(0, Math.min(now - lastTime, 0.1));
     lastTime = now;
-    if (level > Math.max(0.012, floor * 2.5)) holdUntil = now + 0.65;
+    const loud = level > Math.max(0.012, floor * 2.5);
+    if (!samples) {
+      // Level-only callers have no spectral information.
+      if (loud) holdUntil = now + 0.65;
+    } else if (loud && samples.length > 1) {
+      let energy = 0;
+      let difference = 0;
+      for (let i = 1; i < samples.length; i++) {
+        const x = samples[i]!;
+        energy += x * x;
+        difference += (x - samples[i - 1]!) ** 2;
+      }
+      // A first difference attenuates a steady hum. Scale its energy threshold
+      // with the capture rate so the same consonants qualify at 16 and 48 kHz.
+      const seconds = samples.length / sampleRate;
+      const bright = difference > energy * (2 * Math.sin(Math.PI * 1100 / sampleRate)) ** 2;
+      // A hum before a transient must not count toward the speech onset.
+      consonants = Math.max(0, Math.min(0.18, consonants + seconds * (bright ? 1 : -0.35)));
+      active = consonants > 0 ? active + seconds : 0;
+      if (bright && active >= 0.18 && consonants >= 0.06) holdUntil = now + 0.65;
+    } else {
+      active = consonants = 0;
+    }
     floor += (level - floor) * (1 - Math.exp(-elapsed / (level > floor ? 3 : 0.4)));
-    return now < holdUntil;
+    return aiSpeaking || now < holdUntil;
   };
 }
 
@@ -213,11 +240,16 @@ export type LiveEvent =
   | { type: "note_recording"; active: boolean; target?: string }
   /** A note or file was added to the live box. */
   | { type: "file_added"; file: LiveFileItem }
-  /** Controls YouTube Music playback mixed into the live audio context. */
+  /** Controls the separate stereo music stream. */
   | {
       type: "music";
       action: "play" | "pause" | "resume" | "stop" | "volume";
       track_id?: string;
+      url?: string;
+      playlist_id?: string;
+      playlist_name?: string;
+      queue_index?: number;
+      queue_len?: number;
       title?: string;
       channel?: string;
       duration_secs?: number;

@@ -70,6 +70,8 @@ import type {
   VoiceSettings,
   VoiceSettingsChange,
   VoiceTestResult,
+  MusicPlaylist,
+  MusicPlaylistTrack,
   LiveCallDetail,
   LiveCallSummary,
   DispatchLiveFileRequest,
@@ -463,6 +465,33 @@ async function fetchBlob(path: string, mimeType?: string, signal?: AbortSignal):
   });
 }
 
+export type MusicServer = Pick<ConnectionInfo, "url" | "token">;
+const playlistsPath = "/voice/live/playlists";
+const playlistPath = (id: string) => `${playlistsPath}/${encodeURIComponent(id)}`;
+
+async function playlistRequest<T>(server: MusicServer | LiveCallServer = "auto", method: string, path: string, body?: unknown) {
+  const target = typeof server === "string" ? await liveCallConnection(await connect(), server) : server;
+  return request<T>(target, method, path, body);
+}
+
+export const listMusicPlaylists = (server?: MusicServer | LiveCallServer) =>
+  playlistRequest<MusicPlaylist[]>(server, "GET", playlistsPath);
+
+export const createMusicPlaylist = (name: string, server?: MusicServer | LiveCallServer) =>
+  playlistRequest<MusicPlaylist>(server, "POST", playlistsPath, { name });
+
+export const deleteMusicPlaylist = (id: string, server?: MusicServer | LiveCallServer) =>
+  playlistRequest<void>(server, "DELETE", playlistPath(id));
+
+export const addMusicPlaylistTrack = (
+  playlistId: string,
+  body: { query: string; title?: string; channel?: string | null; duration_secs?: number | null },
+  server?: MusicServer | LiveCallServer,
+) => playlistRequest<MusicPlaylistTrack>(server, "POST", `${playlistPath(playlistId)}/tracks`, body);
+
+export const removeMusicPlaylistTrack = (playlistId: string, trackId: string, server?: MusicServer | LiveCallServer) =>
+  playlistRequest<void>(server, "DELETE", `${playlistPath(playlistId)}/tracks/${encodeURIComponent(trackId)}`);
+
 export const api = {
   browserState: (nodeId?: string) => browserCall<BrowserState>(nodeId, "GET", "state"),
   browserOpen: (nodeId: string | undefined, url: string, viewport: BrowserViewport) =>
@@ -828,6 +857,11 @@ export const api = {
     return URL.createObjectURL(await res.blob());
   },
   testVoice: () => call<VoiceTestResult>("POST", "/voice/test"),
+  listMusicPlaylists,
+  createMusicPlaylist,
+  deleteMusicPlaylist,
+  addMusicPlaylistTrack,
+  removeMusicPlaylistTrack,
   /** Past live voice calls, the newest first. */
   liveCalls: () => call<LiveCallSummary[]>("GET", "/voice/live/calls"),
   liveCall: (id: string) => call<LiveCallDetail>("GET", `/voice/live/calls/${encodeURIComponent(id)}`),

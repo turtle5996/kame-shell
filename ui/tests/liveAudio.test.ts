@@ -139,3 +139,37 @@ test("music ducks through speech pauses and adapts to steady background sound", 
   assert.equal(duck(0.02, 7), false);
   assert.equal(duck(0.08, 7.05), true);
 });
+
+test("smart ducking ignores humming, quiet noise and brief bursts, then holds through speech pauses", () => {
+  for (const rate of [16_000, 44_100, 48_000]) {
+    const duck = musicDucker("smart");
+    const tone = (hz: number, gain: number) =>
+      Float32Array.from({ length: rate / 50 }, (_, i) => gain * Math.sin(2 * Math.PI * hz * i / rate));
+    const hum = tone(250, 0.055);
+    const noise = tone(3600, 0.004);
+    const speech = tone(240, 0.09);
+    const consonants = tone(3500, 0.06);
+    for (let i = 0; i < speech.length; i++) speech[i]! += consonants[i]!;
+    let now = 0;
+    const hear = (samples: Float32Array) => duck(rms(samples), now += 0.02, samples, rate);
+    for (let i = 0; i < 60; i++) assert.equal(hear(hum), false);
+    for (let i = 0; i < 5; i++) assert.equal(hear(speech), false);
+    for (let i = 0; i < 30; i++) assert.equal(hear(noise), false);
+    for (let i = 0; i < 5; i++) assert.equal(hear(speech), false);
+    assert.equal(hear(noise), false);
+    for (let i = 0; i < 8; i++) assert.equal(hear(speech), false);
+    assert.equal(hear(speech), true);
+    assert.equal(duck(0, now + 0.6, noise, rate), true);
+    assert.equal(duck(0, now + 0.7, noise, rate), false);
+  }
+});
+
+test("AI-only ignores the microphone and off ignores both sources", () => {
+  const mic = Float32Array.from({ length: 2048 }, (_, i) => i % 2 ? 0.1 : -0.1);
+  for (const mode of ["ai_only", "off"] as const) {
+    const duck = musicDucker(mode);
+    for (let i = 0; i < 20; i++) assert.equal(duck(0.1, i / 20, mic, 48000), false);
+    assert.equal(duck(0, 1, mic, 48000, true), mode === "ai_only");
+    assert.equal(duck(0, 1.1, mic, 48000, false), false);
+  }
+});

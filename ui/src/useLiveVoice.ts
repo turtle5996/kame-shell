@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { liveVoiceUrl, type LiveVoiceContextParams } from "./api";
+import { liveVoiceUrl, type LiveVoiceContextParams, type MusicServer } from "./api";
 import {
   decodeFile,
   decodePcm,
@@ -21,7 +21,8 @@ import {
   type LiveEvent,
   type TranscriptLine,
 } from "./liveAudio";
-import { getPreferences, usePreferences } from "./preferences";
+import { createMusicPlayer, releaseSource } from "./musicPlayer";
+import { getPreferences, setPreferences, usePreferences, type MusicDuckingMode } from "./preferences";
 import { loadLive2DExpressions } from "./characterStore";
 import { liveFileNotice } from "./liveFiles";
 import { shareScreen } from "./screenShare";
@@ -85,7 +86,27 @@ const resumeAudio = (context: AudioContext) => {
   if (context.state !== "running" && context.state !== "closed") void context.resume().catch(() => {});
 };
 
+export interface LiveMusicState {
+  trackId: string;
+  title: string;
+  channel: string | null;
+  url: string | null;
+  paused: boolean;
+  playlistId: string | null;
+  playlistName: string | null;
+  queueIndex: number | null;
+  queueLen: number | null;
+}
+
+type MusicCommand =
+  | { action: "pause" | "resume" | "stop" | "next" }
+  | { action: "play_playlist"; playlist_id: string; shuffle: boolean }
+  | { action: "ended"; track_id: string };
+
 interface Call {
+  musicCommand: (command: MusicCommand) => void;
+  setMusicVolume: (volume: number) => void;
+  setDucking: (mode: MusicDuckingMode) => void;
   mute: (muted: boolean) => void;
   setMicVolume: (volume: number) => void;
   setVoiceVolume: (volume: number) => void;
@@ -100,6 +121,8 @@ interface Handlers {
   context?: LiveVoiceContextParams;
   onEvent: (event: LiveEvent) => void;
   onScreenShare: (active: boolean, error?: string) => void;
+  onMusic: (music: LiveMusicState | null) => void;
+  onServer: (server: MusicServer | undefined) => void;
   onMusicError?: (message: string) => void;
   /** The server ended the call cleanly. */
   onEnd: () => void;
@@ -128,137 +151,17 @@ const openMicrophone = async () => {
     });
 };
 
-/** Plays the pieces of an answer one right after the other, plus optional ducked music. */
-function createPlayer(context: AudioContext, initialVolume: number, onMusicError?: (message: string) => void) {
-  const reportMusicError = (detail: string, err?: unknown) => {
-    console.warn("[music]", detail, err ?? "");
-    onMusicError?.(detail);
-  };
+/** Plays the pieces of an answer one right after the other. */
+function createPlayer(context: AudioContext, initialVolume: number, onSpeaking: (active: boolean) => void) {
   const gain = context.createGain();
   gain.gain.value = initialVolume;
-  const musicGain = context.createGain();
-  let musicVolume = 0.6;
-  musicGain.gain.value = musicVolume;
   const analyser = context.createAnalyser();
   analyser.fftSize = 1024;
   gain.connect(analyser);
   analyser.connect(context.destination);
-  musicGain.connect(context.destination);
   const window = new Float32Array(analyser.fftSize);
   const sources = new Set<AudioBufferSourceNode>();
   let nextPlayTime = 0;
-
-  // Streamed PCM music playback avoids WebKit/WKWebView bugs with
-  // cross-origin chunked HTMLAudioElement + MediaElementAudioSourceNode.
-  const MUSIC_SAMPLE_RATE = 48_000;
-  const MUSIC_FRAME_BYTES = 4; // 2 channels * 16-bit LE
-  const MUSIC_MIN_BUFFER_SECS = 0.35;
-  interface MusicChunk {
-    left: Float32Array<ArrayBuffer>;
-    right: Float32Array<ArrayBuffer>;
-    offset: number;
-  }
-  interface MusicSession {
-    abort: AbortController;
-    paused: boolean;
-    ended: boolean;
-    started: boolean;
-    nextTime: number;
-    queue: MusicChunk[];
-    active: Set<AudioBufferSourceNode>;
-    scheduled: Array<{ node: AudioBufferSourceNode; chunk: MusicChunk; startTime: number; startOffset: number }>;
-  }
-  let music: MusicSession | undefined;
-
-  const detectSpeech = musicDucker();
-  let speaking = false;
-  let lastTarget = musicVolume;
-  const updateDucking = () => {
-    const target = musicVolume * (speaking ? 0.1 : sources.size > 0 ? 0.22 : 1);
-    if (target === lastTarget) return;
-    const now = context.currentTime;
-    musicGain.gain.cancelAndHoldAtTime?.(now);
-    musicGain.gain.setTargetAtTime(target, now, target < lastTarget ? 0.025 : 0.25);
-    lastTarget = target;
-  };
-
-  const queuedMusicSecs = (session: MusicSession) => {
-    let frames = 0;
-    for (const chunk of session.queue) frames += chunk.left.length - chunk.offset;
-    return frames / MUSIC_SAMPLE_RATE;
-  };
-
-  const pumpMusic = (session: MusicSession) => {
-    if (music !== session || session.paused) return;
-    if (!session.started) {
-      if (!session.ended && queuedMusicSecs(session) < MUSIC_MIN_BUFFER_SECS) return;
-      session.started = true;
-      session.nextTime = context.currentTime + 0.05;
-    }
-    const now = context.currentTime;
-    if (session.nextTime < now) session.nextTime = now + 0.02;
-    const horizon = now + 0.75;
-    while (session.queue.length > 0 && session.nextTime < horizon) {
-      const chunk = session.queue.shift();
-      if (!chunk) break;
-      const frames = chunk.left.length - chunk.offset;
-      if (frames <= 0) continue;
-      const buffer = context.createBuffer(2, frames, MUSIC_SAMPLE_RATE);
-      buffer.copyToChannel(chunk.left.subarray(chunk.offset), 0);
-      buffer.copyToChannel(chunk.right.subarray(chunk.offset), 1);
-      const node = context.createBufferSource();
-      node.buffer = buffer;
-      node.connect(musicGain);
-      const startTime = session.nextTime;
-      const startOffset = chunk.offset;
-      const entry = { node, chunk, startTime, startOffset };
-      session.active.add(node);
-      session.scheduled.push(entry);
-      node.onended = () => {
-        session.active.delete(node);
-        const idx = session.scheduled.indexOf(entry);
-        if (idx >= 0) session.scheduled.splice(idx, 1);
-        pumpMusic(session);
-        if (session.ended && session.queue.length === 0 && session.active.size === 0 && music === session) {
-          music = undefined;
-        }
-      };
-      node.start(startTime);
-      session.nextTime = startTime + buffer.duration;
-    }
-  };
-
-  const stopMusicNodes = (session: MusicSession, preservePosition: boolean) => {
-    const now = context.currentTime;
-    const restore: MusicChunk[] = [];
-    for (const entry of session.scheduled) {
-      entry.node.onended = null;
-      try {
-        entry.node.stop();
-      } catch {}
-      if (preservePosition) {
-        const played = Math.max(0, Math.floor((now - entry.startTime) * MUSIC_SAMPLE_RATE));
-        const newOffset = Math.min(entry.chunk.left.length, entry.startOffset + played);
-        if (newOffset < entry.chunk.left.length) {
-          restore.push({ left: entry.chunk.left, right: entry.chunk.right, offset: newOffset });
-        }
-      }
-    }
-    session.active.clear();
-    session.scheduled.length = 0;
-    if (preservePosition && restore.length > 0) {
-      session.queue.unshift(...restore);
-    }
-  };
-
-  const stopMusic = () => {
-    if (!music) return;
-    const prev = music;
-    music = undefined;
-    prev.abort.abort();
-    stopMusicNodes(prev, false);
-    prev.queue.length = 0;
-  };
 
   const schedule = (buffer: AudioBuffer) => {
     const source = context.createBufferSource();
@@ -266,20 +169,17 @@ function createPlayer(context: AudioContext, initialVolume: number, onMusicError
     source.connect(gain);
     source.onended = () => {
       sources.delete(source);
-      updateDucking();
+      releaseSource(source);
+      onSpeaking(sources.size > 0);
     };
     sources.add(source);
-    updateDucking();
+    onSpeaking(true);
     if (nextPlayTime < context.currentTime) nextPlayTime = context.currentTime + LEAD_S;
     source.start(nextPlayTime);
     nextPlayTime += buffer.duration;
   };
   const files = inOrder(schedule);
   return {
-    hear(level: number) {
-      speaking = detectSpeech(level, context.currentTime);
-      updateDucking();
-    },
     play(samples: Float32Array<ArrayBuffer>, rate: number) {
       if (samples.length === 0) return;
       resumeAudio(context);
@@ -292,131 +192,6 @@ function createPlayer(context: AudioContext, initialVolume: number, onMusicError
       resumeAudio(context);
       files.push(async () => context.decodeAudioData(decodeFile(data)));
     },
-    playMusic(streamUrl: string, title?: string) {
-      stopMusic();
-      resumeAudio(context);
-      const label = title ? `'${title}'` : "음악";
-      const session: MusicSession = {
-        abort: new AbortController(),
-        paused: false,
-        ended: false,
-        started: false,
-        nextTime: 0,
-        queue: [],
-        active: new Set(),
-        scheduled: [],
-      };
-      music = session;
-      updateDucking();
-
-      void (async () => {
-        let res: Response;
-        try {
-          res = await fetch(streamUrl, { signal: session.abort.signal });
-        } catch (err) {
-          if (music !== session || session.abort.signal.aborted) return;
-          const detail = err instanceof Error ? err.message : String(err);
-          reportMusicError(`${label} 재생 연결 실패: ${detail}`, err);
-          music = undefined;
-          return;
-        }
-        if (music !== session) return;
-        if (!res.ok) {
-          let detail = `HTTP ${res.status}`;
-          try {
-            const text = (await res.text()).trim();
-            if (text) {
-              try {
-                const parsed = JSON.parse(text) as { error?: string; message?: string };
-                detail = parsed.error || parsed.message || text;
-              } catch {
-                detail = text;
-              }
-            }
-          } catch {}
-          if (music !== session) return;
-          reportMusicError(`${label} 재생 실패: ${detail}`);
-          music = undefined;
-          return;
-        }
-        const reader = res.body?.getReader();
-        if (!reader) {
-          reportMusicError(`${label} 오디오 스트림을 열지 못했습니다.`);
-          music = undefined;
-          return;
-        }
-        let carry = new Uint8Array(0);
-        let totalFrames = 0;
-        try {
-          while (music === session) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            if (!value || value.byteLength === 0) continue;
-            let bytes = value;
-            if (carry.byteLength > 0) {
-              const merged = new Uint8Array(carry.byteLength + value.byteLength);
-              merged.set(carry, 0);
-              merged.set(value, carry.byteLength);
-              bytes = merged;
-            }
-            const usable = bytes.byteLength - (bytes.byteLength % MUSIC_FRAME_BYTES);
-            carry = usable < bytes.byteLength ? bytes.slice(usable) : new Uint8Array(0);
-            if (usable === 0) continue;
-            const frames = usable / MUSIC_FRAME_BYTES;
-            const left = new Float32Array(frames);
-            const right = new Float32Array(frames);
-            const view = new DataView(bytes.buffer, bytes.byteOffset, usable);
-            for (let i = 0; i < frames; i++) {
-              left[i] = view.getInt16(i * 4, true) / 32768;
-              right[i] = view.getInt16(i * 4 + 2, true) / 32768;
-            }
-            totalFrames += frames;
-            session.queue.push({ left, right, offset: 0 });
-            pumpMusic(session);
-            // Backpressure: don't buffer more than ~15s in memory while paused or far ahead.
-            while (music === session && (session.paused || queuedMusicSecs(session) > 15)) {
-              await new Promise<void>((resolve) => setTimeout(resolve, 150));
-            }
-          }
-        } catch (err) {
-          if (music !== session || session.abort.signal.aborted) return;
-          const detail = err instanceof Error ? err.message : String(err);
-          reportMusicError(`${label} 스트림 수신 오류: ${detail}`, err);
-        } finally {
-          try {
-            reader.releaseLock();
-          } catch {}
-        }
-        if (music !== session) return;
-        session.ended = true;
-        if (totalFrames === 0) {
-          reportMusicError(`${label} 재생 실패: 받은 오디오 데이터가 없습니다.`);
-          music = undefined;
-          return;
-        }
-        pumpMusic(session);
-        if (!session.paused && session.queue.length === 0 && session.active.size === 0) {
-          music = undefined;
-        }
-      })();
-    },
-    pauseMusic() {
-      if (!music || music.paused) return;
-      music.paused = true;
-      stopMusicNodes(music, true);
-    },
-    resumeMusic() {
-      if (!music || !music.paused) return;
-      resumeAudio(context);
-      music.paused = false;
-      music.nextTime = context.currentTime + 0.05;
-      pumpMusic(music);
-    },
-    stopMusic,
-    setMusicVolume(volume: number) {
-      musicVolume = Math.max(0, Math.min(1, volume));
-      updateDucking();
-    },
     setVolume(volume: number) {
       gain.gain.value = volume;
     },
@@ -424,15 +199,14 @@ function createPlayer(context: AudioContext, initialVolume: number, onMusicError
     stop() {
       files.reset();
       for (const source of sources) {
-        source.onended = null;
         try {
           source.stop();
         } catch {}
-        source.disconnect();
+        releaseSource(source);
       }
       sources.clear();
       nextPlayTime = 0;
-      updateDucking();
+      onSpeaking(false);
     },
     level() {
       if (sources.size === 0) return 0;
@@ -443,7 +217,7 @@ function createPlayer(context: AudioContext, initialVolume: number, onMusicError
 }
 
 /** Call it from a click: browsers keep audio that starts by itself silent. */
-function openCall({ context, onEvent, onScreenShare, onMusicError, onEnd, onReconnecting, onFail }: Handlers): Call {
+function openCall({ context, onEvent, onScreenShare, onMusic, onServer, onMusicError, onEnd, onReconnecting, onFail }: Handlers): Call {
   // At the rate of the answers, so that no piece is resampled on its own, which would click.
   let output: AudioContext;
   try {
@@ -453,12 +227,46 @@ function openCall({ context, onEvent, onScreenShare, onMusicError, onEnd, onReco
   }
   resumeAudio(output);
   const initialPrefs = getPreferences();
-  const player = createPlayer(output, initialPrefs.liveVoiceVolume, onMusicError);
 
   let stream: MediaStream | undefined;
   let socket: WebSocket | undefined;
   /** The server has said `ready` on the current socket. */
   let socketReady = false;
+  let currentMusic: LiveMusicState | null = null;
+  const showMusic = (state: LiveMusicState | null) => {
+    currentMusic = state;
+    onMusic(state);
+  };
+  const sendMusic = (command: MusicCommand) => {
+    if (socketReady && socket?.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ type: "music", ...command }));
+    }
+  };
+  const music = createMusicPlayer({
+    speakerDeviceId: initialPrefs.speakerDeviceId,
+    volume: initialPrefs.liveMusicVolume,
+    onEnded(trackId) {
+      showMusic(null);
+      sendMusic({ action: "ended", track_id: trackId });
+    },
+    onError(message) {
+      showMusic(null);
+      onMusicError?.(message);
+    },
+  });
+  const controlMusic = (action: "pause" | "resume" | "stop") => {
+    music[action]();
+    if (currentMusic) showMusic(action === "stop" ? null : { ...currentMusic, paused: action === "pause" });
+  };
+  let mode = initialPrefs.liveMusicDucking;
+  let detectSpeech = musicDucker(mode);
+  let aiSpeaking = false;
+  let userSpeaking = false;
+  const updateDucking = () => music.setDucked(mode !== "off" && (aiSpeaking || userSpeaking));
+  const player = createPlayer(output, initialPrefs.liveVoiceVolume, (speaking) => {
+    aiSpeaking = speaking;
+    updateDucking();
+  });
   let everReady = false;
   /** Counts the connections, so that a given up one is not listened to. */
   let attempt = 0;
@@ -520,8 +328,10 @@ function openCall({ context, onEvent, onScreenShare, onMusicError, onEnd, onReco
     sinkGain?.disconnect();
     if (workletUrl) URL.revokeObjectURL(workletUrl);
     stream?.getTracks().forEach((track) => track.stop());
-    player.stopMusic();
     player.stop();
+    music.close();
+    showMusic(null);
+    onServer(undefined);
     socket?.close(1000, "user_hangup");
     void input?.close();
     void output.close();
@@ -549,7 +359,8 @@ function openCall({ context, onEvent, onScreenShare, onMusicError, onEnd, onReco
       }
       const level = muted ? 0 : rms(samples);
       micLevel = toLevel(level);
-      player.hear(level);
+      userSpeaking = detectSpeech(level, context.currentTime, samples, context.sampleRate);
+      updateDucking();
       push(samples);
     };
     source = context.createMediaStreamSource(microphone);
@@ -627,6 +438,10 @@ function openCall({ context, onEvent, onScreenShare, onMusicError, onEnd, onReco
       if (!stale()) drop((e as Error).message, recording, microphone);
       return;
     }
+    const parsed = new URL(socketUrl);
+    parsed.protocol = parsed.protocol === "wss:" ? "https:" : "http:";
+    const server = { url: parsed.origin, token: parsed.searchParams.get("token") ?? "" };
+    onServer(server);
     socket = ws;
     // The first `ready` may take longer; only the handshake is limited.
     if (!everReady) {
@@ -650,21 +465,26 @@ function openCall({ context, onEvent, onScreenShare, onMusicError, onEnd, onReco
       else if (event.type === "speech") player.playFile(event.data);
       else if (event.type === "interrupted") player.stop();
       else if (event.type === "music") {
-        if (event.action === "play" && event.track_id && socketUrl) {
-          const parsed = new URL(socketUrl);
-          parsed.protocol = parsed.protocol === "wss:" ? "https:" : "http:";
-          const token = parsed.searchParams.get("token") ?? "";
+        if (event.action === "play" && event.track_id) {
           const streamUrl = new URL(
-            `${parsed.origin}/api/v1/voice/live/music/${encodeURIComponent(event.track_id)}/stream`,
+            `${server.url}/api/v1/voice/live/music/${encodeURIComponent(event.track_id)}/stream`,
           );
-          if (token) streamUrl.searchParams.set("token", token);
+          if (server.token) streamUrl.searchParams.set("token", server.token);
           streamUrl.searchParams.set("format", "pcm");
-          player.playMusic(streamUrl.toString(), event.title);
-        } else if (event.action === "pause") player.pauseMusic();
-        else if (event.action === "resume") player.resumeMusic();
-        else if (event.action === "stop") player.stopMusic();
-        else if (event.action === "volume" && typeof event.volume === "number") {
-          player.setMusicVolume(event.volume);
+          const title = event.title || "음악";
+          showMusic({
+            trackId: event.track_id, title, channel: event.channel ?? null, url: event.url ?? null, paused: false,
+            playlistId: event.playlist_id ?? null, playlistName: event.playlist_name ?? null,
+            queueIndex: event.queue_index ?? null, queueLen: event.queue_len ?? null,
+          });
+          music.play(streamUrl.toString(), event.track_id, title);
+        } else if (event.action === "volume") {
+          if (typeof event.volume === "number") {
+            music.setVolume(event.volume);
+            setPreferences({ liveMusicVolume: event.volume });
+          }
+        } else if (event.action === "pause" || event.action === "resume" || event.action === "stop") {
+          controlMusic(event.action);
         }
       }
       else if (event.type === "screen_stream") {
@@ -740,6 +560,19 @@ function openCall({ context, onEvent, onScreenShare, onMusicError, onEnd, onReco
       muted = next;
       applyMute();
     },
+    musicCommand(command) {
+      const { action } = command;
+      if (action === "pause" || action === "resume" || action === "stop") controlMusic(action);
+      sendMusic(command);
+    },
+    setMusicVolume: music.setVolume,
+    setDucking(next) {
+      if (next === mode) return;
+      mode = next;
+      detectSpeech = musicDucker(mode);
+      userSpeaking = false;
+      updateDucking();
+    },
     setMicVolume: (volume) => {
       micGain = volume;
     },
@@ -781,7 +614,9 @@ function openCall({ context, onEvent, onScreenShare, onMusicError, onEnd, onReco
 export function useLiveVoice(context?: LiveVoiceContextParams) {
   const contextRef = useRef(context);
   contextRef.current = context;
-  const { micVolume, liveVoiceVolume } = usePreferences();
+  const { micVolume, liveVoiceVolume, liveMusicVolume, liveMusicDucking } = usePreferences();
+  const [music, setMusic] = useState<LiveMusicState | null>(null);
+  const [musicServer, setMusicServer] = useState<MusicServer>();
   const [status, setStatus] = useState<LiveStatus>("idle");
   /** `status` is "connecting" again after the connection of a live call was lost. */
   const [reconnecting, setReconnecting] = useState(false);
@@ -857,6 +692,8 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
           setScreenSharing(active);
           if (error) setError(error);
         },
+        onMusic: setMusic,
+        onServer: setMusicServer,
         onMusicError: (message) => setError(message),
         onEnd: () => {
           call.current = null;
@@ -975,6 +812,23 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
     [],
   );
 
+  const musicControls = useMemo(() => ({
+    pauseMusic: () => call.current?.musicCommand({ action: "pause" }),
+    resumeMusic: () => call.current?.musicCommand({ action: "resume" }),
+    stopMusic: () => call.current?.musicCommand({ action: "stop" }),
+    nextMusic: () => call.current?.musicCommand({ action: "next" }),
+    playPlaylist: (playlistId: string, shuffle = false) =>
+      call.current?.musicCommand({ action: "play_playlist", playlist_id: playlistId, shuffle }),
+  }), []);
+
+  useEffect(() => {
+    call.current?.setMusicVolume(liveMusicVolume);
+  }, [liveMusicVolume]);
+
+  useEffect(() => {
+    call.current?.setDucking(liveMusicDucking);
+  }, [liveMusicDucking]);
+
   useEffect(() => {
     call.current?.setMicVolume(micVolume);
   }, [micVolume]);
@@ -997,8 +851,8 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
     return () => setLiveCallActive(false);
   }, [active]);
   return useMemo(
-    () => ({ status, reconnecting, active, muted, backend, transcript, log, toolStatus, error, expression, level, levels, start, stop, toggleMute, sendText, sendInteraction, screenSharing, stopScreenShare, noteRecording, noteTarget, unreadFiles, latestFile, clearUnreadFiles, sendLiveFile }),
-    [status, reconnecting, active, muted, backend, transcript, log, toolStatus, error, expression, level, levels, start, stop, toggleMute, sendText, sendInteraction, screenSharing, stopScreenShare, noteRecording, noteTarget, unreadFiles, latestFile, clearUnreadFiles, sendLiveFile],
+    () => ({ music, musicServer, ...musicControls, status, reconnecting, active, muted, backend, transcript, log, toolStatus, error, expression, level, levels, start, stop, toggleMute, sendText, sendInteraction, screenSharing, stopScreenShare, noteRecording, noteTarget, unreadFiles, latestFile, clearUnreadFiles, sendLiveFile }),
+    [music, musicServer, musicControls, status, reconnecting, active, muted, backend, transcript, log, toolStatus, error, expression, level, levels, start, stop, toggleMute, sendText, sendInteraction, screenSharing, stopScreenShare, noteRecording, noteTarget, unreadFiles, latestFile, clearUnreadFiles, sendLiveFile],
   );
 }
 

@@ -14,6 +14,8 @@ import { applyFontScale, clampFontScale, DEFAULT_FONT_SCALE } from "./useFontSca
 /** Animations: as the system asks for, or always on or off. */
 export type MotionMode = "system" | "on" | "off";
 
+export type MusicDuckingMode = "smart" | "ai_only" | "off";
+
 /** Whether quotas are told by what is left or by what is used. */
 export type QuotaDisplayMode = "remaining" | "used";
 
@@ -43,6 +45,8 @@ export interface Preferences {
   micVolume: number;
   /** Output gain for live voice (Gemini Live / OpenAI Realtime) playback (0 to MAX_AUDIO_GAIN). */
   liveVoiceVolume: number;
+  liveMusicVolume: number;
+  liveMusicDucking: MusicDuckingMode;
   /** Where live calls run. */
   liveCallServer: LiveCallServer;
   /** Global shortcut that mutes and unmutes the microphone; taken only during a live call. */
@@ -98,6 +102,14 @@ export function clampOverlayOpacity(value: unknown, fallback = DEFAULT_OVERLAY_O
     : fallback;
 }
 
+export function clampMusicVolume(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 0.6;
+}
+
+function musicDuckingMode(value: unknown): MusicDuckingMode {
+  return value === "ai_only" || value === "off" ? value : "smart";
+}
+
 export function clampAudioGain(value: unknown, fallback = 1): number {
   return typeof value === "number" && Number.isFinite(value)
     ? Math.min(MAX_AUDIO_GAIN, Math.max(0, value))
@@ -123,6 +135,8 @@ const DEFAULTS: Preferences = {
   speakerDeviceId: "",
   micVolume: 1,
   liveVoiceVolume: 1,
+  liveMusicVolume: 0.6,
+  liveMusicDucking: "smart",
   liveCallServer: "auto",
   micShortcut: DEFAULT_MIC_SHORTCUT,
   liveCallShortcutEnabled: true,
@@ -182,6 +196,8 @@ function load(): Preferences {
       speakerDeviceId: typeof stored.speakerDeviceId === "string" ? stored.speakerDeviceId : "",
       micVolume: clampAudioGain(stored.micVolume),
       liveVoiceVolume: clampAudioGain(stored.liveVoiceVolume),
+      liveMusicVolume: clampMusicVolume(stored.liveMusicVolume),
+      liveMusicDucking: musicDuckingMode(stored.liveMusicDucking),
       liveCallServer:
         stored.liveCallServer === "hub" || stored.liveCallServer === "local" ? stored.liveCallServer : "auto",
       micShortcut:
@@ -233,6 +249,8 @@ export function setPreferences(change: Partial<Preferences>) {
   current.fontScale = clampFontScale(current.fontScale);
   current.micVolume = clampAudioGain(current.micVolume);
   current.liveVoiceVolume = clampAudioGain(current.liveVoiceVolume);
+  current.liveMusicVolume = clampMusicVolume(current.liveMusicVolume);
+  current.liveMusicDucking = musicDuckingMode(current.liveMusicDucking);
   current.overlayOpacity = clampOverlayOpacity(current.overlayOpacity);
   current.overlayScale = clampOverlayScale(current.overlayScale);
   apply(current);

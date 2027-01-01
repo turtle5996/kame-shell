@@ -818,6 +818,25 @@ export interface VoiceTestResult {
   tts_message: string;
 }
 
+export interface MusicPlaylistTrack {
+  id: string;
+  playlist_id: string;
+  title: string;
+  channel: string | null;
+  query: string;
+  duration_secs: number | null;
+  position: number;
+  created_at: string;
+}
+
+export interface MusicPlaylist {
+  id: string;
+  name: string;
+  created_at: string;
+  updated_at: string;
+  tracks: MusicPlaylistTrack[];
+}
+
 /** A recorded live voice call; LiveCallSummary in kame-protocol. */
 export interface LiveCallSummary {
   id: string;

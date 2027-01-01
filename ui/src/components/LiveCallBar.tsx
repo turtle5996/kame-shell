@@ -7,6 +7,7 @@ import type { LiveVoice } from "../useLiveVoice";
 import { MicIcon, MicOffIcon, PhoneIcon } from "./Icons";
 import { NoteBadge } from "./NoteBadge";
 import { UnreadFiles } from "./UnreadFiles";
+import { LiveMusicControls } from "./LiveMusicControls";
 import { CallLines } from "./LiveCallHistory";
 
 /** How far each bar follows the level: the middle ones move the most. */
@@ -253,16 +254,17 @@ function VolumeIcon({ muted }: { muted?: boolean }) {
 /** Floats above everything, the settings too, for as long as a live call goes on. */
 export function LiveCallBar({ live, onOpenFiles }: { live: LiveVoice; onOpenFiles?: () => void }) {
   const { status, reconnecting, backend, muted, transcript, log, toolStatus, error, noteRecording, noteTarget } = live;
-  const { micVolume, liveVoiceVolume, micShortcut, liveCallShortcutEnabled, liveCallShortcut } = usePreferences();
-  const micPercent = Math.round(micVolume * 100);
+  const { micVolume, liveVoiceVolume, liveMusicVolume, liveMusicDucking, micShortcut, liveCallShortcutEnabled, liveCallShortcut } = usePreferences();
   const voicePercent = Math.round(liveVoiceVolume * 100);
   const [showLog, setShowLog] = useState(false);
   const [showVolume, setShowVolume] = useState(false);
+  const [selectedPlaylist, setSelectedPlaylist] = useState("");
   const [collapsed, setCollapsed] = useState(false);
   const [pos, setPos] = useState<BarPos | null>(() => loadPos());
   const [pinned, setPinned] = useState<boolean>(() => loadPinned());
   const [dragging, setDragging] = useState(false);
   const barRef = useRef<HTMLElement>(null);
+  const volumeRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{ pointerId: number; offsetX: number; offsetY: number; startX: number; startY: number; moved: boolean } | null>(null);
   const logEnd = useRef<HTMLDivElement>(null);
 
@@ -273,6 +275,7 @@ export function LiveCallBar({ live, onOpenFiles }: { live: LiveVoice; onOpenFile
   useEffect(() => {
     if (status === "idle") {
       setCollapsed(false);
+      setSelectedPlaylist("");
       setShowLog(false);
       setShowVolume(false);
     }
@@ -305,6 +308,29 @@ export function LiveCallBar({ live, onOpenFiles }: { live: LiveVoice; onOpenFile
     observer.observe(el);
     return () => observer.disconnect();
   }, [status, collapsed, reclamp]);
+
+  useLayoutEffect(() => {
+    const bar = barRef.current;
+    const popover = volumeRef.current;
+    if (!bar || !popover) return;
+    const place = () => {
+      const rect = bar.getBoundingClientRect();
+      const above = rect.top;
+      const below = window.innerHeight - rect.bottom;
+      popover.style.bottom = above >= below ? "calc(100% + 8px)" : "";
+      popover.style.top = above >= below ? "" : "calc(100% + 8px)";
+      popover.style.maxHeight = `${Math.max(0, Math.max(above, below) - 2 * MARGIN)}px`;
+      popover.style.right = `${Math.min(0, rect.right - popover.offsetWidth - MARGIN)}px`;
+    };
+    place();
+    window.addEventListener("resize", place);
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(place) : null;
+    observer?.observe(bar);
+    return () => {
+      window.removeEventListener("resize", place);
+      observer?.disconnect();
+    };
+  }, [showVolume, status, collapsed, pos]);
 
   const onPointerDown = (e: React.PointerEvent<HTMLElement>) => {
     if (pinned || e.button !== 0) return;
@@ -677,42 +703,51 @@ export function LiveCallBar({ live, onOpenFiles }: { live: LiveVoice; onOpenFile
       </div>
       {showVolume && !failed && (
         <div
-          className={`absolute right-0 w-72 max-w-[calc(100vw-32px)] rounded-2xl border border-line bg-panel/95 p-3 shadow-[0_12px_40px_rgb(0_0_0/0.55)] ${
-            pos === null || pos.y > window.innerHeight * 0.55 ? "bottom-full mb-2" : "top-full mt-2"
-          }`}
+          ref={volumeRef}
+          className="selectable absolute flex w-80 max-w-[calc(100vw-32px)] cursor-default flex-col gap-2.5 overflow-y-auto overscroll-contain rounded-2xl border border-line bg-panel/95 p-3 shadow-[0_12px_40px_rgb(0_0_0/0.55)]"
         >
-          <div className="flex flex-col gap-2.5">
-            <label className="flex items-center gap-2.5">
-              <span className="w-12 shrink-0 text-[11px] text-muted">마이크</span>
-              <input
-                type="range"
-                aria-label="마이크 볼륨"
-                aria-valuetext={`${micPercent}%`}
-                min={0}
-                max={MAX_AUDIO_GAIN * 100}
-                step={5}
-                value={micPercent}
-                onChange={(e) => setPreferences({ micVolume: e.target.valueAsNumber / 100 })}
-                className="min-w-0 flex-1 cursor-pointer accent-shell"
-              />
-              <span className="w-10 shrink-0 text-right text-[11px] text-muted tabular-nums">{micPercent}%</span>
-            </label>
-            <label className="flex items-center gap-2.5">
-              <span className="w-12 shrink-0 text-[11px] text-muted">AI 음성</span>
-              <input
-                type="range"
-                aria-label="실시간 음성 볼륨"
-                aria-valuetext={`${voicePercent}%`}
-                min={0}
-                max={MAX_AUDIO_GAIN * 100}
-                step={5}
-                value={voicePercent}
-                onChange={(e) => setPreferences({ liveVoiceVolume: e.target.valueAsNumber / 100 })}
-                className="min-w-0 flex-1 cursor-pointer accent-shell"
-              />
-              <span className="w-10 shrink-0 text-right text-[11px] text-muted tabular-nums">{voicePercent}%</span>
-            </label>
+          {([
+            ["마이크", "마이크 볼륨", "micVolume", micVolume, MAX_AUDIO_GAIN],
+            ["AI 음성", "실시간 음성 볼륨", "liveVoiceVolume", liveVoiceVolume, MAX_AUDIO_GAIN],
+            ["음악", "음악 볼륨", "liveMusicVolume", liveMusicVolume, 1],
+          ] as const).map(([label, aria, key, volume, max]) => {
+            const percent = Math.round(volume * 100);
+            return (
+              <label key={key} className="flex items-center gap-2.5">
+                <span className="w-12 shrink-0 text-[11px] text-muted">{label}</span>
+                <input
+                  type="range"
+                  aria-label={aria}
+                  aria-valuetext={`${percent}%`}
+                  min={0}
+                  max={max * 100}
+                  step={key === "liveMusicVolume" ? 1 : 5}
+                  value={percent}
+                  onChange={(e) => setPreferences({ [key]: e.target.valueAsNumber / 100 })}
+                  className="min-w-0 flex-1 cursor-pointer accent-shell"
+                />
+                <span className="w-10 shrink-0 text-right text-[11px] text-muted tabular-nums">{percent}%</span>
+              </label>
+            );
+          })}
+          <div role="group" aria-label="덕킹 모드" className="flex items-center gap-2.5">
+            <span className="w-12 shrink-0 text-[11px] text-muted">덕킹 모드</span>
+            <div className="flex flex-1 rounded-lg bg-ink p-0.5">
+              {([["smart", "스마트"], ["ai_only", "AI만"], ["off", "끄기"]] as const).map(([mode, label]) => (
+                <button key={mode} type="button" aria-pressed={liveMusicDucking === mode}
+                  onClick={() => setPreferences({ liveMusicDucking: mode })}
+                  className="flex-1 rounded-md py-1 text-muted hover:text-text aria-pressed:bg-shell/15 aria-pressed:text-shell">
+                  {label}
+                </button>
+              ))}
+            </div>
           </div>
+          <LiveMusicControls
+            key={live.musicServer?.url}
+            live={live}
+            selected={selectedPlaylist}
+            setSelected={setSelectedPlaylist}
+          />
         </div>
       )}
       {showLog && (
