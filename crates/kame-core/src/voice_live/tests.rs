@@ -4232,6 +4232,39 @@ async fn stop_cancels_pending_music_lookup_and_audio_continues() {
 }
 
 #[tokio::test]
+async fn music_can_be_resolved_and_recommended_without_a_call() {
+    let server = Server::start().await;
+    let post = async |path: &str, body: Value| {
+        let response = reqwest::Client::new()
+            .post(format!("http://{}/api/v1/voice/live/music/{path}", server.address))
+            .bearer_auth("t")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        (response.status().as_u16(), response.json::<Value>().await.unwrap())
+    };
+    let meta = json!({"id":"one", "title":"첫 곡", "channel":"가수", "duration":123});
+    let url = "https://www.youtube.com/watch?v=one";
+    for (path, body) in [
+        ("resolve", json!({"query": format!("fixture:{meta}")})),
+        ("next-recommended", json!({"url": format!("fixture_rec:{meta}")})),
+        ("next-recommended", json!({"title": format!("fixture_rec:{meta}")})),
+    ] {
+        let (status, mut track) = post(path, body).await;
+        assert_eq!(status, 200);
+        let id = track.as_object_mut().unwrap().remove("track_id").unwrap();
+        assert!(!id.as_str().unwrap().is_empty());
+        let expected = json!({"title":"첫 곡", "channel":"가수", "duration_secs":123, "url":url});
+        assert_eq!(track, expected);
+    }
+    let seen = json!({"url": format!("fixture_rec:{meta}"), "exclude_urls": ["https://youtu.be/one"]});
+    assert_eq!(post("next-recommended", seen).await.0, 404);
+    assert_eq!(post("next-recommended", json!({})).await.0, 404);
+    assert_eq!(post("resolve", json!({"query": " "})).await.0, 400);
+}
+
+#[tokio::test]
 async fn music_playlist_advances_locally_and_saves_the_current_track() {
     let server = Server::start().await;
     server.configure("gemini_live").await;
@@ -4289,6 +4322,11 @@ async fn music_playlist_advances_locally_and_saves_the_current_track() {
     }
     client.send(json!({"type":"music", "action":"volume", "volume":0.5})).await;
     client.expect(json!({"type":"music", "action":"volume", "volume":0.5})).await;
+    for autoplay in [true, false] {
+        let msg = json!({"type":"music", "action":"autoplay", "autoplay":autoplay});
+        client.send(msg.clone()).await;
+        client.expect(msg).await;
+    }
     client.send(json!({"type":"audio","data":"AAA="})).await;
     assert_eq!(client.next().await.unwrap()["status"], "running");
     assert_eq!(client.next().await.unwrap()["status"], "done");

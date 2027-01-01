@@ -1,7 +1,7 @@
 //! One player per live call. The websocket and the model share the same queue.
 use super::{
     playlists::{self, MusicPlaylist, NewTrack},
-    resolve_and_register, MusicTrack,
+    recommend_next, resolve_and_register, MusicTrack,
 };
 use crate::{
     error::{AppError, Result},
@@ -11,7 +11,7 @@ use futures::future::BoxFuture;
 use kame_protocol::LiveServerMsg;
 use serde_json::Value;
 use sqlx::SqlitePool;
-use std::sync::Arc;
+use std::{collections::VecDeque, sync::Arc};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -65,6 +65,8 @@ pub(in crate::voice_live) struct Player {
     current: Option<(String, NewTrack)>,
     queue: Option<Queue>,
     paused: bool,
+    autoplay: bool,
+    history: VecDeque<String>,
     search: Option<(Option<ToolCall>, Search)>,
 }
 
@@ -76,6 +78,7 @@ pub(in crate::voice_live) enum Command {
     Resume,
     Stop,
     Volume(f32),
+    Autoplay(bool),
 }
 
 impl Command {
@@ -94,6 +97,15 @@ impl Command {
             "pause" => Ok(Self::Pause),
             "resume" => Ok(Self::Resume),
             "stop" => Ok(Self::Stop),
+            "autoplay" => ["enabled", "autoplay"]
+                .into_iter()
+                .find_map(|key| {
+                    args[key].as_bool().or_else(|| text(key).to_ascii_lowercase().parse().ok())
+                })
+                .map(Self::Autoplay)
+                .ok_or_else(|| {
+                    AppError::bad_request("자동재생 여부를 true 또는 false로 지정하세요.")
+                }),
             "volume" => args["volume"]
                 .as_f64()
                 .or_else(|| text("volume").trim_end_matches('%').parse().ok())
@@ -111,11 +123,18 @@ pub(in crate::voice_live) struct Applied {
     pub summary: String,
 }
 
-fn control(action: &str, volume: Option<f32>, text: &str, summary: &str) -> Applied {
+fn control(
+    action: &str,
+    volume: Option<f32>,
+    autoplay: Option<bool>,
+    text: &str,
+    summary: &str,
+) -> Applied {
     Applied {
         message: LiveServerMsg::Music {
             action: action.into(),
             volume,
+            autoplay,
             track_id: None,
             title: None,
             channel: None,
@@ -158,7 +177,7 @@ impl Player {
         call: Option<ToolCall>,
         cancel: impl FnOnce(ToolCall),
     ) -> Option<Applied> {
-        if !matches!(command, Command::Volume(_) | Command::Resume) {
+        if !matches!(command, Command::Volume(_) | Command::Resume | Command::Autoplay(_)) {
             if let Some(old) = self.cancel() {
                 cancel(old);
             }
@@ -181,19 +200,54 @@ impl Player {
                 })
             }
             Command::Next => {
-                let Some(queue) = self.queue.as_ref().and_then(Queue::next) else {
+                if let Some(queue) = self.queue.as_ref().and_then(Queue::next) {
+                    Box::pin(resolve(queue.items[queue.index].clone(), Some(queue)))
+                } else if let Some(current) = self.current_track().filter(|_| self.autoplay) {
+                    let history: Vec<_> = self.history.iter().cloned().collect();
+                    Box::pin(async move {
+                        let track = recommend_next(
+                            Some(&current.query),
+                            current.title.as_deref(),
+                            current.channel.as_deref(),
+                            &history,
+                        )
+                        .await?;
+                        let query = track.url.clone().unwrap_or_else(|| track.title.clone());
+                        Ok(Selection { track, query, queue: None })
+                    })
+                } else {
                     return Some(self.stop());
+                }
+            }
+            Command::Autoplay(enabled) => {
+                self.autoplay = enabled;
+                let (text, summary) = if enabled {
+                    ("추천곡 자동재생을 켰습니다.", "자동재생 켜짐")
+                } else {
+                    ("추천곡 자동재생을 껐습니다.", "자동재생 꺼짐")
                 };
-                Box::pin(resolve(queue.items[queue.index].clone(), Some(queue)))
+                return Some(control("autoplay", None, Some(enabled), text, summary));
             }
             Command::Stop => return Some(self.stop()),
             Command::Pause => {
                 self.paused = true;
-                return Some(control("pause", None, "음악을 일시 정지했습니다.", "음악 일시 정지"));
+                return Some(control(
+                    "pause",
+                    None,
+                    None,
+                    "음악을 일시 정지했습니다.",
+                    "음악 일시 정지",
+                ));
             }
             Command::Resume => {
                 self.paused = false;
-                return Some(control("resume", None, "음악을 다시 재생합니다.", "음악 다시 재생"));
+                return Some(control(
+                    "resume",
+                    None,
+                    None,
+                    "음악을 다시 재생합니다.",
+                    "음악 다시 재생",
+                ));
             }
             Command::Volume(value) => {
                 let value = value.clamp(0.0, 1.0);
@@ -201,6 +255,7 @@ impl Player {
                 return Some(control(
                     "volume",
                     Some(value),
+                    None,
                     &format!("음악 볼륨을 {pct}%로 조절했습니다."),
                     &format!("볼륨 {pct}%"),
                 ));
@@ -214,7 +269,7 @@ impl Player {
         self.current = None;
         self.queue = None;
         self.paused = false;
-        control("stop", None, "음악을 정지했습니다.", "음악 정지")
+        control("stop", None, None, "음악을 정지했습니다.", "음악 정지")
     }
 
     // Await in the session select loop so a microphone frame never has to
@@ -227,7 +282,12 @@ impl Player {
     }
 
     fn play(&mut self, Selection { track, query, queue }: Selection) -> Applied {
-        self.current = Some((track.id.clone(), NewTrack::from_track(&track, &query)));
+        let current = NewTrack::from_track(&track, &query);
+        self.history.push_back(current.query.clone());
+        if self.history.len() > 30 {
+            self.history.pop_front();
+        }
+        self.current = Some((track.id.clone(), current));
         self.paused = false;
         self.queue = queue;
         let queue = self.queue.as_ref();
@@ -245,6 +305,7 @@ impl Player {
                 duration_secs: track.duration_secs,
                 url: track.url,
                 volume: None,
+                autoplay: None,
                 playlist_id: queue.map(|q| q.playlist_id.clone()),
                 playlist_name: queue.map(|q| q.playlist_name.clone()),
                 queue_index: queue.map(|q| q.index),
@@ -295,5 +356,90 @@ mod tests {
         );
         assert!(player.current_track().is_none() && player.queue.is_none());
         assert!(!player.ended(None));
+    }
+
+    async fn play_next(player: &mut Player, db: &SqlitePool, command: Command) -> Result<Value> {
+        assert!(player.apply(db, command, None, |_| unreachable!()).is_none());
+        let (_, result) = player.wait().await;
+        result.map(|applied| serde_json::to_value(applied.message).unwrap())
+    }
+
+    #[tokio::test]
+    async fn autoplay_recommends_after_the_last_track_without_repeats() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::open(&dir.path().join("music.db")).await.unwrap();
+        // B recommends itself, so a second recommendation would be a repeat.
+        let repeat = json!({"id":"bbb", "title":"B"});
+        let b = json!({"id":"bbb", "title":format!("fixture_rec:{repeat}")});
+        let a = json!({"title":"A", "webpage_url":format!("fixture_rec:{b}")});
+        let play = || Command::Play(format!("fixture:{a}"));
+
+        let mut player = Player::default();
+        play_next(&mut player, &db, play()).await.unwrap();
+        let stop = player.apply(&db, Command::Next, None, |_| unreachable!()).unwrap();
+        assert_eq!(
+            serde_json::to_value(stop.message).unwrap(),
+            json!({"type":"music","action":"stop"})
+        );
+
+        let on = Command::tool("autoplay", &json!({"enabled": true})).unwrap();
+        let on = player.apply(&db, on, None, |_| unreachable!()).unwrap();
+        assert_eq!(
+            serde_json::to_value(on.message).unwrap(),
+            json!({"type":"music","action":"autoplay","autoplay":true})
+        );
+        // Nothing to base a recommendation on yet.
+        assert!(player.apply(&db, Command::Next, None, |_| unreachable!()).is_some());
+
+        play_next(&mut player, &db, play()).await.unwrap();
+        let next = play_next(&mut player, &db, Command::Next).await.unwrap();
+        assert_eq!(next["action"], "play");
+        assert_eq!(next["url"], "https://www.youtube.com/watch?v=bbb");
+        assert!(next.get("queue_index").is_none());
+        let err = play_next(&mut player, &db, Command::Next).await.unwrap_err();
+        assert_eq!(err.message, "추천할 다음 곡을 찾지 못했습니다.");
+    }
+
+    #[tokio::test]
+    async fn autoplay_waits_for_the_queue_and_history_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::open(&dir.path().join("music.db")).await.unwrap();
+        let rec = json!({"id":"rec", "title":"추천"});
+        let list = json!({"playlist":"Mix"});
+        playlists::edit(&db, "playlist_create", &list, None).await.unwrap();
+        for title in ["A", "B"] {
+            // Saved tracks keep their URL as the query, so nest the fixtures.
+            let meta = json!({"title":title, "webpage_url":format!("fixture_rec:{rec}")});
+            let inner = json!({"title":title, "webpage_url":format!("fixture:{meta}")});
+            let input = json!({"playlist":"Mix", "query":format!("fixture:{inner}")});
+            playlists::edit(&db, "playlist_add", &input, None).await.unwrap();
+        }
+        let mut player = Player { autoplay: true, ..Player::default() };
+        let first = Command::tool("playlist_play", &list).unwrap();
+        assert_eq!(play_next(&mut player, &db, first).await.unwrap()["title"], "A");
+        assert_eq!(play_next(&mut player, &db, Command::Next).await.unwrap()["title"], "B");
+        assert_eq!(play_next(&mut player, &db, Command::Next).await.unwrap()["title"], "추천");
+        assert!(player.queue.is_none());
+
+        for i in 0..35 {
+            let play = Command::Play(format!("fixture:{}", json!({"id":format!("v{i}")})));
+            play_next(&mut player, &db, play).await.unwrap();
+        }
+        assert_eq!(player.history.len(), 30);
+        assert_eq!(player.history[0], "https://www.youtube.com/watch?v=v5");
+    }
+
+    #[test]
+    fn autoplay_tool_reads_booleans_and_strings() {
+        for (args, expected) in [
+            (json!({"enabled": true}), true),
+            (json!({"enabled": "false"}), false),
+            (json!({"autoplay": "True"}), true),
+            (json!({"autoplay": false}), false),
+        ] {
+            let command = Command::tool("autoplay", &args).unwrap();
+            assert!(matches!(command, Command::Autoplay(enabled) if enabled == expected));
+        }
+        assert!(Command::tool("autoplay", &json!({})).is_err());
     }
 }

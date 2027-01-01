@@ -17,14 +17,14 @@ use axum::{
     extract::{Path, Query},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
-    routing::get,
-    Router,
+    routing::{get, post},
+    Json, Router,
 };
 use futures::stream;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     process::Stdio,
     sync::{Mutex, OnceLock},
@@ -63,7 +63,65 @@ fn registry() -> &'static Mutex<HashMap<String, MusicTrack>> {
 }
 
 pub(crate) fn routes() -> Router<AppState> {
-    playlists::routes().route("/voice/live/music/{id}/stream", get(stream_track))
+    playlists::routes()
+        .route("/voice/live/music/resolve", post(resolve_track))
+        .route("/voice/live/music/next-recommended", post(next_recommended))
+        .route("/voice/live/music/{id}/stream", get(stream_track))
+}
+
+#[derive(Deserialize)]
+struct ResolveRequest {
+    query: String,
+}
+
+#[derive(Deserialize)]
+struct RecommendationRequest {
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    channel: Option<String>,
+    #[serde(default)]
+    exclude_urls: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct ResolvedMusicTrack {
+    track_id: String,
+    title: String,
+    channel: Option<String>,
+    duration_secs: Option<u64>,
+    url: Option<String>,
+}
+
+impl From<MusicTrack> for ResolvedMusicTrack {
+    fn from(track: MusicTrack) -> Self {
+        Self {
+            track_id: track.id,
+            title: track.title,
+            channel: track.channel,
+            duration_secs: track.duration_secs,
+            url: track.url,
+        }
+    }
+}
+
+async fn resolve_track(Json(body): Json<ResolveRequest>) -> CoreResult<Json<ResolvedMusicTrack>> {
+    Ok(Json(resolve_and_register(&body.query).await?.into()))
+}
+
+async fn next_recommended(
+    Json(body): Json<RecommendationRequest>,
+) -> CoreResult<Json<ResolvedMusicTrack>> {
+    let track = recommend_next(
+        body.url.as_deref(),
+        body.title.as_deref(),
+        body.channel.as_deref(),
+        &body.exclude_urls,
+    )
+    .await?;
+    Ok(Json(track.into()))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -77,11 +135,16 @@ fn program(name: &str) -> CoreResult<PathBuf> {
 }
 
 /// `yt-dlp`, which needs a JavaScript runtime for some of YouTube's formats.
-fn yt_dlp() -> CoreResult<Command> {
+fn yt_dlp_base() -> CoreResult<Command> {
     let mut command = kame_voice::program_command(&program("yt-dlp")?);
     if let Some(node) = find_node() {
         command.arg("--js-runtimes").arg(format!("node:{}", node.display()));
     }
+    Ok(command)
+}
+
+fn yt_dlp() -> CoreResult<Command> {
+    let mut command = yt_dlp_base()?;
     command.args(["--no-playlist", "--no-warnings", "--quiet", "-f", "bestaudio/best"]);
     Ok(command)
 }
@@ -92,6 +155,100 @@ fn is_youtube_url(query: &str) -> bool {
         && (lower.contains("youtube.com/")
             || lower.contains("youtu.be/")
             || lower.contains("music.youtube.com/"))
+}
+
+fn valid_video_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn extract_youtube_id(url: &str) -> Option<String> {
+    let url = url.trim();
+    let url = if url.contains("://") {
+        reqwest::Url::parse(url)
+    } else {
+        reqwest::Url::parse(&format!("https://{url}"))
+    }
+    .ok()?;
+    let mut path = url.path_segments()?;
+    let id = match (url.host_str()?, path.next()?) {
+        ("youtu.be", id) => id.to_owned(),
+        ("youtube.com" | "www.youtube.com" | "music.youtube.com" | "m.youtube.com", "watch") => {
+            url.query_pairs().find(|(key, _)| key == "v")?.1.into_owned()
+        }
+        ("youtube.com" | "www.youtube.com" | "m.youtube.com", "shorts") => path.next()?.to_owned(),
+        _ => return None,
+    };
+    valid_video_id(&id).then_some(id)
+}
+
+fn first_unseen<'a>(meta: &'a Value, excluded: &HashSet<String>) -> Option<&'a str> {
+    meta["entries"]
+        .as_array()?
+        .iter()
+        .filter_map(|entry| entry["id"].as_str())
+        .find(|id| valid_video_id(id) && !excluded.contains(*id))
+}
+
+async fn find_recommendation(target: &str, excluded: &HashSet<String>) -> Option<MusicTrack> {
+    let mut cmd = yt_dlp_base().ok()?;
+    cmd.arg("--flat-playlist");
+    if !target.starts_with("ytsearch5:") {
+        cmd.args(["--playlist-end", "15"]);
+    }
+    cmd.args(["--no-warnings", "--quiet", "-J", "--", target])
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    let output = timeout(RESOLVE_TIMEOUT, cmd.output()).await.ok()?.ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let meta = serde_json::from_slice(&output.stdout).ok()?;
+    let id = first_unseen(&meta, excluded)?;
+    resolve_and_register(&format!("https://www.youtube.com/watch?v={id}")).await.ok()
+}
+
+pub(crate) async fn recommend_next(
+    url: Option<&str>,
+    title: Option<&str>,
+    channel: Option<&str>,
+    exclude_urls: &[String],
+) -> CoreResult<MusicTrack> {
+    let current = url.and_then(extract_youtube_id);
+    let excluded: HashSet<_> = exclude_urls
+        .iter()
+        .filter_map(|s| extract_youtube_id(s))
+        .chain(current.iter().cloned())
+        .collect();
+    let missing = || AppError::new(StatusCode::NOT_FOUND, "추천할 다음 곡을 찾지 못했습니다.");
+
+    #[cfg(test)]
+    if let Some(info) =
+        [url, title].into_iter().flatten().find_map(|s| s.strip_prefix("fixture_rec:"))
+    {
+        let track = register(info, info.to_owned())?;
+        if track
+            .url
+            .as_deref()
+            .and_then(extract_youtube_id)
+            .is_some_and(|id| excluded.contains(&id))
+        {
+            return Err(missing());
+        }
+        return Ok(track);
+    }
+
+    if let Some(id) = current {
+        let mix = format!("https://www.youtube.com/watch?v={id}&list=RD{id}");
+        if let Some(track) = find_recommendation(&mix, &excluded).await {
+            return Ok(track);
+        }
+    }
+    let query = format!("{} {}", title.unwrap_or_default(), channel.unwrap_or_default());
+    let query = query.trim();
+    if query.is_empty() {
+        return Err(missing());
+    }
+    find_recommendation(&format!("ytsearch5:{query}"), &excluded).await.ok_or_else(missing)
 }
 
 fn prune_tracks(map: &mut HashMap<String, MusicTrack>) {
@@ -411,4 +568,43 @@ async fn stream_track(
         Body::from_stream(byte_stream),
     )
         .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn youtube_ids_come_from_every_url_format() {
+        for url in [
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://youtube.com/watch?list=RDx&v=dQw4w9WgXcQ&t=3",
+            "https://music.youtube.com/watch?v=dQw4w9WgXcQ&si=abc",
+            "https://youtu.be/dQw4w9WgXcQ?t=10",
+            "https://www.youtube.com/shorts/dQw4w9WgXcQ?feature=share",
+            "youtube.com/watch?v=dQw4w9WgXcQ",
+        ] {
+            assert_eq!(extract_youtube_id(url).as_deref(), Some("dQw4w9WgXcQ"), "{url}");
+        }
+        for url in [
+            "",
+            "아이유 좋은 날",
+            "https://youtu.be/",
+            "https://www.youtube.com/watch?v=",
+            "https://www.youtube.com/playlist?list=RDx",
+            "https://example.org/watch?v=dQw4w9WgXcQ",
+        ] {
+            assert_eq!(extract_youtube_id(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn recommendations_skip_excluded_entries() {
+        let meta = json!({"entries": [{"id":"one"}, {"id":null}, {"id":"two"}]});
+        let excluded = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect();
+        assert_eq!(first_unseen(&meta, &excluded(&["one"])), Some("two"));
+        assert_eq!(first_unseen(&meta, &excluded(&["one", "two"])), None);
+        assert_eq!(first_unseen(&json!({}), &excluded(&[])), None);
+    }
 }

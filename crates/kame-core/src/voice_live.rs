@@ -731,9 +731,10 @@ const TOOLS: [Tool; 24] = [
         name: MUSIC,
         description: "통화 중 유튜브 음악과 서버에 저장된 재생목록을 제어한다. playlist_add에서 query를 생략하면 현재 곡을 저장한다. playlist_play는 마지막 곡까지 자동 재생한다.",
         parameters: &[
-            ("action", "play, pause, resume, stop, next, volume, playlist_list, playlist_create, playlist_add, playlist_remove, playlist_play, playlist_delete 중 하나", true),
+            ("action", "play, pause, resume, stop, next, volume, autoplay, playlist_list, playlist_create, playlist_add, playlist_remove, playlist_play, playlist_delete 중 하나", true),
             ("query", "play·playlist_add의 곡 제목, 가수 또는 유튜브 URL. playlist_remove는 곡 제목이나 저장된 검색어", false),
             ("playlist", "재생목록 이름 또는 ID. playlist_create는 새 이름", false),
+            ("enabled", "autoplay: 마지막 곡 이후 유튜브 추천곡 자동재생 여부(true 또는 false)", false),
             ("shuffle", "playlist_play의 무작위 재생 여부(true 또는 false)", false),
             ("volume", "volume: 0~100 사이의 숫자", false),
         ],
@@ -747,7 +748,12 @@ impl Tool {
             .parameters
             .iter()
             .map(|(name, about, _)| {
-                ((*name).to_owned(), json!({"type": string, "description": about}))
+                let kind = match (*name, string) {
+                    ("enabled", "STRING") if self.name == MUSIC => "BOOLEAN",
+                    ("enabled", _) if self.name == MUSIC => "boolean",
+                    _ => string,
+                };
+                ((*name).to_owned(), json!({"type": kind, "description": about}))
             })
             .collect();
         let required: Vec<_> = self
@@ -1568,6 +1574,7 @@ async fn instructions(
          연결되어 있지 않으므로, 계정 연동 여부나 유료 계정을 묻는 질문에 절대 연결되었다고 답하지 않는다. \
          (오디오만 추출해 재생하므로 일반 광고는 나오지 않으며, 유튜브 계정의 재생목록·시청 기록은 접근할 수 없다.) \
          서버에 저장된 재생목록은 {MUSIC}의 playlist_list로 확인하고 playlist_play로 재생한다. 다음 곡은 next를 쓴다. \
+         자동재생을 켜거나 꺼 달라고 하면 {MUSIC}(action=\"autoplay\", enabled=true 또는 false)를 호출한다. \
          화면에는 너의 캐릭터 아바타가 표시된다. 아바타나 화면이 없다고 말하지 말고, 대화하는 동안 \
          감정과 분위기에 맞춰 {SET_EXPRESSION} 도구로 표정을 자연스럽게 바꿔라(예: 반갑거나 칭찬할 때 \
          웃음·기쁨, 놀라운 소식에 놀람, 고민하거나 설명할 때 생각·진지, 농담·장난에 웃음·부끄러움, \
@@ -1795,10 +1802,14 @@ async fn converse(
                     Some(Ok(_)) => continue,
                 };
                 let mut message = serde_json::from_str(&text).map_err(|e| e.to_string());
-                if let Ok(LiveClientMsg::Music { action, track_id, playlist_id, shuffle, volume }) = message {
+                if let Ok(LiveClientMsg::Music { action, track_id, playlist_id, shuffle, volume, autoplay }) = message {
                     let command = match action.as_str() {
                         "ended" if player.ended(track_id.as_deref()) => PlaybackCommand::Next,
                         "next" => PlaybackCommand::Next,
+                        "autoplay" => {
+                            let Some(enabled) = autoplay else { continue };
+                            PlaybackCommand::Autoplay(enabled)
+                        }
                         "pause" => PlaybackCommand::Pause,
                         "resume" => PlaybackCommand::Resume,
                         "stop" => PlaybackCommand::Stop,
