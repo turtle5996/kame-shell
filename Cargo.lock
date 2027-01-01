@@ -1210,6 +1210,7 @@ dependencies = [
  "chrono-tz",
  "clap",
  "dirs",
+ "flate2",
  "futures",
  "iana-time-zone",
  "kame-ai",

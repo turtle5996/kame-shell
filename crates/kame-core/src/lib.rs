@@ -43,6 +43,7 @@ mod store;
 mod tasks;
 mod telegram;
 mod terminal;
+mod tools;
 mod transfer;
 mod update;
 mod voice;
@@ -300,6 +301,7 @@ fn parse_env(text: &str) -> HashMap<String, String> {
 /// Opens the core with the user's configuration, ready for [`serve`].
 pub async fn open_default(data_dir: &Path) -> Result<AppState> {
     let token = kame_node::paths::ensure_token(data_dir)?;
+    tools::start(data_dir);
     Core::open(data_dir, token, Box::new(ai_config(data_dir)?)).await
 }
 

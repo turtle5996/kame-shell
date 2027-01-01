@@ -119,7 +119,7 @@ fn repo() -> String {
     std::env::var("KAME_UPDATE_REPO").ok().filter(|r| !r.trim().is_empty()).unwrap_or(REPO.into())
 }
 
-fn client(timeout: Duration) -> Result<reqwest::Client, String> {
+pub(crate) fn client(timeout: Duration) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .user_agent(concat!("kame-shell/", env!("CARGO_PKG_VERSION")))
         .timeout(timeout)
@@ -235,7 +235,7 @@ pub(crate) async fn install(dir: &Path, work: &Path) -> Result<Release, String> 
     Ok(Release { tag: release.tag_name, sha })
 }
 
-async fn download(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
+pub(crate) async fn download(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
     let mut response = client
         .get(url)
         .send()
@@ -254,7 +254,7 @@ async fn download(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, String
 }
 
 /// The checksum of `name` in the output of `sha256sum`.
-fn expected_sum(sums: &str, name: &str) -> Option<String> {
+pub(crate) fn expected_sum(sums: &str, name: &str) -> Option<String> {
     sums.lines().find_map(|line| {
         let (sum, file) = line.trim().split_once(char::is_whitespace)?;
         (file.trim().trim_start_matches('*') == name).then(|| sum.to_ascii_lowercase())
@@ -263,7 +263,7 @@ fn expected_sum(sums: &str, name: &str) -> Option<String> {
 
 /// Puts `new` at `target`, which may be running: it is moved aside first, which
 /// Windows allows for a running program, unlike overwriting it.
-fn replace(new: &Path, target: &Path) -> std::io::Result<()> {
+pub(crate) fn replace(new: &Path, target: &Path) -> std::io::Result<()> {
     // Copied next to it first, as a rename cannot cross file systems.
     let mut staged = target.as_os_str().to_owned();
     staged.push(".new");

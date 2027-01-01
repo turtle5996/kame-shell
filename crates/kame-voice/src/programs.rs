@@ -5,18 +5,29 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::OnceLock,
     time::Duration,
 };
 use tokio::{io::AsyncWriteExt, process::Command};
+
+static TOOLS_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Names the directory of the programs that the server brought along. Only the
+/// first call has an effect, which the result tells.
+pub fn set_tools_dir(dir: &Path) -> bool {
+    TOOLS_DIR.set(dir.to_owned()).is_ok()
+}
 
 pub fn find(program: &str) -> Option<PathBuf> {
     which::which_in(program, Some(search_path()), std::env::temp_dir()).ok()
 }
 
-/// `PATH` plus the usual install locations, which GUI apps do not inherit.
-fn search_path() -> OsString {
+/// The server's own programs, `PATH`, and the usual install locations, which GUI
+/// apps do not inherit.
+pub fn search_path() -> OsString {
     let current = std::env::var_os("PATH").unwrap_or_default();
-    let mut dirs: Vec<PathBuf> = std::env::split_paths(&current).collect();
+    let mut dirs: Vec<PathBuf> = TOOLS_DIR.get().cloned().into_iter().collect();
+    dirs.extend(std::env::split_paths(&current));
     if let Some(home) = dirs::home_dir() {
         dirs.push(home.join(".local/bin"));
     }

@@ -198,7 +198,7 @@ async fn unpack(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Node.js, looked for where agent CLIs are, as GUI apps have a short `PATH`.
-fn find_node() -> Option<PathBuf> {
+pub(crate) fn find_node() -> Option<PathBuf> {
     let node = ProviderSettings { cli_path: Some("node".into()), ..Default::default() };
     // Which provider does not matter when the program is named.
     kame_ai::find_cli(Provider::ClaudeCli, &node).ok()
@@ -336,13 +336,10 @@ pub(crate) fn maybe_install_in_background(core: &AppState) {
 
 /// `PATH` for the bridge, which looks for `ffmpeg` in it.
 fn bridge_path(node: &Path) -> OsString {
-    let current = std::env::var_os("PATH").unwrap_or_default();
+    let programs = kame_voice::program_path();
     let mut dirs: Vec<PathBuf> = node.parent().map(Path::to_owned).into_iter().collect();
-    dirs.extend(std::env::split_paths(&current));
-    if !cfg!(windows) {
-        dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
-    }
-    std::env::join_paths(dirs).unwrap_or(current)
+    dirs.extend(std::env::split_paths(&programs));
+    std::env::join_paths(dirs).unwrap_or(programs)
 }
 
 // ---- calls ----

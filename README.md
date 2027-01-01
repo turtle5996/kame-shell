@@ -40,6 +40,8 @@ irm https://raw.githubusercontent.com/turtle5996/kame-shell/main/scripts/install
 
 릴리스에서 받은 `kame-core`는 앱의 **업데이트** 버튼으로 최신 릴리스를 받아 스스로 교체하고 다시 시작합니다(체크섬 확인 포함). 소스에서 빌드한 서버는 `git pull` 후 다시 빌드하며, `KAME_UPDATE_CMD`를 지정하면 그 명령을 대신 실행합니다.
 
+음악 재생과 음성 변환에 쓰는 `yt-dlp`와 `ffmpeg`는 따로 설치할 필요가 없습니다. 앱과 서버가 시작할 때 데이터 폴더의 `tools`에 받고(체크섬 확인 포함), `yt-dlp`는 하루에 한 번 최신 버전으로 바꿉니다. `ffmpeg`는 기기에 이미 있으면 그것을 씁니다.
+
 ## 실행 방법 (소스)
 
 필요: Rust(stable), Node.js 20+, 그리고 OS별 [Tauri 2 준비물](https://v2.tauri.app/start/prerequisites/).

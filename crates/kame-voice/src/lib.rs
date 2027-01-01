@@ -20,6 +20,9 @@ pub use cloud::{
     check_speech_url, custom_clone, custom_delete_voice, custom_voice_preview, custom_voices,
 };
 pub use custom::check_command;
+pub use programs::{
+    command as program_command, find as find_program, search_path as program_path, set_tools_dir,
+};
 pub use stt::transcribe;
 pub use tts::{synthesize, Speech};
 pub use voices::voices;

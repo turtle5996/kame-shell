@@ -4,8 +4,9 @@
 //! so music playback keeps working even when the hub/main server is offline.
 
 use crate::{
+    discord_voice::find_node,
     error::{AppError, Result as CoreResult},
-    AppState,
+    tools, AppState,
 };
 use axum::{
     body::Body,
@@ -25,7 +26,11 @@ use std::{
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
-use tokio::{io::AsyncReadExt, process::Command, time::timeout};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::{Child, ChildStdout, Command},
+    time::timeout,
+};
 use uuid::Uuid;
 
 const MAX_TRACKS: usize = 24;
@@ -39,7 +44,8 @@ pub(crate) struct MusicTrack {
     pub title: String,
     pub channel: Option<String>,
     pub duration_secs: Option<u64>,
-    pub source_url: String,
+    /// What `yt-dlp` found out, with which it downloads the song.
+    info: String,
     created_at: Instant,
 }
 
@@ -58,37 +64,19 @@ struct StreamQuery {
     format: Option<String>,
 }
 
-/// Finds an executable in `PATH` or common user install directories.
-pub(crate) fn find_binary(name: &str) -> Option<PathBuf> {
-    let exe_name =
-        if cfg!(windows) { format!("{name}.exe") } else { name.to_owned() };
+fn program(name: &str) -> CoreResult<PathBuf> {
+    kame_voice::find_program(name)
+        .ok_or_else(|| AppError::new(StatusCode::SERVICE_UNAVAILABLE, tools::missing(name)))
+}
 
-    if let Some(paths) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&paths) {
-            let candidate = dir.join(&exe_name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
+/// `yt-dlp`, which needs a JavaScript runtime for some of YouTube's formats.
+fn yt_dlp() -> CoreResult<Command> {
+    let mut command = kame_voice::program_command(&program("yt-dlp")?);
+    if let Some(node) = find_node() {
+        command.arg("--js-runtimes").arg(format!("node:{}", node.display()));
     }
-
-    let mut fallbacks: Vec<PathBuf> = Vec::new();
-    if let Some(home) = dirs::home_dir() {
-        fallbacks.push(home.join(".local/bin").join(&exe_name));
-    }
-    fallbacks.push(PathBuf::from("/opt/homebrew/bin").join(&exe_name));
-    fallbacks.push(PathBuf::from("/usr/local/bin").join(&exe_name));
-    fallbacks.push(PathBuf::from("/usr/bin").join(&exe_name));
-    fallbacks.push(PathBuf::from("/bin").join(&exe_name));
-
-    #[cfg(windows)]
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let local = PathBuf::from(local);
-        fallbacks.push(local.join("Microsoft/WinGet/Links").join(&exe_name));
-        fallbacks.push(local.join("Programs").join(name).join(&exe_name));
-    }
-
-    fallbacks.into_iter().find(|p| p.is_file())
+    command.args(["--no-playlist", "--no-warnings", "--quiet", "-f", "bestaudio/best"]);
+    Ok(command)
 }
 
 fn is_youtube_url(query: &str) -> bool {
@@ -119,36 +107,14 @@ pub(crate) async fn resolve_and_register(query: &str) -> CoreResult<MusicTrack> 
         return Err(AppError::bad_request("재생할 곡 이름이나 검색어를 입력하세요."));
     }
 
-    let ytdlp = find_binary("yt-dlp").ok_or_else(|| {
-        AppError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "이 기기에 yt-dlp가 설치되어 있지 않아 음악을 재생할 수 없습니다.",
-        )
-    })?;
-    let _ffmpeg = find_binary("ffmpeg").ok_or_else(|| {
-        AppError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "이 기기에 ffmpeg가 설치되어 있지 않아 음악을 재생할 수 없습니다.",
-        )
-    })?;
+    let mut cmd = yt_dlp()?;
+    // Needed for playing, so rather fail now.
+    program("ffmpeg")?;
 
     let target =
         if is_youtube_url(query) { query.to_owned() } else { format!("ytsearch1:{query}") };
 
-    let mut cmd = Command::new(ytdlp);
-    cmd.args([
-        "--no-playlist",
-        "--no-warnings",
-        "--quiet",
-        "-f",
-        "bestaudio/best",
-        "-j",
-        "--",
-        &target,
-    ])
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
+    cmd.args(["-j", "--", &target]).stdin(Stdio::null());
 
     let output = timeout(RESOLVE_TIMEOUT, cmd.output())
         .await
@@ -186,13 +152,6 @@ pub(crate) async fn resolve_and_register(query: &str) -> CoreResult<MusicTrack> 
         )
     })?;
 
-    let source_url = meta["url"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| AppError::new(StatusCode::BAD_GATEWAY, "오디오 스트림 주소를 찾지 못했습니다."))?
-        .to_owned();
-
     let title = meta["title"]
         .as_str()
         .map(str::trim)
@@ -212,7 +171,7 @@ pub(crate) async fn resolve_and_register(query: &str) -> CoreResult<MusicTrack> 
         title,
         channel,
         duration_secs,
-        source_url,
+        info: first_line,
         created_at: Instant::now(),
     };
 
@@ -220,6 +179,61 @@ pub(crate) async fn resolve_and_register(query: &str) -> CoreResult<MusicTrack> 
     prune_tracks(&mut map);
     map.insert(track.id.clone(), track.clone());
     Ok(track)
+}
+
+/// Starts converting a song. YouTube refuses `ffmpeg` itself (403), and static
+/// builds of it crash when looking up a host, so `yt-dlp` downloads the song.
+/// Everything ends when the returned process is dropped.
+fn play(track: &MusicTrack, is_pcm: bool) -> CoreResult<(ChildStdout, Child)> {
+    let failed = |e: std::io::Error| {
+        AppError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("음악 재생 실패: {e}"))
+    };
+    let mut download = yt_dlp()?;
+    download.args(["--load-info-json", "-", "-o", "-"]);
+    let mut convert = kame_voice::program_command(&program("ffmpeg")?);
+    convert.args(["-loglevel", "error", "-i", "pipe:0", "-vn", "-ar", "48000", "-ac", "2"]);
+    if is_pcm {
+        convert.args(["-f", "s16le", "pipe:1"]);
+    } else {
+        convert.args(["-b:a", "128k", "-f", "mp3", "pipe:1"]);
+    }
+    for command in [&mut download, &mut convert] {
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    }
+    let mut download = download.spawn().map_err(failed)?;
+    let mut convert = convert.spawn().map_err(failed)?;
+    let pipe = || failed(std::io::ErrorKind::BrokenPipe.into());
+    let mut info = download.stdin.take().ok_or_else(pipe)?;
+    let mut song = download.stdout.take().ok_or_else(pipe)?;
+    let mut input = convert.stdin.take().ok_or_else(pipe)?;
+    let output = convert.stdout.take().ok_or_else(pipe)?;
+    let (json, title) = (track.info.clone(), track.title.clone());
+    tokio::spawn(async move {
+        let _ = info.write_all(json.as_bytes()).await;
+        drop(info);
+        // Fails when the listener is gone, as that ends `ffmpeg`.
+        if tokio::io::copy(&mut song, &mut input).await.is_err() {
+            return;
+        }
+        drop(input);
+        match download.wait().await {
+            Ok(status) if !status.success() => {
+                tracing::warn!(%status, title, "yt-dlp could not download the song");
+            }
+            _ => {}
+        }
+    });
+    Ok((output, convert))
+}
+
+/// Finds a song and plays all of it. Returns how many bytes of PCM it has.
+#[cfg(test)]
+pub(crate) async fn play_for_test(query: &str) -> (MusicTrack, usize) {
+    let track = resolve_and_register(query).await.unwrap();
+    let (mut output, _child) = play(&track, true).unwrap();
+    let mut pcm = Vec::new();
+    output.read_to_end(&mut pcm).await.unwrap();
+    (track, pcm.len())
 }
 
 async fn stream_track(
@@ -233,50 +247,8 @@ async fn stream_track(
     }
     .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "곡 정보를 찾을 수 없거나 만료되었습니다."))?;
 
-    let ffmpeg = find_binary("ffmpeg").ok_or_else(|| {
-        AppError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "이 기기에 ffmpeg가 설치되어 있지 않습니다.",
-        )
-    })?;
-
     let is_pcm = query.format.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("pcm"));
-
-    let mut cmd = Command::new(ffmpeg);
-    cmd.args([
-        "-loglevel",
-        "error",
-        "-reconnect",
-        "1",
-        "-reconnect_streamed",
-        "1",
-        "-reconnect_delay_max",
-        "5",
-        "-i",
-        &track.source_url,
-        "-vn",
-        "-ar",
-        "48000",
-        "-ac",
-        "2",
-    ]);
-    if is_pcm {
-        cmd.args(["-f", "s16le", "pipe:1"]);
-    } else {
-        cmd.args(["-b:a", "128k", "-f", "mp3", "pipe:1"]);
-    }
-    cmd.stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
-
-    let mut child = cmd.spawn().map_err(|e| {
-        AppError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("ffmpeg 실행 실패: {e}"),
-        )
-    })?;
-    let stdout = child.stdout.take().ok_or_else(|| {
-        AppError::new(StatusCode::INTERNAL_SERVER_ERROR, "ffmpeg 출력 스트림을 열지 못했습니다.")
-    })?;
-
+    let (stdout, child) = play(&track, is_pcm)?;
     let byte_stream = stream::try_unfold((stdout, child), |(mut stdout, child)| async move {
         let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
         match stdout.read(&mut buf).await {
