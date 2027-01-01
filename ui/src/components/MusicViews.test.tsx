@@ -6,7 +6,9 @@ import { LiveVoiceContext, type LiveVoice } from "../useLiveVoice";
 import type { Project } from "../types";
 import type { Transfers } from "../useTransfers";
 import { getPreferences, setPreferences } from "../preferences";
-import PlaylistView from "./PlaylistView";
+import { PlaylistPane } from "./PlaylistView";
+import { GoogleView } from "./GoogleView";
+import { FloatingMusicPlayer } from "./LiveMusicControls";
 import { RightPanel } from "./RightPanel";
 
 vi.mock("./FilePanel", () => ({ FilePanel: () => null }));
@@ -63,7 +65,7 @@ test("PlaylistView edits tracks on the preferred server outside a call", async (
   live = { ...live, status: "idle", musicServer: undefined, music: null };
   vi.mocked(api.listMusicPlaylists).mockResolvedValue([list]);
   vi.spyOn(api, "deleteMusicPlaylistTrack").mockResolvedValue();
-  await render(<PlaylistView onBack={vi.fn()} />);
+  await render(<PlaylistPane />);
   expect(api.listMusicPlaylists).toHaveBeenCalledWith("hub");
   await click("전체 재생");
   expect(live.playPlaylist).toHaveBeenCalledWith("b");
@@ -79,7 +81,7 @@ test("PlaylistView edits tracks on the preferred server outside a call", async (
 });
 
 test("PlaylistView plays the selected list in order or shuffled", async () => {
-  await render(<PlaylistView onBack={vi.fn()} />);
+  await render(<PlaylistPane />);
   expect(api.listMusicPlaylists).toHaveBeenCalledWith(musicServer);
   const select = box.querySelector("select")!;
   await act(async () => {
@@ -92,7 +94,7 @@ test("PlaylistView plays the selected list in order or shuffled", async () => {
   expect(live.playPlaylist).toHaveBeenCalledWith("b", true);
 });
 
-test("RightPanel expands from the music indicator and saves into the playing list", async () => {
+test("RightPanel expands from the music indicator and saves into the chosen list", async () => {
   localStorage.setItem("kame.rightPanelOpen", "0");
   await render(panel);
   expect(button("일시정지")).toBeUndefined();
@@ -105,11 +107,14 @@ test("RightPanel expands from the music indicator and saves into the playing lis
   expect(live.nextMusic).toHaveBeenCalledOnce();
   expect(live.stopMusic).toHaveBeenCalledOnce();
   await click("+ 재생목록");
-  expect(api.addMusicPlaylistTrack).toHaveBeenCalledWith("b", { query: music.url, title: "제목", channel: "가수" }, musicServer);
-  expect(box.textContent).toContain("추가했습니다");
+  expect(api.addMusicPlaylistTrack).not.toHaveBeenCalled();
+  await click("목록 가1곡");
+  expect(button("목록 나1곡")).toBeUndefined();
+  expect(api.addMusicPlaylistTrack).toHaveBeenCalledWith("a", { query: music.url, title: "제목", channel: "가수" }, musicServer);
+  expect(box.textContent).toContain("‘목록 가’에 추가했습니다.");
 });
 
-test("RightPanel hides idle controls and creates a default list for a standalone track", async () => {
+test("RightPanel hides idle controls and creates a named list for a standalone track", async () => {
   live = { ...live, music: null };
   await render(panel);
   expect(button("정지")).toBeUndefined();
@@ -121,7 +126,10 @@ test("RightPanel hides idle controls and creates a default list for a standalone
   await click("이어듣기");
   expect(live.resumeMusic).toHaveBeenCalledOnce();
   await click("+ 재생목록");
-  expect(api.createMusicPlaylist).toHaveBeenCalledWith("기본 재생목록", musicServer);
+  expect(api.createMusicPlaylist).not.toHaveBeenCalled();
+  await type("새 재생목록 이름", list.name);
+  await click("만들고 추가");
+  expect(api.createMusicPlaylist).toHaveBeenCalledWith(list.name, musicServer);
   expect(api.addMusicPlaylistTrack).toHaveBeenCalledOnce();
 });
 
@@ -147,4 +155,33 @@ test("RightPanel can cancel a loading track and shows playback errors", async ()
   live = { ...live, musicLoading: false, musicError: "재생 실패" };
   await render(panel);
   expect(box.querySelector('[role="alert"]')?.textContent).toBe("재생 실패");
+});
+
+test.each(["loading", "disconnected", "error"])("playlists work when Google is %s", async (state) => {
+  const account = vi.spyOn(api, "googleAccount");
+  if (state === "error") account.mockRejectedValue(new Error("offline"));
+  else if (state === "loading") account.mockReturnValue(new Promise(() => {}));
+  else account.mockResolvedValue({ connected: false } as Awaited<ReturnType<typeof api.googleAccount>>);
+  await render(<GoogleView online onBack={vi.fn()} onOpenGoogleSettings={vi.fn()} />);
+  expect(Array.from(box.querySelectorAll('[role="tab"]'), (tab) => tab.textContent))
+    .toEqual(["캘린더", "메일", "드라이브", "재생목록"]);
+  await click("재생목록");
+  expect(button("전체 재생")).toBeDefined();
+  expect(box.querySelectorAll("header")).toHaveLength(1);
+});
+
+test("floating controls expand, dismiss the picker and collapse", async () => {
+  await render(<FloatingMusicPlayer live={live} />);
+  const toggle = box.querySelector("button")!;
+  await act(async () => toggle.click());
+  await click("+ 재생목록");
+  expect(button("목록 나1곡")).toBeDefined();
+  await act(async () => { document.body.dispatchEvent(new Event("pointerdown", { bubbles: true })); });
+  expect(button("목록 나1곡")).toBeUndefined();
+  await click("+ 재생목록");
+  await click("+ 재생목록");
+  expect(button("목록 나1곡")).toBeUndefined();
+  await act(async () => toggle.click());
+  expect(button("일시정지")).toBeUndefined();
+  expect(api.addMusicPlaylistTrack).not.toHaveBeenCalled();
 });

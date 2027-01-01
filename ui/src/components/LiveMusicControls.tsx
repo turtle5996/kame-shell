@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { setPreferences, usePreferences } from "../preferences";
+import type { MusicPlaylist } from "../types";
 import type { LiveVoice } from "../useLiveVoice";
 
 export const MUSIC_BUTTON = "shrink-0 rounded-lg border border-line px-2 py-1 hover:bg-line disabled:opacity-40";
@@ -9,6 +10,34 @@ export function LiveMusicControls({ live }: { live: LiveVoice }) {
   const { music, musicServer, musicLoading, musicError } = live;
   const { liveCallServer, liveMusicAutoplay, liveMusicVolume } = usePreferences();
   const server = musicServer ?? liveCallServer;
+  const [picker, setPicker] = useState(false);
+  const [lists, setLists] = useState<MusicPlaylist[]>();
+  const [name, setName] = useState("");
+  const container = useRef<HTMLDivElement>(null);
+  const toggle = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!picker) return;
+    let stale = false;
+    setLists(undefined);
+    api.listMusicPlaylists(server).then(
+      (items) => { if (!stale) setLists(items); },
+      (err) => {
+        if (stale) return;
+        setError(err instanceof Error ? err.message : "재생목록을 불러오지 못했습니다.");
+        setPicker(false);
+      },
+    );
+    function dismiss(event: Event) {
+      const target = event.target as Node;
+      if (!container.current?.contains(target) && !toggle.current?.contains(target)) setPicker(false);
+    }
+    document.addEventListener("pointerdown", dismiss);
+    return () => {
+      stale = true;
+      document.removeEventListener("pointerdown", dismiss);
+    };
+  }, [picker, server]);
+
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -32,16 +61,19 @@ export function LiveMusicControls({ live }: { live: LiveVoice }) {
     }
   }
 
-  async function saveCurrent() {
+  async function saveCurrent(selected?: MusicPlaylist) {
     if (!music) return;
-    const available = await api.listMusicPlaylists(server);
-    const target = available.find((item) => item.id === music.playlistId) ?? available[0]
-      ?? await api.createMusicPlaylist("기본 재생목록", server);
+    const target = selected ?? await api.createMusicPlaylist(name.trim(), server);
+    if (!selected) {
+      setLists((items) => [...(items ?? []), target]);
+      setName("");
+    }
     await api.addMusicPlaylistTrack(target.id, {
       query: music.url || [music.title, music.channel].filter(Boolean).join(" "),
       title: music.title,
       channel: music.channel,
     }, server);
+    setPicker(false);
     setNotice(`‘${target.name}’에 추가했습니다.`);
   }
 
@@ -72,8 +104,40 @@ export function LiveMusicControls({ live }: { live: LiveVoice }) {
             <button type="button" className={MUSIC_BUTTON} onClick={live.stopMusic}>정지</button>
             <button type="button" className={`${MUSIC_BUTTON} ml-auto text-shell`} disabled={busy}
               title="현재 곡을 재생목록에 추가"
-              onClick={() => void run(saveCurrent)}>+ 재생목록</button>
+              ref={toggle} aria-expanded={picker}
+              onClick={() => {
+                setNotice("");
+                setError("");
+                setPicker(!picker);
+              }}>+ 재생목록</button>
           </div>
+          {picker && (
+            <div ref={container} className="space-y-1 rounded-lg border border-line bg-panel p-1.5">
+              {!lists ? <p role="status">재생목록을 불러오는 중…</p> : (
+                <>
+                  <div className="max-h-32 overflow-y-auto">
+                    {lists.map((item) => (
+                      <button key={item.id} type="button" disabled={busy}
+                        className="flex w-full justify-between gap-2 rounded-md px-2 py-1.5 hover:bg-raised"
+                        onClick={() => void run(() => saveCurrent(item))}>
+                        <span className="truncate">{item.name}</span>
+                        <span className="shrink-0 text-muted">{item.tracks.length}곡</span>
+                      </button>
+                    ))}
+                  </div>
+                  <form className="flex gap-1" onSubmit={(event) => {
+                    event.preventDefault();
+                    if (name.trim()) void run(() => saveCurrent());
+                  }}>
+                    <input aria-label="새 재생목록 이름" placeholder="새 재생목록 이름" value={name}
+                      className="min-w-0 flex-1 rounded-md bg-ink px-2" disabled={busy}
+                      onChange={(event) => setName(event.target.value)} />
+                    <button className={MUSIC_BUTTON} disabled={busy || !name.trim()}>만들고 추가</button>
+                  </form>
+                </>
+              )}
+            </div>
+          )}
           <div className="flex items-center gap-2">
             <button type="button" aria-pressed={liveMusicAutoplay} title="재생이 끝나면 추천곡을 이어서 재생"
               className={`shrink-0 rounded-lg border px-2 py-1 ${liveMusicAutoplay
@@ -94,5 +158,25 @@ export function LiveMusicControls({ live }: { live: LiveVoice }) {
       {musicError && <p role="alert" className="break-words text-danger">{musicError}</p>}
       {error && <p role="alert" className="break-words text-danger">{error}</p>}
     </div>
+  );
+}
+
+export function FloatingMusicPlayer({ live }: { live: LiveVoice }) {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <aside aria-label="음악 플레이어"
+      className="m-2 max-h-[50%] max-w-[calc(100%-1rem)] shrink-0 self-end overflow-y-auto rounded-2xl border border-line bg-panel text-xs shadow-lg">
+      <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}
+        className="flex w-full items-center gap-2 px-3 py-2 hover:bg-raised">
+        <span className="text-shell">♫</span>
+        <span className="max-w-56 truncate">{live.music?.title || live.musicError || "곡을 불러오는 중…"}</span>
+        <span className="ml-auto text-muted">{expanded ? "접기" : "펼치기"}</span>
+      </button>
+      {expanded && (
+        <div className="w-80 max-w-full">
+          <LiveMusicControls key={live.music?.trackId} live={live} />
+        </div>
+      )}
+    </aside>
   );
 }

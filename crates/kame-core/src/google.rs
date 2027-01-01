@@ -40,6 +40,8 @@ use std::{
 use tokio::task::JoinSet;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
+/// For large Drive/attachment downloads up to `MAX_MEDIA`.
+const MEDIA_TIMEOUT: Duration = Duration::from_secs(120);
 /// For what the Main Host is asked, which itself asks Google several times.
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(60);
 /// Short, as the user may be waiting for it.
@@ -61,13 +63,13 @@ const REPLY_CACHE_CAP: usize = 64;
 const REPLY_TTL_SHORT: Duration = Duration::from_secs(60);
 const REPLY_TTL_READ_MAIL: Duration = Duration::from_secs(5 * 60);
 const REPLY_TTL_READ_FILE: Duration = Duration::from_secs(2 * 60);
-pub(super) const MEDIA_CACHE_MAX_ITEM: usize = 2 * 1024 * 1024;
+pub(super) const MEDIA_CACHE_MAX_ITEM: usize = 4 * 1024 * 1024;
 const MEDIA_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
-const MEDIA_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+const MEDIA_CACHE_TTL: Duration = Duration::from_secs(3 * 60);
 const MAX_JSON: usize = 32 * 1024 * 1024;
 const MAX_FORWARDED: usize = 1024 * 1024;
 /// Of a file or an attachment, and of any answer of the Main Host.
-pub(super) const MAX_MEDIA: usize = 15 * 1024 * 1024;
+pub(super) const MAX_MEDIA: usize = 100 * 1024 * 1024;
 const UNKNOWN_TYPE: &str = "application/octet-stream";
 
 const CALENDAR: &str = "https://www.googleapis.com/auth/calendar.events";
@@ -284,15 +286,15 @@ impl GoogleAdapter {
 
     pub(super) fn get_media(&self, key: &MediaKey) -> Option<(String, Vec<u8>)> {
         let mut cache = self.media.lock().unwrap();
-        if let Some(entry) = cache.entries.get(key) {
-            if entry.fresh() {
-                return Some(entry.value.clone());
+        let cache = &mut *cache;
+        cache.entries.retain(|_, entry| {
+            let keep = entry.fresh();
+            if !keep {
+                cache.bytes = cache.bytes.saturating_sub(entry.value.1.len());
             }
-            if let Some(removed) = cache.entries.remove(key) {
-                cache.bytes = cache.bytes.saturating_sub(removed.value.1.len());
-            }
-        }
-        None
+            keep
+        });
+        cache.entries.get(key).map(|entry| entry.value.clone())
     }
 
     pub(super) fn put_media(&self, key: MediaKey, mime_type: String, bytes: Vec<u8>) {
@@ -330,6 +332,37 @@ impl GoogleAdapter {
             key,
             Cached { value: (mime_type, bytes), inserted: Instant::now(), ttl: MEDIA_CACHE_TTL },
         );
+    }
+
+    pub(super) fn prune_caches(&self) {
+        {
+            let mut calendars = self.calendars.lock().unwrap();
+            if calendars.as_ref().is_some_and(|(_, since)| since.elapsed() >= CALENDARS_TTL) {
+                *calendars = None;
+            }
+        }
+        {
+            let mut replies = self.replies.lock().unwrap();
+            replies.retain(|_, entry| entry.fresh());
+            if replies.is_empty() {
+                replies.shrink_to_fit();
+            }
+        }
+        {
+            let mut media = self.media.lock().unwrap();
+            let media = &mut *media;
+            media.entries.retain(|_, entry| {
+                let keep = entry.fresh();
+                if !keep {
+                    media.bytes = media.bytes.saturating_sub(entry.value.1.len());
+                }
+                keep
+            });
+            if media.entries.is_empty() {
+                media.bytes = 0;
+                media.entries.shrink_to_fit();
+            }
+        }
     }
 
     pub(super) fn clear_caches(&self) {
@@ -468,7 +501,10 @@ fn not_connected() -> AppError {
 
 /// Keeps catching up until the returned set is dropped.
 pub(crate) fn spawn_sync(core: AppState) -> JoinSet<()> {
-    periodic::spawn(core, SYNC_INTERVAL, |core| async move { catch_up(&core).await })
+    periodic::spawn(core, SYNC_INTERVAL, |core| async move {
+        core.google.prune_caches();
+        catch_up(&core).await;
+    })
 }
 
 /// Exchanges the account with the Main Host, if there is one. When that fails, a
@@ -786,7 +822,7 @@ impl<'a> Call<'a> {
         let url = core.google.url(self.service, self.path)?;
         let send = async |token: &str| {
             let request = core.google.client.request(self.method.clone(), url.clone());
-            let mut request = request.query(self.query).bearer_auth(token);
+            let mut request = request.query(self.query).bearer_auth(token).timeout(MEDIA_TIMEOUT);
             if let Some(body) = self.body {
                 request = request.json(body);
             }
@@ -874,7 +910,10 @@ async fn forward(State(core): State<AppState>, request: Request, next: Next) -> 
     let body: Bytes = body.map_err(|_| AppError::bad_request("the request is too large"))?;
     let request = host.request(parts.method.clone(), path).header(FORWARDED, "1");
     let request = request.header(header::CONTENT_TYPE, "application/json").body(body.clone());
-    let (headers, bytes) = match host.fetch(request.timeout(FORWARD_TIMEOUT), MAX_MEDIA).await {
+    let is_media = parts.uri.path().ends_with("/media")
+        || parts.uri.path().contains("/attachments/");
+    let timeout = if is_media { MEDIA_TIMEOUT } else { FORWARD_TIMEOUT };
+    let (headers, bytes) = match host.fetch(request.timeout(timeout), MAX_MEDIA).await {
         Ok(answer) => answer,
         Err(error) => {
             // What is not such a request can be repeated as well.
@@ -925,10 +964,15 @@ fn safe_image(mime_type: &str) -> Option<&'static str> {
 
 /// Others wrote it, so a browser may show it as an image or not at all.
 fn media(mime_type: &str, bytes: Vec<u8>) -> Response {
+    let cache_control = if bytes.len() <= MEDIA_CACHE_MAX_ITEM {
+        "private, max-age=300"
+    } else {
+        "no-store"
+    };
     let headers = [
         (header::CONTENT_TYPE, safe_image(mime_type).unwrap_or(UNKNOWN_TYPE)),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        (header::CACHE_CONTROL, "private, max-age=300"),
+        (header::CACHE_CONTROL, cache_control),
     ];
     (headers, bytes).into_response()
 }

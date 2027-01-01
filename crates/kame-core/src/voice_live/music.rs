@@ -155,6 +155,81 @@ fn is_youtube_url(query: &str) -> bool {
         && (lower.contains("youtube.com/") || lower.contains("youtu.be/"))
 }
 
+fn is_youtube_playlist_url(query: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(query.trim()) else { return false };
+    matches!(url.scheme(), "http" | "https")
+        && matches!(
+            url.host_str(),
+            Some("youtube.com" | "www.youtube.com" | "music.youtube.com" | "m.youtube.com")
+        )
+        && url.path() == "/playlist"
+        && url.query_pairs().any(|(key, value)| key == "list" && !value.trim().is_empty())
+}
+
+async fn resolve_playlist_tracks(url: &str) -> CoreResult<Vec<playlists::NewTrack>> {
+    let mut cmd = yt_dlp_base()?;
+    cmd.args([
+        "--flat-playlist",
+        "--playlist-end",
+        "50",
+        "--no-warnings",
+        "--quiet",
+        "-J",
+        "--",
+        url,
+    ])
+    .stdin(Stdio::null())
+    .kill_on_drop(true);
+    let output = timeout(RESOLVE_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| {
+            AppError::new(StatusCode::GATEWAY_TIMEOUT, "재생목록 검색 시간이 초과되었습니다.")
+        })?
+        .map_err(|e| {
+            AppError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("yt-dlp 실행 실패: {e}"))
+        })?;
+    if !output.status.success() {
+        return Err(AppError::new(StatusCode::BAD_GATEWAY, "재생목록을 가져오지 못했습니다."));
+    }
+    let meta = serde_json::from_slice(&output.stdout).map_err(|e| {
+        AppError::new(StatusCode::BAD_GATEWAY, format!("yt-dlp 응답을 읽지 못했습니다: {e}"))
+    })?;
+    parse_playlist_tracks(&meta)
+}
+
+fn parse_playlist_tracks(meta: &Value) -> CoreResult<Vec<playlists::NewTrack>> {
+    let mut tracks = Vec::new();
+    for entry in meta["entries"].as_array().into_iter().flatten() {
+        let id = entry["id"].as_str().unwrap_or_default();
+        let title = entry["title"].as_str().unwrap_or_default().trim();
+        if !valid_video_id(id) || matches!(title, "" | "[Deleted video]" | "[Private video]") {
+            continue;
+        }
+        let query = ["url", "webpage_url"]
+            .into_iter()
+            .filter_map(|key| entry[key].as_str())
+            .find(|url| url.starts_with("https://") || url.starts_with("http://"))
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("https://www.youtube.com/watch?v={id}"));
+        let channel = ["channel", "uploader"]
+            .into_iter()
+            .filter_map(|key| entry[key].as_str())
+            .map(str::trim)
+            .find(|name| !name.is_empty())
+            .map(str::to_owned);
+        tracks.push(playlists::NewTrack {
+            query,
+            title: Some(title.to_owned()),
+            channel,
+            duration_secs: entry["duration"].as_f64().filter(|d| *d > 0.0).map(|d| d as u64),
+        });
+    }
+    if tracks.is_empty() {
+        return Err(AppError::bad_request("재생목록에서 가져올 수 있는 곡을 찾지 못했습니다."));
+    }
+    Ok(tracks)
+}
+
 fn valid_video_id(id: &str) -> bool {
     !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
@@ -564,6 +639,51 @@ async fn stream_track(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn youtube_playlist_urls_require_playlist_path_and_list() {
+        for url in [
+            "https://youtube.com/playlist?list=RDEMn1m2FbvqqVbIocufd18IRg&playnext=1&si=ccJvq1jtu7FpT22R",
+            "https://www.youtube.com/playlist?list=PLabc",
+            "https://music.youtube.com/playlist?si=x&list=PLabc",
+            "http://m.youtube.com/playlist?list=PLabc",
+        ] {
+            assert!(is_youtube_playlist_url(url), "{url}");
+        }
+        for url in [
+            "https://youtube.com/watch?v=abc&list=PLabc",
+            "https://youtube.com/watch?v=abc",
+            "https://youtube.com/playlist?list=",
+            "https://youtube.com/playlist?si=x",
+            "https://fake.youtube.com/playlist?list=PLabc",
+            "ftp://youtube.com/playlist?list=PLabc",
+        ] {
+            assert!(!is_youtube_playlist_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn playlist_entries_preserve_available_tracks_in_order() {
+        let tracks = parse_playlist_tracks(&json!({"entries": [
+            {"id":"a-b", "title":" First ", "channel":"A", "duration":42.5},
+            null,
+            {"id":"bad/id", "title":"Invalid"},
+            {"id":"b", "title":" "},
+            {"id":"c", "title":"[Deleted video]"},
+            {"id":"d", "title":"[Private video]"},
+            {"id":"e", "title":"Last", "uploader":"B", "url":"https://youtu.be/e"}
+        ]}))
+        .unwrap();
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].query, "https://www.youtube.com/watch?v=a-b");
+        assert_eq!(tracks[0].title.as_deref(), Some("First"));
+        assert_eq!(tracks[0].channel.as_deref(), Some("A"));
+        assert_eq!(tracks[0].duration_secs, Some(42));
+        assert_eq!(tracks[1].query, "https://youtu.be/e");
+        assert_eq!(tracks[1].channel.as_deref(), Some("B"));
+        assert_eq!(tracks[1].duration_secs, None);
+        assert!(parse_playlist_tracks(&json!({"entries": [{"id":"x"}]})).is_err());
+    }
 
     #[test]
     fn youtube_ids_come_from_every_url_format() {

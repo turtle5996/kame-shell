@@ -1,3 +1,4 @@
+import { PlaylistPane } from "./PlaylistView";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { api } from "../api";
 import {
@@ -19,12 +20,13 @@ import { DayButtons } from "./GoogleSelection";
 import { openExternal } from "./Markdown";
 import { BUTTON, Empty, FIELD, Labeled, LoadError, OutcomeText, PRIMARY, useJob } from "./SettingsParts";
 
-type Tab = "calendar" | "mail" | "drive";
+type Tab = "calendar" | "mail" | "drive" | "playlists";
 
 const TABS: readonly { id: Tab; label: string }[] = [
   { id: "calendar", label: "캘린더" },
   { id: "mail", label: "메일" },
   { id: "drive", label: "드라이브" },
+  { id: "playlists", label: "재생목록" },
 ];
 
 function formatEventDay(day: string): string {
@@ -92,7 +94,7 @@ export function GoogleView({ online, onBack, onOpenGoogleSettings }: Props) {
     : false;
 
   return (
-    <section aria-label="캘린더 및 메일" className="absolute inset-0 flex flex-col bg-ink">
+    <section aria-label="라이프" className="absolute inset-0 flex flex-col bg-ink">
       <header className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-line px-3 py-2">
         <button
           type="button"
@@ -103,13 +105,13 @@ export function GoogleView({ online, onBack, onOpenGoogleSettings }: Props) {
         >
           ← 허브로
         </button>
-        <h1 className="text-sm font-semibold">캘린더 · 메일</h1>
+        <h1 className="text-sm font-semibold">라이프</h1>
         {account?.connected && account.email && (
           <span className="rounded-full border border-line bg-panel px-2.5 py-0.5 text-xs text-muted">
             {account.email}
           </span>
         )}
-        <div role="tablist" aria-label="Google 서비스" className="flex items-center gap-1 rounded-lg border border-line bg-panel p-0.5">
+        <div role="tablist" aria-label="라이프 탭" className="flex items-center gap-1 rounded-lg border border-line bg-panel p-0.5">
           {TABS.map((item) => (
             <button
               key={item.id}
@@ -132,7 +134,8 @@ export function GoogleView({ online, onBack, onOpenGoogleSettings }: Props) {
         </div>
       </header>
 
-      {error ? (
+      {tab === "playlists" && <PlaylistPane />}
+      {tab === "playlists" && (error || !account?.connected) ? null : error ? (
         <div className="p-4">
           <LoadError what="Google 계정 정보를" error={error} onRetry={loadAccount} />
         </div>

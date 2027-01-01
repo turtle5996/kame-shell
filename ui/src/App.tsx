@@ -1,3 +1,4 @@
+import { FloatingMusicPlayer } from "./components/LiveMusicControls";
 import { api } from "./api";
 import { inWorkspace } from "./useWorktrees";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -17,7 +18,7 @@ import { Workspace } from "./components/Workspace";
 const TasksView = lazy(() =>
   import("./components/TasksView").then((m) => ({ default: m.TasksView })),
 );
-const PlaylistView = lazy(() => import("./components/PlaylistView"));
+
 const GoogleView = lazy(() =>
   import("./components/GoogleView").then((m) => ({ default: m.GoogleView })),
 );
@@ -76,10 +77,9 @@ export function App() {
   const [target, setTarget] = useState<Target | null>(null);
   // Outlives `target` so the workspace keeps its content while zooming out.
   const [shown, setShown] = useState<Target | null>(null);
-  const [page, setPage] = useState<"tasks" | "google" | "playlists" | null>(null);
+  const [page, setPage] = useState<"tasks" | "google" | null>(null);
   const tasksOpen = page === "tasks";
   const googleOpen = page === "google";
-  const playlistsOpen = page === "playlists";
   /** Server whose terminal covers the hub. It keeps running behind a workspace or the task board. */
   const [terminalId, setTerminalId] = useState<string | null>(null);
   /** Open when set; `nodeId` is the server that is chosen at first. */
@@ -395,138 +395,136 @@ export function App() {
             tasksOpen={tasksOpen}
             onOpenGoogle={() => openHubPage("google")}
             googleOpen={googleOpen}
-            playlistsOpen={playlistsOpen}
-            onOpenPlaylists={() => openHubPage("playlists")}
             taskCount={tasks.list?.filter((t) => columnOf(t) !== "done").length ?? 0}
             automationCount={core.automations.list?.filter((a) => a.enabled).length ?? 0}
           />
-          <main className="relative min-w-0 flex-1 overflow-hidden">
-            <div className="contents" inert={!!page || terminalShowing}>
-              <Hub
-                systems={systems}
-                projects={core.projects}
-                link={core.link}
-                error={core.error}
-                activity={core.activity}
-                serverId={serverId}
-                focusId={target?.profileId ?? null}
-                chatOpen={chatOpen && (remoteShowing || Boolean(hostProfile))}
-                covered={settings !== null || !!page || terminalShowing}
-                onVisit={visit}
-                onOpen={openProfile}
-                onChat={openChat}
-                onAddAi={openProviders}
-                onProject={openProject}
-                onAddProject={addProjectTo}
-                onTerminal={setTerminalId}
-                onCloseChat={closeChat}
-                onServers={openServers}
-                onPersona={openPersona}
-                onSetMainHost={core.setMainHost}
-                onPrimaryAi={core.setPrimaryAi}
-                onUpdateNode={clusterUpdate.trigger}
-                onOpenUpdateSettings={openUpdates}
-                onRefresh={core.refresh}
-              />
-              {hostProfile && (
-                <HostChat
-                  key={`${core.generation}:${hostProfile.id}`}
-                  profile={hostProfile}
-                  profiles={core.profiles}
-                  nodeId={mainHost?.id}
-                  hostName={mainHost?.name ?? "Main Host"}
-                  recipient="Main Host"
-                  active={target === null && !page && (serverId === null || serverId === mainHost?.id)}
-                  open={chatOpen}
-                  onToggle={setChatOpen}
-                  onPersona={openPersona}
-                  onOpenLink={openHubLink}
-                  onOpenWorker={openHubWorker}
-                  inputRef={hostInput}
-                />
-              )}
-              {remote?.sun && (
-                <HostChat
-                  key={`${core.generation}:${remote.node.id}:${remote.sun.id}`}
-                  profile={remote.sun}
-                  profiles={core.profiles}
-                  nodeId={remote.node.id}
-                  hostName={remote.node.name}
-                  recipient={remote.sun.name}
-                  active={target === null && !page && remoteShowing && remote.node.mode !== "offline"}
-                  open={chatOpen}
-                  onToggle={setChatOpen}
-                  onPersona={openPersona}
-                  onOpenLink={openHubLink}
-                  onOpenWorker={openHubWorker}
-                  inputRef={remoteInput}
-                />
-              )}
-            </div>
-            {terminalNode && (
-              <div className={`absolute inset-0 flex-col ${terminalShowing ? "flex" : "hidden"}`}>
-                <Suspense fallback={null}>
-                  <TerminalView
-                    key={`${core.generation}:${terminalNode.id}`}
-                    nodeId={terminalNode.id}
-                    nodeName={terminalNode.name}
-                    active={terminalShowing}
-                    onClose={() => setTerminalId(null)}
-                    closeLabel="← 허브로"
-                  />
-                </Suspense>
-              </div>
-            )}
-            <div className="layer workspace-layer" data-hidden={!target}>
-              {shown && profile && (
-                <Workspace
-                  key={`${core.generation}:${shown.profileId}:${shownKey ?? ""}`}
-                  profile={profile}
-                  project={shown.project}
-                  activeWorktree={shown.worktree}
-                  finderRoot={finderRoot(shown)}
-                  onDeleteWorktree={deleteWorktree}
-                  profiles={core.profiles}
-                  nodes={nodes}
-                  active={target !== null}
-                  onBack={leave}
-                  onSelectProfile={(next) => enter({ ...shown, profileId: next.id })}
-                  onPersona={openPersona}
-                  browser={core.browser}
-                  files={openTabs.of(shownKey)}
-                  onOpenTab={(tab) => shownKey && openTabs.open(shownKey, tab)}
-                  onSelectTab={(id) => shownKey && openTabs.select(shownKey, id)}
-                  onCloseTab={(id) => shownKey && openTabs.close(shownKey, id)}
-                />
-              )}
-            </div>
-            {tasksOpen && (
-              <Suspense fallback={null}>
-                <TasksView
-                  tasks={tasks}
+          <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+            <div className="relative min-h-0 flex-1 overflow-hidden">
+              <div className="contents" inert={!!page || terminalShowing}>
+                <Hub
                   systems={systems}
                   projects={core.projects}
-                  online={core.link === "online"}
-                  onBack={closePage}
+                  link={core.link}
+                  error={core.error}
+                  activity={core.activity}
+                  serverId={serverId}
+                  focusId={target?.profileId ?? null}
+                  chatOpen={chatOpen && (remoteShowing || Boolean(hostProfile))}
+                  covered={settings !== null || !!page || terminalShowing}
+                  onVisit={visit}
+                  onOpen={openProfile}
+                  onChat={openChat}
+                  onAddAi={openProviders}
+                  onProject={openProject}
+                  onAddProject={addProjectTo}
+                  onTerminal={setTerminalId}
+                  onCloseChat={closeChat}
+                  onServers={openServers}
+                  onPersona={openPersona}
+                  onSetMainHost={core.setMainHost}
+                  onPrimaryAi={core.setPrimaryAi}
+                  onUpdateNode={clusterUpdate.trigger}
+                  onOpenUpdateSettings={openUpdates}
+                  onRefresh={core.refresh}
                 />
-              </Suspense>
-            )}
-            {playlistsOpen && (
-              <Suspense fallback={null}>
-                <PlaylistView onBack={closePage} />
-              </Suspense>
-            )}
-            {googleOpen && (
-              <Suspense fallback={null}>
-                <GoogleView
-                  online={core.link === "online"}
-                  onBack={closePage}
-                  onOpenGoogleSettings={() => {
-                    closePage();
-                    setSettings({ section: "google" });
-                  }}
-                />
-              </Suspense>
+                {hostProfile && (
+                  <HostChat
+                    key={`${core.generation}:${hostProfile.id}`}
+                    profile={hostProfile}
+                    profiles={core.profiles}
+                    nodeId={mainHost?.id}
+                    hostName={mainHost?.name ?? "Main Host"}
+                    recipient="Main Host"
+                    active={target === null && !page && (serverId === null || serverId === mainHost?.id)}
+                    open={chatOpen}
+                    onToggle={setChatOpen}
+                    onPersona={openPersona}
+                    onOpenLink={openHubLink}
+                    onOpenWorker={openHubWorker}
+                    inputRef={hostInput}
+                  />
+                )}
+                {remote?.sun && (
+                  <HostChat
+                    key={`${core.generation}:${remote.node.id}:${remote.sun.id}`}
+                    profile={remote.sun}
+                    profiles={core.profiles}
+                    nodeId={remote.node.id}
+                    hostName={remote.node.name}
+                    recipient={remote.sun.name}
+                    active={target === null && !page && remoteShowing && remote.node.mode !== "offline"}
+                    open={chatOpen}
+                    onToggle={setChatOpen}
+                    onPersona={openPersona}
+                    onOpenLink={openHubLink}
+                    onOpenWorker={openHubWorker}
+                    inputRef={remoteInput}
+                  />
+                )}
+              </div>
+              {terminalNode && (
+                <div className={`absolute inset-0 flex-col ${terminalShowing ? "flex" : "hidden"}`}>
+                  <Suspense fallback={null}>
+                    <TerminalView
+                      key={`${core.generation}:${terminalNode.id}`}
+                      nodeId={terminalNode.id}
+                      nodeName={terminalNode.name}
+                      active={terminalShowing}
+                      onClose={() => setTerminalId(null)}
+                      closeLabel="← 허브로"
+                    />
+                  </Suspense>
+                </div>
+              )}
+              <div className="layer workspace-layer" data-hidden={!target}>
+                {shown && profile && (
+                  <Workspace
+                    key={`${core.generation}:${shown.profileId}:${shownKey ?? ""}`}
+                    profile={profile}
+                    project={shown.project}
+                    activeWorktree={shown.worktree}
+                    finderRoot={finderRoot(shown)}
+                    onDeleteWorktree={deleteWorktree}
+                    profiles={core.profiles}
+                    nodes={nodes}
+                    active={target !== null}
+                    onBack={leave}
+                    onSelectProfile={(next) => enter({ ...shown, profileId: next.id })}
+                    onPersona={openPersona}
+                    browser={core.browser}
+                    files={openTabs.of(shownKey)}
+                    onOpenTab={(tab) => shownKey && openTabs.open(shownKey, tab)}
+                    onSelectTab={(id) => shownKey && openTabs.select(shownKey, id)}
+                    onCloseTab={(id) => shownKey && openTabs.close(shownKey, id)}
+                  />
+                )}
+              </div>
+              {tasksOpen && (
+                <Suspense fallback={null}>
+                  <TasksView
+                    tasks={tasks}
+                    systems={systems}
+                    projects={core.projects}
+                    online={core.link === "online"}
+                    onBack={closePage}
+                  />
+                </Suspense>
+              )}
+              {googleOpen && (
+                <Suspense fallback={null}>
+                  <GoogleView
+                    online={core.link === "online"}
+                    onBack={closePage}
+                    onOpenGoogleSettings={() => {
+                      closePage();
+                      setSettings({ section: "google" });
+                    }}
+                  />
+                </Suspense>
+              )}
+            </div>
+            {!target?.project && (live.music || live.musicLoading || live.musicError) && (
+              <FloatingMusicPlayer live={live} />
             )}
           </main>
           {target?.project && (

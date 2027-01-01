@@ -62,7 +62,9 @@ async fn stand_in(State(google): State<Arc<Google>>, request: Request) -> Respon
         return PNG.into_response();
     }
     if request.uri().path() == "/drive/files/big" && query.contains("alt=media") {
-        return vec![0; 15 * 1024 * 1024 + 1].into_response();
+        let chunk = axum::body::Bytes::from_static(&[0u8; 1024 * 1024]);
+        let stream = futures::stream::iter((0..101).map(move |_| Ok::<_, std::io::Error>(chunk.clone())));
+        return axum::body::Body::from_stream(stream).into_response();
     }
     json_reply(google, request).await.into_response()
 }

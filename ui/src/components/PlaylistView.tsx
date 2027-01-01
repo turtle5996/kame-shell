@@ -7,7 +7,7 @@ import { MUSIC_BUTTON } from "./LiveMusicControls";
 
 const field = "min-w-0 flex-1 rounded-lg border border-line bg-ink px-2 py-1.5";
 
-export default function PlaylistView({ onBack }: { onBack: () => void }) {
+export function PlaylistPane() {
   const live = useLiveVoiceContext();
   const { liveCallServer } = usePreferences();
   const server = live.musicServer ?? liveCallServer;
@@ -58,19 +58,7 @@ export default function PlaylistView({ onBack }: { onBack: () => void }) {
   }, [server]);
 
   return (
-    <section aria-label="재생목록" className="absolute inset-0 flex flex-col bg-ink">
-      <header className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-line px-3 py-2">
-        <button
-          type="button"
-          autoFocus
-          onClick={onBack}
-          title="Esc"
-          className="shrink-0 rounded-md px-2 py-1 text-muted hover:bg-raised hover:text-text"
-        >
-          ← 허브로
-        </button>
-        <h1 className="text-sm font-semibold">재생목록</h1>
-      </header>
+    <section aria-label="재생목록" className="flex min-h-0 flex-1 flex-col">
       <div className="min-h-0 flex-1 overflow-y-auto p-4">
         <div className="mx-auto max-w-2xl space-y-3 text-sm">
           <form className="flex gap-1" onSubmit={(e) => {
@@ -140,7 +128,7 @@ export default function PlaylistView({ onBack }: { onBack: () => void }) {
                       await refresh();
                     });
                   }}>
-                    <input className={field} aria-label="추가할 곡" placeholder="유튜브 주소 또는 곡명·가수"
+                    <input className={field} aria-label="추가할 곡" placeholder="유튜브 곡·재생목록 주소 또는 곡명·가수"
                       value={query} onChange={(e) => setQuery(e.target.value)} />
                     <button className={MUSIC_BUTTON} disabled={!query.trim()}>곡 추가</button>
                   </form>

@@ -198,7 +198,7 @@ async fn append(db: &SqlitePool, id: &str, mut input: NewTrack) -> Result<MusicP
     if input.query.is_empty() {
         return Err(AppError::bad_request("곡 이름이나 검색어를 입력하세요."));
     }
-    if input.title.as_deref().is_none_or(|s| s.trim().is_empty()) {
+    let inputs = if input.title.as_deref().is_none_or(|s| s.trim().is_empty()) {
         let exists: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM music_playlists WHERE id = ?)")
                 .bind(id)
@@ -207,30 +207,40 @@ async fn append(db: &SqlitePool, id: &str, mut input: NewTrack) -> Result<MusicP
         if !exists {
             return Err(AppError::not_found("playlist", id));
         }
-        let track = resolve_and_register(&input.query).await?;
-        input = NewTrack::from_track(&track, &input.query);
-    }
+        if super::is_youtube_playlist_url(&input.query) {
+            super::resolve_playlist_tracks(&input.query).await?
+        } else {
+            let track = resolve_and_register(&input.query).await?;
+            vec![NewTrack::from_track(&track, &input.query)]
+        }
+    } else {
+        vec![input]
+    };
     let mut tx = db.begin().await?;
     touch(&mut tx, id).await?;
-    let position = sqlx::query_scalar(
+    let position: i64 = sqlx::query_scalar(
         "SELECT COALESCE(MAX(position) + 1, 0) FROM music_playlist_items WHERE playlist_id = ?",
     )
     .bind(id)
     .fetch_one(&mut *tx)
     .await?;
-    let track = MusicPlaylistTrack {
-        id: new_id(),
-        playlist_id: id.to_owned(),
-        title: input.title.unwrap().trim().to_owned(),
-        channel: input.channel,
-        query: input.query,
-        duration_secs: input.duration_secs,
-        position,
-        created_at: now(),
-    };
-    insert_track(&mut tx, &track).await?;
+    let mut first = None;
+    for (offset, input) in inputs.into_iter().enumerate() {
+        let track = MusicPlaylistTrack {
+            id: new_id(),
+            playlist_id: id.to_owned(),
+            title: input.title.unwrap().trim().to_owned(),
+            channel: input.channel,
+            query: input.query,
+            duration_secs: input.duration_secs,
+            position: position + offset as i64,
+            created_at: now(),
+        };
+        insert_track(&mut tx, &track).await?;
+        first.get_or_insert(track);
+    }
     tx.commit().await?;
-    Ok(track)
+    Ok(first.expect("resolved tracks are nonempty"))
 }
 
 pub(crate) async fn insert_track(

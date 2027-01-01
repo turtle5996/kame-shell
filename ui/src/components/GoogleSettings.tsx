@@ -70,11 +70,11 @@ export function GoogleSettings({ online, active, onOpenGoogle }: Props) {
     <>
       <AccountCard account={account} online={online} active={active} onChange={setAccount} />
       {account.connected && onOpenGoogle && (
-        <Card title="캘린더 · 메일 · 드라이브" hint="사이드바의 ‘캘린더 · 메일’ 메뉴에서도 언제든 바로 확인할 수 있습니다.">
+        <Card title="캘린더 · 메일 · 드라이브" hint="사이드바의 ‘라이프’ 메뉴에서도 언제든 바로 확인할 수 있습니다.">
           <div className="flex items-center justify-between gap-4 px-4 py-3">
             <p className="text-xs text-muted">일정 추가·수정·삭제, 메일 검색·본문 확인, 드라이브 파일 미리보기를 지원합니다.</p>
             <button type="button" onClick={onOpenGoogle} className={PRIMARY}>
-              캘린더 · 메일 열기
+              라이프 열기
             </button>
           </div>
         </Card>
