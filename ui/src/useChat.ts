@@ -328,6 +328,8 @@ export interface Queued {
 /** By AI and workspace, so that they outlive the chat when another workspace is opened. */
 const queues = new Map<string, Queued[]>();
 const clearedAts = new Map<string, string>();
+/** Session ids explicitly cleared via "새 대화", so returning before the new session is ready won't restore them. */
+const clearedSessionIds = new Map<string, string>();
 let queuedSeq = 0;
 
 const queueKey = (profileId: string, projectId: string | null, worktreeId: string | null) =>
@@ -392,12 +394,15 @@ export function useChat(
     setClearedAt(clearedAts.get(key));
   }, [key]);
 
-  const adopt = (next: Session | null) => {
+  const adopt = (next: Session | null, opts?: { keepCleared?: boolean }) => {
     current.current = next;
     setSession(next);
     if (next) {
-      clearedAts.delete(key);
-      setClearedAt(undefined);
+      if (clearedSessionIds.get(key) !== next.id) clearedSessionIds.delete(key);
+      if (!opts?.keepCleared) {
+        clearedAts.delete(key);
+        setClearedAt(undefined);
+      }
     }
   };
 
@@ -453,7 +458,8 @@ export function useChat(
       const sessions = await api.sessions(known?.ai_profile_id ?? profileId, projectId);
       // Not one that `kame ask` or a voice call started: those go on apart from what is typed here.
       const here = known ? [] : sessions.filter((s) => inWorkspace(s, projectId, worktreeId));
-      const found = known ? sessions.find((s) => s.id === known.id) : here.find((s) => s.source === "ui");
+      const candidate = known ? sessions.find((s) => s.id === known.id) : here.find((s) => s.source === "ui");
+      const found = !known && candidate && candidate.id === clearedSessionIds.get(key) ? undefined : candidate;
       const latest = known ?? found;
       let history: Message[] = [];
       if (latest) {
@@ -464,7 +470,7 @@ export function useChat(
         if (turn && !turn.running && turn.seq > read) history = await api.messages(latest.id);
       }
       if (stale || sending.current) return;
-      adopt(latest ?? null);
+      adopt(latest ?? null, { keepCleared: history.length === 0 });
       setMessages(history);
       setReady(true);
       loadedSeq.current = lastSeq;
@@ -552,14 +558,14 @@ export function useChat(
     };
   }, [sessionId]);
 
-  const ensureSession = async () => {
+  const ensureSession = async (opts?: { keepCleared?: boolean }) => {
     if (current.current) return current.current;
     // Two quick changes must not start two sessions.
     creating.current ??= api.createSession(profileId, projectId, worktreeId).finally(() => {
       creating.current = null;
     });
     const created = await creating.current;
-    if (!current.current) adopt(created);
+    if (!current.current) adopt(created, opts);
     return current.current ?? created;
   };
 
@@ -738,13 +744,16 @@ export function useChat(
   };
 
   const restart = () => {
+    const prevId = current.current?.id;
     const at = new Date().toISOString();
     clearedAts.set(key, at);
+    if (prevId) clearedSessionIds.set(key, prevId);
     setClearedAt(at);
     adopt(null);
     setMessages([]);
     setPartial("");
     setError("");
+    void ensureSession({ keepCleared: true }).catch((e: Error) => setError(e.message));
   };
 
   return {
