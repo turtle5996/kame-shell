@@ -1817,26 +1817,37 @@ async fn quick_actions_go_straight_to_the_desktop() {
     for arguments in [
         json!({"action": "open", "target": "https://example.com"}),
         json!({"action": "hotkey", "keys": "cmd + w"}),
-        // Thousandths of a 2000x1000 image with two pixels to a point.
+        json!({"action": "screenshot"}),
+        // Thousandths of a 2000x1000 image with two pixels to a point; reuses cached dimensions.
         json!({"action": "click", "x": "500", "y": 100}),
+        json!({"action": "double_click", "x": 250, "y": 200, "capture": "true"}),
     ] {
         run(arguments).await.unwrap();
     }
     assert_eq!(
         desktop.done(),
-        ["open https://example.com", "hotkey cmd+w", "screenshot", "click 500 50"]
+        [
+            "open https://example.com",
+            "hotkey cmd+w",
+            "screenshot",
+            "click 500 50",
+            "double_click 250 100",
+            "screenshot",
+        ]
     );
+    assert_eq!(ctx.pending_images.lock().unwrap().len(), 2);
     for bad in [
-        json!({"action": "screenshot"}),
+        json!({"action": "hotkey", "keys": "cmd+q"}),
         json!({"action": "open", "target": "/bin/sh"}),
         json!({"action": "click", "x": "1001", "y": "0"}),
         json!({"action": "type"}),
+        json!({"action": "scroll", "x": 100, "y": 100}),
     ] {
         assert!(run(bad.clone()).await.is_err(), "{bad}");
     }
     core.store.set_computer_use(&core.local_node_id, false).await.unwrap();
     assert!(run(json!({"action": "hotkey", "keys": "enter"})).await.is_err());
-    assert_eq!(desktop.done().len(), 4);
+    assert_eq!(desktop.done().len(), 6);
 }
 
 /// A core whose direct computer tasks ask `app` in place of the Gemini API.

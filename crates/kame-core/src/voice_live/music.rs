@@ -28,14 +28,16 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    process::{Child, ChildStdout, Command},
+    process::{Child, ChildStderr, ChildStdout, Command},
+    task::JoinHandle,
     time::timeout,
 };
 use uuid::Uuid;
 
 const MAX_TRACKS: usize = 24;
 const TRACK_TTL: Duration = Duration::from_secs(30 * 60);
-const RESOLVE_TIMEOUT: Duration = Duration::from_secs(25);
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(40);
+const FIRST_CHUNK_TIMEOUT: Duration = Duration::from_secs(25);
 const STREAM_CHUNK_SIZE: usize = 16 * 1024;
 
 #[derive(Debug, Clone)]
@@ -181,10 +183,28 @@ pub(crate) async fn resolve_and_register(query: &str) -> CoreResult<MusicTrack> 
     Ok(track)
 }
 
+const MAX_STDERR_BYTES: usize = 4096;
+
+async fn read_stderr(stderr: Option<ChildStderr>) -> String {
+    let Some(stderr) = stderr else {
+        return String::new();
+    };
+    let mut buf = Vec::with_capacity(MAX_STDERR_BYTES);
+    let _ = stderr.take(MAX_STDERR_BYTES as u64).read_to_end(&mut buf).await;
+    String::from_utf8_lossy(&buf).trim().to_owned()
+}
+
+struct PlayHandle {
+    stdout: ChildStdout,
+    convert: Child,
+    convert_err: JoinHandle<String>,
+    download_err: JoinHandle<String>,
+}
+
 /// Starts converting a song. YouTube refuses `ffmpeg` itself (403), and static
 /// builds of it crash when looking up a host, so `yt-dlp` downloads the song.
 /// Everything ends when the returned process is dropped.
-fn play(track: &MusicTrack, is_pcm: bool) -> CoreResult<(ChildStdout, Child)> {
+fn play(track: &MusicTrack, is_pcm: bool) -> CoreResult<PlayHandle> {
     let failed = |e: std::io::Error| {
         AppError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("음악 재생 실패: {e}"))
     };
@@ -198,42 +218,74 @@ fn play(track: &MusicTrack, is_pcm: bool) -> CoreResult<(ChildStdout, Child)> {
         convert.args(["-b:a", "128k", "-f", "mp3", "pipe:1"]);
     }
     for command in [&mut download, &mut convert] {
-        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
     }
     let mut download = download.spawn().map_err(failed)?;
     let mut convert = convert.spawn().map_err(failed)?;
     let pipe = || failed(std::io::ErrorKind::BrokenPipe.into());
     let mut info = download.stdin.take().ok_or_else(pipe)?;
     let mut song = download.stdout.take().ok_or_else(pipe)?;
+    let download_err_reader = tokio::spawn(read_stderr(download.stderr.take()));
+    let convert_err = tokio::spawn(read_stderr(convert.stderr.take()));
     let mut input = convert.stdin.take().ok_or_else(pipe)?;
     let output = convert.stdout.take().ok_or_else(pipe)?;
     let (json, title) = (track.info.clone(), track.title.clone());
-    tokio::spawn(async move {
-        let _ = info.write_all(json.as_bytes()).await;
+    let download_err = tokio::spawn(async move {
+        if let Err(err) = info.write_all(json.as_bytes()).await {
+            tracing::warn!(%err, title, "failed to write track metadata to yt-dlp stdin");
+        }
         drop(info);
-        // Fails when the listener is gone, as that ends `ffmpeg`.
-        if tokio::io::copy(&mut song, &mut input).await.is_err() {
-            return;
+        let copy_result = tokio::io::copy(&mut song, &mut input).await;
+        if let Err(err) = &copy_result {
+            if err.kind() != std::io::ErrorKind::BrokenPipe {
+                tracing::warn!(%err, title, "failed to pipe yt-dlp output into ffmpeg");
+            }
+            let _ = download.kill().await;
         }
         drop(input);
-        match download.wait().await {
+        let status = download.wait().await;
+        let stderr = download_err_reader.await.unwrap_or_default();
+        match status {
             Ok(status) if !status.success() => {
-                tracing::warn!(%status, title, "yt-dlp could not download the song");
+                if copy_result.is_ok() {
+                    tracing::warn!(%status, title, stderr, "yt-dlp could not download the song");
+                } else {
+                    tracing::debug!(%status, title, stderr, "yt-dlp exited after stream pipe closed");
+                }
+            }
+            Err(err) => {
+                tracing::warn!(%err, title, "failed waiting for yt-dlp process");
             }
             _ => {}
         }
+        stderr
     });
-    Ok((output, convert))
+    Ok(PlayHandle { stdout: output, convert, convert_err, download_err })
 }
 
 /// Finds a song and plays all of it. Returns how many bytes of PCM it has.
 #[cfg(test)]
 pub(crate) async fn play_for_test(query: &str) -> (MusicTrack, usize) {
     let track = resolve_and_register(query).await.unwrap();
-    let (mut output, _child) = play(&track, true).unwrap();
+    let mut handle = play(&track, true).unwrap();
     let mut pcm = Vec::new();
-    output.read_to_end(&mut pcm).await.unwrap();
+    handle.stdout.read_to_end(&mut pcm).await.unwrap();
     (track, pcm.len())
+}
+
+fn summarize_stream_failure(download_stderr: &str, convert_stderr: &str) -> String {
+    let detail = if !download_stderr.is_empty() {
+        download_stderr
+    } else if !convert_stderr.is_empty() {
+        convert_stderr
+    } else {
+        "음원 데이터를 받지 못했습니다."
+    };
+    format!("음원 스트림 시작 실패: {detail}")
 }
 
 async fn stream_track(
@@ -248,18 +300,85 @@ async fn stream_track(
     .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "곡 정보를 찾을 수 없거나 만료되었습니다."))?;
 
     let is_pcm = query.format.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("pcm"));
-    let (stdout, child) = play(&track, is_pcm)?;
-    let byte_stream = stream::try_unfold((stdout, child), |(mut stdout, child)| async move {
-        let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
-        match stdout.read(&mut buf).await {
-            Ok(0) => Ok(None),
-            Ok(n) => {
-                buf.truncate(n);
-                Ok(Some((buf, (stdout, child))))
-            }
-            Err(err) => Err(err),
+    let title = track.title.clone();
+    let PlayHandle { mut stdout, mut convert, convert_err, download_err } = play(&track, is_pcm)?;
+
+    // Wait for the first audio chunk before sending HTTP 200 so extraction or
+    // decoding failures come back as a real error response instead of silence.
+    let mut first = vec![0u8; STREAM_CHUNK_SIZE];
+    let first_len = match timeout(FIRST_CHUNK_TIMEOUT, stdout.read(&mut first)).await {
+        Ok(Ok(n)) if n > 0 => {
+            first.truncate(n);
+            n
         }
-    });
+        Ok(Ok(_)) => {
+            let _ = convert.wait().await;
+            let dl_err = download_err.await.unwrap_or_default();
+            let cv_err = convert_err.await.unwrap_or_default();
+            let message = summarize_stream_failure(&dl_err, &cv_err);
+            tracing::warn!(title, download_stderr = dl_err, convert_stderr = cv_err, "music stream produced 0 bytes");
+            return Err(AppError::new(StatusCode::BAD_GATEWAY, message));
+        }
+        Ok(Err(err)) => {
+            let _ = convert.kill().await;
+            let dl_err = download_err.await.unwrap_or_default();
+            let cv_err = convert_err.await.unwrap_or_default();
+            tracing::warn!(%err, title, download_stderr = dl_err, convert_stderr = cv_err, "error reading first music chunk");
+            return Err(AppError::new(
+                StatusCode::BAD_GATEWAY,
+                format!("음원 스트림 읽기 실패: {err}"),
+            ));
+        }
+        Err(_) => {
+            let _ = convert.kill().await;
+            tracing::warn!(title, "timed out waiting for first music chunk");
+            return Err(AppError::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                "음원 스트림 시작 시간이 초과되었습니다.",
+            ));
+        }
+    };
+
+    let byte_stream = stream::try_unfold(
+        (Some(first), stdout, convert, Some(convert_err), first_len, title),
+        |(first_chunk, mut stdout, mut child, convert_err, mut sent, title)| async move {
+            if let Some(chunk) = first_chunk {
+                return Ok(Some((chunk, (None, stdout, child, convert_err, sent, title))));
+            }
+            let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
+            match stdout.read(&mut buf).await {
+                Ok(0) => {
+                    let status = child.wait().await;
+                    let stderr = match convert_err {
+                        Some(handle) => handle.await.unwrap_or_default(),
+                        None => String::new(),
+                    };
+                    match status {
+                        Ok(s) if !s.success() => {
+                            tracing::warn!(status = %s, title, sent, stderr, "ffmpeg failed while streaming music");
+                        }
+                        Err(err) => {
+                            tracing::warn!(%err, title, sent, stderr, "failed waiting for ffmpeg process");
+                        }
+                        Ok(_) if sent == 0 => {
+                            tracing::warn!(title, stderr, "music stream ended with 0 bytes");
+                        }
+                        _ => {}
+                    }
+                    Ok(None)
+                }
+                Ok(n) => {
+                    sent += n;
+                    buf.truncate(n);
+                    Ok(Some((buf, (None, stdout, child, convert_err, sent, title))))
+                }
+                Err(err) => {
+                    tracing::warn!(%err, title, sent, "error reading music stream from ffmpeg");
+                    Err(err)
+                }
+            }
+        },
+    );
 
     let content_type = if is_pcm { "application/octet-stream" } else { "audio/mpeg" };
     Ok((

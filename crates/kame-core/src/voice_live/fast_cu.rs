@@ -2,7 +2,7 @@
 //! (`kame_quick_action`), or a short Gemini Flash function-calling loop for
 //! `kame_computer_task`.
 
-use super::{gemini, Tool, MAX_ANSWER_BYTES};
+use super::{gemini, PendingLiveImage, Tool, MAX_ANSWER_BYTES};
 use crate::{
     computer_session::{emit_status, ComputerSessions, Interrupt, SessionHandle, Status},
     error::{AppError, Result},
@@ -281,19 +281,78 @@ fn describe(result: &ComputerUseResult) -> String {
     }
 }
 
-/// `kame_quick_action`.
+/// Shorter settle time for direct live actions when `capture` is requested.
+const QUICK_SETTLE: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 200 });
+const QUICK_ACTIONS: [&str; 9] = [
+    "screenshot",
+    "list_windows",
+    "open",
+    "click",
+    "double_click",
+    "right_click",
+    "scroll",
+    "type",
+    "hotkey",
+];
+
+fn pending_image(shot: &Screenshot) -> PendingLiveImage {
+    PendingLiveImage {
+        mime_type: shot.mime_type.clone(),
+        data: shot.data_base64.clone(),
+        name: Some("screen".into()),
+    }
+}
+
+/// `kame_quick_action`: executes a GUI action directly from the live session,
+/// reusing cached screen dimensions and optionally attaching a fresh screenshot.
 pub(super) async fn quick_action(
     core: &AppState,
     node_id: &str,
     arguments: &Value,
-) -> Result<String> {
+    cached_screen: Option<(u32, u32, f64)>,
+) -> Result<(String, Option<(u32, u32, f64)>, Option<PendingLiveImage>)> {
     let name = arguments["action"].as_str().map(str::trim).unwrap_or_default();
-    if !["open", "hotkey", "click", "type", "list_windows"].contains(&name) {
+    if !QUICK_ACTIONS.contains(&name) {
         return Err(AppError::bad_request(
-            "action must be one of: open, hotkey, click, type, list_windows",
+            "action must be one of: screenshot, list_windows, open, click, double_click, right_click, scroll, type, hotkey",
         ));
     }
-    Ok(describe(&perform(core, node_id, name, arguments, &mut None, false).await?))
+    if name == "hotkey" {
+        if let Some(keys) = arguments["keys"].as_str().filter(|keys| quits(keys)) {
+            return Err(AppError::bad_request(format!(
+                "앱 종료 단축키({keys})는 안전을 위해 바로 실행하지 않습니다. 사용자에게 먼저 확인하세요."
+            )));
+        }
+    }
+    let capture = arguments["capture"] == true
+        || arguments["capture"]
+            .as_str()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"));
+    let mut screen = cached_screen;
+    let result = perform(core, node_id, name, arguments, &mut screen, true).await?;
+    if let ComputerUseResult::Screenshot(shot) = result {
+        return Ok((
+            "현재 화면을 첨부했습니다. 방금 전달된 화면을 보고 다음 동작을 진행하세요.".into(),
+            screen,
+            Some(pending_image(&shot)),
+        ));
+    }
+    let mut image = None;
+    let mut summary = describe(&result);
+    if capture && !matches!(result, ComputerUseResult::Windows { .. }) {
+        tokio::time::sleep(QUICK_SETTLE).await;
+        match screenshot(core, node_id).await {
+            Ok(shot) => {
+                screen = Some((shot.width, shot.height, shot.scale));
+                image = Some(pending_image(&shot));
+                summary = "실행했고, 바뀐 화면을 첨부했습니다.".into();
+            }
+            Err(error) => {
+                tracing::warn!(%node_id, error = %error.message, "quick_action follow-up screenshot failed");
+            }
+        }
+    }
+    Ok((summary, screen, image))
 }
 
 /// The API's id for a model that may have been spoken ("Gemini 2.5 Flash"); the

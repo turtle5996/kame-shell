@@ -127,7 +127,16 @@ pub(super) async fn run_tool(core: &AppState, call: &ToolCall, ctx: &LiveContext
         QUICK_ACTION => {
             let nodes = core.store.nodes().await?;
             let node = computer_node(&nodes, ctx, optional("node").as_deref())?;
-            fast_cu::quick_action(core, &node.id, &call.arguments).await
+            let cached = ctx.last_screens.lock().unwrap().get(&node.id).copied();
+            let (summary, screen, image) =
+                fast_cu::quick_action(core, &node.id, &call.arguments, cached).await?;
+            if let Some(screen) = screen {
+                ctx.last_screens.lock().unwrap().insert(node.id.clone(), screen);
+            }
+            if let Some(image) = image {
+                ctx.pending_images.lock().unwrap().push(image);
+            }
+            Ok(summary)
         }
         COMPUTER_CONTROL => {
             let control = match argument("action")?.as_str() {

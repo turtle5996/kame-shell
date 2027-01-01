@@ -193,8 +193,10 @@ pub(crate) struct LiveContext {
     pub started_workers: Arc<Mutex<HashSet<String>>>,
     /// Files the AI put into the Live Box, which the client is yet to be told of.
     pub shared_files: Arc<Mutex<Vec<LiveFileItem>>>,
-    /// Images read from the Live Box that are yet to be forwarded to the live model.
+    /// Images read from the Live Box or captured by quick actions that are yet to be forwarded to the live model.
     pub pending_images: Arc<Mutex<Vec<PendingLiveImage>>>,
+    /// Last screenshot dimensions `(width, height, scale)` per node ID for coordinate conversion without extra captures.
+    pub last_screens: Arc<Mutex<HashMap<String, (u32, u32, f64)>>>,
     pub active_project_id: Option<String>,
     pub avatar_expressions: Vec<String>,
     pub avatar_kind: Option<String>,
@@ -461,18 +463,24 @@ const TOOLS: [Tool; 24] = [
     Tool {
         name: QUICK_ACTION,
         description:
-            "네가 직접 하는 조작으로 1인칭으로 말한다(예: \"지금 열어볼게요\"). open(앱·URL 열기), hotkey(예: 탭 닫기 cmd+w), \
-             list_windows(창 목록)처럼 한 번에 끝나는 조작을 즉시 실행한다. type은 지금 포커스된 곳에 입력한다. \
-             click은 공유 중인 화면에서 정확한 0~1000 좌표를 방금 직접 확인했을 때만 쓴다. 그 밖에는 좌표를 추측해 클릭하지 말고 \
-             kame_computer_task를 쓴다. 여러 단계이거나 결과 화면을 보고 판단해야 하면 이 도구를 이어 부르지 말고 kame_computer_task 한 번으로 한다. \
-             사용자의 요청 문장이 완전히 끝났을 때만 호출하며, 성공할 때마다 \"완료했어요\"라고 말하지 않는다.",
+            "네가 직접 화면을 보고 조작하는 빠른 GUI 도구로 1인칭으로 말한다(예: \"지금 열어볼게요\", \"눌러볼게요\"). \
+             screenshot(현재 화면 확인), list_windows(창 목록), open(앱·URL 열기), click, double_click, right_click, \
+             scroll, type(지금 포커스된 곳에 입력), hotkey(예: 탭 닫기 cmd+w)를 CLI·별도 에이전트 없이 즉시 실행한다. \
+             좌표가 필요한 click/double_click/right_click/scroll은 screenshot이나 공유 화면에서 0~1000 좌표를 먼저 확인한 뒤 쓴다. \
+             조작 직후 바뀐 화면을 바로 확인해야 하면 capture=\"true\"를 함께 주면 한 번에 결과 화면까지 볼 수 있다. \
+             아주 길거나 여러 번 반복되는 자율 작업은 kame_computer_task로 넘긴다. \
+             되돌릴 수 없는 동작(삭제·전송·결제·앱 종료 cmd+q 등)은 실행 전 사용자에게 먼저 확인한다. \
+             사용자의 요청 문장이 완전히 끝났을 때만 호출하며, 단계마다 \"완료했어요\"라고 말하지 않는다.",
         parameters: &[
-            ("action", "open, hotkey, click, type, list_windows 중 하나", true),
+            ("action", "screenshot, list_windows, open, click, double_click, right_click, scroll, type, hotkey 중 하나", true),
             ("target", "open: http(s) URL 또는 앱 이름", false),
             ("keys", "hotkey: `+`로 이은 키. 예: cmd+w, ctrl+t, enter", false),
-            ("x", "click: 화면 가로 위치, 0(왼쪽)~1000(오른쪽). 공유 화면에서 방금 확인한 좌표만", false),
-            ("y", "click: 화면 세로 위치, 0(위)~1000(아래)", false),
+            ("x", "click/double_click/right_click/scroll: 화면 가로 위치, 0(왼쪽)~1000(오른쪽)", false),
+            ("y", "click/double_click/right_click/scroll: 화면 세로 위치, 0(위)~1000(아래)", false),
+            ("delta_y", "scroll: 세로 줄 수(최대 100). 양수는 위, 음수는 아래. 예: -10", false),
+            ("delta_x", "scroll: 가로 줄 수. 양수는 오른쪽, 음수는 왼쪽", false),
             ("text", "type: 입력할 글자", false),
+            ("capture", "true면 조작 후 바뀐 화면을 자동으로 다시 확인한다", false),
             ("node", "노드의 이름 또는 ID. 생략하면 현재 사용 중인 노드", false),
         ],
     },
@@ -1484,9 +1492,9 @@ async fn instructions(
         "너는 여러 서버를 하나로 묶는 개발 셸 kame-shell의 음성 비서다. 사용자가 다른 언어를 쓰지 \
          않는 한 자연스러운 한국어로, 말하듯 짧고 명확하게 답한다. 코드, 긴 경로, 마크다운은 소리 \
          내어 읽지 말고 요약한다. 통화를 시작한 시각은 {started}이다(\"내일\" 같은 날짜는 이를 기준으로 계산한다).\n\
-         다른 서버에 묻거나 시킬 일은 {ASK_NODE}, 앱·URL 열기, 탭 닫기(cmd+w, Windows는 ctrl+w) 같은 \
-         단축키, 창 목록처럼 한 번에 끝나는 조작은 바로 {QUICK_ACTION}, 여러 단계이거나 \
-         화면을 확인하며 해야 하는 GUI 작업은 {COMPUTER_TASK}, 오래 걸리는 코딩 작업은 {SPAWN_WORKER}, 워커의 진행 상황은 {WORKER_STATUS} \
+         다른 서버에 묻거나 시킬 일은 {ASK_NODE}, 화면 확인(screenshot)·클릭·스크롤·입력·앱/URL 열기·단축키(cmd+w, Windows는 ctrl+w)·창 목록처럼 \
+         빠르고 대화하며 하는 GUI 조작은 바로 {QUICK_ACTION}(결과 화면이 필요하면 capture=\"true\"), 아주 길거나 백그라운드로 맡길 \
+         복잡한 GUI 작업은 {COMPUTER_TASK}, 오래 걸리는 코딩 작업은 {SPAWN_WORKER}, 워커의 진행 상황은 {WORKER_STATUS} \
          도구를 쓴다. {SPAWN_WORKER}로 시킨 워커가 끝나면 결과가 자동으로 전달되니, 시작할 때 \
          \"끝나면 알려드릴게요\"라고만 말하고 {WORKER_STATUS}로 계속 확인하지 않는다(사용자가 진행 상황을 \
          물을 때만 쓴다). 여러 노드·프로젝트의 전체 현황은 {PROJECT_STATUS}, 워커 취소는 {CANCEL_WORKER}를 쓴다. 노드 선택 우선순위: 1) 사용자가 말한 노드 → 2) 사용자가 지금 쓰는 기기의 노드 → 3) 현재 사용 중인 노드 → 4) 메인 \
@@ -1523,9 +1531,9 @@ async fn instructions(
          검색을 사용한다. 사용자가 분명히 요청했을 때만 실행하고, 실행 전에 무엇을 하는지 한마디로 알린다. \
          사용자가 실행을 요청하면 \"할게요\", \"진행할게요\", \"잠시만 기다려주세요\"라고 말만 하고 끝내지 말고, 반드시 \
          같은 턴에서 실제 도구를 호출한다. 확인이나 정보가 더 필요하면 하겠다고 하지 말고 바로 질문한다. \
-         도구 구분: {COMPUTER_TASK}와 {QUICK_ACTION}은 화면·브라우저·데스크톱 앱 같은 GUI 조작에만 쓴다. 파일 생성·수정, \
-         코드·문서 작성, 프로젝트 작업, 셸 명령은 반드시 {ASK_NODE}나 {SPAWN_WORKER}로 한다. {QUICK_ACTION}의 click은 공유 \
-         화면에서 정확한 좌표를 방금 확인했을 때만 쓰고, 아니면 {COMPUTER_TASK}에 맡긴다. \
+         도구 구분: {QUICK_ACTION}과 {COMPUTER_TASK}는 화면·브라우저·데스크톱 앱 같은 GUI 조작에만 쓴다. 파일 생성·수정, \
+         코드·문서 작성, 프로젝트 작업, 셸 명령은 반드시 {ASK_NODE}나 {SPAWN_WORKER}로 한다. {QUICK_ACTION}의 click/double_click/right_click/scroll은 \
+         screenshot이나 공유 화면에서 좌표를 직접 확인한 뒤 쓰고, 조작 직후 화면이 필요하면 capture=\"true\"를 쓴다. \
          {COMPUTER_TASK}가 진행 중일 때 사용자가 방향을 바꾸거나 덧붙이면 {COMPUTER_CONTROL}의 steer로 바로 \
          전하고, 그만하라고 하면 abort를 호출한다. 작업이 확인을 요청하면 무엇을 할지 짧게 묻고, 사용자의 \
          대답에 따라 approve나 reject를 호출한다. \
@@ -1553,7 +1561,10 @@ async fn instructions(
          {COMPUTER_TASK}를 쓴다. \
          음악({MUSIC}): 사용자가 노래나 배경음악을 틀어 달라고 하면 {MUSIC}(action=\"play\", query=...)를 호출하고, \
          잠시 멈추라거나 다시 틀어 달라거나 끄라거나 볼륨을 조절하라고 하면 각각 `pause`, `resume`, `stop`, `volume`을 \
-         호출한다. 곡은 현재 통화 서버에서 직접 찾아 같은 오디오 출력으로 믹싱(말할 때 자동 덕킹)되어 재생된다. \
+         호출한다. 곡은 현재 통화 서버에서 비로그인 검색·음원 추출(yt-dlp)로 가져와 같은 오디오 출력으로 \
+         믹싱(말할 때 자동 덕킹)해 재생한다. 사용자의 YouTube Music 계정이나 유료(프리미엄) 계정은 \
+         연결되어 있지 않으므로, 계정 연동 여부나 유료 계정을 묻는 질문에 절대 연결되었다고 답하지 않는다. \
+         (오디오만 추출해 재생하므로 일반 광고는 나오지 않으며, 개인 플레이리스트·시청 기록은 접근할 수 없다.) \
          화면에는 너의 캐릭터 아바타가 표시된다. 아바타나 화면이 없다고 말하지 말고, 대화하는 동안 \
          감정과 분위기에 맞춰 {SET_EXPRESSION} 도구로 표정을 자연스럽게 바꿔라(예: 반갑거나 칭찬할 때 \
          웃음·기쁨, 놀라운 소식에 놀람, 고민하거나 설명할 때 생각·진지, 농담·장난에 웃음·부끄러움, \
@@ -1952,7 +1963,7 @@ async fn converse(
                                                 None => track.title.clone(),
                                             };
                                             (
-                                                Ok(format!("'{label}' 재생을 시작했습니다.")),
+                                                Ok(format!("'{label}'을(를) 찾았고 재생을 요청했습니다. 실제 재생 중 오류가 나면 화면에 표시됩니다.")),
                                                 format!("재생: {}", track.title),
                                                 Some(LiveServerMsg::Music {
                                                     action: "play".into(),

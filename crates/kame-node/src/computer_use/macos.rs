@@ -10,7 +10,7 @@ use base64::{prelude::BASE64_STANDARD, Engine};
 use kame_protocol::{Screenshot, WindowInfo};
 use std::{process::Stdio, time::Duration};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::AsyncWriteExt,
     process::Command,
     sync::Mutex,
 };
@@ -56,44 +56,42 @@ impl ComputerUseDriver for MacDriver {
     async fn screenshot(&self) -> Result<Screenshot> {
         // A private directory, removed with its content on every way out.
         let dir = tempfile::Builder::new().prefix("kame-screen-").tempdir()?;
-        let path = dir.path().join("screen.png");
+        let jpg_path = dir.path().join("screen.jpg");
         let mut command = Command::new("/usr/sbin/screencapture");
-        command.args(["-x", "-m", "-t", "png"]).arg(&path);
+        command.args(["-x", "-m", "-t", "jpg"]).arg(&jpg_path);
         run(command, "").await?;
 
-        let meta = tokio::fs::metadata(&path).await.map_err(|_| {
+        let meta = tokio::fs::metadata(&jpg_path).await.map_err(|_| {
             NodeError::ComputerUse("no screenshot was taken; is Screen Recording allowed?".into())
         })?;
         let size = meta.len();
         if size > MAX_SCREENSHOT_BYTES {
             return Err(NodeError::TooLarge { size, limit: MAX_SCREENSHOT_BYTES });
         }
-        let mut header = [0u8; 24];
-        let mut file = tokio::fs::File::open(&path).await?;
-        let read = file.read(&mut header).await?;
-        let (orig_w, orig_h) = png_size(&header[..read])
-            .ok_or_else(|| NodeError::ComputerUse("screencapture did not write a PNG".into()))?;
+        let original = tokio::fs::read(&jpg_path).await?;
+        let unreadable = || NodeError::ComputerUse("screencapture did not write a JPEG".into());
+        let (orig_w, orig_h) = jpeg_size(&original).ok_or_else(unreadable)?;
         let disp_scale = display_scale(orig_w, orig_h).await?;
 
-        // Convert to resized JPEG via built-in `sips` for faster vision inference.
-        let jpg_path = dir.path().join("screen.jpg");
-        if let Some((jpeg, width, height)) = compress_screenshot(&path, &jpg_path, orig_w, orig_h).await {
-            let effective_scale = disp_scale * (width as f64 / orig_w as f64);
-            return Ok(Screenshot {
-                mime_type: "image/jpeg".into(),
-                data_base64: BASE64_STANDARD.encode(jpeg),
-                width,
-                height,
-                scale: effective_scale,
-            });
+        if orig_w.max(orig_h) > MAX_SCREENSHOT_EDGE {
+            let small_path = dir.path().join("small.jpg");
+            if let Some((jpeg, width, height)) =
+                compress_screenshot(&jpg_path, &small_path, orig_w, orig_h).await
+            {
+                let effective_scale = disp_scale * (width as f64 / orig_w as f64);
+                return Ok(Screenshot {
+                    mime_type: "image/jpeg".into(),
+                    data_base64: BASE64_STANDARD.encode(jpeg),
+                    width,
+                    height,
+                    scale: effective_scale,
+                });
+            }
         }
 
-        let mut png = Vec::new();
-        let file = tokio::fs::File::open(&path).await?;
-        file.take(MAX_SCREENSHOT_BYTES + 1).read_to_end(&mut png).await?;
         Ok(Screenshot {
-            mime_type: "image/png".into(),
-            data_base64: BASE64_STANDARD.encode(png),
+            mime_type: "image/jpeg".into(),
+            data_base64: BASE64_STANDARD.encode(original),
             width: orig_w,
             height: orig_h,
             scale: disp_scale,
@@ -283,6 +281,7 @@ fn jpeg_size(bytes: &[u8]) -> Option<(u32, u32)> {
 }
 
 /// The size in the IHDR chunk, which always comes first.
+#[cfg(test)]
 fn png_size(png: &[u8]) -> Option<(u32, u32)> {
     let header = png.strip_prefix(b"\x89PNG\r\n\x1a\n")?.get(8..16)?;
     let (width, height) = header.split_at(4);
