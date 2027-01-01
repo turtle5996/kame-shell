@@ -5,7 +5,8 @@
 // Vision uses a bottom-left origin. The caller expects top-left fractions.
 int kame_find_text(const unsigned char *bytes, size_t length, const char *target, double *centers) {
     @autoreleasepool {
-        if (@available(macOS 13, *)) {
+        NSOperatingSystemVersion minVersion = {13, 0, 0};
+        if ([[NSProcessInfo processInfo] isOperatingSystemAtLeastVersion:minVersion]) {
             NSString *label = [NSString stringWithUTF8String:target];
             NSData *image = [NSData dataWithBytesNoCopy:(void *)bytes length:length freeWhenDone:NO];
             VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithData:image options:@{}];
