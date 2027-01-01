@@ -15,6 +15,21 @@ export const LIVE_NAMES: Record<LiveBackend, string> = {
 export const isLiveBackend = (value: unknown): value is LiveBackend =>
   typeof value === "string" && Object.hasOwn(LIVE_NAMES, value);
 
+/** Use the echo-cancelled mic only to control playback. Never gate outgoing audio. */
+export function musicDucker() {
+  let floor = 0.005;
+  let holdUntil = -1;
+  let lastTime = 0;
+  return (level: number, now: number) => {
+    // Follow sustained speaker bleed slowly, so a new voice stands out.
+    const elapsed = Math.max(0, Math.min(now - lastTime, 0.1));
+    lastTime = now;
+    if (level > Math.max(0.012, floor * 2.5)) holdUntil = now + 0.65;
+    floor += (level - floor) * (1 - Math.exp(-elapsed / (level > floor ? 3 : 0.4)));
+    return now < holdUntil;
+  };
+}
+
 /** Call mode is always enabled so WebKit/OS echo cancellation and noise suppression stay active. */
 export function micConstraints(micDeviceId: string): MediaTrackConstraints {
   return {

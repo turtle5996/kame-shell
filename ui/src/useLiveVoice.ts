@@ -7,6 +7,7 @@ import {
   inOrder,
   isLiveBackend,
   micConstraints,
+  musicDucker,
   MIC_RATE,
   mixChannels,
   pcmChunker,
@@ -169,9 +170,16 @@ function createPlayer(context: AudioContext, initialVolume: number, onMusicError
   }
   let music: MusicSession | undefined;
 
+  const detectSpeech = musicDucker();
+  let speaking = false;
+  let lastTarget = musicVolume;
   const updateDucking = () => {
-    const target = sources.size > 0 ? musicVolume * 0.22 : musicVolume;
-    musicGain.gain.setTargetAtTime(target, context.currentTime, sources.size > 0 ? 0.04 : 0.18);
+    const target = musicVolume * (speaking ? 0.1 : sources.size > 0 ? 0.22 : 1);
+    if (target === lastTarget) return;
+    const now = context.currentTime;
+    musicGain.gain.cancelAndHoldAtTime?.(now);
+    musicGain.gain.setTargetAtTime(target, now, target < lastTarget ? 0.025 : 0.25);
+    lastTarget = target;
   };
 
   const queuedMusicSecs = (session: MusicSession) => {
@@ -268,6 +276,10 @@ function createPlayer(context: AudioContext, initialVolume: number, onMusicError
   };
   const files = inOrder(schedule);
   return {
+    hear(level: number) {
+      speaking = detectSpeech(level, context.currentTime);
+      updateDucking();
+    },
     play(samples: Float32Array<ArrayBuffer>, rate: number) {
       if (samples.length === 0) return;
       resumeAudio(context);
@@ -535,7 +547,9 @@ function openCall({ context, onEvent, onScreenShare, onMusicError, onEnd, onReco
           samples[i] = v > 1 ? 1 : v < -1 ? -1 : v;
         }
       }
-      micLevel = toLevel(rms(samples));
+      const level = muted ? 0 : rms(samples);
+      micLevel = toLevel(level);
+      player.hear(level);
       push(samples);
     };
     source = context.createMediaStreamSource(microphone);

@@ -253,8 +253,8 @@ fn gemini_talks_during_slow_tools() {
         let slow = tools.iter().filter(|t| t["behavior"] == "NON_BLOCKING");
         slow.map(|t| t["name"].as_str().unwrap().to_owned()).collect()
     };
-    assert_eq!(background(gemini::DEFAULT_MODEL), [ASK_NODE, WEB_SEARCH, SET_EXPRESSION]);
-    assert_eq!(background("models/gemini-live-1"), [ASK_NODE, WEB_SEARCH, SET_EXPRESSION]);
+    assert_eq!(background(gemini::DEFAULT_MODEL), [ASK_NODE, WEB_SEARCH, SET_EXPRESSION, MUSIC]);
+    assert_eq!(background("models/gemini-live-1"), [ASK_NODE, WEB_SEARCH, SET_EXPRESSION, MUSIC]);
 
     let silent = Gemini::new("models/gemini-4-live", None)
         .tool_result(&call("1", SET_EXPRESSION, json!({})), &Ok("x".into()));
@@ -4194,4 +4194,39 @@ async fn reading_a_live_box_image_sends_it_to_gemini_before_tool_response() {
     client.expect(json!({"type": "tool_status", "name": LIVE_FILE, "status": "running"})).await;
     let done = client.next().await.unwrap();
     assert_eq!((&done["type"], &done["status"]), (&json!("tool_status"), &json!("done")));
+}
+
+#[tokio::test]
+async fn stop_cancels_pending_music_lookup_and_audio_continues() {
+    let server = Server::start().await;
+    server.configure("gemini_live").await;
+    let base = backend(
+        "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+        vec![
+            ("functionDeclarations", vec![json!({"setupComplete": {}})]),
+            (
+                r#""data":"AAA=""#,
+                vec![json!({"toolCall": {"functionCalls": [
+                    {"id": "1", "name": MUSIC, "args": {"action": "play", "query": ""}},
+                    {"id": "2", "name": MUSIC, "args": {"action": "stop"}},
+                ]}})],
+            ),
+            ("음악을 정지했습니다", vec![]),
+            ("음악 검색이 취소됐습니다", vec![]),
+            (
+                r#""data":"AQI=""#,
+                vec![answer_audio("AwQ=")],
+            ),
+        ],
+    );
+    server.save_key(Provider::Google, base.await).await;
+    let mut client = server.open().await;
+    assert_eq!(client.next().await.unwrap()["type"], "ready");
+    client.send(json!({"type": "audio", "data": "AAA="})).await;
+    assert_eq!(client.next().await.unwrap()["status"], "running");
+    assert_eq!(client.next().await.unwrap()["action"], "stop");
+    assert_eq!(client.next().await.unwrap()["summary"], "음악 정지");
+    assert_eq!(client.next().await.unwrap()["summary"], "음악 검색이 취소됐습니다.");
+    client.send(json!({"type": "audio", "data": "AQI="})).await;
+    assert_eq!(client.next().await.unwrap()["data"], "AwQ=");
 }

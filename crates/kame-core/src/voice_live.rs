@@ -157,7 +157,7 @@ const SCREEN_STREAM_MAX_DURATION: Duration =
 const INTERACTION_COOLDOWN: Duration =
     if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(5) };
 /// Tools the talk goes on without, as their results take a while.
-const SLOW_TOOLS: [&str; 2] = [ASK_NODE, WEB_SEARCH];
+const SLOW_TOOLS: [&str; 3] = [ASK_NODE, WEB_SEARCH, MUSIC];
 /// Tools asked for what they find out.
 const QUERY_TOOLS: [&str; 9] = [
     ASK_NODE,
@@ -1650,6 +1650,9 @@ async fn converse(
     let mut in_flight = 0usize;
     // Frames of the screen are only passed on until then.
     let mut screen_stream_until: Option<Instant> = None;
+    // Keep polling microphone audio while the external music search runs.
+    type Search = futures::future::BoxFuture<'static, CoreResult<music::MusicTrack>>;
+    let mut search: Option<(ToolCall, Search)> = None;
     let mut awaiting_frame: Option<ToolCall> = None;
     let mut last_interaction: Option<Instant> = None;
     // Written-out calls that are running, and whether the model said something along.
@@ -1858,6 +1861,10 @@ async fn converse(
                 };
                 // Gemini can cancel a tool without sending a speech interruption.
                 if let Some(ids) = event["toolCallCancellation"]["ids"].as_array() {
+                    if search.as_ref().is_some_and(|(call, _)| ids.iter().any(|id| id == &call.id)) {
+                        let (call, _) = search.take().unwrap();
+                        let _ = finished.send((call, Err("음악 검색이 취소됐습니다.".into()), vec![]));
+                    }
                     if ids.iter().filter_map(Value::as_str).any(|id| pending.get(id).is_some_and(|tool| tool == QUICK_ACTION)) {
                         interrupt.send_replace(());
                     }
@@ -1989,34 +1996,25 @@ async fn converse(
                                 .map(str::trim)
                                 .unwrap_or_default()
                                 .to_ascii_lowercase();
-                            let (result, summary, msg): (ToolResult, String, Option<LiveServerMsg>) = match action.as_str() {
-                                "play" => {
-                                    let query = call.arguments["query"]
-                                        .as_str()
-                                        .map(str::trim)
-                                        .unwrap_or_default();
-                                    match music::resolve_and_register(query).await {
-                                        Ok(track) => {
-                                            let label = match &track.channel {
-                                                Some(ch) => format!("{} — {}", track.title, ch),
-                                                None => track.title.clone(),
-                                            };
-                                            (
-                                                Ok(format!("'{label}'을(를) 찾았고 재생을 요청했습니다. 실제 재생 중 오류가 나면 화면에 표시됩니다.")),
-                                                format!("재생: {}", track.title),
-                                                Some(LiveServerMsg::Music {
-                                                    action: "play".into(),
-                                                    track_id: Some(track.id),
-                                                    title: Some(track.title),
-                                                    channel: track.channel,
-                                                    duration_secs: track.duration_secs,
-                                                    volume: None,
-                                                }),
-                                            )
-                                        }
-                                        Err(err) => (Err(err.message.clone()), err.message, None),
-                                    }
+                            if matches!(action.as_str(), "play" | "stop" | "pause") {
+                                if let Some((old, _)) = search.take() {
+                                    let _ = finished.send((old, Err("음악 검색이 취소됐습니다.".into()), vec![]));
                                 }
+                            }
+                            if action == "play" {
+                                let query = call.arguments["query"].as_str().unwrap_or_default().trim().to_owned();
+                                in_flight += 1;
+                                pending.insert(call.id.clone(), call.name.clone());
+                                if recovered {
+                                    recovered_calls.insert(call.id.clone(), spoke);
+                                }
+                                search = Some((call, Box::pin(async move { music::resolve_and_register(&query).await })));
+                                let _ = tell(client, LiveServerMsg::ToolStatus {
+                                    name: MUSIC.into(), status: "running".into(), summary: None,
+                                }).await;
+                                continue;
+                            }
+                            let (result, summary, msg): (ToolResult, String, Option<LiveServerMsg>) = match action.as_str() {
                                 "pause" => (
                                     Ok("음악을 일시 정지했습니다.".to_owned()),
                                     "음악 일시 정지".to_owned(),
@@ -2200,6 +2198,28 @@ async fn converse(
                 if event["serverContent"]["turnComplete"] == true {
                     spoke = false;
                 }
+            }
+            found = async { search.as_mut().unwrap().1.as_mut().await }, if search.is_some() => {
+                let (call, _) = search.take().unwrap();
+                let result = match found {
+                    Ok(track) => {
+                        let label = match &track.channel {
+                            Some(ch) => format!("{} — {}", track.title, ch),
+                            None => track.title.clone(),
+                        };
+                        let _ = tell(client, LiveServerMsg::Music {
+                            action: "play".into(),
+                            track_id: Some(track.id),
+                            title: Some(track.title),
+                            channel: track.channel,
+                            duration_secs: track.duration_secs,
+                            volume: None,
+                        }).await;
+                        Ok(format!("'{label}'을(를) 찾았고 재생을 요청했습니다. 실제 재생 중 오류가 나면 화면에 표시됩니다."))
+                    }
+                    Err(err) => Err(err.message),
+                };
+                let _ = finished.send((call, result, vec![]));
             }
             Some((call, result, images)) = results.recv() => {
                 in_flight -= 1;

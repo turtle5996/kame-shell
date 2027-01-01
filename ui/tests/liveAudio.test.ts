@@ -7,6 +7,7 @@ import {
   encodePcm,
   inOrder,
   micConstraints,
+  musicDucker,
   mixChannels,
   pcmChunker,
   rms,
@@ -126,4 +127,15 @@ test("auto gain boosts quiet speech without pumping silence or clipping peaks", 
   const loud = new Float32Array(128).fill(0.8);
   agc(loud);
   assert.ok(Math.max(...loud) <= 0.9501, `peak clipped: ${Math.max(...loud)}`);
+});
+
+test("music ducks through speech pauses and adapts to steady background sound", () => {
+  const duck = musicDucker();
+  assert.equal(duck(0.004, 0), false);
+  assert.equal(duck(0.04, 0.05), true);
+  assert.equal(duck(0, 0.55), true);
+  assert.equal(duck(0, 0.8), false);
+  for (let i = 20; i < 140; i++) duck(0.02, i / 20);
+  assert.equal(duck(0.02, 7), false);
+  assert.equal(duck(0.08, 7.05), true);
 });
