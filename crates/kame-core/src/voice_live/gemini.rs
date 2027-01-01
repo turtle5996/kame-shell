@@ -1,8 +1,9 @@
 //! Gemini's Live API: <https://ai.google.dev/api/live>.
 
 use super::{
-    socket_url, speaker::Splitter, speech, transcript, Action, Dialect, Tool, ToolCall, ToolResult,
-    SET_EXPRESSION, SILENT_TOOLS, SLOW_TOOLS, TOOLS,
+    catalog::{Tool, SET_EXPRESSION, SILENT_TOOLS, SLOW_TOOLS, TOOLS},
+    dialect::{socket_url, speech, transcript, Action, Dialect, ToolCall, ToolResult},
+    speaker::Splitter,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use kame_protocol::{LiveClientMsg, LiveServerMsg, Role};
@@ -14,7 +15,6 @@ use tokio_tungstenite::tungstenite::{client::IntoClientRequest, handshake::clien
 pub const BACKEND: &str = "gemini_live";
 pub const DEFAULT_MODEL: &str = "models/gemini-2.5-flash-native-audio-preview-12-2025";
 pub(super) const SERVER: &str = "https://generativelanguage.googleapis.com";
-/// Puts pictures into words, outside of a call.
 const PATH: &str = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
 /// Models are listed with and without the prefix.

@@ -2,7 +2,7 @@
 //! (`kame_quick_action`), or a short Gemini Flash function-calling loop for
 //! `kame_computer_task`.
 
-use super::{gemini, PendingLiveImage, Tool, MAX_ANSWER_BYTES};
+use super::{catalog::Tool, gemini, PendingLiveImage, MAX_ANSWER_BYTES};
 use crate::{
     computer_session::{emit_status, ComputerSessions, Interrupt, SessionHandle, Status},
     error::{AppError, Result},

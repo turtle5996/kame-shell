@@ -2,8 +2,11 @@
 //! This is its released form; the beta (`OpenAI-Beta: realtime=v1`) is shut down.
 
 use super::{
-    is_quota_error, socket_url, speech, transcript, Action, Dialect, ToolCall, ToolResult,
-    OUTPUT_RATE, TOOLS,
+    catalog::TOOLS,
+    dialect::{
+        socket_url, speech, transcript, Action, Dialect, ToolCall, ToolResult, OUTPUT_RATE,
+    },
+    session::is_quota_error,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use kame_protocol::{LiveClientMsg, LiveServerMsg, Role};

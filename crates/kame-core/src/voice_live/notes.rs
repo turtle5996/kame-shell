@@ -2,8 +2,22 @@
 //! to the AI of a project. The live model only says when, so that a long
 //! request does not get lost in its summary.
 
-use super::*;
-use std::path::PathBuf;
+use super::{
+    catalog::VOICE_NOTE,
+    dialect::{ToolCall, ToolResult},
+    instructions::INTERACTION_TAG,
+    plain_key,
+    tools::{ask_node, computer_node, find_project, AiChoice},
+    LiveContext, PendingLiveImage,
+};
+use crate::{
+    discord::shorten,
+    error::{AppError, Result as CoreResult},
+    voice_live_files, workers, AppState, Core,
+};
+use kame_protocol::{LiveFileItem, LiveServerMsg, Node, Project, SpawnWorkerRequest};
+use std::{collections::HashMap, path::PathBuf};
+use tokio::sync::mpsc;
 
 /// What the user has to hear once recording begins.
 pub(super) const NOTE_STARTED: &str = "네, md 파일로 기록 시작합니다.";
@@ -91,7 +105,7 @@ impl Dispatch {
         self,
         core: &AppState,
         call: ToolCall,
-        finished: mpsc::UnboundedSender<(ToolCall, ToolResult, Vec<super::PendingLiveImage>)>,
+        finished: mpsc::UnboundedSender<(ToolCall, ToolResult, Vec<PendingLiveImage>)>,
     ) {
         let core = core.clone();
         tokio::spawn(async move {

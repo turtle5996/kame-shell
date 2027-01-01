@@ -1,9 +1,29 @@
-use super::{gemini::Gemini, openai::OpenAi, *};
+use super::{
+    calls::*, catalog::*, client::*, converse::*, dialect::*, expressions::*, gemini::Gemini,
+    instructions::*, link::*, notes::*, openai::OpenAi,
+    session::{Session, *}, tools::{delegate::SESSION_SOURCE, files::MAX_FILE_TEXT_BYTES, *}, *,
+};
+use crate::{
+    chat, discord::shorten, persona,
+    voice_live_files::{self, NewFile},
+    workers, Core,
+};
 use async_trait::async_trait;
 use axum::{extract::Request, routing::any, Router};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use kame_ai::{AiProvider, ProviderFactory, ProviderSettings};
-use std::sync::Arc;
+use futures::{SinkExt, StreamExt};
+use kame_protocol::*;
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use tokio::{
+    sync::watch,
+    time::{sleep, Instant},
+};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{self, Message as Frame},
+};
 
 // ---- framing ----
 

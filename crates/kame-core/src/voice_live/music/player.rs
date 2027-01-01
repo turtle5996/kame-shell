@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     error::{AppError, Result},
-    voice_live::ToolCall,
+    voice_live::dialect::ToolCall,
 };
 use futures::future::BoxFuture;
 use kame_protocol::LiveServerMsg;
