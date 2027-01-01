@@ -17,6 +17,7 @@ macOS · Windows · Linux를 모두 지원하는 **Main Host 중심 멀티서버
 - [docs/DATA_MODEL.md](docs/DATA_MODEL.md) — SQLite 스키마 (`nodes`, `projects`, `ai_profiles`, `file_transfers`, `voice_settings`, `token_usage`)
 - [docs/PROTOCOL.md](docs/PROTOCOL.md) — REST/WebSocket API, Heartbeat/Failover, 음성 WS, 슬래시 커맨드, `AiProvider` 규격
 - [docs/ROADMAP.md](docs/ROADMAP.md) — Phase 1~4 단계별 구현 로드맵 및 완료 기준(DoD)
+- [docs/MOBILE_SETUP.md](docs/MOBILE_SETUP.md) — 모바일 앱 빌드·설치, 멀티 서버 페일오버, Firebase(FCM) 푸시 알림 설정 가이드
 
 ## 설치 (릴리스)
 

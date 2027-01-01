@@ -1,17 +1,29 @@
 # kame_mobile
 
-A new Flutter project.
+`kame-shell` 모바일 앱 (Flutter · Android / iOS).
 
-## Getting Started
+## 빠른 시작
 
-This project is a starting point for a Flutter application.
+```sh
+flutter pub get
+flutter run
+```
 
-A few resources to get you started if this is your first Flutter project:
+### 릴리스 빌드
 
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
+```sh
+# Android APK → build/app/outputs/flutter-apk/app-release.apk
+flutter build apk --release
 
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+# iOS (macOS + Xcode)
+flutter build ios --release
+```
+
+## Firebase(FCM) 푸시 알림 설정
+
+백그라운드 푸시 알림을 사용하려면 아래 파일을 로컬에 배치한 뒤 빌드해야 합니다. (`.gitignore`로 Git 커밋에서 제외됨)
+
+- Android (`com.kameshell.kame_mobile`): `android/app/google-services.json`
+- iOS (`com.kameshell.kameMobile`): `ios/Runner/GoogleService-Info.plist`
+
+전체 Firebase 설정, 서버 서비스 계정 키 등록, 멀티 서버 페일오버 가이드는 [docs/MOBILE_SETUP.md](../docs/MOBILE_SETUP.md)를 참고하세요.
