@@ -13,6 +13,10 @@ on:
       tag:
         description: "Tag of the release (created at the chosen commit if missing)"
         required: true
+      build_android:
+        description: "Force building and uploading the Android APK"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -25,8 +29,12 @@ jobs:
   # A draft until every file is there, as servers take the latest release.
   draft:
     runs-on: ubuntu-latest
+    outputs:
+      build_android: ${{ steps.android.outputs.build_android }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       # The apps compare versions, so the tag has to be the version they get.
       - name: Check the version
         run: |
@@ -34,6 +42,24 @@ jobs:
           if [ "v$app" != "$TAG" ]; then
             echo "::error::Tag $TAG differs from the app version $app in tauri.conf.json"
             exit 1
+          fi
+      - name: Detect Android changes
+        id: android
+        run: |
+          if [ "${{ inputs.build_android }}" = "true" ]; then
+            echo "build_android=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          prev=$(git describe --tags --abbrev=0 --match 'v*' HEAD^ 2>/dev/null || true)
+          if [ -z "$prev" ]; then
+            echo "No previous v* tag; building Android APK"
+            echo "build_android=true" >> "$GITHUB_OUTPUT"
+          elif ! git diff --quiet "$prev" HEAD -- mobile/; then
+            echo "Changes detected in mobile/ since $prev; building Android APK"
+            echo "build_android=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No changes in mobile/ since $prev; skipping Android APK"
+            echo "build_android=false" >> "$GITHUB_OUTPUT"
           fi
       - name: Create the draft
         run: |
@@ -122,8 +148,62 @@ jobs:
           Copy-Item "$($installer.FullName).sig" "dist/kame-shell-windows-x64-setup.exe.sig"
           gh release upload $env:TAG (Get-ChildItem dist/*).FullName --clobber -R $env:GITHUB_REPOSITORY
 
+  android-apk:
+    needs: draft
+    if: needs.draft.outputs.build_android == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.44.9"
+          channel: stable
+          cache: true
+      - name: Configure google-services.json
+        env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.ANDROID_GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | base64 -d > mobile/android/app/google-services.json
+          else
+            echo "::warning::ANDROID_GOOGLE_SERVICES_JSON_BASE64 secret is not set; building APK without FCM google-services.json"
+          fi
+      - name: Configure Android signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > mobile/android/upload-keystore.jks
+            cat > mobile/android/key.properties <<EOF
+          storePassword=$KEYSTORE_PASSWORD
+          keyPassword=$KEY_PASSWORD
+          keyAlias=$KEY_ALIAS
+          storeFile=$GITHUB_WORKSPACE/mobile/android/upload-keystore.jks
+          EOF
+          else
+            echo "::warning::Android signing secrets are not set; falling back to debug signing"
+          fi
+      - name: Build Android release APK
+        working-directory: mobile
+        run: |
+          flutter pub get
+          flutter build apk --release
+      - name: Upload
+        run: |
+          mkdir -p dist
+          cp mobile/build/app/outputs/flutter-apk/app-release.apk dist/kame-shell-android.apk
+          gh release upload "$TAG" dist/kame-shell-android.apk --clobber -R "$GITHUB_REPOSITORY"
+
   publish:
-    needs: [server, windows-app]
+    needs: [server, windows-app, android-apk]
+    if: always() && needs.server.result == 'success' && needs.windows-app.result == 'success' && (needs.android-apk.result == 'success' || needs.android-apk.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 130
     steps:
@@ -160,5 +240,9 @@ jobs:
               "windows-x86_64": {signature: $win_sig, url: $win_url}}}' > latest.json
           cat latest.json
           gh release upload "$TAG" SHA256SUMS latest.json --clobber -R "$GITHUB_REPOSITORY"
-          notes="$(printf 'Servers update themselves from this release.\n\n- Windows app: kame-shell-windows-x64-setup.exe\n- macOS app (Apple Silicon): kame-shell-macos-aarch64.app.tar.gz\n- Servers: kame-server-<os>-<arch> (kame-core, kame)\n\ncommit: %s' "$GITHUB_SHA")"
+          android_note=""
+          if [ -f kame-shell-android.apk ]; then
+            android_note=$'\n- Android app: kame-shell-android.apk'
+          fi
+          notes="$(printf 'Servers update themselves from this release.\n\n- Windows app: kame-shell-windows-x64-setup.exe\n- macOS app (Apple Silicon): kame-shell-macos-aarch64.app.tar.gz\n- Servers: kame-server-<os>-<arch> (kame-core, kame)%s\n\ncommit: %s' "$android_note" "$GITHUB_SHA")"
           gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false --latest --notes "$notes"

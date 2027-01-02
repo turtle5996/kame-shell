@@ -2,18 +2,16 @@
 set -euo pipefail
 
 usage() {
-  echo "Usage: $0 [--notes TEXT] [--skip-build] [--skip-live-box]" >&2
+  echo "Usage: $0 [--notes TEXT] [--skip-build]" >&2
   exit 2
 }
 
 notes=''
 build=true
-live_box=true
 while (($#)); do
   case "$1" in
     --notes) (($# >= 2)) || usage; notes=$2; shift 2 ;;
     --skip-build) build=false; shift ;;
-    --skip-live-box) live_box=false; shift ;;
     *) usage ;;
   esac
 done
@@ -29,8 +27,23 @@ fi
 name=${BASH_REMATCH[1]}
 code=${BASH_REMATCH[2]}
 
+stop_gradle_daemons() {
+  local java_home="${JAVA_HOME:-}"
+  if [[ -z "$java_home" && -d '/Applications/Android Studio.app/Contents/jbr/Contents/Home' ]]; then
+    java_home='/Applications/Android Studio.app/Contents/jbr/Contents/Home'
+  fi
+  if [[ -n "$java_home" ]]; then
+    JAVA_HOME="$java_home" android/gradlew -p android --stop >/dev/null 2>&1 || true
+  else
+    android/gradlew -p android --stop >/dev/null 2>&1 || true
+  fi
+  pkill -f 'org.jetbrains.kotlin.daemon.KotlinCompileDaemon' >/dev/null 2>&1 || true
+}
+
 if $build; then
+  trap 'stop_gradle_daemons' EXIT
   flutter build apk --release
+  stop_gradle_daemons
 fi
 apk=build/app/outputs/flutter-apk/app-release.apk
 sha256=$(shasum -a 256 "$apk" | awk '{print $1}')
@@ -41,29 +54,3 @@ curl --fail-with-body --silent --show-error \
   --url-query "notes=$notes" --url-query "sha256=$sha256" \
   --upload-file "$apk" "${KAME_SERVER_URL%/}/api/v1/mobile/android/apk"
 echo
-
-if $live_box; then
-  payload=$(mktemp)
-  trap 'rm -f "$payload"' EXIT
-  python3 - "$apk" "$name" "$code" "$payload" <<'PY'
-import base64, json, sys
-apk_path, ver_name, ver_code, out_path = sys.argv[1:5]
-with open(apk_path, 'rb') as f:
-    encoded = base64.b64encode(f.read()).decode('ascii')
-body = {
-    'name': f'kame-shell-{ver_name}+{ver_code}.apk',
-    'mime_type': 'application/vnd.android.package-archive',
-    'title': f'kame-shell Android {ver_name}+{ver_code}',
-    'data_base64': encoded,
-}
-with open(out_path, 'w', encoding='utf-8') as out:
-    json.dump(body, out)
-PY
-  curl --fail-with-body --silent --show-error \
-    -X POST \
-    -H "Authorization: Bearer $KAME_SERVER_TOKEN" \
-    -H 'Content-Type: application/json' \
-    --data-binary "@$payload" \
-    "${KAME_SERVER_URL%/}/api/v1/voice/live/files"
-  echo
-fi
