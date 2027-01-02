@@ -2383,7 +2383,7 @@ dependencies = [
 
 [[package]]
 name = "kame-ai"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2402,7 +2402,7 @@ dependencies = [
 
 [[package]]
 name = "kame-browser"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2419,7 +2419,7 @@ dependencies = [
 
 [[package]]
 name = "kame-core"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2445,8 +2445,10 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "sqlx",
+ "tempfile",
  "tokio",
  "tokio-tungstenite 0.28.0",
+ "tokio-util",
  "tower",
  "tower-http",
  "tracing",
@@ -2456,7 +2458,7 @@ dependencies = [
 
 [[package]]
 name = "kame-desktop"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2477,7 +2479,7 @@ dependencies = [
 
 [[package]]
 name = "kame-node"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2498,7 +2500,7 @@ dependencies = [
 
 [[package]]
 name = "kame-protocol"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -2506,7 +2508,7 @@ dependencies = [
 
 [[package]]
 name = "kame-voice"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "base64 0.22.1",
  "dirs 6.0.0",
