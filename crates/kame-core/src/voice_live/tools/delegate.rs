@@ -112,12 +112,8 @@ fn automatic(selected: Option<&str>) -> bool {
     matches!(selected, None | Some("fast_cli"))
 }
 
-fn use_fast(selected: Option<&str>, in_project: bool) -> bool {
-    if selected.is_none() {
-        !in_project
-    } else {
-        selected.is_some_and(is_fast)
-    }
+fn use_fast(selected: Option<&str>) -> bool {
+    selected.is_none_or(is_fast)
 }
 
 // Reject known cross-provider names, but leave custom CLI aliases to the CLI.
@@ -237,7 +233,7 @@ pub(in crate::voice_live) async fn computer_task(
             node.name
         )));
     }
-    if node.has_gui && node.computer_use_enabled && use_fast(selected, project.is_some()) {
+    if node.has_gui && node.computer_use_enabled && use_fast(selected) {
         if core.computer_sessions.steer(&node.id, &goal) {
             return Ok(fast_cu::STEERED.into());
         }
@@ -394,13 +390,12 @@ fn planner_priority_and_explicit_choices() {
 }
 
 #[test]
-fn only_default_defers_to_project_chat() {
-    assert!(use_fast(None, false));
-    assert!(!use_fast(None, true));
+fn fast_planner_is_default_even_with_active_project() {
+    assert!(use_fast(None));
     for ai in ["fast_cli", "fast_agy", "fast_codex", "fast_claude", fast_cu::DIRECT_AI] {
-        assert!(use_fast(Some(ai), true));
+        assert!(use_fast(Some(ai)));
     }
-    assert!(!use_fast(Some("claude"), false));
+    assert!(!use_fast(Some("claude")));
     assert_eq!(candidates(Some(fast_cu::DIRECT_AI), None), [Provider::Google]);
 }
 

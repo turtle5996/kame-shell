@@ -101,14 +101,7 @@ fn gemini_setup() {
     assert_eq!(tools[4]["parameters"]["required"], json!(["query"]));
     assert_eq!(tools[5]["name"], COMPUTER_TASK);
     assert_eq!(tools[5]["parameters"]["required"], json!(["goal"]));
-    let quick = tools.iter().find(|tool| tool["name"] == QUICK_ACTION).unwrap();
-    assert_eq!(quick["parameters"]["properties"]["target_label"]["type"], "STRING");
-    assert_eq!(quick["parameters"]["required"], json!(["action"]));
-    assert!(quick["parameters"].get("anyOf").is_none());
-    assert!(quick["parameters"]["properties"]["target_label"]["description"]
-        .as_str()
-        .unwrap()
-        .contains("필수"));
+    assert!(tools.iter().all(|tool| tool["name"] != QUICK_ACTION));
 }
 
 #[test]
@@ -334,18 +327,15 @@ fn openai_setup() {
     assert!(session["audio"]["output"].get("voice").is_none());
     let voiced = OpenAi::new("gpt-x", Some("marin")).setup("be brief");
     assert_eq!(voiced["session"]["audio"]["output"]["voice"], "marin");
-    let quick =
-        session["tools"].as_array().unwrap().iter().find(|t| t["name"] == QUICK_ACTION).unwrap();
-    assert!(quick["parameters"].get("anyOf").is_none());
-    assert_eq!(quick["parameters"]["required"], json!(["action"]));
+    assert!(session["tools"].as_array().unwrap().iter().all(|t| t["name"] != QUICK_ACTION));
     assert_eq!(session["tools"][0]["type"], "function");
     assert_eq!(session["tools"][0]["name"], ASK_NODE);
     assert_eq!(session["tools"][1]["parameters"]["type"], "object");
     assert_eq!(session["tools"][1]["parameters"]["properties"]["ai"]["type"], "string");
     assert_eq!(session["tools"][4]["name"], WEB_SEARCH);
     assert_eq!(session["tools"][4]["parameters"]["required"], json!(["query"]));
-    assert_eq!(session["tools"][8]["name"], SEARCH_CALLS);
-    assert_eq!(session["tools"][8]["parameters"]["required"], json!(["query"]));
+    assert_eq!(session["tools"][7]["name"], SEARCH_CALLS);
+    assert_eq!(session["tools"][7]["parameters"]["required"], json!(["query"]));
 }
 
 #[tokio::test]
@@ -2268,49 +2258,38 @@ async fn quick_actions_go_straight_to_the_desktop() {
 }
 
 #[tokio::test]
-async fn live_model_receives_click_frame_before_choosing_its_next_action() {
+async fn live_model_cannot_invoke_quick_action_and_delegates_gui_to_computer_task() {
     let desktop = Desktop::default();
-    desktop.labels.lock().unwrap().extend([vec![[103, 251]], vec![]]);
     let (core, dir) = with_desktop(&desktop).await;
     let server = Server { address: serve(crate::router(core.clone())).await, core, _dir: dir };
-    server.configure("gemini_live").await;
-    let quick = |id, args| json!({"toolCall":{"functionCalls":[{"id":id,"name":QUICK_ACTION,"args":args}]}});
+    server.configure("openai_realtime").await;
+    let quick_call = json!({
+        "type": "response.output_item.done",
+        "item": {
+            "type": "function_call",
+            "status": "completed",
+            "call_id": "a",
+            "name": QUICK_ACTION,
+            "arguments": r#"{"action":"click","target":"이어하기","target_label":"이어하기"}"#,
+        }
+    });
     let base = backend(
-        "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+        "/realtime",
         vec![
-            setup(),
-            (
-                "go",
-                vec![quick(
-                    "a",
-                    json!({"action":"click","target":"이어하기","target_label":"이어하기"}),
-                )],
-            ),
-            (r#""video":{"data":"/9j/"#, vec![]),
-            ("functionResponses", vec![quick("b", json!({"action":"hotkey","keys":"space"}))]),
-            ("functionResponses", vec![]),
+            ("session.update", vec![json!({"type": "session.updated"})]),
+            ("go", vec![quick_call]),
+            ("function_call_output", vec![]),
         ],
     );
-    server.save_key(Provider::Google, base.await).await;
+    server.save_key(Provider::Openai, base.await).await;
     let mut client = server.open().await;
     assert_eq!(client.next().await.unwrap()["type"], "ready");
     client.send(json!({"type":"text","text":"go"})).await;
-    for status in ["running", "done", "running", "done"] {
-        let event = client.next().await.unwrap();
-        assert_eq!(event["name"], QUICK_ACTION, "{event}");
-        assert_eq!(event["status"], status, "{event}");
-    }
-    assert_eq!(
-        desktop.done(),
-        [
-            "find 이어하기",
-            "screenshot",
-            "click 103 251",
-            "find 이어하기",
-            "screenshot",
-            "hotkey space"
-        ]
-    );
+    let event = client.next().await.unwrap();
+    assert_eq!(event["name"], QUICK_ACTION, "{event}");
+    assert_eq!(event["status"], "done", "{event}");
+    assert!(event["summary"].as_str().unwrap().contains(COMPUTER_TASK), "{event}");
+    assert!(desktop.done().is_empty());
 }
 
 #[tokio::test]
@@ -4995,8 +4974,8 @@ async fn regular_profiles_keep_chat_and_explicit_fast_requires_gui() {
 for line in sys.stdin:
     print(json.dumps(dict(type='result',result=json.dumps(dict(action='done',summary='완료')))),flush=True)
 "#).await;
-        for ai in ["fast_cli", "fast_claude"] {
-            ctx.computer_use_ai = Some(ai.into());
+        for ai in [None, Some("fast_cli"), Some("fast_claude")] {
+            ctx.computer_use_ai = ai.map(Into::into);
             assert_eq!(flash_task(&core, &ctx).await.unwrap(), "완료");
         }
     }

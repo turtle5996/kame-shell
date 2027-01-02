@@ -490,15 +490,27 @@ pub(super) async fn converse(
                             start_tool(core, call, voice_ctx.clone(), finished.clone(), interrupt.subscribe());
                             tool_running(COMPUTER_TASK)
                         }
+                        Action::Call(call) if call.name == QUICK_ACTION => {
+                            log.add("tool", Some("call"), Some(QUICK_ACTION), &asked(&call)).await;
+                            let err = format!(
+                                "직접 GUI 조작은 비활성화되었습니다. 모든 화면·앱 조작은 {COMPUTER_TASK}로 전달하세요."
+                            );
+                            log.add("tool", Some("result"), Some(QUICK_ACTION), &err).await;
+                            upstream
+                                .send_all(answer(
+                                    &mut *current.dialect,
+                                    &call,
+                                    &Err(err.clone()),
+                                    recovered,
+                                ))
+                                .await;
+                            tool_done(QUICK_ACTION, &err)
+                        }
                         Action::Call(call) => {
                             let name = call.name.clone();
                             log.add("tool", Some("call"), Some(&name), &asked(&call)).await;
                             running.start(&call, recovered.then_some(spoke));
-                            if name == QUICK_ACTION && (parked_until.is_some() || hang_up_at.is_some()) {
-                                finish(call, Err("통화가 끊겨 조작을 취소했습니다.".into()));
-                            } else {
-                                start_tool(core, call, voice_ctx.clone(), finished.clone(), interrupt.subscribe());
-                            }
+                            start_tool(core, call, voice_ctx.clone(), finished.clone(), interrupt.subscribe());
                             tool_running(&name)
                         }
                         Action::RecoveredCall(_) => unreachable!("handled as a call"),

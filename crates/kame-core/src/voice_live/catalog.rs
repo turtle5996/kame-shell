@@ -51,7 +51,7 @@ pub(super) struct Tool {
     pub(super) parameters: &'static [(&'static str, &'static str, bool)],
 }
 
-pub(super) const TOOLS: [Tool; 24] = [
+pub(super) const TOOLS: [Tool; 23] = [
     Tool {
         name: ASK_NODE,
         description: "클러스터의 다른 서버(노드)에 있는 AI에게 메시지나 명령을 보내고 답을 받는다. \
@@ -127,16 +127,16 @@ pub(super) const TOOLS: [Tool; 24] = [
     Tool {
         name: COMPUTER_TASK,
         description:
-            "오래 걸리거나 백그라운드로 맡긴 GUI 작업을 실행하고 짧은 결과 요약만 받는다. \
+            "모든 화면·브라우저·데스크톱 앱 확인 및 GUI 조작을 전담 컴퓨터 유즈 엔진에 넘긴다 \
+             (화면 확인, 창 목록, 앱/URL 열기, 클릭, 스크롤, 입력, 단축키, 여러 단계 작업 모두 포함). \
              오직 GUI·화면·브라우저·데스크톱 앱 조작 전용이다. 파일 생성·수정, 코드·문서 작성, 프로젝트 작업, 셸 명령은 \
              절대 이 도구로 하지 말고 반드시 kame_ask_node나 kame_spawn_worker를 쓴다. \
-             백그라운드 작업은 단계마다 나눠 부르거나 중간 보고하지 말고, 전체 목표를 goal에 담아 한 번에 호출한다. \
-             네가 직접 화면을 보고 조작하는 것처럼 1인칭으로 말한다(예: \"확인해 볼게요\"). \
-             통화 중 함께 보며 조작할 때는 여러 단계라도 kame_quick_action을 한 동작씩 쓴다. \
+             사용자가 말한 의도와 조건을 임의로 각색하거나 쪼개지 말고 원문 뜻 그대로 goal에 담아 한 번에 넘긴다. \
+             네가 직접 화면을 보고 조작하는 것처럼 1인칭으로 짧게 반응한다(예: \"해볼게요\", \"확인해 볼게요\"). \
              사용자의 말이 아직 끝나지 않았거나 설명을 이어 가는 도중에는 먼저 호출하지 않는다. \
              스크린샷은 통화에 포함되지 않아 토큰을 아낄 수 있다. 사용자가 노드를 따로 말하지 않으면 묻지 말고 현재 사용 중인 노드에서 바로 실행한다.",
         parameters: &[
-            ("goal", "수행할 작업 내용. 맥락 없이도 이해되도록 구체적으로 쓴다.", true),
+            ("goal", "사용자가 요청한 GUI 작업 목표. 임의 각색 없이 사용자가 말한 의도와 대상을 그대로 명확하게 쓴다.", true),
             (
                 "node",
                 "작업할 노드의 이름 또는 ID. 생략하면 사용자가 지금 쓰는 기기의 노드(없으면 현재 사용 중인 노드, 메인 호스트)를 쓴다.",
@@ -144,7 +144,7 @@ pub(super) const TOOLS: [Tool; 24] = [
             ),
             (
                 "project",
-                "관련 프로젝트의 이름 또는 ID. 생략하면 현재 열려 있는 프로젝트(같은 노드일 때)를 쓴다.",
+                "사용자가 특정 프로젝트를 직접 언급했을 때만 이름 또는 ID를 지정한다. 일반 GUI 조작에는 생략한다.",
                 false,
             ),
             (
@@ -154,33 +154,6 @@ pub(super) const TOOLS: [Tool; 24] = [
             ),
             ("ai", "사용자가 특정 AI를 말했을 때만 그 노드의 AI 이름 또는 ID를 지정한다.", false),
             ("effort", "추론 강도: low, medium, high, max 중 하나. 사용자가 말했을 때만 지정한다.", false),
-        ],
-    },
-    Tool {
-        name: QUICK_ACTION,
-        description:
-            "네가 직접 화면을 보고 조작하는 빠른 GUI 도구로 1인칭으로 말한다(예: \"지금 열어볼게요\", \"눌러볼게요\"). \
-             screenshot(현재 화면 확인), list_windows(창 목록), open(앱·URL 열기), click, double_click, right_click, \
-             scroll, type(지금 포커스된 곳에 입력), hotkey(예: 탭 닫기 cmd+w)를 CLI·별도 에이전트 없이 즉시 실행한다. \
-             모든 클릭은 target_label에 보이는 문구나 아이콘 기능을 적는다. 맥에서 글자로 찾을 때는 target에도 같은 문구를 적는다. \
-             아이콘·스크롤이나 글자 탐색 미지원 기기만 최신 화면의 0~1000 좌표를 쓴다. \
-             클릭은 자동으로 결과 화면을 돌려준다. 다음 동작은 결과를 본 뒤에만 한다. \
-             아주 길거나 여러 번 반복되는 자율 작업은 kame_computer_task로 넘긴다. \
-             되돌릴 수 없는 동작(삭제·전송·결제·앱 종료 cmd+q 등)은 실행 전 사용자에게 먼저 확인한다. \
-             pending_approval이면 아직 실행되지 않았다. summary의 내용을 사용자에게 확인한 뒤 kame_computer_control에 approve 또는 reject로 답한다. 원래 동작을 다시 호출하지 않는다. \
-             사용자의 요청 문장이 완전히 끝났을 때만 호출하며, 단계마다 \"완료했어요\"라고 말하지 않는다.",
-        parameters: &[
-            ("action", "screenshot, list_windows, open, click, double_click, right_click, scroll, type, hotkey 중 하나", true),
-            ("target", "맥에서 글자 클릭 시 화면의 정확한 문구(x,y 생략). open일 때는 http(s) URL 또는 앱 이름", false),
-            ("target_label", "click, double_click, right_click 시 필수. 대상의 정확한 문구 또는 아이콘 기능", false),
-            ("keys", "hotkey: `+`로 이은 키. 예: cmd+w, ctrl+t, enter", false),
-            ("x", "click/double_click/right_click/scroll: 화면 가로 위치, 0(왼쪽)~1000(오른쪽)", false),
-            ("y", "click/double_click/right_click/scroll: 화면 세로 위치, 0(위)~1000(아래)", false),
-            ("delta_y", "scroll: 세로 줄 수(최대 100). 양수는 위, 음수는 아래. 예: -10", false),
-            ("delta_x", "scroll: 가로 줄 수. 양수는 오른쪽, 음수는 왼쪽", false),
-            ("text", "type: 입력할 글자", false),
-            ("capture", "클릭 후에는 항상 화면 첨부. 다른 입력도 결과 화면이 필요하면 true", false),
-            ("node", "노드의 이름 또는 ID. 생략하면 현재 사용 중인 노드", false),
         ],
     },
     Tool {
@@ -317,7 +290,7 @@ pub(super) const TOOLS: [Tool; 24] = [
              분명히 승인하거나 거절했을 때. 사용자의 대답 없이 approve하지 않는다.",
         parameters: &[
             ("action", "steer, abort, approve, reject 중 하나", true),
-            ("instruction", "steer: 새 지시. 맥락 없이도 이해되도록 쓴다.", false),
+            ("instruction", "steer: 사용자가 말한 수정·추가 지시. 임의로 바꾸지 말고 말한 뜻 그대로 쓴다.", false),
             ("kind", "steer 시 redirect, correct, cancel, approve, deny, comment 또는 replace, append, constrain", false),
             ("node", "노드의 이름 또는 ID. 생략하면 작업이 진행 중인 노드", false),
         ],
