@@ -102,6 +102,7 @@ pub fn router(core: AppState) -> Router {
         .merge(mesh::routes())
         .merge(transfer::routes())
         .merge(update::routes())
+        .merge(crate::mobile_update::routes())
         .merge(ai_update::routes())
         .merge(discord::routes())
         .merge(discord_voice::routes())

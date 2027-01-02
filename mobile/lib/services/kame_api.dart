@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
+import '../models/app_update_models.dart';
 import '../models/models.dart';
 
 class MediaPayload {
@@ -40,6 +41,12 @@ String normalizeBaseUrl(String raw) {
 }
 
 abstract class KameApi {
+  Future<AndroidUpdateInfo?> getLatestAndroidUpdate();
+  Future<void> downloadAndroidApk(
+    File dest, {
+    void Function(int received, int total)? onProgress,
+  });
+
   Future<List<ServerEndpoint>> discoverServers();
   Future<void> registerPush(
     String token,
@@ -49,8 +56,13 @@ abstract class KameApi {
   );
   Future<void> unregisterPush(String deviceId);
   Future<bool> pushConfigured();
-  Future<MusicTrack> resolveMusic(String query);
-  Future<MusicTrack> recommendMusic(MusicTrack track, List<String> exclude);
+  /// With [prepare] the server also downloads the song, to play it later.
+  Future<MusicTrack> resolveMusic(String query, {bool prepare = false});
+  Future<MusicTrack> recommendMusic(
+    MusicTrack track,
+    List<String> exclude, {
+    bool prepare = false,
+  });
   Future<List<MusicPlaylist>> playlists();
   Future<MusicPlaylist> createPlaylist(String name);
   Future<void> deletePlaylist(String id);
@@ -145,6 +157,42 @@ class HttpKameApi implements KameApi {
   }) : baseUrl = normalizeBaseUrl(baseUrl),
        _client = client ?? http.Client(),
        _ownsClient = client == null;
+
+  @override
+  Future<AndroidUpdateInfo?> getLatestAndroidUpdate() async {
+    try {
+      return AndroidUpdateInfo.fromJson(
+        _asMap(await _send('GET', '/mobile/android/latest')),
+      );
+    } on ApiException catch (e) {
+      if (e.statusCode == 404) return null;
+      rethrow;
+    }
+  }
+
+  @override
+  Future<void> downloadAndroidApk(
+    File dest, {
+    void Function(int received, int total)? onProgress,
+  }) async {
+    final request = http.Request('GET', _uri('/mobile/android/apk'))
+      ..headers.addAll(_headers())
+      ..followRedirects = false;
+    final response = await _client.send(request).timeout(requestTimeout);
+    if (response.statusCode != 200) {
+      await response.stream.listen(null).cancel();
+      throw ApiException('APK 다운로드 실패', statusCode: response.statusCode);
+    }
+    var received = 0;
+    await response.stream
+        .timeout(requestTimeout)
+        .map((chunk) {
+          received += chunk.length;
+          onProgress?.call(received, response.contentLength ?? 0);
+          return chunk;
+        })
+        .pipe(dest.openWrite());
+  }
 
   final String baseUrl;
   final String token;
@@ -274,6 +322,7 @@ class HttpKameApi implements KameApi {
           'reply_done': prefs.replyDone,
           'worker_done': prefs.workerResult,
           'node_offline': prefs.nodeOffline,
+          'muted_nodes': prefs.mutedNodes,
           'google': prefs.newMail || prefs.calendarReminder,
         },
       },
@@ -290,17 +339,25 @@ class HttpKameApi implements KameApi {
       _asMap(await _send('GET', '/push/status'))['configured'] == true;
 
   @override
-  Future<MusicTrack> resolveMusic(String query) async => MusicTrack.fromJson(
+  Future<MusicTrack> resolveMusic(
+    String query, {
+    bool prepare = false,
+  }) async => MusicTrack.fromJson(
     _asMap(
-      await _send('POST', '/voice/live/music/resolve', body: {'query': query}),
+      await _send(
+        'POST',
+        '/voice/live/music/resolve',
+        body: {'query': query, if (prepare) 'prepare': true},
+      ),
     ),
   );
 
   @override
   Future<MusicTrack> recommendMusic(
     MusicTrack track,
-    List<String> exclude,
-  ) async => MusicTrack.fromJson(
+    List<String> exclude, {
+    bool prepare = false,
+  }) async => MusicTrack.fromJson(
     _asMap(
       await _send(
         'POST',
@@ -310,6 +367,7 @@ class HttpKameApi implements KameApi {
           'title': track.title,
           if (track.channel != null) 'channel': track.channel,
           'exclude_urls': exclude,
+          if (prepare) 'prepare': true,
         },
       ),
     ),

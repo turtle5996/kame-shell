@@ -85,13 +85,18 @@ test("plays a playlist in order, then recommended tracks on end and on next", as
   expect(hook.playback.music).toMatchObject({ title: "a", playlistName: "목록", queueIndex: 0, queueLen: 2 });
   await end();
   expect(hook.playback.music).toMatchObject({ title: "b", queueIndex: 1 });
-  await end();
-  expect(api.recommendNextMusicTrack).toHaveBeenCalledWith({
+  // Looked for while the song before it plays, and then asked for again.
+  expect(vi.mocked(api.resolveMusicTrack).mock.calls).toEqual([["a", server], ["b", server, true], ["b", server]]);
+  const wanted = {
     url: "https://yt.test/b", title: "b", channel: "가수", exclude_urls: ["https://yt.test/a", "https://yt.test/b"],
-  }, server);
+  };
+  expect(vi.mocked(api.recommendNextMusicTrack).mock.calls).toEqual([[{ ...wanted, prepare: true }, server]]);
+  await end();
+  expect(api.recommendNextMusicTrack).toHaveBeenCalledWith(wanted, server);
   expect(hook.playback.music).toMatchObject({ title: "추천", playlistId: null });
   await run(hook.playback.nextMusic);
-  expect(api.recommendNextMusicTrack).toHaveBeenCalledTimes(2);
+  // Each song that plays has the next one prepared.
+  expect(api.recommendNextMusicTrack).toHaveBeenCalledTimes(5);
 });
 
 test("shuffles a playlist outside a call", async () => {

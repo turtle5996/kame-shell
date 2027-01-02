@@ -346,7 +346,7 @@ void main() {
 
     expect(find.text('서버'), findsWidgets);
     expect(find.text('채팅'), findsOneWidget);
-    expect(find.text('Google'), findsOneWidget);
+    expect(find.text('라이프'), findsOneWidget);
     expect(find.text('사용량'), findsOneWidget);
     expect(find.text('설정'), findsOneWidget);
     expect(find.text('1'), findsOneWidget);
@@ -449,10 +449,11 @@ void main() {
     expect(find.text('일정 미리 알림'), findsOneWidget);
 
     final switches = find.byType(Switch);
-    expect(switches, findsNWidgets(7));
+    // One for each of the two servers below "서버 연결 끊김".
+    expect(switches, findsNWidgets(7 + 2));
 
-    // Toggle "새 메일" (index 5) on.
-    await tester.tap(switches.at(5));
+    // Toggle "새 메일" on.
+    await tester.tap(switches.at(5 + 2));
     await tester.pumpAndSettle();
     expect(controller.notificationPrefs.newMail, isTrue);
     expect(storage.prefs.newMail, isTrue);

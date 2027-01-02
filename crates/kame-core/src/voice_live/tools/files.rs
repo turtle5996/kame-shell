@@ -10,7 +10,7 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use kame_node::ProjectRoot;
-use kame_protocol::{LiveFileDetail, LiveFileItem};
+use kame_protocol::{DispatchLiveFileRequest, LiveFileDetail, LiveFileItem};
 
 /// What is read of a file in the Live Box, and of the list of them.
 pub(in crate::voice_live) const MAX_FILE_TEXT_BYTES: usize = 4000;
@@ -134,7 +134,49 @@ pub(super) async fn live_file(
             };
             voice_live_files::save(core, new, bytes).await.map(added)
         }
-        _ => Err(AppError::bad_request("action must be one of: list, read, save, share_path")),
+        "dispatch" => {
+            let wanted = call
+                .optional("id")
+                .or_else(|| call.optional("name"))
+                .ok_or_else(|| AppError::bad_request("id or name is required"))?;
+            let LiveFileDetail { item, .. } = find_file(core, &wanted).await?;
+            let node_id = match call.optional("node") {
+                Some(wanted_node) => {
+                    let nodes = core.store.nodes().await?;
+                    let key = plain_key(&wanted_node);
+                    let found = nodes
+                        .iter()
+                        .find(|n| n.id == wanted_node || n.name.eq_ignore_ascii_case(&wanted_node))
+                        .or_else(|| nodes.iter().find(|n| plain_key(&n.name) == key))
+                        .ok_or_else(|| AppError::not_found("node", &wanted_node))?;
+                    Some(found.id.clone())
+                }
+                None => None,
+            };
+            let project_id = match call.optional("project").or_else(|| ctx.active_project_id.clone()) {
+                Some(wanted_project) => {
+                    let projects = core.store.projects().await?;
+                    let project = find_project(&projects, node_id.as_deref(), &wanted_project)?;
+                    Some(project.id.clone())
+                }
+                None => None,
+            };
+            let res = voice_live_files::dispatch_file(
+                core,
+                &item.id,
+                DispatchLiveFileRequest {
+                    node_id,
+                    project_id,
+                    mode: call.optional("mode"),
+                    instruction: call.optional("instruction"),
+                },
+            )
+            .await?;
+            Ok(res.message)
+        }
+        _ => Err(AppError::bad_request(
+            "action must be one of: list, read, save, share_path, dispatch",
+        )),
     }
 }
 

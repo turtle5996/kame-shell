@@ -29,6 +29,7 @@ import {
   createSpeechAgc,
   encodeWav,
   kameApi,
+  liveRetryDelay,
   liveWsUrl,
   musicStreamUrl,
   pcmFrames,
@@ -51,6 +52,12 @@ const MIN_SPEECH_MS = 300;
 const MAX_SPEECH_MS = 90_000;
 const CONNECT_MS = 20_000;
 const RECONNECT_MS = 5_000;
+/** Gemini may have to be tried with several keys and models. */
+const LIVE_READY_MS = 45_000;
+/** A live session that lasted this long was not part of a series of failures. */
+const LIVE_STABLE_MS = 60_000;
+/** One failure is mostly over before anybody notices. */
+const LIVE_NOTICE_AFTER = 2;
 /** How long to wait while the chat is busy with a message from elsewhere. */
 const BUSY_MS = 5 * 60_000;
 /** Discord allows 2000. */
@@ -202,6 +209,7 @@ function handleMusicEvent(msg) {
 async function leave(code = 0) {
   if (leaving) return;
   leaving = true;
+  clearTimeout(liveRetry);
   stopMusicStream();
   mixer.resetAll();
   interrupt();
@@ -470,44 +478,38 @@ async function onLiveMessage(raw) {
       await leave(0);
       break;
     case 'error':
+      liveError = msg.message ?? null;
       log('live voice error', msg.message ?? 'unknown error');
       break;
   }
 }
 
-async function startLiveVoice() {
-  const url = liveWsUrl(KAME_URL, KAME_TOKEN);
-  const ws = new WebSocket(url);
-  try {
-    await new Promise((resolve, reject) => {
-      const onOpen = () => {
-        ws.removeEventListener('error', onError);
-        ws.removeEventListener('close', onClose);
-        resolve();
-      };
-      const onError = (event) => {
-        ws.removeEventListener('open', onOpen);
-        ws.removeEventListener('close', onClose);
-        reject(event.error ?? new Error('WebSocket connection failed'));
-      };
-      const onClose = () => {
-        ws.removeEventListener('open', onOpen);
-        ws.removeEventListener('error', onError);
-        reject(new Error('WebSocket closed before opening'));
-      };
-      ws.addEventListener('open', onOpen, { once: true });
-      ws.addEventListener('error', onError, { once: true });
-      ws.addEventListener('close', onClose, { once: true });
-    });
-  } catch (error) {
-    log('cannot connect to live voice, falling back', error);
-    liveMode = false;
-    return;
-  }
-  liveWs = ws;
-  liveMode = true;
-  ws.addEventListener('message', (event) => {
-    onLiveMessage(event.data).catch((error) => log('live voice message failed', error));
+/** What the server said last about why live voice does not work. */
+let liveError = null;
+let liveFailures = 0;
+let liveRetry = null;
+
+/**
+ * Connects to live voice. Until that is ready, and while it is away, people are
+ * answered turn by turn.
+ */
+function startLiveVoice() {
+  const ws = new WebSocket(liveWsUrl(KAME_URL, KAME_TOKEN));
+  let readyAt = 0;
+  const timer = setTimeout(() => ws.close(), LIVE_READY_MS);
+  ws.addEventListener('message', ({ data }) => {
+    // It opens before the server has reached Gemini.
+    if (!readyAt && !leaving && JSON.parse(data).type === 'ready') {
+      readyAt = Date.now();
+      // A turn-based reply would be mixed with what live voice says.
+      interrupt();
+      liveWs = ws;
+      liveMode = true;
+      if (liveFailures > 0) log('live voice', 'connected again');
+      liveError = null;
+      clearTimeout(timer);
+    }
+    onLiveMessage(data).catch((error) => log('live voice message failed', error));
   });
   ws.addEventListener('error', (event) => {
     log('live voice websocket', event.error ?? 'error');
@@ -515,14 +517,30 @@ async function startLiveVoice() {
   ws.addEventListener('close', (event) => {
     if (liveWs === ws) {
       liveWs = null;
-      stopMusicStream();
-    }
-    stopLivePlayback();
-    if (!leaving && liveMode) {
-      log('live voice closed, falling back', `code ${event.code}`);
       liveMode = false;
+      stopMusicStream();
+      stopLivePlayback();
     }
+    clearTimeout(timer);
+    if (leaving) return;
+    if (readyAt && Date.now() - readyAt >= LIVE_STABLE_MS) liveFailures = 0;
+    retryLiveVoice(`code ${event.code}`);
   });
+}
+
+/** Sessions end by themselves after a while, and quotas are refilled. */
+function retryLiveVoice(reason) {
+  const delay = liveRetryDelay(liveFailures);
+  liveFailures += 1;
+  log('live voice closed', `${reason}, trying again in ${delay / 1000} s`);
+  if (liveFailures === LIVE_NOTICE_AFTER) {
+    const why = liveError ? `: ${liveError}` : '.';
+    post(`⚠️ Gemini Live에 연결하지 못해 일반 음성 대화로 답합니다. 계속 다시 연결합니다${why}`);
+  }
+  clearTimeout(liveRetry);
+  liveRetry = setTimeout(() => {
+    if (!leaving) startLiveVoice();
+  }, delay);
 }
 
 /** What is to be said of a reply in Markdown, sentence by sentence and without code. */
@@ -561,7 +579,8 @@ function sentencesOf(reply) {
 
 /** Reads the reply out, unless somebody has said something new. */
 async function speak(reply) {
-  if (waiting > 0 || leaving) return;
+  // Live voice may have come back, which would talk over it.
+  if (waiting > 0 || leaving || liveMode) return;
   const sentences = sentencesOf(reply);
   const abort = new AbortController();
   const { signal } = abort;
@@ -689,8 +708,9 @@ client.on(Events.Error, (error) => log('Discord', error));
 client.once(Events.ClientReady, async () => {
   try {
     await join();
-    if (!leaving && (await detectLiveVoice())) await startLiveVoice();
     if (!leaving) emit('ready');
+    // Takes a while, in which people are answered turn by turn.
+    if (!leaving && (await detectLiveVoice())) startLiveVoice();
   } catch (error) {
     await giveUp(error.message);
   }

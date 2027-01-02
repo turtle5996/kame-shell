@@ -1,10 +1,21 @@
+import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:kame_mobile/models/app_update_models.dart';
 import 'package:kame_mobile/models/models.dart';
 import 'package:kame_mobile/services/kame_api.dart';
 
 /// The live box in memory, for the API fakes of the tests.
 mixin FakeLiveFiles implements KameApi {
+  @override
+  Future<AndroidUpdateInfo?> getLatestAndroidUpdate() async => null;
+
+  @override
+  Future<void> downloadAndroidApk(
+    File dest, {
+    void Function(int received, int total)? onProgress,
+  }) async => throw UnsupportedError('APK');
+
   @override
   Future<List<ServerEndpoint>> discoverServers() async => [];
   @override
@@ -19,10 +30,14 @@ mixin FakeLiveFiles implements KameApi {
   @override
   Future<bool> pushConfigured() => throw UnimplementedError();
   @override
-  Future<MusicTrack> resolveMusic(String query) => throw UnimplementedError();
-  @override
-  Future<MusicTrack> recommendMusic(MusicTrack track, List<String> exclude) =>
+  Future<MusicTrack> resolveMusic(String query, {bool prepare = false}) =>
       throw UnimplementedError();
+  @override
+  Future<MusicTrack> recommendMusic(
+    MusicTrack track,
+    List<String> exclude, {
+    bool prepare = false,
+  }) => throw UnimplementedError();
   @override
   Future<List<MusicPlaylist>> playlists() async => [];
   @override

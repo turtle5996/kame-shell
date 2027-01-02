@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -7,6 +9,7 @@ import '../../services/kame_ws.dart';
 import '../../services/storage.dart';
 import '../../state/app_controller.dart';
 import '../../theme/kame_theme.dart';
+import 'app_update_card.dart';
 import 'automations_screen.dart';
 import 'failover_screen.dart';
 import 'notification_settings_screen.dart';
@@ -481,6 +484,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
               ),
               const SizedBox(height: 12),
+              if (Platform.isAndroid) ...[
+                AppUpdateCard(api: widget.controller.api),
+                const SizedBox(height: 12),
+              ],
               KameSectionCard(
                 padding: EdgeInsets.zero,
                 child: InkWell(

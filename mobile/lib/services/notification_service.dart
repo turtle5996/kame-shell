@@ -35,7 +35,7 @@ class AppNotification {
   final String title;
   final String body;
 
-  /// Bottom navigation index: 0=서버, 1=채팅, 2=Google, 3=사용량, 4=설정.
+  /// Bottom navigation index: 0=서버, 1=채팅, 2=라이프, 3=사용량, 4=설정.
   final int targetTab;
 
   /// Optional chat session ID to open when tapped.

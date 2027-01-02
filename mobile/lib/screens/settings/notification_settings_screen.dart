@@ -34,7 +34,7 @@ class NotificationSettingsScreen extends StatelessWidget {
           ),
           (
             title: '작업 완료와 실패',
-            subtitle: '워커 작업이 끝났을 때',
+            subtitle: '직접 시킨 워커 작업과 자동화가 끝났을 때',
             value: prefs.workerResult,
             onChanged: (bool v) => controller.updateNotificationPrefs(
               prefs.copyWith(workerResult: v),
@@ -48,6 +48,16 @@ class NotificationSettingsScreen extends StatelessWidget {
               prefs.copyWith(nodeOffline: v),
             ),
           ),
+          if (prefs.nodeOffline)
+            for (final node in controller.nodes)
+              (
+                title: node.name,
+                subtitle: null,
+                value: !prefs.mutesNode(node.name),
+                onChanged: (bool v) => controller.updateNotificationPrefs(
+                  prefs.withNodeMuted(node.name, !v),
+                ),
+              ),
           (
             title: '토큰 부족',
             subtitle: '남은 양이 20% 아래일 때',
@@ -99,11 +109,15 @@ class NotificationSettingsScreen extends StatelessWidget {
                     );
                   }
                   final item = items[index];
+                  // Servers are listed below the setting that they belong to.
+                  final nested = item.subtitle == null;
                   return Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 2,
-                      vertical: 10,
-                    ),
+                    padding: nested
+                        ? const EdgeInsets.fromLTRB(18, 2, 2, 2)
+                        : const EdgeInsets.symmetric(
+                            horizontal: 2,
+                            vertical: 10,
+                          ),
                     decoration: const BoxDecoration(
                       border: Border(
                         bottom: BorderSide(color: KameColors.line),
@@ -117,25 +131,33 @@ class NotificationSettingsScreen extends StatelessWidget {
                             children: [
                               Text(
                                 item.title,
-                                style: const TextStyle(
+                                style: TextStyle(
                                   color: KameColors.text,
-                                  fontSize: 15,
-                                  fontWeight: FontWeight.w600,
+                                  fontSize: nested ? 13.5 : 15,
+                                  fontWeight: nested
+                                      ? FontWeight.w400
+                                      : FontWeight.w600,
                                 ),
                               ),
-                              const SizedBox(height: 2),
-                              Text(
-                                item.subtitle,
-                                style: const TextStyle(
-                                  color: KameColors.muted,
-                                  fontSize: 12,
+                              if (item.subtitle case final subtitle?) ...[
+                                const SizedBox(height: 2),
+                                Text(
+                                  subtitle,
+                                  style: const TextStyle(
+                                    color: KameColors.muted,
+                                    fontSize: 12,
+                                  ),
                                 ),
-                              ),
+                              ],
                             ],
                           ),
                         ),
                         const SizedBox(width: 12),
-                        Switch(value: item.value, onChanged: item.onChanged),
+                        Switch(
+                          key: nested ? Key('notify.node.${item.title}') : null,
+                          value: item.value,
+                          onChanged: item.onChanged,
+                        ),
                       ],
                     ),
                   );

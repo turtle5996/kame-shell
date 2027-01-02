@@ -24,15 +24,17 @@ use futures::stream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
+    future::Future,
     path::PathBuf,
     process::Stdio,
-    sync::{Mutex, OnceLock},
+    sync::{Arc, LazyLock, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::{Child, ChildStderr, ChildStdout, Command},
+    sync::OnceCell,
     task::JoinHandle,
     time::timeout,
 };
@@ -43,6 +45,11 @@ const TRACK_TTL: Duration = Duration::from_secs(30 * 60);
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(40);
 const FIRST_CHUNK_TIMEOUT: Duration = Duration::from_secs(25);
 const STREAM_CHUNK_SIZE: usize = 16 * 1024;
+/// How many songs are kept downloaded, for the next one to start at once.
+const MAX_PREPARED: usize = 2;
+const MAX_PREPARED_SECS: u64 = 15 * 60;
+const MAX_PREPARED_BYTES: usize = 24 * 1024 * 1024;
+const PREPARE_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone)]
 pub(crate) struct MusicTrack {
@@ -72,6 +79,9 @@ pub(crate) fn routes() -> Router<AppState> {
 #[derive(Deserialize)]
 struct ResolveRequest {
     query: String,
+    /// It is only to be played later, so download it meanwhile.
+    #[serde(default)]
+    prepare: bool,
 }
 
 #[derive(Deserialize)]
@@ -84,6 +94,9 @@ struct RecommendationRequest {
     channel: Option<String>,
     #[serde(default)]
     exclude_urls: Vec<String>,
+    /// As in [`ResolveRequest`].
+    #[serde(default)]
+    prepare: bool,
 }
 
 #[derive(Serialize)]
@@ -108,7 +121,11 @@ impl From<MusicTrack> for ResolvedMusicTrack {
 }
 
 async fn resolve_track(Json(body): Json<ResolveRequest>) -> CoreResult<Json<ResolvedMusicTrack>> {
-    Ok(Json(resolve_and_register(&body.query).await?.into()))
+    let track = resolve_and_register(&body.query).await?;
+    if body.prepare {
+        tokio::spawn(prepare(track.clone()));
+    }
+    Ok(Json(track.into()))
 }
 
 async fn next_recommended(
@@ -121,6 +138,9 @@ async fn next_recommended(
         &body.exclude_urls,
     )
     .await?;
+    if body.prepare {
+        tokio::spawn(prepare(track.clone()));
+    }
     Ok(Json(track.into()))
 }
 
@@ -292,27 +312,47 @@ pub(crate) async fn recommend_next(
         .filter_map(|s| extract_youtube_id(s))
         .chain(current.iter().cloned())
         .collect();
-    let missing = || AppError::new(StatusCode::NOT_FOUND, "추천할 다음 곡을 찾지 못했습니다.");
 
     #[cfg(test)]
     if let Some(info) =
         [url, title].into_iter().flatten().find_map(|s| s.strip_prefix("fixture_rec:"))
     {
-        let track = register(info, info.to_owned())?;
+        let track = register(parse_track(info, info.to_owned())?);
         if track
             .url
             .as_deref()
             .and_then(extract_youtube_id)
             .is_some_and(|id| excluded.contains(&id))
         {
-            return Err(missing());
+            return Err(AppError::not_found("recommendation", info));
         }
         return Ok(track);
     }
 
+    // Likely looked for already, while the current song was playing.
+    let key = match &current {
+        Some(id) => format!("next:{id}"),
+        None => format!("next:{} {}", title.unwrap_or_default(), channel.unwrap_or_default()),
+    };
+    let find = || find_next(current.as_deref(), title, channel, &excluded);
+    let track = remembered(key, find).await?;
+    let heard = track.url.as_deref().and_then(extract_youtube_id);
+    if heard.is_some_and(|id| excluded.contains(&id)) {
+        return Ok(register(find().await?));
+    }
+    Ok(track)
+}
+
+async fn find_next(
+    current: Option<&str>,
+    title: Option<&str>,
+    channel: Option<&str>,
+    excluded: &HashSet<String>,
+) -> CoreResult<MusicTrack> {
+    let missing = || AppError::new(StatusCode::NOT_FOUND, "추천할 다음 곡을 찾지 못했습니다.");
     if let Some(id) = current {
         let mix = format!("https://www.youtube.com/watch?v={id}&list=RD{id}");
-        if let Some(track) = find_recommendation(&mix, &excluded).await {
+        if let Some(track) = find_recommendation(&mix, excluded).await {
             return Ok(track);
         }
     }
@@ -321,7 +361,7 @@ pub(crate) async fn recommend_next(
     if query.is_empty() {
         return Err(missing());
     }
-    find_recommendation(&format!("ytsearch5:{query}"), &excluded).await.ok_or_else(missing)
+    find_recommendation(&format!("ytsearch5:{query}"), excluded).await.ok_or_else(missing)
 }
 
 fn prune_tracks(map: &mut HashMap<String, MusicTrack>) {
@@ -337,6 +377,97 @@ fn prune_tracks(map: &mut HashMap<String, MusicTrack>) {
     }
 }
 
+type Lookup = Arc<OnceCell<MusicTrack>>;
+
+/// Songs that were found lately, or are being looked for, by what was asked.
+static LOOKUPS: LazyLock<Mutex<HashMap<String, (Instant, Lookup)>>> = LazyLock::new(Mutex::default);
+
+/// Finds a song unless that was done lately. Who asks for one that is being looked
+/// for waits for it, and failures are not kept. Each call gets an id of its own.
+async fn remembered<F, Found>(key: String, find: F) -> CoreResult<MusicTrack>
+where
+    F: FnOnce() -> Found,
+    Found: Future<Output = CoreResult<MusicTrack>>,
+{
+    let lookup = {
+        let mut lookups = LOOKUPS.lock().unwrap();
+        lookups.retain(|_, (at, _)| at.elapsed() < TRACK_TTL);
+        if lookups.len() >= MAX_TRACKS && !lookups.contains_key(&key) {
+            let oldest = lookups.iter().min_by_key(|(_, (at, _))| *at).map(|(key, _)| key.clone());
+            oldest.and_then(|key| lookups.remove(&key));
+        }
+        lookups.entry(key).or_insert_with(|| (Instant::now(), Lookup::default())).1.clone()
+    };
+    Ok(register(lookup.get_or_try_init(find).await?.clone()))
+}
+
+/// Looks for the song that is probably next, and downloads it.
+fn warm(find: impl Future<Output = CoreResult<MusicTrack>> + Send + 'static) {
+    tokio::spawn(async move {
+        match find.await {
+            Ok(track) => prepare(track).await,
+            Err(error) => tracing::debug!(%error, "cannot prepare the next song"),
+        }
+    });
+}
+
+/// Downloaded songs by their address, the oldest first.
+static PREPARED: Mutex<VecDeque<(String, Arc<Vec<u8>>)>> = Mutex::new(VecDeque::new());
+
+fn prepared(track: &MusicTrack) -> Option<Arc<Vec<u8>>> {
+    let url = track.url.as_ref()?;
+    let songs = PREPARED.lock().unwrap();
+    songs.iter().find(|(of, _)| of == url).map(|(_, song)| song.clone())
+}
+
+/// Downloads a song that is not too long. Without that it only starts later.
+async fn prepare(track: MusicTrack) {
+    let Some(url) = track.url.clone() else { return };
+    if track.duration_secs.is_none_or(|secs| secs > MAX_PREPARED_SECS) || prepared(&track).is_some()
+    {
+        return;
+    }
+    match timeout(PREPARE_TIMEOUT, download(&track)).await {
+        Ok(Ok(song)) => {
+            let mut songs = PREPARED.lock().unwrap();
+            songs.retain(|(of, _)| *of != url);
+            if songs.len() >= MAX_PREPARED {
+                songs.pop_front();
+            }
+            songs.push_back((url, Arc::new(song)));
+        }
+        Ok(Err(error)) => tracing::debug!(%error, track.title, "cannot download the next song"),
+        Err(_) => tracing::debug!(track.title, "downloading the next song took too long"),
+    }
+}
+
+async fn download(track: &MusicTrack) -> std::io::Result<Vec<u8>> {
+    use std::io::Error;
+    let mut command = yt_dlp().map_err(|e| Error::other(e.message))?;
+    command
+        .args(["--load-info-json", "-", "-o", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut child = command.spawn()?;
+    let pipe = || Error::from(std::io::ErrorKind::BrokenPipe);
+    let mut info = child.stdin.take().ok_or_else(pipe)?;
+    let output = child.stdout.take().ok_or_else(pipe)?;
+    info.write_all(track.info.as_bytes()).await?;
+    drop(info);
+    let mut song = Vec::new();
+    output.take(MAX_PREPARED_BYTES as u64 + 1).read_to_end(&mut song).await?;
+    if song.len() > MAX_PREPARED_BYTES {
+        return Err(Error::other("the song is too large"));
+    }
+    let status = child.wait().await?;
+    if song.is_empty() || !status.success() {
+        return Err(Error::other(format!("yt-dlp: {status}")));
+    }
+    Ok(song)
+}
+
 pub(crate) async fn resolve_and_register(query: &str) -> CoreResult<MusicTrack> {
     let query = query.trim();
     if query.is_empty() {
@@ -346,9 +477,13 @@ pub(crate) async fn resolve_and_register(query: &str) -> CoreResult<MusicTrack> 
     // Exercise the full live session without launching external programs in tests.
     #[cfg(test)]
     if let Some(info) = query.strip_prefix("fixture:") {
-        return register(query, info.to_owned());
+        return Ok(register(parse_track(query, info.to_owned())?));
     }
 
+    remembered(query.to_owned(), || look_up(query)).await
+}
+
+async fn look_up(query: &str) -> CoreResult<MusicTrack> {
     let mut cmd = yt_dlp()?;
     // Needed for playing, so rather fail now.
     program("ffmpeg")?;
@@ -384,10 +519,10 @@ pub(crate) async fn resolve_and_register(query: &str) -> CoreResult<MusicTrack> 
         .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "검색 결과가 없습니다."))?
         .to_owned();
 
-    register(query, first_line)
+    parse_track(query, first_line)
 }
 
-fn register(query: &str, first_line: String) -> CoreResult<MusicTrack> {
+fn parse_track(query: &str, first_line: String) -> CoreResult<MusicTrack> {
     let meta: Value = serde_json::from_str(&first_line).map_err(|e| {
         AppError::new(StatusCode::BAD_GATEWAY, format!("yt-dlp 응답을 읽지 못했습니다: {e}"))
     })?;
@@ -407,7 +542,7 @@ fn register(query: &str, first_line: String) -> CoreResult<MusicTrack> {
             || meta["id"].as_str().map(|id| format!("https://www.youtube.com/watch?v={id}")),
         );
 
-    let track = MusicTrack {
+    Ok(MusicTrack {
         url,
         id: Uuid::new_v4().to_string(),
         title,
@@ -415,12 +550,16 @@ fn register(query: &str, first_line: String) -> CoreResult<MusicTrack> {
         duration_secs,
         info: first_line,
         created_at: Instant::now(),
-    };
+    })
+}
 
+/// Makes a song available for streaming, under a new id.
+fn register(found: MusicTrack) -> MusicTrack {
+    let track = MusicTrack { id: Uuid::new_v4().to_string(), created_at: Instant::now(), ..found };
     let mut map = registry().lock().unwrap();
     prune_tracks(&mut map);
     map.insert(track.id.clone(), track.clone());
-    Ok(track)
+    track
 }
 
 const MAX_STDERR_BYTES: usize = 4096;
@@ -448,8 +587,7 @@ fn play(track: &MusicTrack, is_pcm: bool) -> CoreResult<PlayHandle> {
     let failed = |e: std::io::Error| {
         AppError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("음악 재생 실패: {e}"))
     };
-    let mut download = yt_dlp()?;
-    download.args(["--load-info-json", "-", "-o", "-"]);
+    let song = prepared(track);
     let mut convert = kame_voice::program_command(&program("ffmpeg")?);
     convert.args(["-loglevel", "error", "-i", "pipe:0", "-vn", "-ar", "48000", "-ac", "2"]);
     if is_pcm {
@@ -457,16 +595,32 @@ fn play(track: &MusicTrack, is_pcm: bool) -> CoreResult<PlayHandle> {
     } else {
         convert.args(["-b:a", "128k", "-f", "mp3", "pipe:1"]);
     }
-    for command in [&mut download, &mut convert] {
+    let piped = |command: &mut Command| {
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true);
-    }
-    let mut download = download.spawn().map_err(failed)?;
-    let mut convert = convert.spawn().map_err(failed)?;
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(failed)
+    };
     let pipe = || failed(std::io::ErrorKind::BrokenPipe.into());
+    if let Some(song) = song {
+        let mut convert = piped(&mut convert)?;
+        let convert_err = tokio::spawn(read_stderr(convert.stderr.take()));
+        let mut input = convert.stdin.take().ok_or_else(pipe)?;
+        let stdout = convert.stdout.take().ok_or_else(pipe)?;
+        let download_err = tokio::spawn(async move {
+            // Fails when nobody listens any more.
+            let _ = input.write_all(&song).await;
+            String::new()
+        });
+        return Ok(PlayHandle { stdout, convert, convert_err, download_err });
+    }
+    let mut download = yt_dlp()?;
+    download.args(["--load-info-json", "-", "-o", "-"]);
+    let mut download = piped(&mut download)?;
+    let mut convert = piped(&mut convert)?;
     let mut info = download.stdin.take().ok_or_else(pipe)?;
     let mut song = download.stdout.take().ok_or_else(pipe)?;
     let download_err_reader = tokio::spawn(read_stderr(download.stderr.take()));
@@ -707,6 +861,42 @@ mod tests {
         ] {
             assert_eq!(extract_youtube_id(url), None, "{url}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_song_is_looked_for_once_but_failures_are_not_kept() {
+        let find = || async { parse_track("q", json!({"title": "A"}).to_string()) };
+        let (a, b) = tokio::join!(
+            remembered("once".into(), find),
+            remembered("once".into(), || async { unreachable!() }),
+        );
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!((a.title.as_str(), b.title.as_str()), ("A", "A"));
+        // Players tell songs apart by their ids, also if one is played again.
+        assert_ne!(a.id, b.id);
+        assert!(registry().lock().unwrap().contains_key(&b.id));
+
+        let fail = || async { Err(AppError::bad_request("x")) };
+        assert!(remembered("fails".into(), fail).await.is_err());
+        assert!(remembered("fails".into(), find).await.is_ok());
+    }
+
+    /// `cargo test -p kame-core --lib -- --ignored a_prepared_song`
+    #[tokio::test]
+    #[ignore = "needs yt-dlp, ffmpeg and YouTube"]
+    async fn a_prepared_song_starts_at_once() {
+        let query = "https://www.youtube.com/watch?v=V6WWJNpIJN4";
+        let at = Instant::now();
+        prepare(resolve_and_register(query).await.unwrap()).await;
+        eprintln!("prepared after {:?}", at.elapsed());
+        let at = Instant::now();
+        let track = resolve_and_register(query).await.unwrap();
+        assert!(prepared(&track).is_some());
+        let mut handle = play(&track, false).unwrap();
+        let mut first = vec![0; STREAM_CHUNK_SIZE];
+        assert!(handle.stdout.read(&mut first).await.unwrap() > 0);
+        eprintln!("started after {:?}", at.elapsed());
+        assert!(at.elapsed() < Duration::from_secs(3));
     }
 
     #[test]

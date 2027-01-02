@@ -197,6 +197,11 @@ export function upsample24kMonoTo48kStereo(pcm) {
   return out;
 }
 
+/** How many milliseconds to wait after live voice failed again. */
+export function liveRetryDelay(failures) {
+  return Math.min(1000 * 3 ** failures, 60_000);
+}
+
 /** Builds the authenticated WebSocket URL for `/ws/voice/live`. */
 export function liveWsUrl(baseUrl, token) {
   const url = new URL(`${baseUrl.replace(/\/+$/, '')}/ws/voice/live`);

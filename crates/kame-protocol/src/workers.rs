@@ -43,6 +43,9 @@ pub struct WorkerInfo {
     /// The chat it works in. Workers from before this was recorded have none.
     #[serde(default)]
     pub session_id: Option<String>,
+    /// The chat of the AI that started it, which is told of its end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_session_id: Option<String>,
     /// The AI's answer, once it is `done`.
     pub output: Option<String>,
     pub error: Option<String>,

@@ -180,6 +180,7 @@ void main() {
           'reply_done': false,
           'worker_done': true,
           'node_offline': true,
+          'muted_nodes': [],
           'google': false,
         },
       });

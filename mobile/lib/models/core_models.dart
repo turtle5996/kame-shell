@@ -224,6 +224,7 @@ class Worker {
     required this.aiProfileId,
     this.projectId,
     this.worktreePath,
+    this.notifySessionId,
     this.output,
     this.error,
     required this.startedAt,
@@ -237,6 +238,9 @@ class Worker {
   final String aiProfileId;
   final String? projectId;
   final String? worktreePath;
+
+  /// The chat of the AI that started it, which is told of its end.
+  final String? notifySessionId;
   final String? output;
   final String? error;
   final String startedAt;
@@ -252,6 +256,7 @@ class Worker {
     aiProfileId: _asString(json['ai_profile_id']),
     projectId: _asNullableString(json['project_id']),
     worktreePath: _asNullableString(json['worktree_path']),
+    notifySessionId: _asNullableString(json['notify_session_id']),
     output: _asNullableString(json['output']),
     error: _asNullableString(json['error']),
     startedAt: _asString(json['started_at']),

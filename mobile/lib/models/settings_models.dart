@@ -129,6 +129,7 @@ class NotificationPrefs {
     this.lowQuota = true,
     this.newMail = false,
     this.calendarReminder = false,
+    this.mutedNodes = const [],
   });
 
   /// 도구 실행 승인 (AI가 허락을 기다릴 때)
@@ -152,6 +153,19 @@ class NotificationPrefs {
   /// 일정 미리 알림 (시작 10분 전)
   final bool calendarReminder;
 
+  /// 연결이 끊겨도 알리지 않을 서버의 이름. ID는 서버마다 서로 다르게 부릅니다.
+  final List<String> mutedNodes;
+
+  bool mutesNode(String name) =>
+      mutedNodes.any((muted) => muted.toLowerCase() == name.toLowerCase());
+
+  NotificationPrefs withNodeMuted(String name, bool muted) => copyWith(
+    mutedNodes: [
+      ...mutedNodes.where((n) => n.toLowerCase() != name.toLowerCase()),
+      if (muted) name,
+    ],
+  );
+
   NotificationPrefs copyWith({
     bool? toolApproval,
     bool? replyDone,
@@ -160,6 +174,7 @@ class NotificationPrefs {
     bool? lowQuota,
     bool? newMail,
     bool? calendarReminder,
+    List<String>? mutedNodes,
   }) => NotificationPrefs(
     toolApproval: toolApproval ?? this.toolApproval,
     replyDone: replyDone ?? this.replyDone,
@@ -168,6 +183,7 @@ class NotificationPrefs {
     lowQuota: lowQuota ?? this.lowQuota,
     newMail: newMail ?? this.newMail,
     calendarReminder: calendarReminder ?? this.calendarReminder,
+    mutedNodes: mutedNodes ?? this.mutedNodes,
   );
 
   factory NotificationPrefs.fromJson(Map<String, dynamic> json) =>
@@ -189,6 +205,9 @@ class NotificationPrefs {
         calendarReminder: json['calendar_reminder'] is bool
             ? json['calendar_reminder'] as bool
             : false,
+        mutedNodes: json['muted_nodes'] is List
+            ? (json['muted_nodes'] as List).whereType<String>().toList()
+            : const [],
       );
 
   Map<String, dynamic> toJson() => {
@@ -199,6 +218,7 @@ class NotificationPrefs {
     'low_quota': lowQuota,
     'new_mail': newMail,
     'calendar_reminder': calendarReminder,
+    'muted_nodes': mutedNodes,
   };
 
   @override
@@ -210,7 +230,8 @@ class NotificationPrefs {
       other.nodeOffline == nodeOffline &&
       other.lowQuota == lowQuota &&
       other.newMail == newMail &&
-      other.calendarReminder == calendarReminder;
+      other.calendarReminder == calendarReminder &&
+      other.mutedNodes.join('\n') == mutedNodes.join('\n');
 
   @override
   int get hashCode => Object.hash(
@@ -221,5 +242,6 @@ class NotificationPrefs {
     lowQuota,
     newMail,
     calendarReminder,
+    mutedNodes.join('\n'),
   );
 }

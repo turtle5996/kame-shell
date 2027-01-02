@@ -552,6 +552,18 @@ class _LiveFileDetailScreenState extends State<LiveFileDetailScreen> {
     _showMessage(messenger, '저장했습니다.');
   });
 
+  Future<void> _download() => _run((api, messenger) async {
+    final bytes = _bytes ?? await api.downloadLiveFileBytes(_item.id);
+    final savedName = await saveFileToDownloads(
+      MediaPayload(bytes: bytes, contentType: _item.mimeType),
+      name: _item.name,
+      mimeType: _item.mimeType,
+    );
+    if (messenger.mounted) {
+      _showMessage(messenger, '다운로드 폴더에 저장했습니다: $savedName');
+    }
+  });
+
   Future<void> _share(Rect? origin) => _run((api, _) async {
     final bytes = _bytes ?? await api.downloadLiveFileBytes(_item.id);
     await shareGoogleFile(
@@ -806,12 +818,19 @@ class _LiveFileDetailScreenState extends State<LiveFileDetailScreen> {
           spacing: 8,
           runSpacing: 4,
           children: [
+            if (canSaveToDownloads)
+              action(
+                'download_button',
+                Icons.download_outlined,
+                '저장',
+                _download,
+              ),
             // For its own place on the screen, which an iPad needs.
             Builder(
               builder: (context) => action(
                 'share_button',
                 Icons.ios_share,
-                '공유 / 저장',
+                canSaveToDownloads ? '공유' : '공유 / 저장',
                 () => _share(shareOrigin(context)),
               ),
             ),

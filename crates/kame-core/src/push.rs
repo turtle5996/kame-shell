@@ -185,7 +185,7 @@ fn write_private(path: &Path, text: &[u8]) -> std::io::Result<()> {
     std::fs::rename(new, path)
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct Prefs {
     permissions: bool,
@@ -194,6 +194,10 @@ struct Prefs {
     node_offline: bool,
     /// Calendar, mail and automations.
     google: bool,
+    /// The names of servers that may go offline unnoticed. Their ids would not do,
+    /// as each server knows the others by its own.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    muted_nodes: Vec<String>,
 }
 
 impl Default for Prefs {
@@ -204,6 +208,7 @@ impl Default for Prefs {
             worker_done: true,
             node_offline: true,
             google: true,
+            muted_nodes: Vec::new(),
         }
     }
 }
@@ -231,6 +236,11 @@ impl Device {
             Event::Automation | Event::Calendar | Event::Mail => prefs.google,
             Event::Test => true,
         }
+    }
+
+    fn mutes(&self, node_name: &str) -> bool {
+        let prefs: Prefs = serde_json::from_str(&self.prefs).unwrap_or_default();
+        prefs.muted_nodes.iter().any(|muted| muted.to_lowercase() == node_name.to_lowercase())
     }
 }
 
@@ -603,6 +613,9 @@ struct Access {
     until: DateTime<Utc>,
 }
 
+/// Suppresses repeated offline alerts for the same node while it flaps.
+const NODE_OFFLINE_COOLDOWN: Duration = Duration::from_secs(300);
+
 pub(crate) struct Push {
     client: Client,
     api: OnceLock<String>,
@@ -611,6 +624,7 @@ pub(crate) struct Push {
     /// Sessions that another server waits for, with how many requests do.
     relayed: Mutex<HashMap<String, usize>>,
     told: tokio::sync::Mutex<Told>,
+    node_offline_at: Mutex<HashMap<String, std::time::Instant>>,
 }
 
 /// Another server tells the user about a session for as long as this is alive.
@@ -639,7 +653,18 @@ impl Push {
             access: Default::default(),
             relayed: Mutex::default(),
             told: Default::default(),
+            node_offline_at: Mutex::default(),
         })
+    }
+
+    fn allow_node_offline(&self, node_id: &str) -> bool {
+        let now = std::time::Instant::now();
+        let mut last = self.node_offline_at.lock().unwrap();
+        if last.get(node_id).is_some_and(|at| now.duration_since(*at) < NODE_OFFLINE_COOLDOWN) {
+            return false;
+        }
+        last.insert(node_id.to_owned(), now);
+        true
     }
 
     pub fn set_api(&self, base_url: &str) {
@@ -659,12 +684,22 @@ impl Push {
 
     /// Tells the devices that want to know, without anyone waiting for it.
     fn dispatch(self: &Arc<Self>, store: &Store, alert: Alert) {
+        self.dispatch_to(store, alert, |_| true);
+    }
+
+    /// Like `dispatch`, but only to some of the devices.
+    fn dispatch_to(
+        self: &Arc<Self>,
+        store: &Store,
+        alert: Alert,
+        chosen: impl Fn(&Device) -> bool + Send + Sync + 'static,
+    ) {
         let (push, store) = (self.clone(), store.clone());
         tokio::spawn(async move {
             let sent = async {
                 let Some(account) = config(&store).await?.service_account else { return Ok(()) };
                 let mut devices = active_devices(&store).await?;
-                devices.retain(|device| device.wants(alert.event));
+                devices.retain(|device| device.wants(alert.event) && chosen(device));
                 if devices.is_empty() {
                     return Ok(());
                 }
@@ -825,7 +860,11 @@ pub(crate) async fn reply_done(core: &Core, message: &Message) {
     core.push.dispatch(&core.store, alert);
 }
 
+/// For a worker that the user started. Those of an AI report to its chat.
 pub(crate) fn worker_ended(core: &Core, worker: &WorkerInfo) {
+    if worker.notify_session_id.is_some() {
+        return;
+    }
     let (ended, detail) = match worker.status.as_str() {
         "done" => ("완료", &worker.output),
         "failed" => ("실패", &worker.error),
@@ -864,6 +903,9 @@ pub(crate) async fn nodes_offline(core: &Core, nodes: &[Node]) {
         Err(error) => return tracing::warn!(%error, "cannot tell which server sends pushes"),
     }
     for node in nodes {
+        if !core.push.allow_node_offline(&node.id) {
+            continue;
+        }
         let alert = Alert {
             event: Event::NodeOffline,
             title: "서버 연결 끊김".into(),
@@ -871,7 +913,8 @@ pub(crate) async fn nodes_offline(core: &Core, nodes: &[Node]) {
             session_id: None,
             node_id: Some(node.id.clone()),
         };
-        core.push.dispatch(&core.store, alert);
+        let name = node.name.clone();
+        core.push.dispatch_to(&core.store, alert, move |device| !device.mutes(&name));
     }
 }
 
@@ -992,6 +1035,9 @@ mod tests {
         let quiet = device(r#"{"reply_done": false, "google": false}"#);
         assert!(!quiet.wants(Event::ReplyDone) && !quiet.wants(Event::Automation));
         assert!(quiet.wants(Event::Permission) && quiet.wants(Event::Test));
+        let muted = device(r#"{"muted_nodes": ["MacBook"]}"#);
+        assert!(muted.wants(Event::NodeOffline));
+        assert!(muted.mutes("macbook") && !muted.mutes("nas") && !quiet.mutes("macbook"));
     }
 
     #[test]

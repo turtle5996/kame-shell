@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import androidx.core.app.Person
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 
@@ -26,6 +27,7 @@ class LiveCallForegroundService : Service() {
     companion object {
         const val EXTRA_OPEN_LIVE_CALL = "open_live_call"
         const val CONTROL_TOGGLE_MUTE = "toggle_mute"
+        const val CONTROL_TOGGLE_OUTPUT = "toggle_output"
         const val CONTROL_END_CALL = "end_call"
         const val CONTROL_OPEN_CALL_UI = "open_call_ui"
 
@@ -36,6 +38,7 @@ class LiveCallForegroundService : Service() {
         private var onControl: ((String) -> Unit)? = null
         private var active = false
         private var muted = false
+        private var outputMuted = false
         private var startedAt = 0L
 
         /** Must be called while the app is visible, or Android refuses the microphone. */
@@ -43,11 +46,17 @@ class LiveCallForegroundService : Service() {
             this.onControl = onControl
             active = true
             muted = false
+            outputMuted = false
             startedAt = System.currentTimeMillis()
             ContextCompat.startForegroundService(
                 context,
                 Intent(context, LiveCallForegroundService::class.java),
             )
+        }
+
+        fun setOutputMuted(value: Boolean) {
+            outputMuted = value
+            instance?.refreshNotification()
         }
 
         fun setMuted(value: Boolean) {
@@ -72,7 +81,7 @@ class LiveCallForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (val action = intent?.action) {
-            CONTROL_TOGGLE_MUTE, CONTROL_END_CALL -> {
+            CONTROL_TOGGLE_MUTE, CONTROL_TOGGLE_OUTPUT, CONTROL_END_CALL -> {
                 if (active) onControl?.invoke(action) else stopSelf()
                 return START_NOT_STICKY
             }
@@ -167,10 +176,12 @@ class LiveCallForegroundService : Service() {
                 ),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        val person = Person.Builder().setName("AI").build()
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_phone_call)
-            .setContentTitle("kame-shell 라이브 통화 중")
-            .setContentText(if (muted) "마이크 음소거됨" else "탭하여 통화 화면으로 돌아가기")
+            .setContentTitle(person.name)
+            .setStyle(NotificationCompat.CallStyle.forOngoingCall(person, actionIntent(CONTROL_END_CALL)))
+            .setContentText(if (muted) "마이크 음소거됨" else "음성 연결됨")
             .setContentIntent(openCall)
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .setPriority(NotificationCompat.PRIORITY_LOW)
@@ -188,9 +199,9 @@ class LiveCallForegroundService : Service() {
                 actionIntent(CONTROL_TOGGLE_MUTE),
             )
             .addAction(
-                android.R.drawable.ic_menu_close_clear_cancel,
-                "통화 종료",
-                actionIntent(CONTROL_END_CALL),
+                android.R.drawable.ic_lock_silent_mode_off,
+                if (outputMuted) "통화 소리 켜기" else "통화 소리 끄기",
+                actionIntent(CONTROL_TOGGLE_OUTPUT),
             )
             .build()
     }

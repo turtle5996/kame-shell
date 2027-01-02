@@ -250,6 +250,19 @@ class AppController extends ChangeNotifier {
   /// voice calls, bots, automations, etc.
   bool isMainUiSession(Session s) => !_isSet(s.source) || s.source == 'ui';
 
+  /// How the notice starts that the server puts into the chat of an AI when one
+  /// of its workers ends.
+  static final _workerNotice = RegExp(r'^워커 작업 (완료|실패|취소): ');
+
+  /// Whether a reply answers the user, rather than another AI. A session that is
+  /// not known here is most likely that of a worker that was just started.
+  bool _answersUser(String sessionId, [String content = '']) {
+    final session = sessionById(sessionId);
+    return session != null &&
+        isMainUiSession(session) &&
+        !_workerNotice.hasMatch(content);
+  }
+
   AiProfile? _firstProfileWhere(bool Function(AiProfile p) test) {
     for (final profile in _profiles) {
       if (test(profile)) return profile;
@@ -713,7 +726,9 @@ class AppController extends ChangeNotifier {
       return;
     }
     final wasOnline = _knownOnlineNodeIds.remove(node.id);
-    if (wasOnline && _notifiedOfflineNodeIds.add(node.id)) {
+    if (wasOnline &&
+        _notifiedOfflineNodeIds.add(node.id) &&
+        !_notificationPrefs.mutesNode(node.name)) {
       _emitNotification(
         AppNotification(
           id: 'node-offline:${node.id}',
@@ -746,6 +761,8 @@ class AppController extends ChangeNotifier {
     if (prevStatus == null || _terminalWorkerStatuses.contains(prevStatus)) {
       return;
     }
+    // One that an AI started reports to the chat of that AI.
+    if (_isSet(worker.notifySessionId)) return;
     final dedupKey = '${worker.id}:${worker.status}';
     if (!_notifiedWorkerKeys.add(dedupKey)) return;
 
@@ -1641,6 +1658,7 @@ class AppController extends ChangeNotifier {
           _streamingMessageIdBySession.remove(msg.sessionId);
           if (_activeSessionId != msg.sessionId &&
               msg.id.isNotEmpty &&
+              _answersUser(msg.sessionId, msg.content) &&
               _notifiedReplyIds.add(msg.id)) {
             _replyNotifiedForRunningTurn.add(msg.sessionId);
             final snippet = msg.content.trim().replaceAll('\n', ' ');
@@ -1715,7 +1733,10 @@ class AppController extends ChangeNotifier {
           final alreadyNotified = _replyNotifiedForRunningTurn.remove(
             sessionId,
           );
-          if (wasRunning && !alreadyNotified && _activeSessionId != sessionId) {
+          if (wasRunning &&
+              !alreadyNotified &&
+              _activeSessionId != sessionId &&
+              _answersUser(sessionId)) {
             final turnKey =
                 'turn:$sessionId:${event.turnStartedAt ?? _clock().toIso8601String()}';
             if (_notifiedReplyIds.add(turnKey)) {

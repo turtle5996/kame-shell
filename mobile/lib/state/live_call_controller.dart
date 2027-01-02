@@ -567,6 +567,7 @@ class LiveCallController extends ChangeNotifier {
           _fail(gen, '마이크 스트림 오류: $error');
         },
       );
+      music?.callAudioActive = true;
       await _audioBridge.start(
         inputSampleRate: inputSampleRate,
         outputSampleRate: _outputSampleRate,
@@ -739,6 +740,7 @@ class LiveCallController extends ChangeNotifier {
     _micSub = null;
     // The call is not coming back, so the server need not keep it.
     _closeSocket(1000, 'user_hangup');
+    music?.callAudioActive = false;
     unawaited(_audioBridge.stop().catchError((Object _) {}));
     _runningTools = const [];
     _noteRecording = false;

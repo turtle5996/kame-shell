@@ -111,6 +111,13 @@ class _MailPaneState extends State<MailPane> {
     });
   }
 
+  void _selectAll(bool all) {
+    setState(() {
+      _selectedIds.clear();
+      if (all) _selectedIds.addAll(_mails.map((m) => m.id));
+    });
+  }
+
   void _openReader(MailMessage mail) {
     Navigator.of(context).push(
       MaterialPageRoute<void>(
@@ -337,6 +344,7 @@ class _MailPaneState extends State<MailPane> {
               ],
             ),
           ),
+        if (_mails.isNotEmpty) _buildSelectAll(),
         if (_selecting) _buildBulkBar(),
         if (_error != null)
           GoogleErrorBanner(message: _error!, onRetry: _loadMail),
@@ -406,6 +414,45 @@ class _MailPaneState extends State<MailPane> {
           ),
         ),
       ],
+    );
+  }
+
+  Widget _buildSelectAll() {
+    final all = _selectedIds.length == _mails.length;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
+      child: InkWell(
+        key: const Key('google.mail.select_all'),
+        borderRadius: BorderRadius.circular(8),
+        onTap: () => _selectAll(!all),
+        child: Row(
+          children: [
+            const SizedBox(width: 6),
+            IgnorePointer(
+              child: Checkbox(
+                tristate: true,
+                value: all
+                    ? true
+                    : _selecting
+                    ? null
+                    : false,
+                onChanged: (_) {},
+                activeColor: KameColors.shell,
+                checkColor: KameColors.onAccent,
+                side: const BorderSide(color: KameColors.muted),
+                visualDensity: VisualDensity.compact,
+              ),
+            ),
+            Text(
+              all ? '전체 해제' : '전체 선택 (${_mails.length}건)',
+              style: const TextStyle(
+                color: KameColors.subtleText,
+                fontSize: 12.5,
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 

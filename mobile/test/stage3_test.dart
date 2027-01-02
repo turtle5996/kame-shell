@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -9,9 +10,11 @@ import 'package:kame_mobile/app.dart';
 import 'package:kame_mobile/models/models.dart';
 import 'package:kame_mobile/screens/chat/chat_tab_screen.dart';
 import 'package:kame_mobile/screens/servers/server_detail_screen.dart';
+import 'package:kame_mobile/screens/settings/notification_settings_screen.dart';
 import 'package:kame_mobile/screens/settings/settings_screen.dart';
 import 'package:kame_mobile/services/kame_api.dart';
 import 'package:kame_mobile/services/notification_service.dart';
+import 'package:kame_mobile/services/push_service.dart';
 import 'package:kame_mobile/services/storage.dart';
 import 'package:kame_mobile/state/app_controller.dart';
 import 'package:kame_mobile/theme/kame_theme.dart';
@@ -985,6 +988,75 @@ print("hello")
       hasLength(1),
     );
 
+    // A muted server goes offline unnoticed.
+    await controller.updateNotificationPrefs(
+      controller.notificationPrefs.withNodeMuted('TurtleServer', true),
+    );
+    controller.handleWsEvent(const WsEvent(
+      type: 'node.status',
+      data: {
+        'id': 'n1',
+        'name': 'turtleserver',
+        'os': 'linux',
+        'is_main_host': true,
+        'mode': 'online',
+        'accent_color': '#4db08c',
+      },
+    ));
+    controller.handleWsEvent(const WsEvent(
+      type: 'node.status',
+      data: {
+        'id': 'n1',
+        'name': 'turtleserver',
+        'os': 'linux',
+        'is_main_host': true,
+        'mode': 'offline',
+        'accent_color': '#4db08c',
+      },
+    ));
+    expect(
+      notifications.shown.where(
+        (n) => n.kind == KameNotificationKind.nodeOffline,
+      ),
+      hasLength(1),
+    );
+
+    // Nor are answers of workers, and workers that an AI started.
+    for (final (session, content) in [
+      ('unknown-worker-session', '끝냈습니다'),
+      ('s1', '워커 작업 완료: 빌드 실행\n\n끝냈습니다'),
+    ]) {
+      controller.handleWsEvent(WsEvent(
+        type: 'message.done',
+        data: {
+          'id': 'quiet-$session',
+          'session_id': session,
+          'role': 'assistant',
+          'content': content,
+        },
+      ));
+    }
+    for (final status in ['running', 'done']) {
+      controller.handleWsEvent(WsEvent(
+        type: 'worker.updated',
+        data: {
+          'id': 'w-ai',
+          'title': 'AI의 일',
+          'status': status,
+          'node_id': 'n1',
+          'ai_profile_id': 'claude',
+          'notify_session_id': 's1',
+          'started_at': '2026-12-30T09:58:00Z',
+        },
+      ));
+    }
+    for (final kind in [
+      KameNotificationKind.replyDone,
+      KameNotificationKind.workerResult,
+    ]) {
+      expect(notifications.shown.where((n) => n.kind == kind), hasLength(1));
+    }
+
     // Disabled preference gates notification.
     await controller.updateNotificationPrefs(
       controller.notificationPrefs.copyWith(toolApproval: false),
@@ -1010,6 +1082,41 @@ print("hello")
 
     controller.dispose();
     notifications.dispose();
+  });
+
+  test('pushes of the server have the kind that it names', () {
+    KameNotificationKind kindOf(String event) =>
+        pushNotification(RemoteMessage(data: {'event_type': event})).kind;
+    expect(kindOf('permission'), KameNotificationKind.toolApproval);
+    expect(kindOf('reply_done'), KameNotificationKind.replyDone);
+    expect(kindOf('worker_done'), KameNotificationKind.workerResult);
+    expect(kindOf('node_offline'), KameNotificationKind.nodeOffline);
+    expect(kindOf('mail'), KameNotificationKind.newMail);
+    expect(kindOf('calendar'), KameNotificationKind.calendarReminder);
+  });
+
+  testWidgets('servers are muted one by one in the settings', (tester) async {
+    final controller = AppController(
+      storage: _MemStorage(
+        connection: const ServerConnection(url: 'http://h:1', token: 't'),
+      ),
+      apiFactory: (_) => _Stage3FakeApi(),
+    );
+    addTearDown(controller.dispose);
+    await controller.initialize();
+    await tester.pumpWidget(
+      MaterialApp(home: NotificationSettingsScreen(controller: controller)),
+    );
+    await tester.tap(find.byKey(const Key('notify.node.turtleserver')));
+    await tester.pump();
+    expect(controller.notificationPrefs.mutedNodes, ['turtleserver']);
+    final saved = NotificationPrefs.fromJson(
+      controller.notificationPrefs.toJson(),
+    );
+    expect(saved, controller.notificationPrefs);
+    await tester.tap(find.byKey(const Key('notify.node.turtleserver')));
+    await tester.pump();
+    expect(controller.notificationPrefs.mutedNodes, isEmpty);
   });
 
   testWidgets('Notification banner tap navigates to session and resume refreshes',

@@ -123,11 +123,31 @@ function createController(
       if (id !== request || !track) return;
       if (pendingQueue) queue = pendingQueue;
       play(track, connection);
+      prepareNext();
     } catch (error) {
       if (id === request) reset(error instanceof Error ? error.message : "음악을 재생하지 못했습니다.");
     } finally {
       if (id === request) setLoading(false);
     }
+  }
+
+  function recommendation({ url, title, channel }: LiveMusicState) {
+    return { url: url ?? undefined, title, channel: channel ?? undefined, exclude_urls: history };
+  }
+
+  /**
+   * Has the server look for the next song while this one plays, so that it can
+   * start at once. During a call the server does so by itself.
+   */
+  function prepareNext() {
+    if (source === "live" || !current) return;
+    const next = queue?.tracks[queue.index + 1];
+    const found = next
+      ? api.resolveMusicTrack(next.query, server, true)
+      : getPreferences().liveMusicAutoplay &&
+        api.recommendNextMusicTrack({ ...recommendation(current), prepare: true }, server);
+    // It is looked for again when it is its turn.
+    if (found) found.catch(() => {});
   }
 
   function nextMusic() {
@@ -137,10 +157,8 @@ function createController(
     if (queue && next) {
       void load((target) => api.resolveMusicTrack(next.query, target), server, { ...queue, index });
     } else if (current && getPreferences().liveMusicAutoplay) {
-      const { url, title, channel } = current;
-      void load((target) => api.recommendNextMusicTrack({
-        url: url ?? undefined, title, channel: channel ?? undefined, exclude_urls: history,
-      }, target), server);
+      const wanted = recommendation(current);
+      void load((target) => api.recommendNextMusicTrack(wanted, target), server);
     } else reset();
   }
 

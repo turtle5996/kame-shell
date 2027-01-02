@@ -484,11 +484,12 @@ async function musicRequest<T>(server: MusicServer | LiveCallServer = "auto", me
   return request<T>(target, method, path, body);
 }
 
-const resolveMusicTrack = (query: string, server?: MusicServer | LiveCallServer) =>
-  musicRequest<ResolvedMusicTrack>(server, "POST", "/voice/live/music/resolve", { query });
+/** With `prepare` the server also downloads the song, to play it later. */
+const resolveMusicTrack = (query: string, server?: MusicServer | LiveCallServer, prepare?: boolean) =>
+  musicRequest<ResolvedMusicTrack>(server, "POST", "/voice/live/music/resolve", { query, prepare });
 
 const recommendNextMusicTrack = (
-  body: { url?: string; title?: string; channel?: string; exclude_urls?: string[] },
+  body: { url?: string; title?: string; channel?: string; exclude_urls?: string[]; prepare?: boolean },
   server?: MusicServer | LiveCallServer,
 ) => musicRequest<ResolvedMusicTrack>(server, "POST", "/voice/live/music/next-recommended", body);
 

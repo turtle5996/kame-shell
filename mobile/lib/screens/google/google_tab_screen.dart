@@ -58,7 +58,7 @@ class _GoogleTabScreenState extends State<GoogleTabScreen> {
             title: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text('Google'),
+                const Text('라이프'),
                 if (connectedGoogle &&
                     account?.email != null &&
                     account!.email!.isNotEmpty)

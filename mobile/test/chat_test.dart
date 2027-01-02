@@ -540,6 +540,74 @@ void main() {
     expect(find.text('승인 대기 중 (1)'), findsNothing);
   });
 
+  test('projects of one name or repository are grouped', () {
+    Project project(String id, String name, [String? repo]) => Project(
+      id: id,
+      nodeId: 'n-$id',
+      name: name,
+      rootPath: '/$id',
+      kind: 'git',
+      repoId: repo,
+    );
+    List<List<String>> ids(List<Project> projects) => [
+      for (final group in groupProjects(projects)) [for (final p in group) p.id],
+    ];
+    expect(
+      ids([
+        project('1', 'kame-shell', 'r1'),
+        project('2', 'docs'),
+        project('3', 'Kame-Shell'),
+        project('4', 'kame', 'r1'),
+      ]),
+      [
+        ['1', '3', '4'],
+        ['2'],
+      ],
+    );
+    // The last one has the name of the one and the repository of the other.
+    expect(
+      ids([project('1', 'a', 'r1'), project('2', 'b'), project('3', 'b', 'r1')]),
+      [
+        ['1', '2', '3'],
+      ],
+    );
+  });
+
+  testWidgets('A project on two servers is one group with a row for each', (
+    tester,
+  ) async {
+    final api = _FakeChatApi(
+      permissions: [],
+      sessions: [],
+      nodes: _twoNodes,
+      projects: const [
+        Project(
+          id: 'p1',
+          nodeId: 'n1',
+          name: 'kame-shell',
+          rootPath: '/a',
+          kind: 'git',
+        ),
+        Project(
+          id: 'p2',
+          nodeId: 'n2',
+          name: 'kame-shell',
+          rootPath: '/b',
+          kind: 'git',
+        ),
+      ],
+    );
+    await _pumpChat(tester, api);
+    expect(find.text('kame-shell · 서버 2곳'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('chat.project.p2')),
+        matching: find.text('macbook'),
+      ),
+      findsOneWidget,
+    );
+  });
+
   testWidgets('Chat list hides worker and older duplicate sessions',
       (tester) async {
     final api = _FakeChatApi(permissions: [], sessions: _mixedSessions);

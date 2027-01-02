@@ -1,6 +1,8 @@
 import 'dart:async';
 
+import 'package:audio_session/audio_session.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:just_audio/just_audio.dart';
 
 import '../models/models.dart';
@@ -37,13 +39,123 @@ class MusicController extends ChangeNotifier {
   bool get canPrevious => _index > 0;
   bool get visible => track != null || loading || error != null;
 
+  static const _notification = OptionalMethodChannel(
+    'kame_shell/music_notification',
+  );
+  StreamSubscription<PlaybackEvent>? _notificationEvents;
+  (MusicTrack, bool, bool, int?, int)? _lastUpdate;
+
+  String? _artUrl(String query) {
+    final uri = Uri.tryParse(query);
+    if (uri == null || !uri.hasAuthority) return null;
+    final host = uri.host;
+    final parts = uri.pathSegments;
+    String? id;
+    if (host == 'youtu.be' && parts.isNotEmpty) {
+      id = parts.first;
+    } else if (host == 'youtube.com' || host.endsWith('.youtube.com')) {
+      id = uri.queryParameters['v'];
+      if (parts.length > 1 &&
+          const ['shorts', 'embed', 'live'].contains(parts.first)) {
+        id = parts[1];
+      }
+    }
+    if (id == null || !RegExp(r'^[A-Za-z0-9_-]{11}$').hasMatch(id)) return null;
+    return 'https://i.ytimg.com/vi/$id/hqdefault.jpg';
+  }
+
+  Future<void> _sendNotification(
+    String method, [
+    Map<String, Object?>? data,
+  ]) async {
+    try {
+      await _notification.invokeMethod<void>(method, data);
+    } on PlatformException {
+      // Notification failures must not interrupt playback.
+    }
+  }
+
+  void _syncNotification({bool force = false}) {
+    if (_notificationEvents == null) return;
+    final item = track;
+    if (_disposed || item == null) {
+      if (_lastUpdate != null && (_disposed || !loading)) {
+        _lastUpdate = null;
+        unawaited(_sendNotification('clear'));
+      }
+      return;
+    }
+    final player = _player!;
+    final position = player.position.inMilliseconds;
+    final duration =
+        player.duration?.inMilliseconds ??
+        (item.durationSecs == null ? null : item.durationSecs! * 1000);
+    final advancing =
+        playing && player.processingState == ProcessingState.ready && !loading;
+    // Android extrapolates between playback events. Send corrections at most
+    // once per five-second window, except on state changes and explicit seeks.
+    final update = (item, playing, advancing, duration, position ~/ 5000);
+    if (!force && _lastUpdate == update) return;
+    _lastUpdate = update;
+    unawaited(
+      _sendNotification('update', {
+        'title': item.title,
+        'artist': item.channel,
+        'art': _artUrl(item.query),
+        'playing': playing,
+        'advancing': advancing,
+        'duration': duration,
+        'position': position,
+      }),
+    );
+  }
+
+  Future<void> _handleNotification(MethodCall call) async {
+    if (_disposed) return;
+    if (call.method == 'stop') {
+      stop();
+      return;
+    }
+    if (track == null || loading) return;
+    switch (call.method) {
+      case 'play':
+      case 'pause':
+        if (playing != (call.method == 'play')) toggle();
+      case 'prev':
+        await previous();
+      case 'next':
+        await next();
+      case 'seek':
+        final ms = call.arguments;
+        if (ms is! int || ms < 0) return;
+        try {
+          await _player?.seek(Duration(milliseconds: ms));
+        } on PlayerException {
+          // The stream may no longer be seekable.
+        }
+        _syncNotification(force: true);
+    }
+  }
+
   void _notify() {
-    if (!_disposed) notifyListeners();
+    if (_disposed) return;
+    _syncNotification();
+    notifyListeners();
   }
 
   AudioPlayer _createPlayer() {
     final player =
-        _playerFactory?.call() ?? AudioPlayer(useProxyForRequestHeaders: false);
+        _playerFactory?.call() ??
+        AudioPlayer(
+          useProxyForRequestHeaders: false,
+          handleAudioSessionActivation: !_ownsAudioSession,
+        );
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+      _notification.setMethodCallHandler(_handleNotification);
+      _notificationEvents = player.playbackEventStream.listen(
+        (_) => _syncNotification(),
+      );
+    }
     player.playerStateStream.listen((state) {
       if (_disposed) return;
       if (state.processingState == ProcessingState.completed &&
@@ -57,6 +169,23 @@ class MusicController extends ChangeNotifier {
       if (!_disposed && !loading && track != null) _fail();
     });
     return player;
+  }
+
+  /// On iOS the app has a single audio session. Left to itself, the player would
+  /// switch it to playback only, which takes the microphone and the echo
+  /// cancellation away from a call.
+  bool get _ownsAudioSession => defaultTargetPlatform == TargetPlatform.iOS;
+
+  /// Whether a call holds the audio session, also while it reconnects.
+  bool callAudioActive = false;
+
+  Future<void> _activateAudioSession() async {
+    if (callAudioActive) return;
+    final session = await AudioSession.instance;
+    // A call may have started meanwhile.
+    if (callAudioActive) return;
+    await session.configure(const AudioSessionConfiguration.music());
+    if (!callAudioActive) await session.setActive(true);
   }
 
   void attach(ServerConnection server, MusicSender send) {
@@ -82,6 +211,10 @@ class MusicController extends ChangeNotifier {
   void setAutoplay(bool value) {
     autoplay = value;
     _send?.call({'action': 'autoplay', 'autoplay': value});
+    final (api, current) = (_api(), track);
+    if (value && !_remote && !loading && api != null && current != null) {
+      unawaited(_prepareNext(api, current));
+    }
     _notify();
   }
 
@@ -225,8 +358,23 @@ class MusicController extends ChangeNotifier {
       loading = false;
       _notify();
       unawaited(_setPlaying(true));
+      if (!_remote) unawaited(_prepareNext(api, item));
     } catch (e) {
       if (generation == _generation) _fail(e);
+    }
+  }
+
+  /// Has the server look for the next song while this one plays, so that it can
+  /// start at once. During a call the server does so by itself.
+  Future<void> _prepareNext(KameApi api, MusicTrack current) async {
+    try {
+      if (_index + 1 < _queue.length) {
+        await api.resolveMusic(_queue[_index + 1], prepare: true);
+      } else if (autoplay) {
+        await api.recommendMusic(current, List.of(_history), prepare: true);
+      }
+    } catch (_) {
+      // It is looked for again when it is its turn.
     }
   }
 
@@ -247,6 +395,8 @@ class MusicController extends ChangeNotifier {
     final generation = _generation;
     try {
       if (play) {
+        if (_ownsAudioSession) await _activateAudioSession();
+        if (generation != _generation) return;
         await _player?.play();
       } else {
         await _player?.pause();
@@ -274,6 +424,12 @@ class MusicController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _generation++;
+    if (_notificationEvents != null) {
+      _syncNotification();
+      unawaited(_notificationEvents?.cancel());
+      _notificationEvents = null;
+      _notification.setMethodCallHandler(null);
+    }
     unawaited(_player?.dispose());
     super.dispose();
   }

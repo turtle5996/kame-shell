@@ -259,7 +259,7 @@ class _KameShellHomeState extends State<KameShellHome>
                     const NavigationRailDestination(
                       icon: Icon(Icons.calendar_today_outlined),
                       selectedIcon: Icon(Icons.calendar_today),
-                      label: Text('Google'),
+                      label: Text('라이프'),
                     ),
                     const NavigationRailDestination(
                       icon: Icon(Icons.speed_outlined),
@@ -313,7 +313,7 @@ class _KameShellHomeState extends State<KameShellHome>
                 const NavigationDestination(
                   icon: Icon(Icons.calendar_today_outlined),
                   selectedIcon: Icon(Icons.calendar_today),
-                  label: 'Google',
+                  label: '라이프',
                 ),
                 const NavigationDestination(
                   icon: Icon(Icons.speed_outlined),

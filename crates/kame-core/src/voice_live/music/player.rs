@@ -1,7 +1,7 @@
 //! One player per live call. The websocket and the model share the same queue.
 use super::{
     playlists::{self, MusicPlaylist, NewTrack},
-    recommend_next, resolve_and_register, MusicTrack,
+    recommend_next, resolve_and_register, warm, MusicTrack,
 };
 use crate::{
     error::{AppError, Result},
@@ -11,8 +11,11 @@ use futures::future::BoxFuture;
 use kame_protocol::LiveServerMsg;
 use serde_json::Value;
 use sqlx::SqlitePool;
-use std::{collections::VecDeque, sync::Arc};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 use uuid::Uuid;
+
+/// Until a song has started, which is to go first.
+const WARM_DELAY: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 struct Queue {
@@ -200,16 +203,9 @@ impl Player {
             Command::Next => {
                 if let Some(queue) = self.queue.as_ref().and_then(Queue::next) {
                     Box::pin(resolve(queue.items[queue.index].clone(), Some(queue)))
-                } else if let Some(current) = self.current_track().filter(|_| self.autoplay) {
-                    let history: Vec<_> = self.history.iter().cloned().collect();
+                } else if let Some(find) = self.recommend() {
                     Box::pin(async move {
-                        let track = recommend_next(
-                            Some(&current.query),
-                            current.title.as_deref(),
-                            current.channel.as_deref(),
-                            &history,
-                        )
-                        .await?;
+                        let track = find.await?;
                         let query = track.url.clone().unwrap_or_else(|| track.title.clone());
                         Ok(Selection { track, query, queue: None })
                     })
@@ -219,6 +215,7 @@ impl Player {
             }
             Command::Autoplay(enabled) => {
                 self.autoplay = enabled;
+                self.warm_next();
                 let (text, summary) = if enabled {
                     ("추천곡 자동재생을 켰습니다.", "자동재생 켜짐")
                 } else {
@@ -263,6 +260,42 @@ impl Player {
         None
     }
 
+    fn recommend(&self) -> Option<BoxFuture<'static, Result<MusicTrack>>> {
+        let current = self.current_track().filter(|_| self.autoplay)?;
+        let history: Vec<_> = self.history.iter().cloned().collect();
+        Some(Box::pin(async move {
+            recommend_next(
+                Some(&current.query),
+                current.title.as_deref(),
+                current.channel.as_deref(),
+                &history,
+            )
+            .await
+        }))
+    }
+
+    /// Gets the next song ready while the current one plays.
+    fn warm_next(&self) {
+        // Tests count what is looked for.
+        if cfg!(test) {
+            return;
+        }
+        let find = match self.queue.as_ref().and_then(Queue::next) {
+            Some(queue) => {
+                let query = queue.items[queue.index].clone();
+                Box::pin(async move { resolve_and_register(&query).await })
+            }
+            None => match self.recommend() {
+                Some(find) => find,
+                None => return,
+            },
+        };
+        warm(async move {
+            tokio::time::sleep(WARM_DELAY).await;
+            find.await
+        });
+    }
+
     fn stop(&mut self) -> Applied {
         self.current = None;
         self.queue = None;
@@ -288,6 +321,7 @@ impl Player {
         self.current = Some((track.id.clone(), current));
         self.paused = false;
         self.queue = queue;
+        self.warm_next();
         let queue = self.queue.as_ref();
         let label = match &track.channel {
             Some(ch) => format!("{} — {}", track.title, ch),
@@ -395,7 +429,7 @@ mod tests {
         assert_eq!(next["url"], "https://www.youtube.com/watch?v=bbb");
         assert!(next.get("queue_index").is_none());
         let err = play_next(&mut player, &db, Command::Next).await.unwrap_err();
-        assert_eq!(err.message, "추천할 다음 곡을 찾지 못했습니다.");
+        assert_eq!(err.status, axum::http::StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

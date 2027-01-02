@@ -31,9 +31,11 @@ Future<void> backgroundPush(RemoteMessage message) async {
 
 AppNotification pushNotification(RemoteMessage message) {
   final data = message.data;
-  final kind = switch (data['kind'] ?? data['type']) {
+  final kind = switch (data['event_type'] ?? data['kind'] ?? data['type']) {
     'reply_done' || 'message.done' => KameNotificationKind.replyDone,
-    'worker_done' || 'worker.updated' => KameNotificationKind.workerResult,
+    'worker_done' ||
+    'worker.updated' ||
+    'automation' => KameNotificationKind.workerResult,
     'node_offline' || 'node.offline' => KameNotificationKind.nodeOffline,
     'calendar' || 'calendar_reminder' => KameNotificationKind.calendarReminder,
     'google' when data['google_type'] == 'calendar' =>

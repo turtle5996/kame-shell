@@ -798,6 +798,21 @@ void main() {
     Navigator.of(tester.element(find.text('상세 본문 내용입니다.'))).pop();
     await tester.pumpAndSettle();
 
+    // Select all, then take one out.
+    await tester.tap(find.byKey(const Key('google.mail.select_all')));
+    await tester.pumpAndSettle();
+    expect(find.text('2건 선택'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('google.mail.check.m1')));
+    await tester.pumpAndSettle();
+    expect(find.text('1건 선택'), findsOneWidget);
+
+    // The rest joins what is selected, and a second tap clears it all.
+    await tester.tap(find.byKey(const Key('google.mail.select_all')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('google.mail.select_all')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('건 선택'), findsNothing);
+
     // Multi-select two mails and star them in bulk.
     await tester.tap(find.byKey(const Key('google.mail.check.m1')));
     await tester.tap(find.byKey(const Key('google.mail.check.m2')));

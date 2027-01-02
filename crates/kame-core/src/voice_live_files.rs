@@ -522,31 +522,39 @@ async fn dispatch(
     UrlPath(id): UrlPath<String>,
     Json(body): Json<DispatchLiveFileRequest>,
 ) -> Result<Json<DispatchLiveFileResponse>> {
+    dispatch_file(&core, &id, body).await.map(Json)
+}
+
+pub(crate) async fn dispatch_file(
+    core: &AppState,
+    id: &str,
+    body: DispatchLiveFileRequest,
+) -> Result<DispatchLiveFileResponse> {
     let to_worker = match non_empty(body.mode).as_deref() {
         None | Some("chat") => false,
         Some("worker") => true,
         _ => return Err(AppError::bad_request("mode must be chat or worker")),
     };
     let (node, project) =
-        target(&core, non_empty(body.node_id), non_empty(body.project_id)).await?;
-    let LiveFileDetail { item, text } = detail(&core, &id).await?;
+        target(core, non_empty(body.node_id), non_empty(body.project_id)).await?;
+    let LiveFileDetail { item, text } = detail(core, id).await?;
     let instruction = non_empty(body.instruction);
 
     let mut files = Vec::new();
     let content = match text {
         Some(text) => {
             let path = {
-                let id = id.clone();
-                blocking(&core, move |data| Ok(find(data, &id)?.path)).await?
+                let id = id.to_owned();
+                blocking(core, move |data| Ok(find(data, &id)?.path)).await?
             };
             let place = format!("원본 파일: {}", path.display());
             message(&item, instruction.as_deref(), &place, Some(&text))
         }
         None => {
-            let (_, bytes) = load(&core, &id).await?;
-            let file = attachments::save(&core, &item.name, &item.mime_type, &bytes).await?;
+            let (_, bytes) = load(core, id).await?;
+            let file = attachments::save(core, &item.name, &item.mime_type, &bytes).await?;
             let place = if to_worker {
-                format!("파일 경로: {}", path_on(&core, &node, &file).await?)
+                format!("파일 경로: {}", path_on(core, &node, &file).await?)
             } else {
                 files.push(file);
                 "파일은 이 메시지에 첨부되어 있습니다.".into()
@@ -568,23 +576,23 @@ async fn dispatch(
             project_id: project.map(|p| p.id),
             ..Default::default()
         };
-        let worker = workers::spawn(&core, new).await?;
-        return Ok(Json(DispatchLiveFileResponse {
+        let worker = workers::spawn(core, new).await?;
+        return Ok(DispatchLiveFileResponse {
             mode: "worker".into(),
             session_id: worker.session_id,
             worker_id: Some(worker.id),
             message: format!("{place}에서 '{label}' 파일로 워커를 시작했습니다."),
-        }));
+        });
     }
-    let session = voice_session(&core, &node, project.as_ref(), None).await?;
+    let session = voice_session(core, &node, project.as_ref(), None).await?;
     let session_id = session.id.clone();
-    start_chat(&core, session.id, content, files).await?;
-    Ok(Json(DispatchLiveFileResponse {
+    start_chat(core, session.id, content, files).await?;
+    Ok(DispatchLiveFileResponse {
         mode: "chat".into(),
         session_id: Some(session_id),
         worker_id: None,
         message: format!("{place} 채팅으로 '{label}' 파일을 보냈습니다."),
-    }))
+    })
 }
 
 async fn target(

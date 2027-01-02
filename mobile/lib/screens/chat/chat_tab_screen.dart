@@ -7,6 +7,29 @@ import '../voice/live_call_screen.dart';
 import 'permission_card.dart';
 import 'session_chat_screen.dart';
 
+/// Copies of one project on several servers, in the order they came in: those of
+/// the same repository, and those of the same name.
+List<List<Project>> groupProjects(List<Project> projects) {
+  final groups = <List<Project>>[];
+  for (final project in projects) {
+    bool same(Project other) =>
+        other.name.toLowerCase() == project.name.toLowerCase() ||
+        (project.repoId != null && other.repoId == project.repoId);
+    final matches = groups.where((group) => group.any(same)).toList();
+    if (matches.isEmpty) {
+      groups.add([project]);
+      continue;
+    }
+    // It may connect groups that had nothing in common before.
+    for (final other in matches.skip(1)) {
+      matches.first.addAll(other);
+      groups.remove(other);
+    }
+    matches.first.add(project);
+  }
+  return groups;
+}
+
 class ChatTabScreen extends StatefulWidget {
   const ChatTabScreen({
     super.key,
@@ -198,7 +221,11 @@ class _ChatTabScreenState extends State<ChatTabScreen> {
           const SizedBox(height: 10),
           const _SectionTitle('프로젝트 채팅'),
           if (projects.isEmpty) const _EmptyHint('프로젝트가 없습니다.'),
-          for (final project in projects) _buildProjectTile(context, project),
+          for (final group in groupProjects(projects))
+            if (group.length == 1)
+              _buildProjectTile(context, group.single)
+            else
+              _buildProjectGroup(context, group),
         ],
       ),
     );
@@ -225,18 +252,58 @@ class _ChatTabScreenState extends State<ChatTabScreen> {
     );
   }
 
-  Widget _buildProjectTile(BuildContext context, Project project) {
+  /// A project that several servers have, with one row for each of them.
+  Widget _buildProjectGroup(BuildContext context, List<Project> group) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.fromLTRB(8, 10, 8, 0),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(13),
+        border: Border.all(color: KameColors.line),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(left: 6, bottom: 8),
+            child: Text(
+              '${group.first.name} · 서버 ${group.length}곳',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 14.5,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+          for (final project in group)
+            _buildProjectTile(
+              context,
+              project,
+              // Under a shared name, the server tells them apart.
+              grouped: project.name == group.first.name,
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildProjectTile(
+    BuildContext context,
+    Project project, {
+    bool grouped = false,
+  }) {
     final controller = widget.controller;
     final session = controller.projectMainSessionForProject(project.id);
     final node = controller.nodeById(project.nodeId);
     return _MainChatTile(
       key: Key('chat.project.${project.id}'),
       controller: controller,
-      title: project.name,
+      title: grouped ? node?.name ?? project.name : project.name,
       session: session,
       online: node?.isOnline ?? false,
       meta: [
-        ?node?.name,
+        if (!grouped) ?node?.name,
         ?_aiName(session, controller.defaultProfileForProject(project)),
       ],
       onTap: () => openMainChat(

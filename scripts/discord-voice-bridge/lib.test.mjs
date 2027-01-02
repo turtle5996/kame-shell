@@ -18,6 +18,10 @@ test('speech becomes 16 kHz mono', () => {
   assert.equal(lib.pcmMillis(48_000 * 4), 1000);
 });
 
+test('live voice is retried soon, and then once a minute', () => {
+  assert.deepEqual([0, 1, 2, 3, 4, 50].map(lib.liveRetryDelay), [1000, 3000, 9000, 27_000, 60_000, 60_000]);
+});
+
 test('one-sided stereo mic keeps full loudness instead of halving with silence', () => {
   // Left channel has 1000, right channel is silent (0).
   const pcm = samples(1000, 0, 1000, 0, 1000, 0, 2000, 0, 2000, 0, 2000, 0);

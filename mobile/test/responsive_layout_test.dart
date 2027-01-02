@@ -433,7 +433,7 @@ void main() {
     await tester.pumpAndSettle();
 
     // Google tab: Calendar, Mail (bulk + trash), Drive (bulk + trash).
-    await tester.tap(find.text('Google'));
+    await tester.tap(find.text('라이프'));
     await tester.pumpAndSettle();
     expect(find.byType(GoogleTabScreen), findsOneWidget);
 

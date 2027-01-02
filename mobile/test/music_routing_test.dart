@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -16,6 +17,20 @@ import 'package:kame_mobile/state/app_controller.dart';
 import 'package:kame_mobile/state/music_controller.dart';
 
 class _Player implements AudioPlayer {
+  final events = StreamController<PlaybackEvent>.broadcast();
+  @override
+  Stream<PlaybackEvent> get playbackEventStream => events.stream;
+  @override
+  Duration? duration;
+  @override
+  Duration position = Duration.zero;
+  @override
+  ProcessingState get processingState => ProcessingState.ready;
+  @override
+  Future<void> seek(Duration? value, {int? index}) async {
+    position = value ?? Duration.zero;
+  }
+
   final states = StreamController<PlayerState>.broadcast();
   @override
   Stream<PlayerState> get playerStateStream => states.stream;
@@ -47,7 +62,11 @@ class _Player implements AudioPlayer {
   @override
   Future<void> stop() async => playing = false;
   @override
-  Future<void> dispose() => states.close();
+  Future<void> dispose() async {
+    await events.close();
+    await states.close();
+  }
+
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
@@ -123,6 +142,65 @@ void main() {
   });
 
   test(
+    'Android music notification syncs playback and forwards controls',
+    () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      const channel = MethodChannel('kame_shell/music_notification');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final calls = <MethodCall>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
+        return null;
+      });
+      addTearDown(() {
+        debugDefaultTargetPlatformOverride = null;
+        messenger.setMockMethodCallHandler(channel, null);
+      });
+
+      Future<void> command(String name, [int? ms]) async {
+        await messenger.handlePlatformMessage(
+          channel.name,
+          channel.codec.encodeMethodCall(MethodCall(name, ms)),
+          null,
+        );
+      }
+
+      await music.play('https://music.youtube.com/watch?v=abcDEF12345');
+      player.events.add(PlaybackEvent());
+      await Future<void>.delayed(Duration.zero);
+      expect(calls.last.arguments, containsPair('artist', 'artist'));
+      expect(calls.last.arguments, containsPair('duration', 120000));
+      expect(calls.last.arguments, containsPair('playing', true));
+      expect(
+        calls.last.arguments,
+        containsPair('art', 'https://i.ytimg.com/vi/abcDEF12345/hqdefault.jpg'),
+      );
+      final count = calls.length;
+      player.position = const Duration(seconds: 1);
+      player.events.add(PlaybackEvent());
+      await Future<void>.delayed(Duration.zero);
+      expect(calls, hasLength(count));
+      await command('pause');
+      await command('pause');
+      expect(music.playing, isFalse);
+      await command('seek', 2300);
+      expect(player.position.inMilliseconds, 2300);
+      expect(calls.last.arguments, containsPair('position', 2300));
+      await command('play');
+      expect(music.playing, isTrue);
+      await music.playPlaylist(MusicPlaylist.fromJson(playlist));
+      await command('next');
+      expect(music.track?.title, 'b');
+      await command('prev');
+      expect(music.track?.title, 'a');
+      await command('stop');
+      expect(music.track, isNull);
+      expect(calls.last.method, 'clear');
+    },
+  );
+
+  test(
     'playlist edits use path IDs and preserve YouTube import URLs',
     () async {
       final created = await api.createPlaylist('취침 전');
@@ -162,15 +240,25 @@ void main() {
       expect(music.track!.title, 'b');
       await music.previous();
       expect(music.track!.title, 'a');
+      // The next song is looked for while this one plays.
+      await pumpEventQueue();
+      expect(jsonDecode(requests.last.body), {
+        'query': 'https://youtu.be/b',
+        'prepare': true,
+      });
       await music.next();
       music.setAutoplay(true);
       await music.next();
       expect(music.track!.title, 'c');
-      expect(
-        requests.last.url.path,
-        '/api/v1/voice/live/music/next-recommended',
-      );
-      final body = jsonDecode(requests.last.body);
+      await pumpEventQueue();
+      final recommended = [
+        for (final r in requests)
+          if (r.url.path == '/api/v1/voice/live/music/next-recommended')
+            jsonDecode(r.body) as Map,
+      ];
+      // For 'b' when autoplay was turned on and when it was over, and for 'c'.
+      expect(recommended.map((body) => body['prepare']), [true, null, true]);
+      final body = recommended[1];
       expect(body['url'], list.tracks.last.query);
       expect(
         body['exclude_urls'],
@@ -210,6 +298,35 @@ void main() {
       music.detach();
     },
   );
+
+  test('iOS music leaves the audio session of a call alone', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    const channel = MethodChannel('com.ryanheise.audio_session');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    var configured = 0;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'setConfiguration') configured++;
+      return null;
+    });
+    addTearDown(() {
+      debugDefaultTargetPlatformOverride = null;
+      messenger.setMockMethodCallHandler(channel, null);
+    });
+
+    // Not attached, as while the call reconnects.
+    music.callAudioActive = true;
+    await music.play('a');
+    await pumpEventQueue();
+    expect(player.playing, isTrue);
+    expect(configured, 0);
+
+    music.callAudioActive = false;
+    await music.play('a');
+    await pumpEventQueue();
+    expect(player.playing, isTrue);
+    expect(configured, 1);
+  });
 
   testWidgets('playlist screen shows saved tracks and edit actions', (
     tester,

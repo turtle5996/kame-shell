@@ -87,6 +87,7 @@ fn worker(r: SqliteRow) -> sqlx::Result<WorkerInfo> {
         project_id: r.try_get("project_id")?,
         worktree_path: r.try_get("worktree_path")?,
         session_id: r.try_get("session_id")?,
+        notify_session_id: r.try_get("notify_session_id")?,
         output: r.try_get("output")?,
         error: r.try_get("error")?,
         started_at: r.try_get("started_at")?,
@@ -106,8 +107,8 @@ pub(crate) async fn find(store: &Store, id: &str) -> Result<WorkerInfo> {
 async fn insert(store: &Store, new: &WorkerInfo) -> Result<()> {
     sqlx::query(
         "INSERT INTO workers (id, title, status, node_id, ai_profile_id, project_id,
-            worktree_path, session_id, started_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            worktree_path, session_id, notify_session_id, started_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&new.id)
     .bind(&new.title)
@@ -117,6 +118,7 @@ async fn insert(store: &Store, new: &WorkerInfo) -> Result<()> {
     .bind(&new.project_id)
     .bind(&new.worktree_path)
     .bind(&new.session_id)
+    .bind(&new.notify_session_id)
     .bind(&new.started_at)
     .execute(&store.db)
     .await?;
@@ -623,6 +625,7 @@ pub(crate) async fn spawn(core: &AppState, new: SpawnWorkerRequest) -> Result<Wo
         project_id: project.as_ref().map(|p| p.id.clone()),
         worktree_path: worktree.map(|w| w.path),
         session_id: Some(session.id.clone()),
+        notify_session_id: non_empty(new.notify_session_id),
         output: None,
         error: None,
         started_at: at.clone(),
@@ -646,7 +649,7 @@ pub(crate) async fn spawn(core: &AppState, new: SpawnWorkerRequest) -> Result<Wo
     // Announced first, as it may end at once.
     core.emit(ClientEvent::TaskStatus(task));
     core.emit(ClientEvent::WorkerUpdated(worker.clone()));
-    let notify = non_empty(new.notify_session_id);
+    let notify = worker.notify_session_id.clone();
     start(core, &worker.id, session.id, new.prompt, worker.title.clone(), made, notify);
     Ok(worker)
 }
@@ -858,6 +861,7 @@ mod tests {
             project_id: proj.map(Into::into),
             worktree_path: None,
             session_id: None,
+            notify_session_id: None,
             output: None,
             error: None,
             started_at: at.into(),

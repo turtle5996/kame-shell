@@ -59,6 +59,7 @@ class LiveAudioBridge(
     private var pendingPermissionResult: MethodChannel.Result? = null
 
     private val running = AtomicBoolean(false)
+    @Volatile private var outputVolume = 1f
     private val muted = AtomicBoolean(false)
     private val playbackGeneration = AtomicInteger(0)
 
@@ -70,11 +71,20 @@ class LiveAudioBridge(
 
     @Volatile
     private var output: AudioDeviceInfo? = null
+    /** Communication mode is what makes phones cancel the echo of their own speaker. */
+    @Volatile
+    private var communicationMode = false
     private val devicesChanged = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) {
+            if (running.get()) updateCommunicationMode()
+        }
+
         override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) {
             if (running.get() && removed.any { it.id == output?.id }) {
                 route(null)
                 emitControl("output_reset")
+            } else if (running.get()) {
+                updateCommunicationMode()
             }
         }
     }
@@ -223,8 +233,7 @@ class LiveAudioBridge(
         LiveCallForegroundService.start(activity, ::emitControl)
         requestAudioFocus()
 
-        // Keep Android media routing. Communication mode can force Bluetooth SCO
-        // even for other players. Capture locally and let media use A2DP.
+        updateCommunicationMode()
         audioManager.registerAudioDeviceCallback(devicesChanged, mainHandler)
 
         val minBuf = AudioRecord.getMinBufferSize(
@@ -239,7 +248,7 @@ class LiveAudioBridge(
         val recordBufSize = maxOf(minBuf * 2, chunkBytes * 2)
 
         val record = AudioRecord(
-            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
             inputSampleRate,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
@@ -336,7 +345,7 @@ class LiveAudioBridge(
             val track = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setUsage(voiceUsage())
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build(),
                 )
@@ -355,6 +364,7 @@ class LiveAudioBridge(
                 return null
             }
             track.setPreferredDevice(output)
+            track.setVolume(outputVolume)
             track.play()
             audioTrack = track
             audioTrackSampleRate = sampleRate
@@ -435,7 +445,7 @@ class LiveAudioBridge(
                 val player = MediaPlayer().apply {
                     setAudioAttributes(
                         AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setUsage(voiceUsage())
                             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                             .build(),
                     )
@@ -460,6 +470,7 @@ class LiveAudioBridge(
                     prepareAsync()
                     setOnPreparedListener { mp ->
                         if (running.get() && item.generation == playbackGeneration.get()) {
+                            mp.setVolume(outputVolume, outputVolume)
                             mp.start()
                         } else {
                             synchronized(fileLock) {
@@ -551,7 +562,60 @@ class LiveAudioBridge(
                 output = device
             }
         }
+        updateCommunicationMode()
         return true
+    }
+
+    private fun voiceUsage() =
+        if (communicationMode) AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_MEDIA
+
+    private fun isBuiltIn(device: AudioDeviceInfo) =
+        device.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ||
+            device.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+
+    /**
+     * Uses communication mode only while the call is heard from the phone itself. With
+     * headphones there is no echo, and the mode could force Bluetooth from A2DP to SCO,
+     * even for other players.
+     */
+    private fun updateCommunicationMode() {
+        val selected = output
+        val builtIn = if (selected != null) isBuiltIn(selected) else outputs().all(::isBuiltIn)
+        if (!builtIn) {
+            leaveCommunicationMode()
+            return
+        }
+        val type = selected?.type ?: AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+        audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            audioManager.availableCommunicationDevices.firstOrNull { it.type == type }
+                ?.let { audioManager.setCommunicationDevice(it) }
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.isSpeakerphoneOn = type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+        }
+        setVoiceUsage(communication = true)
+    }
+
+    private fun leaveCommunicationMode() {
+        if (!communicationMode) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            audioManager.clearCommunicationDevice()
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.isSpeakerphoneOn = false
+        }
+        audioManager.mode = AudioManager.MODE_NORMAL
+        setVoiceUsage(communication = false)
+    }
+
+    /** The usage of a track is fixed, so the next chunk of speech opens a new one. */
+    private fun setVoiceUsage(communication: Boolean) {
+        synchronized(trackLock) {
+            if (communicationMode == communication) return
+            communicationMode = communication
+            releaseAudioTrackLocked()
+        }
     }
 
     private fun requestAudioFocus() {
@@ -593,6 +657,7 @@ class LiveAudioBridge(
 
     private fun stopInternal() {
         LiveCallForegroundService.stop()
+        outputVolume = 1f
         abandonAudioFocus()
         running.set(false)
         muted.set(false)
@@ -631,6 +696,7 @@ class LiveAudioBridge(
 
         audioManager.unregisterAudioDeviceCallback(devicesChanged)
         output = null
+        leaveCommunicationMode()
     }
 
     private fun computeLevel(pcm: ByteArray): Double {
@@ -663,8 +729,16 @@ class LiveAudioBridge(
         }
     }
 
-    /** Passes an action of the call notification to Dart, which owns the state of the call. */
+    // Only attenuate call playback. Keep the selected device and music volume intact.
     fun emitControl(action: String) {
+        if (action == LiveCallForegroundService.CONTROL_TOGGLE_OUTPUT) {
+            val volume = if (outputVolume == 0f) 1f else 0f
+            outputVolume = volume
+            synchronized(trackLock) { audioTrack?.setVolume(volume) }
+            synchronized(fileLock) { mediaPlayer?.setVolume(volume, volume) }
+            LiveCallForegroundService.setOutputMuted(volume == 0f)
+            return
+        }
         if (eventSink == null && action == LiveCallForegroundService.CONTROL_END_CALL) {
             stopInternal()
             return

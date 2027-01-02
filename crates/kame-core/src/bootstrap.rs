@@ -68,11 +68,19 @@ async fn register(store: &Store, machine: &Machine) -> Result<String> {
 /// a tick plus the timeout of a probe, well below 15 seconds.
 pub async fn expire_heartbeats(core: AppState) {
     let period = std::time::Duration::from_secs(3);
+    let overslept = period + std::time::Duration::from_secs(5);
     // Not at once, so that nodes added or paired during startup are not probed twice.
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_tick = std::time::Instant::now();
     loop {
         tick.tick().await;
+        let elapsed = last_tick.elapsed();
+        last_tick = std::time::Instant::now();
+        // A long pause means this machine was asleep; skip expiring until the next tick.
+        if elapsed > overslept {
+            continue;
+        }
         let now = Utc::now();
         let refresh_cutoff = now - Duration::seconds(HEARTBEAT_TIMEOUT_SECS);
         ping::refresh_silent(&core, refresh_cutoff).await;

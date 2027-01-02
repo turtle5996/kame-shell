@@ -410,15 +410,18 @@ pub(super) const TOOLS: [Tool; 24] = [
              list: 사용자가 올린 이미지·파일, 받아쓰기 메모, 공유된 파일의 최신 목록. \
              read: 텍스트·마크다운 파일의 내용을 읽거나, 이미지(PNG/JPEG/WebP)를 통화 화면으로 불러와 직접 본다. \
              save: 새 md·텍스트 문서를 만들어 사용자에게 준다. share_path: 이 서버의 프로젝트에 이미 있는 파일을 \
-             사용자에게 공유한다.",
+             사용자에게 공유한다. dispatch: 보관함에 있는 파일을 지정한 노드/프로젝트의 채팅 또는 워커로 보낸다.",
         parameters: &[
-            ("action", "list, read, save, share_path 중 하나", true),
-            ("id", "read: 파일 ID", false),
-            ("name", "read: ID를 모를 때의 파일 이름. save: 확장자를 포함한 새 파일 이름(예: 회의정리.md), 필수", false),
+            ("action", "list, read, save, share_path, dispatch 중 하나", true),
+            ("id", "read, dispatch: 파일 ID", false),
+            ("name", "read, dispatch: ID를 모를 때의 파일 이름. save: 확장자를 포함한 새 파일 이름(예: 회의정리.md), 필수", false),
             ("content", "save: 파일에 쓸 전체 내용. 필수", false),
             ("title", "save, share_path: 짧은 제목", false),
             ("mime_type", "save: 파일 형식. 생략하면 이름으로 정한다.", false),
-            ("project", "share_path: 프로젝트의 이름 또는 ID. 생략하면 열려 있는 프로젝트", false),
+            ("project", "share_path, dispatch: 프로젝트의 이름 또는 ID. 생략하면 열려 있는 프로젝트", false),
+            ("node", "dispatch: 노드 이름 또는 ID (예: Turtleui-MacBookAir). 여러 노드에 같은 이름의 프로젝트가 있을 때 지정한다.", false),
+            ("mode", "dispatch: chat(기본) 또는 worker", false),
+            ("instruction", "dispatch: 파일과 함께 전달할 사용자 지시", false),
             ("path", "share_path: 프로젝트 폴더 기준의 상대 경로. 필수", false),
         ],
     },

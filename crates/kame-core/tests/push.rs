@@ -404,7 +404,11 @@ async fn events_reach_the_devices_that_want_them() {
     assert_eq!(google.sent().await.len(), 1);
 
     // The chats of workers and automations do not count as well.
-    let worker = json!({"prompt": "work", "title": "일", "notify_session_id": session});
+    // Nor does a worker of an AI, which reports to the chat instead.
+    let worker = json!({"prompt": "work", "title": "AI의 일", "notify_session_id": session});
+    a.ok(Method::POST, "/workers", worker).await;
+    assert!(google.sent().await.is_empty());
+    let worker = json!({"prompt": "work", "title": "일"});
     a.ok(Method::POST, "/workers", worker).await;
     assert_eq!(google.sent().await, ["워커 작업 완료: 일"]);
     let automation = json!({"name": "아침", "prompt": "brief", "node_id": "a",
@@ -493,6 +497,9 @@ async fn only_the_main_host_tells_of_other_servers() {
             && b.ok(Method::GET, "/failover/status", Value::Null).await["main_host_url"].is_string()
     })
     .await;
+    let muted = json!({"muted_nodes": ["C"]});
+    a.register("tablet", "tablet", muted).await;
+    eventually("b has the tablet", async || b.devices().await == 2).await;
     c.stop().await;
     for server in [&b, &a] {
         assert!(google.sent().await.is_empty());

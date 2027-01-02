@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -45,6 +47,47 @@ Rect? shareOrigin(BuildContext context) {
   final box = context.findRenderObject();
   if (box is! RenderBox || !box.hasSize || box.size.isEmpty) return null;
   return box.localToGlobal(Offset.zero) & box.size;
+}
+
+const _fileSaveChannel = MethodChannel('com.kameshell.kame_mobile/files');
+
+bool get canSaveToDownloads => !kIsWeb && Platform.isAndroid;
+
+/// Saves a file directly to the device Downloads folder on Android.
+/// Returns the saved display name.
+Future<String> saveFileToDownloads(
+  MediaPayload payload, {
+  required String name,
+  required String mimeType,
+}) async {
+  final root = Directory(
+    '${(await getTemporaryDirectory()).path}/kame_download',
+  );
+  await root.create(recursive: true);
+  final directory = await root.createTemp('d');
+  final safeName = safeFileName(name);
+  final path = '${directory.path}/$safeName';
+  final file = File(path);
+  try {
+    await file.writeAsBytes(payload.bytes, flush: true);
+    final mime = baseMimeType(mimeType.isEmpty ? payload.contentType : mimeType);
+    final response = await _fileSaveChannel.invokeMapMethod<String, dynamic>(
+      'saveToDownloads',
+      {
+        'path': path,
+        'name': safeName,
+        'mimeType': mime.isEmpty ? 'application/octet-stream' : mime,
+      },
+    );
+    final savedName = response?['name'];
+    return savedName is String && savedName.isNotEmpty ? savedName : safeName;
+  } finally {
+    try {
+      if (await directory.exists()) await directory.delete(recursive: true);
+    } on FileSystemException {
+      // Only a temporary copy.
+    }
+  }
 }
 
 /// Offers a file to save or to send to another app.

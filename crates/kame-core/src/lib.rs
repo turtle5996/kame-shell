@@ -24,6 +24,7 @@ mod failover;
 mod google;
 mod live_sync;
 mod mesh;
+mod mobile_update;
 mod overview;
 mod pair;
 mod periodic;
