@@ -194,6 +194,100 @@ async fn try_planners<F: std::future::Future<Output = CoreResult<fast_cu::Outcom
     Ok(None)
 }
 
+fn setting(value: &Option<String>) -> Option<String> {
+    value.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+pub(in crate::voice_live) async fn warm_planner(
+    core: &AppState,
+    node: &Node,
+    ctx: &LiveContext,
+) -> CoreResult<bool> {
+    let selected = ctx.computer_use_ai.as_deref();
+    if !use_fast(selected) || selected == Some(fast_cu::DIRECT_AI) {
+        return Ok(false);
+    }
+    let local = core.store.node(&core.local_node_id).await?;
+    let primary = core
+        .store
+        .profiles()
+        .await?
+        .into_iter()
+        .find(|p| Some(&p.id) == local.primary_ai_profile_id.as_ref())
+        .map(|p| p.provider);
+    Ok(fast_plan(core, node, ctx, &AiChoice::default(), primary, None).await?.is_some())
+}
+
+// A missing goal prepares the same CLI configuration without submitting a turn.
+async fn fast_plan(
+    core: &AppState,
+    node: &Node,
+    ctx: &LiveContext,
+    choice: &AiChoice,
+    primary: Option<Provider>,
+    goal: Option<&str>,
+) -> CoreResult<Option<String>> {
+    let saved_ai = setting(&ctx.computer_use_ai);
+    let selected = choice.ai.as_deref().or(saved_ai.as_deref());
+    let model_override = choice.model.as_deref();
+    let same = selected == saved_ai.as_deref();
+    let saved = setting(&ctx.computer_use_model).filter(|_| same);
+    let saved = saved.as_deref();
+    try_planners(selected, primary, |provider| async move {
+        let mut model = match provider_model(provider, model_override, saved) {
+            Ok(model) => model,
+            Err(e) if automatic(selected) => return Ok(fast_cu::Outcome::Unavailable(e.message)),
+            Err(e) => return Err(e),
+        };
+        let cli = if provider == Provider::Google {
+            None
+        } else {
+            let settings = core.store.provider_settings(provider).await?;
+            let program = if settings.cli_path.is_some() {
+                kame_ai::find_cli(provider, &settings).ok()
+            } else {
+                core.providers.detect_binary(provider)
+            };
+            let Some(program) = program.filter(|p| p.is_file()) else {
+                return Ok(fast_cu::Outcome::Missing);
+            };
+            if automatic(selected) && provider == Provider::AgyCli {
+                if let Some(id) = model.filter(|m| m.to_ascii_lowercase().starts_with("claude-")) {
+                    let models =
+                        kame_ai::list_models(core.providers.as_ref(), provider, &settings).await;
+                    if !models.iter().any(|m| m == id) {
+                        if model_override.is_some() {
+                            return Ok(fast_cu::Outcome::Unavailable(format!(
+                                "agy: {id} 모델을 찾을 수 없습니다."
+                            )));
+                        }
+                        model = None;
+                    }
+                }
+            }
+            Some(fast_cu::Config {
+                provider,
+                program,
+                model: model.map(str::to_owned),
+                effort: setting(&choice.effort)
+                    .or_else(|| setting(&ctx.computer_use_effort).filter(|_| same))
+                    .unwrap_or_else(|| "low".into()),
+            })
+        };
+        if let Some(goal) = goal {
+            fast_cu::run_task(core, &node.id, model, cli, goal).await
+        } else if let Some(config) = cli {
+            match core.fast_planners.warm(config).await {
+                Ok(()) => Ok(fast_cu::Outcome::Complete(String::new())),
+                Err(e) => Ok(fast_cu::Outcome::Unavailable(e.to_string())),
+            }
+        } else {
+            Ok(fast_cu::Outcome::Missing)
+        }
+    })
+    .await
+}
+
 /// Runs a computer-use / browser / CLI task in a separate thread session so screenshots never
 /// enter the live voice call context. Node priority: spoken `node_name` -> active UI node ->
 /// main host -> first node.
@@ -208,9 +302,6 @@ pub(in crate::voice_live) async fn computer_task(
     let nodes = core.store.nodes().await?;
     let node = computer_node(&nodes, ctx, node_name.as_deref())?;
     let model_override = choice.model.as_deref();
-    let setting = |value: &'_ Option<String>| {
-        value.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
-    };
     let saved_ai = setting(&ctx.computer_use_ai);
     let projects = core.store.projects().await?;
     let project = if let Some(wanted) = project_name.as_deref() {
@@ -237,63 +328,13 @@ pub(in crate::voice_live) async fn computer_task(
         if core.computer_sessions.steer(&node.id, &goal) {
             return Ok(fast_cu::STEERED.into());
         }
-        let same = selected == saved_ai.as_deref();
-        let saved = setting(&ctx.computer_use_model).filter(|_| same);
         let primary = nodes
             .iter()
             .find(|n| n.id == core.local_node_id)
             .and_then(|n| n.primary_ai_profile_id.as_ref())
             .and_then(|id| profiles.iter().find(|p| p.id == *id))
             .map(|p| p.provider);
-        let (choice, saved, goal) = (&choice, &saved, &goal);
-        let task = try_planners(selected, primary, |provider| async move {
-            let mut model = match provider_model(provider, model_override, saved.as_deref()) {
-                Ok(model) => model,
-                Err(e) if automatic(selected) => {
-                    return Ok(fast_cu::Outcome::Unavailable(e.message))
-                }
-                Err(e) => return Err(e),
-            };
-            let cli = if provider == Provider::Google {
-                None
-            } else {
-                let settings = core.store.provider_settings(provider).await?;
-                let program = if settings.cli_path.is_some() {
-                    kame_ai::find_cli(provider, &settings).ok()
-                } else {
-                    core.providers.detect_binary(provider)
-                };
-                let Some(program) = program.filter(|p| p.is_file()) else {
-                    return Ok(fast_cu::Outcome::Missing);
-                };
-                if automatic(selected) && provider == Provider::AgyCli {
-                    if let Some(id) =
-                        model.filter(|m| m.to_ascii_lowercase().starts_with("claude-"))
-                    {
-                        let models =
-                            kame_ai::list_models(core.providers.as_ref(), provider, &settings)
-                                .await;
-                        if !models.iter().any(|m| m == id) {
-                            if model_override.is_some() {
-                                return Ok(fast_cu::Outcome::Unavailable(format!(
-                                    "agy: {id} 모델을 찾을 수 없습니다."
-                                )));
-                            }
-                            model = None;
-                        }
-                    }
-                }
-                Some(fast_cu::Config {
-                    provider,
-                    program,
-                    model: model.map(str::to_owned),
-                    effort: setting(&choice.effort)
-                        .or_else(|| setting(&ctx.computer_use_effort).filter(|_| same))
-                        .unwrap_or_else(|| "low".into()),
-                })
-            };
-            fast_cu::run_task(core, &node.id, model, cli, goal).await
-        });
+        let task = fast_plan(core, node, ctx, &choice, primary, Some(&goal));
         if let Some(answer) = timeout(COMPUTER_TASK_TIMEOUT, task)
             .await
             .map_err(|_| AppError::bad_request("computer task timed out"))??

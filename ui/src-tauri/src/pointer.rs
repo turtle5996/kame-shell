@@ -33,6 +33,7 @@ const TASK_SILENCE: Duration = Duration::from_secs(330);
 pub struct PointerState {
     pending: Mutex<Option<Value>>,
     generation: AtomicU64,
+    notch: Mutex<Option<Value>>,
     pending_status: Mutex<Option<Value>>,
     /// The window stays while a computer task runs.
     task_active: AtomicBool,
@@ -106,6 +107,9 @@ fn hide_after(app: &AppHandle, generation: u64, delay: Duration) {
 }
 
 fn hide(app: &AppHandle) {
+    if app.state::<PointerState>().notch.lock().is_ok_and(|n| n.is_some()) {
+        return;
+    }
     if let Some(w) = app.get_webview_window(LABEL) {
         if let Err(e) = w.hide() {
             eprintln!("pointer: hide: {e}");
@@ -128,8 +132,26 @@ fn is_active(state: &str) -> bool {
     matches!(state, "running" | "confirming")
 }
 
+#[tauri::command]
+pub fn pointer_notch_current(state: State<PointerState>) -> Option<Value> {
+    state.notch.lock().ok()?.clone()
+}
+
 fn status(app: &AppHandle, payload: Value) -> Result<(), String> {
     let state = app.state::<PointerState>();
+    // Listening can outlive a task. Keep it independent of the Escape watcher.
+    if let Some(notch) = payload.get("notch") {
+        *state.notch.lock().map_err(|e| e.to_string())? =
+            (!notch.is_null()).then(|| notch.clone());
+        if !notch.is_null() {
+            window(app)?.show().map_err(|e| e.to_string())?;
+        }
+        app.emit_to(LABEL, "kame://pointer-notch", notch).map_err(|e| e.to_string())?;
+        if notch.is_null() && !state.task_active.load(Ordering::SeqCst) {
+            hide_after(app, state.generation.load(Ordering::SeqCst), IDLE);
+        }
+        return Ok(());
+    }
     let task = payload["state"].as_str().unwrap_or_default().to_owned();
     let active = is_active(&task);
     *state.last_status.lock().map_err(|e| e.to_string())? = Some(Instant::now());
@@ -314,7 +336,7 @@ fn watch_escape(app: AppHandle) {
                 .is_ok_and(|at| at.is_some_and(|at| at.elapsed() > TASK_SILENCE));
             if silent {
                 state.task_active.store(false, Ordering::SeqCst);
-                hide(&app);
+                let _ = status(&app, serde_json::json!({"state": "idle"}));
                 break;
             }
             if presses.sample(escape_down(), Instant::now()) {

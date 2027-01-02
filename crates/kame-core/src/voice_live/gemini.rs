@@ -397,9 +397,10 @@ fn thinking_config(model: &str) -> Value {
 }
 
 impl Dialect for Gemini {
-    fn setup(&self, instructions: &str) -> Value {
+    fn setup(&self, instructions: &str, spectator: bool) -> Value {
         let tools: Vec<_> = TOOLS
             .iter()
+            .filter(|tool| !super::catalog::spectator_blocks(spectator, tool.name))
             .map(|tool| {
                 let mut declaration = json!({
                     "name": tool.name,
@@ -452,6 +453,12 @@ impl Dialect for Gemini {
 
     fn on_client(&mut self, message: LiveClientMsg) -> Result<Vec<Value>, String> {
         let input = match message {
+            LiveClientMsg::SpectatorMode { .. } => return Ok(Vec::new()),
+            LiveClientMsg::SilentContext { text } => {
+                return Ok(vec![
+                    json!({"clientContent":{"turns":[{"role":"user","parts":[{"text":text}]}],"turnComplete":false}}),
+                ])
+            }
             LiveClientMsg::Audio { data } => {
                 // Google would end the session.
                 STANDARD.decode(&data).map_err(|_| "data is not valid Base64")?;

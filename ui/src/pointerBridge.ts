@@ -19,7 +19,11 @@ export function showPointer(data: ComputerPointer): Promise<void> {
 /** One after another, so that an older status does not overtake a newer one. */
 let statusShown: Promise<unknown> = Promise.resolve();
 
-function showStatus(payload: ComputerStatus) {
+export function showNotch(notch: import("./types").DirectCuNotch | null) {
+  if (isTauri()) showStatus({ notch });
+}
+
+function showStatus(payload: ComputerStatus | { notch: import("./types").DirectCuNotch | null }) {
   statusShown = statusShown
     .then(() => invoke("pointer_status", { payload }))
     .catch((e) => console.error("pointer_status failed", e));
@@ -42,8 +46,10 @@ export interface ComputerApproval {
   answer: (action: "approve" | "reject") => Promise<void>;
 }
 
+export type TaskControl = () => (() => Promise<void>) | null;
+
 /** Shows the AI's virtual cursor, when its input lands on this computer. */
-export function usePointerBridge(machineNodeId: string | null | undefined, online: boolean): ComputerApproval[] {
+export function usePointerBridge(machineNodeId: string | null | undefined, online: boolean, control?: { current: TaskControl | null }): ComputerApproval[] {
   const [pending, setPending] = useState<(Task & { id: string; prompt: string; terminal?: boolean })[]>([]);
   const machine = useRef(machineNodeId);
   machine.current = machineNodeId;
@@ -169,6 +175,15 @@ export function usePointerBridge(machineNodeId: string | null | undefined, onlin
     };
   }, [away, url, token, ownId]);
 
+  if (control) control.current = () => {
+    const active = Array.from(tasks.current.values()).filter(
+      (task) => task.nodeId === machine.current && Date.now() - task.at < TASK_SILENCE_MS,
+    );
+    if (!active.length) return null;
+    return () => Promise.all(active.map(({ server, nodeId }) =>
+      request(server, "POST", `/nodes/${encodeURIComponent(nodeId)}/computer/control`, { action: "abort" }),
+    )).then(() => undefined);
+  };
   return pending.map(({ nodeId, server, id, prompt, terminal }) => ({
     dismiss: terminal ? () => setPending((items) => items.filter((item) => item.id !== id)) : undefined,
     id, nodeId, prompt,

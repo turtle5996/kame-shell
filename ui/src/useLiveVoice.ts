@@ -90,6 +90,8 @@ const resumeAudio = (context: AudioContext) => {
 interface Call {
   setDucking: (mode: MusicDuckingMode) => void;
   mute: (muted: boolean) => void;
+  spectator: (active: boolean) => void;
+  sendSilentContext: (text: string) => void;
   setMicVolume: (volume: number) => void;
   setVoiceVolume: (volume: number) => void;
   levels: () => LiveLevels;
@@ -105,6 +107,7 @@ interface Handlers {
   onScreenShare: (active: boolean, error?: string) => void;
   music: ReturnType<typeof useMusicPlayer>["controller"];
   /** The server ended the call cleanly. */
+  onSpeaking: (active: boolean) => void;
   onEnd: () => void;
   /** The connection was lost and is being restored, or is back. */
   onReconnecting: (reconnecting: boolean) => void;
@@ -197,7 +200,7 @@ function createPlayer(context: AudioContext, initialVolume: number, onSpeaking: 
 }
 
 /** Call it from a click: browsers keep audio that starts by itself silent. */
-function openCall({ context, onEvent, onScreenShare, music, onEnd, onReconnecting, onFail }: Handlers): Call {
+function openCall({ context, onEvent, onScreenShare, music, onSpeaking, onEnd, onReconnecting, onFail }: Handlers): Call {
   // At the rate of the answers, so that no piece is resampled on its own, which would click.
   let output: AudioContext;
   try {
@@ -208,6 +211,8 @@ function openCall({ context, onEvent, onScreenShare, music, onEnd, onReconnectin
   resumeAudio(output);
   const initialPrefs = getPreferences();
 
+  let spectator = initialPrefs.directCuEnabled;
+  let micGeneration = 0;
   let stream: MediaStream | undefined;
   let socket: WebSocket | undefined;
   /** The server has said `ready` on the current socket. */
@@ -220,6 +225,7 @@ function openCall({ context, onEvent, onScreenShare, music, onEnd, onReconnectin
   const updateDucking = () => music.setDucked(mode !== "off" && (aiSpeaking || userSpeaking));
   const player = createPlayer(output, initialPrefs.liveVoiceVolume, (speaking) => {
     aiSpeaking = speaking;
+    onSpeaking(speaking);
     updateDucking();
   });
   let everReady = false;
@@ -268,12 +274,8 @@ function openCall({ context, onEvent, onScreenShare, music, onEnd, onReconnectin
     });
   };
 
-  const end = () => {
-    if (ended) return;
-    ended = true;
-    clearTimeout(retryTimer);
-    clearTimeout(connectTimer);
-    stopSharing();
+  const releaseMic = () => {
+    micGeneration++;
     if (captureNode) {
       if ("port" in captureNode) captureNode.port.onmessage = null;
       else captureNode.onaudioprocess = null;
@@ -283,6 +285,19 @@ function openCall({ context, onEvent, onScreenShare, music, onEnd, onReconnectin
     sinkGain?.disconnect();
     if (workletUrl) URL.revokeObjectURL(workletUrl);
     stream?.getTracks().forEach((track) => track.stop());
+    stream = source = captureNode = sinkGain = workletUrl = undefined;
+    micLevel = 0;
+    userSpeaking = false;
+    updateDucking();
+  };
+
+  const end = () => {
+    if (ended) return;
+    ended = true;
+    clearTimeout(retryTimer);
+    clearTimeout(connectTimer);
+    stopSharing();
+    releaseMic();
     player.stop();
     music.disconnect();
     socket?.close(1000, "user_hangup");
@@ -299,11 +314,12 @@ function openCall({ context, onEvent, onScreenShare, music, onEnd, onReconnectin
 
   const capture = async (context: AudioContext, microphone: MediaStream) => {
     const push = pcmChunker(context.sampleRate, MIC_RATE, CHUNK, (pcm) => {
-      if (!socketReady || socket?.readyState !== WebSocket.OPEN || socket.bufferedAmount > MAX_WAITING) return;
+      if (spectator || stream !== microphone || !socketReady || socket?.readyState !== WebSocket.OPEN || socket.bufferedAmount > MAX_WAITING) return;
       socket.send(JSON.stringify({ type: "audio", data: encodePcm(pcm) }));
     });
     /** The samples are changed in place. */
     const hear = (samples: Float32Array) => {
+      if (spectator || stream !== microphone) return;
       if (micGain !== 1) {
         for (let i = 0; i < samples.length; i++) {
           const v = samples[i]! * micGain;
@@ -322,7 +338,7 @@ function openCall({ context, onEvent, onScreenShare, music, onEnd, onReconnectin
       workletUrl = url;
       try {
         await context.audioWorklet.addModule(url);
-        if (ended) return;
+        if (ended || stream !== microphone) return;
         const node = new AudioWorkletNode(context, "kame-capture");
         node.port.onmessage = (e: MessageEvent<Float32Array>) => hear(e.data);
         captureNode = node;
@@ -331,7 +347,7 @@ function openCall({ context, onEvent, onScreenShare, music, onEnd, onReconnectin
         workletUrl = undefined;
       }
     }
-    if (ended) return;
+    if (ended || stream !== microphone) return;
     if (!captureNode) {
       const node = context.createScriptProcessor(2048, Math.min(32, Math.max(1, source.channelCount || 1)), 1);
       node.onaudioprocess = (e) => {
@@ -352,8 +368,39 @@ function openCall({ context, onEvent, onScreenShare, music, onEnd, onReconnectin
     resumeAudio(context);
   };
 
+  const acquireMic = async () => {
+    const generation = ++micGeneration;
+    try {
+      const microphone = await openMicrophone();
+      if (ended || spectator || generation !== micGeneration) {
+        microphone.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      stream = microphone;
+      applyMute();
+      microphone.getAudioTracks().forEach((track) => {
+        track.onended = () => {
+          if (stream === microphone) fail("마이크 연결이 끊어져 통화를 마쳤습니다.");
+        };
+      });
+      if (everReady && input) await capture(input, microphone);
+    } catch (e) {
+      if (generation === micGeneration) fail((e as Error).message);
+    }
+  };
+
+  const syncSpectator = () => {
+    if (socketReady && socket?.readyState === WebSocket.OPEN)
+      socket.send(JSON.stringify({ type: "spectator_mode", active: spectator }));
+  };
+  const pendingContext: string[] = [];
+  const flushContext = () => {
+    while (pendingContext.length && socketReady && socket?.readyState === WebSocket.OPEN)
+      socket.send(JSON.stringify({ type: "silent_context", text: pendingContext.shift() }));
+  };
+
   /** The connection is lost: resumes a call that had begun, else ends it. */
-  const drop = (reason: string, recording: AudioContext, microphone: MediaStream) => {
+  const drop = (reason: string) => {
     attempt += 1;
     clearTimeout(connectTimer);
     socketReady = false;
@@ -365,10 +412,10 @@ function openCall({ context, onEvent, onScreenShare, music, onEnd, onReconnectin
       stopSharing();
     }
     onReconnecting(true);
-    retryTimer = setTimeout(() => void connect(recording, microphone), delay);
+    retryTimer = setTimeout(() => void connect(), delay);
   };
 
-  const connect = async (recording: AudioContext, microphone: MediaStream) => {
+  const connect = async () => {
     if (ended) return;
     const id = ++attempt;
     const stale = () => ended || id !== attempt;
@@ -377,18 +424,19 @@ function openCall({ context, onEvent, onScreenShare, music, onEnd, onReconnectin
       connectTimer = setTimeout(() => {
         // Without a code: this is not the user hanging up.
         ws?.close();
-        drop(everReady ? DISCONNECTED : UNREACHABLE, recording, microphone);
+        drop(everReady ? DISCONNECTED : UNREACHABLE);
       }, CONNECT_TIMEOUT_MS);
     };
     // A reconnect has this long to be `ready`, finding the server included.
     if (everReady) arm();
+    const requestedSpectator = spectator;
     let socketUrl = "";
     try {
-      socketUrl = await liveVoiceUrl(params, getPreferences().liveCallServer);
+      socketUrl = await liveVoiceUrl(params, getPreferences().liveCallServer, requestedSpectator);
       if (stale()) return;
       ws = new WebSocket(socketUrl);
     } catch (e) {
-      if (!stale()) drop((e as Error).message, recording, microphone);
+      if (!stale()) drop((e as Error).message);
       return;
     }
     const parsed = new URL(socketUrl);
@@ -425,6 +473,8 @@ function openCall({ context, onEvent, onScreenShare, music, onEnd, onReconnectin
       else if (event.type === "ready" && !socketReady) {
         clearTimeout(connectTimer);
         socketReady = true;
+        if (requestedSpectator !== spectator) syncSpectator();
+        flushContext();
         music.connect((command) => {
           if (!socketReady || ws.readyState !== WebSocket.OPEN) return false;
           ws.send(JSON.stringify({ type: "music", ...command }));
@@ -433,7 +483,10 @@ function openCall({ context, onEvent, onScreenShare, music, onEnd, onReconnectin
         retries = 0;
         if (!everReady) {
           everReady = true;
-          capture(recording, microphone).catch(() => fail("마이크 소리를 처리하지 못했습니다."));
+          const mic = stream;
+          if (input && mic) capture(input, mic).catch(() => {
+            if (stream === mic) fail("마이크 소리를 처리하지 못했습니다.");
+          });
         } else {
           if (lostShare) tellNotSharing();
           lostShare = false;
@@ -445,7 +498,7 @@ function openCall({ context, onEvent, onScreenShare, music, onEnd, onReconnectin
     ws.onclose = (e) => {
       if (stale()) return;
       if (problem) return fail(problem);
-      drop(e.reason || (everReady ? DISCONNECTED : UNREACHABLE), recording, microphone);
+      drop(e.reason || (everReady ? DISCONNECTED : UNREACHABLE));
     };
   };
 
@@ -456,15 +509,13 @@ function openCall({ context, onEvent, onScreenShare, music, onEnd, onReconnectin
     if (speakerDeviceId) void sink.setSinkId?.(speakerDeviceId).catch(() => {});
 
     // Before the server, as a call that nobody can speak in should not cost anything.
-    const [microphone, expressions] = await Promise.all([
-      openMicrophone(),
+    const [, expressions] = await Promise.all([
+      spectator ? undefined : acquireMic(),
       overlayAvatarKind === "live2d" && overlayAvatar
         ? loadLive2DExpressions(overlayAvatar)
         : Promise.resolve<string[]>([]),
     ]);
-    if (ended) return microphone.getTracks().forEach((track) => track.stop());
-    stream = microphone;
-    applyMute();
+    if (ended) return;
     const recording = new AudioContext();
     input = recording;
     for (const audio of [recording, output]) {
@@ -473,16 +524,12 @@ function openCall({ context, onEvent, onScreenShare, music, onEnd, onReconnectin
       });
       resumeAudio(audio);
     }
-    microphone.getAudioTracks().forEach((track) => {
-      track.onended = () => fail("마이크 연결이 끊어져 통화를 마쳤습니다.");
-    });
-
     params = {
       ...params,
       ...(expressions.length > 0 && { expressions }),
       ...(overlayAvatar && { avatarKind: overlayAvatarKind || "image" }),
     };
-    await connect(recording, microphone);
+    await connect();
   };
   run().catch((e: Error) => fail(e.message));
 
@@ -491,6 +538,17 @@ function openCall({ context, onEvent, onScreenShare, music, onEnd, onReconnectin
     stopScreenShare: () => {
       stopSharing();
       tellNotSharing();
+    },
+    spectator(active) {
+      if (spectator === active) return;
+      spectator = active;
+      syncSpectator();
+      if (active) releaseMic();
+      else void acquireMic();
+    },
+    sendSilentContext(text) {
+      pendingContext.push(text);
+      flushContext();
     },
     mute: (next) => {
       muted = next;
@@ -544,7 +602,8 @@ function openCall({ context, onEvent, onScreenShare, music, onEnd, onReconnectin
 export function useLiveVoice(context?: LiveVoiceContextParams) {
   const contextRef = useRef(context);
   contextRef.current = context;
-  const { micVolume, liveVoiceVolume, liveMusicDucking } = usePreferences();
+  const [speaking, setSpeaking] = useState(false);
+  const { directCuEnabled, micVolume, liveVoiceVolume, liveMusicDucking } = usePreferences();
   const { controller, playback } = useMusicPlayer();
   const { musicError } = playback;
   const [status, setStatus] = useState<LiveStatus>("idle");
@@ -588,6 +647,7 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
   const settle = useCallback((next: "idle" | "error", message = "") => {
     call.current = null;
     setStatus(next);
+    setSpeaking(false);
     setReconnecting(false);
     setTools([]);
     setError(message);
@@ -603,6 +663,7 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
   const start = useCallback((wanted: LiveBackend) => {
     if (call.current) return;
     setStatus("connecting");
+    setSpeaking(false);
     setReconnecting(false);
     setMuted(false);
     setBackend(wanted);
@@ -620,6 +681,7 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
           if (error) setError(error);
         },
         music: controller,
+        onSpeaking: setSpeaking,
         onEnd: () => settle("idle"),
         onFail,
         onReconnecting: (lost) => {
@@ -682,6 +744,8 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
 
   const stopScreenShare = useCallback(() => call.current?.stopScreenShare(), []);
 
+  useEffect(() => call.current?.spectator(directCuEnabled), [directCuEnabled]);
+  const sendSilentContext = useCallback((text: string) => call.current?.sendSilentContext(text), []);
   const sendInteraction = useCallback((kind: AvatarInteraction) => call.current?.sendInteraction(kind), []);
 
   /** Read for every frame of the meter; as a state it would render the whole window each time. */
@@ -759,8 +823,8 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
     return () => setLiveCallActive(false);
   }, [active]);
   return useMemo(
-    () => ({ ...playback, status, reconnecting, active, muted, backend, transcript, log, toolStatus, error, expression, level, levels, start, stop, toggleMute, sendText, sendInteraction, screenSharing, stopScreenShare, noteRecording, noteTarget, unreadFiles, latestFile, clearUnreadFiles, sendLiveFile }),
-    [playback, status, reconnecting, active, muted, backend, transcript, log, toolStatus, error, expression, level, levels, start, stop, toggleMute, sendText, sendInteraction, screenSharing, stopScreenShare, noteRecording, noteTarget, unreadFiles, latestFile, clearUnreadFiles, sendLiveFile],
+    () => ({ ...playback, status, reconnecting, active, muted, backend, transcript, log, toolStatus, error, expression, level, levels, start, stop, toggleMute, speaking, sendSilentContext, sendText, sendInteraction, screenSharing, stopScreenShare, noteRecording, noteTarget, unreadFiles, latestFile, clearUnreadFiles, sendLiveFile }),
+    [playback, status, reconnecting, active, muted, backend, transcript, log, toolStatus, error, expression, level, levels, start, stop, toggleMute, speaking, sendSilentContext, sendText, sendInteraction, screenSharing, stopScreenShare, noteRecording, noteTarget, unreadFiles, latestFile, clearUnreadFiles, sendLiveFile],
   );
 }
 

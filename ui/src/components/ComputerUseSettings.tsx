@@ -38,7 +38,7 @@ interface Props {
 }
 
 export function ComputerUseSettings({ nodes, profiles, online, active, onComputerUse }: Props) {
-  const { pointerEnabled, pointerShape } = usePreferences();
+  const { pointerEnabled, pointerShape, directCuEnabled, directCuFocus, directCuLiveWake, directCuSound } = usePreferences();
   const [pending, setPending] = useState<ReadonlySet<string>>(new Set());
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [config, setConfig] = useState<VoiceSettings | null>(null);
@@ -250,6 +250,22 @@ export function ComputerUseSettings({ nodes, profiles, online, active, onCompute
 
   return (
     <>
+      <Card title="핸즈프리 음성 조작" hint="마이크로 이 컴퓨터를 조작합니다. 라이브 통화에는 대화와 작업 결과만 전달합니다." keywords="집중 직접 조작 음성 direct">
+        <Row title="음성 조작">
+          <Switch label="음성 조작" checked={directCuEnabled} onChange={(directCuEnabled) => setPreferences({ directCuEnabled })} />
+        </Row>
+        <Row title="집중 모드" hint="모든 말을 명령으로 처리합니다. “집중 해제”라고 말하면 자동 감지로 돌아갑니다.">
+          <Switch label="집중 모드" checked={directCuFocus} onChange={(directCuFocus) => setPreferences({ directCuFocus })} />
+        </Row>
+        <Row title="라이브 대화" hint="이름이 비어 있으면 명령 외의 대화를 모두 전달합니다.">
+          <Segmented label="라이브 대화" value={directCuLiveWake}
+            options={[["name", "이름을 부를 때"], ["context", "모든 대화"]] as const}
+            onChange={(directCuLiveWake) => setPreferences({ directCuLiveWake })} />
+        </Row>
+        <Row title="시작·완료 알림음">
+          <Switch label="시작·완료 알림음" checked={directCuSound} onChange={(directCuSound) => setPreferences({ directCuSound })} />
+        </Row>
+      </Card>
       <Card title="AI 커서" hint="AI가 이 컴퓨터를 조작할 때 가상 커서와 키 입력을 화면에 보여 줍니다." keywords="포인터 마우스 키보드 cursor pointer 클로버">
         <Row title="AI 커서 표시">
           <Switch label="AI 커서 표시" checked={pointerEnabled} onChange={(pointerEnabled) => setPreferences({ pointerEnabled })} />

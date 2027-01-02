@@ -2,6 +2,7 @@
 mod cli_planner;
 mod observe;
 mod planner;
+mod reflex;
 use super::{catalog::Tool, gemini, PendingLiveImage, MAX_ANSWER_BYTES};
 use crate::{
     computer_session::{ComputerSessions, Interrupt, SessionHandle, Status},
@@ -726,4 +727,76 @@ fn forget_screens(contents: &mut [Value]) {
             }
         }
     }
+}
+
+async fn direct_context(core: &AppState, node_id: &str) -> Result<super::LiveContext> {
+    let settings = crate::voice::load(core).await?;
+    Ok(super::LiveContext {
+        active_node_id: Some(node_id.into()),
+        computer_use_ai: settings.live_computer_use_ai,
+        computer_use_model: settings.live_computer_use_model,
+        computer_use_effort: settings.live_computer_use_effort,
+        ..Default::default()
+    })
+}
+
+pub(crate) async fn warm_for_node(core: &AppState, node_id: &str) -> Result<bool> {
+    let node = core.store.node(node_id).await?;
+    if !node.has_gui || !node.computer_use_enabled {
+        return Ok(false);
+    }
+    let ctx = direct_context(core, node_id).await?;
+    super::tools::delegate::warm_planner(core, &node, &ctx).await
+}
+
+pub(crate) struct DirectRunOutcome {
+    pub reflex: bool,
+    pub steered: bool,
+    pub summary: String,
+}
+
+pub(crate) async fn run_direct(
+    core: &AppState,
+    node_id: &str,
+    goal: &str,
+) -> Result<DirectRunOutcome> {
+    let mut goal = goal.trim().to_owned();
+    if goal.is_empty() {
+        return Err(AppError::bad_request("goal is required"));
+    }
+    let node = core.store.node(node_id).await?;
+    kame_node::computer_use::authorize(&node)?;
+    loop {
+        if core.computer_sessions.steer(node_id, &goal) {
+            return Ok(DirectRunOutcome { reflex: false, steered: true, summary: STEERED.into() });
+        }
+        let Some(action) = reflex::try_match(&goal, node.os) else { break };
+        let (mut session, _guard) = ComputerSessions::start(core, node_id, &goal);
+        session.emit_status(core, "running", status_of(&action));
+        let epoch = session.epoch();
+        let step = gated_input(core, node_id, &mut session, epoch, action, None).await;
+        if !session.is_aborted() && session.is_steered() {
+            goal = session.take_instructions().join("\n");
+            continue;
+        }
+        let summary = match step {
+            Step::Result(result) => describe(&result?),
+            Step::Aborted => return Err(AppError::conflict(ABORTED)),
+            Step::Unknown(reason) => {
+                return Err(AppError::conflict(format!("{VERIFY_INPUT} {reason}")))
+            }
+        };
+        return Ok(DirectRunOutcome { reflex: true, steered: false, summary });
+    }
+    let ctx = direct_context(core, node_id).await?;
+    let summary = super::tools::delegate::computer_task(
+        core,
+        &ctx,
+        goal,
+        Some(node_id.into()),
+        None,
+        Default::default(),
+    )
+    .await?;
+    Ok(DirectRunOutcome { reflex: false, steered: summary == STEERED, summary })
 }

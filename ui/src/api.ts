@@ -511,7 +511,15 @@ const addMusicPlaylistTrack = (
 const deleteMusicPlaylistTrack = (playlistId: string, trackId: string, server?: MusicServer | LiveCallServer) =>
   musicRequest<void>(server, "DELETE", `${playlistPath(playlistId)}/tracks/${encodeURIComponent(trackId)}`);
 
+export const warmComputerUse = (nodeId: string) =>
+  call<{ ok: boolean; warmed: boolean }>("POST", `/nodes/${encodeURIComponent(nodeId)}/computer/warm`);
+
+export const runDirectComputerUse = (nodeId: string, goal: string, source?: "voice" | "ui") =>
+  call<import("./types").DirectCuResult>("POST", `/nodes/${encodeURIComponent(nodeId)}/computer/run`, { goal, source });
+
 export const api = {
+  warmComputerUse,
+  runDirectComputerUse,
   browserState: (nodeId?: string) => browserCall<BrowserState>(nodeId, "GET", "state"),
   browserOpen: (nodeId: string | undefined, url: string, viewport: BrowserViewport) =>
     browserCall<unknown>(nodeId, "POST", "open", { url, ...viewport }),
@@ -965,6 +973,7 @@ export interface LiveVoiceContextParams {
 export async function liveVoiceUrl(
   context?: LiveVoiceContextParams,
   choice: LiveCallServer = "auto",
+  spectator = false,
 ): Promise<string> {
   const inUse = await connect();
   const server = await liveCallConnection(inUse, choice);
@@ -980,6 +989,7 @@ export async function liveVoiceUrl(
   }
   // `speech`: this client can play what TTS says, not only the model's PCM.
   const query = new URLSearchParams({ token, speech: "1" });
+  if (spectator) query.set("spectator", "1");
   if (context?.nodeId) query.set("node_id", context.nodeId);
   if (context?.deviceNodeId) query.set("device_node_id", context.deviceNodeId);
   if (context?.projectId) query.set("project_id", context.projectId);

@@ -313,6 +313,7 @@ pub fn run() {
             pointer::pointer_show,
             pointer::pointer_take,
             pointer::pointer_status,
+            pointer::pointer_notch_current,
             pointer::pointer_status_take
         ])
         .run(tauri::generate_context!())

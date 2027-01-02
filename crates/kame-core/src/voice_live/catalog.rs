@@ -7,6 +7,10 @@ pub(super) const SPAWN_WORKER: &str = "kame_spawn_worker";
 pub(super) const WORKER_STATUS: &str = "kame_worker_status";
 pub(super) const END_CALL: &str = "kame_end_call";
 pub(super) const WEB_SEARCH: &str = "kame_web_search";
+pub(super) fn spectator_blocks(active: bool, name: &str) -> bool {
+    active && matches!(name, COMPUTER_TASK | QUICK_ACTION | COMPUTER_CONTROL)
+}
+
 pub(super) const COMPUTER_TASK: &str = "kame_computer_task";
 pub(super) const QUICK_ACTION: &str = "kame_quick_action";
 pub(super) const COMPUTER_CONTROL: &str = "kame_computer_control";

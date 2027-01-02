@@ -298,6 +298,10 @@ pub struct VoiceTestResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LiveClientMsg {
+    /// Add shared context without asking the model to reply.
+    SilentContext { text: String },
+    /// Hand desktop actions to Direct Computer Use while the call stays connected.
+    SpectatorMode { active: bool },
     /// Base64 of 16-bit little-endian PCM, 16 kHz mono.
     Audio { data: String },
     /// Something typed instead of said. It is answered right away.

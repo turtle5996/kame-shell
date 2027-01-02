@@ -12,7 +12,7 @@ pub(super) const OUTPUT_RATE: u32 = 24_000;
 /// How to talk to one of the backends.
 pub(super) trait Dialect: Send {
     /// Sent first.
-    fn setup(&self, instructions: &str) -> Value;
+    fn setup(&self, instructions: &str, spectator: bool) -> Value;
     fn on_client(&mut self, message: LiveClientMsg) -> Result<Vec<Value>, String>;
     fn on_server(&mut self, event: &Value) -> Vec<Action>;
     /// Hands over an image fetched by a tool before sending its tool result.

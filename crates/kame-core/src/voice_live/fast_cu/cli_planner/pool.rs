@@ -19,6 +19,15 @@ struct Idle {
 pub(crate) struct Pool(Arc<Mutex<Vec<Idle>>>);
 
 impl Pool {
+    pub(in crate::voice_live) async fn warm(&self, config: Config) -> anyhow::Result<()> {
+        let client = match self.checkout(&config) {
+            Some(client) => client,
+            None => timeout(STARTUP, Lease::spawn(&config)).await??,
+        };
+        self.release(config, client);
+        Ok(())
+    }
+
     fn checkout(&self, config: &Config) -> Option<Client> {
         let mut idle = self.0.lock().unwrap();
         idle.retain(|i| {
@@ -152,9 +161,12 @@ for line in sys.stdin:
     let config =
         Config { program, provider: Provider::CodexCli, model: None, effort: "low".into() };
     let pool = Pool::default();
+    pool.warm(config.clone()).await?;
     let mut first = Lease::new(pool.clone(), config.clone());
+    assert!(first.client.is_some());
     let pid = first.turn("goal", None).await?;
     first.finish().await;
+    pool.warm(config.clone()).await?;
     let mut second = Lease::new(pool.clone(), config.clone());
     assert_eq!(second.turn("new goal", None).await?, pid);
     second.finish().await;

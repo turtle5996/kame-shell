@@ -18,6 +18,8 @@ import { LiveCallBar } from "./LiveCallBar";
 function makeLive(more: Partial<LiveVoice> = {}): LiveVoice {
   return {
     status: "live",
+    speaking: false,
+    sendSilentContext: vi.fn(),
     music: null,
     musicPosition: 0,
     musicServer: undefined,

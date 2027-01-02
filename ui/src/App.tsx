@@ -1,3 +1,4 @@
+import { useDirectCu } from "./useDirectCu";
 import { ComputerApprovals } from "./components/ComputerApprovals";
 import { FloatingMusicPlayer } from "./components/LiveMusicControls";
 import { api } from "./api";
@@ -34,7 +35,7 @@ import type { Project, WorkerInfo, Worktree } from "./types";
 import { useCore } from "./useCore";
 import { isLiveBackend } from "./liveAudio";
 import { useOverlayBridge } from "./overlayBridge";
-import { usePointerBridge } from "./pointerBridge";
+import { usePointerBridge, type TaskControl } from "./pointerBridge";
 import { LiveVoiceContext, useLiveVoice } from "./useLiveVoice";
 import { columnOf, useTasks } from "./useTasks";
 import { useVoice, VoiceContext } from "./useVoice";
@@ -85,7 +86,7 @@ export function App() {
   const [terminalId, setTerminalId] = useState<string | null>(null);
   /** Open when set; `nodeId` is the server that is chosen at first. */
   const [adding, setAdding] = useState<{ nodeId?: string } | null>(null);
-  const { defaultHostId, pinnedProjects } = usePreferences();
+  const { defaultHostId, pinnedProjects, directCuEnabled } = usePreferences();
   /** Open when set; `nodeId` goes straight to that server's AI providers, `profileId` to that AI's role. */
   const [settings, setSettings] = useState<{
     section?: SectionId;
@@ -103,7 +104,7 @@ export function App() {
   });
   const live = useLiveVoice(liveContextRef.current);
   // A call has the microphone and the speaker for itself, as the settings do.
-  const voice = useVoice(core.link === "online", settings !== null || live.active);
+  const voice = useVoice(core.link === "online", settings !== null, live.active || directCuEnabled);
   const { phase, cancelListening, endLoop } = voice;
   useEffect(() => {
     // The push-to-talk key and the microphone buttons stay within reach.
@@ -161,7 +162,9 @@ export function App() {
   const configuredLiveBackend = isLiveBackend(voice.settings.live_backend)
     ? voice.settings.live_backend
     : defaultLiveBackend;
-  const approvals = usePointerBridge(core.machineNodeId, core.link === "online");
+  const taskControl = useRef<TaskControl | null>(null);
+  const approvals = usePointerBridge(core.machineNodeId, core.link === "online", taskControl);
+  useDirectCu(core.link === "online" ? core.machineNodeId : null, voice.settings, live, approvals, taskControl);
   useOverlayBridge({
     live,
     activeNodeName: nodes.find((n) => n.id === liveContextRef.current.nodeId)?.name ?? "",

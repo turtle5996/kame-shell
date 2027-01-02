@@ -1,3 +1,4 @@
+import { DirectCuButtons } from "./DirectCuButtons";
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import type { Link } from "../api";
 import type { ConnectionMode } from "../connection";
@@ -88,6 +89,7 @@ export function StatusBar({
       />
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         <VoicePill voice={voice} onSettings={onVoiceSettings} />
+        <DirectCuButtons />
         <LiveButton
           live={live}
           backend={voice.settings.live_backend}

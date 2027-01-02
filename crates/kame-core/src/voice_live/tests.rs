@@ -54,19 +54,20 @@ fn audio(data: &str) -> LiveClientMsg {
 
 #[test]
 fn gemini_setup() {
-    let setup = Gemini::new(&gemini::model_name("x"), None).setup("be brief")["setup"].clone();
+    let setup =
+        Gemini::new(&gemini::model_name("x"), None).setup("be brief", false)["setup"].clone();
     assert_eq!(setup["model"], "models/x");
     assert_eq!(gemini::model_name(gemini::DEFAULT_MODEL), gemini::DEFAULT_MODEL);
     assert_eq!(
         setup["generationConfig"],
         json!({"responseModalities": ["AUDIO"], "thinkingConfig": {"thinkingLevel": "MINIMAL"}})
     );
-    let voiced = Gemini::new("models/x", Some("Kore")).setup("be brief")["setup"].clone();
+    let voiced = Gemini::new("models/x", Some("Kore")).setup("be brief", false)["setup"].clone();
     assert_eq!(
         voiced["generationConfig"]["speechConfig"],
         json!({"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": "Kore"}}})
     );
-    let legacy = Gemini::new(gemini::DEFAULT_MODEL, None).setup("be brief")["setup"].clone();
+    let legacy = Gemini::new(gemini::DEFAULT_MODEL, None).setup("be brief", false)["setup"].clone();
     assert_eq!(
         legacy["generationConfig"],
         json!({"responseModalities": ["AUDIO"], "thinkingConfig": {"thinkingBudget": 0}})
@@ -107,7 +108,7 @@ fn gemini_setup() {
 #[test]
 fn gemini_speaks_the_language_of_the_settings() {
     let speech = |model: &str, voice, language| {
-        Gemini::new(model, voice).speaking(language).setup("")["setup"]["generationConfig"]
+        Gemini::new(model, voice).speaking(language).setup("", false)["setup"]["generationConfig"]
             ["speechConfig"]
             .clone()
     };
@@ -282,7 +283,7 @@ fn gemini_tools() {
 #[test]
 fn gemini_talks_during_slow_tools() {
     let background = |model: &str| -> Vec<String> {
-        let setup = Gemini::new(model, None).setup("")["setup"].clone();
+        let setup = Gemini::new(model, None).setup("", false)["setup"].clone();
         let tools = setup["tools"][0]["functionDeclarations"].as_array().unwrap().clone();
         let slow = tools.iter().filter(|t| t["behavior"] == "NON_BLOCKING");
         slow.map(|t| t["name"].as_str().unwrap().to_owned()).collect()
@@ -311,7 +312,7 @@ fn gemini_talks_during_slow_tools() {
 
 #[test]
 fn openai_setup() {
-    let update = OpenAi::new("gpt-x", None).setup("be brief");
+    let update = OpenAi::new("gpt-x", None).setup("be brief", false);
     assert_eq!(update["type"], "session.update");
     let session = &update["session"];
     assert_eq!((&session["type"], &session["model"]), (&json!("realtime"), &json!("gpt-x")));
@@ -325,7 +326,7 @@ fn openai_setup() {
     );
     assert_eq!(session["audio"]["output"]["format"], pcm);
     assert!(session["audio"]["output"].get("voice").is_none());
-    let voiced = OpenAi::new("gpt-x", Some("marin")).setup("be brief");
+    let voiced = OpenAi::new("gpt-x", Some("marin")).setup("be brief", false);
     assert_eq!(voiced["session"]["audio"]["output"]["voice"], "marin");
     assert!(session["tools"].as_array().unwrap().iter().all(|t| t["name"] != QUICK_ACTION));
     assert_eq!(session["tools"][0]["type"], "function");
@@ -3410,7 +3411,7 @@ const GEMINI_PATH: &str =
 #[test]
 fn gemini_keeps_the_resumption_handle() {
     let mut gemini = gemini::Gemini::new("models/gemini-live-1", None);
-    assert_eq!(gemini.setup("")["setup"]["sessionResumption"], json!({}));
+    assert_eq!(gemini.setup("", false)["setup"]["sessionResumption"], json!({}));
     assert!(!gemini.can_resume());
     let update = |update: Value| json!({ "sessionResumptionUpdate": update });
     gemini.on_server(&update(json!({"newHandle": "h1"})));
@@ -3421,7 +3422,7 @@ fn gemini_keeps_the_resumption_handle() {
     gemini.on_server(&json!({"serverContent": {"inputTranscription": {"text": "hi"}}}));
     assert_eq!(gemini.reset(), [said(Role::User, "hi")]);
     assert!(gemini.safe_to_resume());
-    assert_eq!(gemini.setup("")["setup"]["sessionResumption"], json!({"handle": "h1"}));
+    assert_eq!(gemini.setup("", false)["setup"]["sessionResumption"], json!({"handle": "h1"}));
     assert_eq!(
         gemini.on_server(&json!({"goAway": {"timeLeft": "9.5s"}})),
         [Action::GoAway(Some(Duration::from_millis(9500)))]
@@ -3912,7 +3913,8 @@ async fn with_fallback_key(scripts: Vec<Script>, fallback_model: &str) -> (Serve
                 assert_eq!(fallback_keys.google.base_url, None);
                 fallback_keys.google.base_url = keys.google.base_url.clone();
                 let cache = &core.live_sessions;
-                let session = Session::new(&settings, &keys, &fallback_keys, false, cache).unwrap();
+                let session =
+                    Session::new(&settings, &keys, &fallback_keys, false, false, cache).unwrap();
                 let Ok(mut seat) = Seat::claim(&core, None) else { panic!() };
                 let mut client = WebSocket::new(socket);
                 let (speaker, ctx) = (Speaker::default(), LiveContext::default());
@@ -3998,6 +4000,7 @@ fn handles_belong_to_the_key_they_were_given_to() {
         voice: None,
         language: "ko".into(),
         through_tts: false,
+        spectator: false,
         primary_model: "models/one".into(),
         fallback: None,
     };
@@ -5059,5 +5062,140 @@ for n,line in enumerate(sys.stdin):
                 assert_eq!(desktop.done(), ["screenshot"]);
             }
         }
+    }
+}
+
+#[test]
+fn silent_context_and_spectator_frames() {
+    let msg = LiveClientMsg::SilentContext { text: "[컴퓨터 유즈] 완료".into() };
+    assert_eq!(
+        serde_json::to_value(&msg).unwrap(),
+        json!({"type":"silent_context","text":"[컴퓨터 유즈] 완료"})
+    );
+    assert_eq!(
+        serde_json::to_value(LiveClientMsg::SpectatorMode { active: true }).unwrap(),
+        json!({"type":"spectator_mode","active":true})
+    );
+    let mut gemini = Gemini::new("m", None);
+    let mut openai = OpenAi::new("m", None);
+    assert_eq!(
+        gemini.on_client(msg.clone()).unwrap(),
+        vec![
+            json!({"clientContent":{"turns":[{"role":"user","parts":[{"text":"[컴퓨터 유즈] 완료"}]}],"turnComplete":false}})
+        ]
+    );
+    assert_eq!(
+        openai.on_client(msg).unwrap(),
+        vec![
+            json!({"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":"[컴퓨터 유즈] 완료"}]}})
+        ]
+    );
+    for tools in [
+        &gemini.setup("", true)["setup"]["tools"][0]["functionDeclarations"],
+        &openai.setup("", true)["session"]["tools"],
+    ] {
+        let names: Vec<_> =
+            tools.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(
+            names,
+            TOOLS
+                .iter()
+                .map(|t| t.name)
+                .filter(|t| ![COMPUTER_TASK, COMPUTER_CONTROL, QUICK_ACTION].contains(t))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[tokio::test]
+async fn spectator_toggle_rejects_desktop_calls() {
+    let server = Server::start().await;
+    server.configure("gemini_live").await;
+    let base = backend(
+        "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+        vec![
+            ("functionDeclarations", vec![json!({"setupComplete":{}})]),
+            (
+                r#""turnComplete":false"#,
+                vec![json!({"toolCall":{"functionCalls":[
+                    {"id":"a","name":COMPUTER_TASK,"args":{"goal":"copy"}},
+                    {"id":"b","name":QUICK_ACTION,"args":{}},
+                    {"id":"c","name":COMPUTER_CONTROL,"args":{}}
+                ]}})],
+            ),
+            ("직접 컴퓨터 유즈", vec![]),
+            ("직접 컴퓨터 유즈", vec![]),
+            ("직접 컴퓨터 유즈", vec![]),
+        ],
+    )
+    .await;
+    server.save_key(Provider::Google, base).await;
+    let mut client = server.open().await;
+    assert_eq!(client.next().await.unwrap()["type"], "ready");
+    client.send(json!({"type":"spectator_mode","active":true})).await;
+    for name in [COMPUTER_TASK, QUICK_ACTION, COMPUTER_CONTROL] {
+        let msg = client.next().await.unwrap();
+        assert_eq!(msg["name"], name, "{msg}");
+        assert_eq!(msg["summary"], "화면 조작은 직접 컴퓨터 유즈가 담당합니다.");
+    }
+}
+
+#[tokio::test]
+async fn direct_computer_routes() {
+    let desktop = Desktop::default();
+    let (core, _dir) = with_desktop(&desktop).await;
+    crate::voice::load(&core).await.unwrap();
+    sqlx::query("UPDATE voice_settings SET live_computer_use_ai='gemini_flash_direct'")
+        .execute(&core.store.db)
+        .await
+        .unwrap();
+    let addr = serve(crate::router(core.clone())).await;
+    let post = |path: &str| {
+        reqwest::Client::new()
+            .post(format!("http://{addr}/api/v1/nodes/desk/computer/{path}"))
+            .bearer_auth("t")
+    };
+    let warm = async || post("warm").send().await.unwrap().json::<Value>().await.unwrap();
+    let run = async |goal: &str| {
+        post("run")
+            .json(&json!({"goal":goal,"source":"voice"}))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    assert_eq!(warm().await, json!({"ok":true,"warmed":false}));
+    assert_eq!(post("run").json(&json!({"goal":" "})).send().await.unwrap().status(), 400);
+    assert_eq!(
+        run("사파리 열어").await,
+        json!({"ok":true,"reflex":true,"steered":false,"summary":"실행했습니다."})
+    );
+    assert_eq!(desktop.done(), ["open Safari"]);
+    {
+        let (mut handle, _guard) =
+            crate::computer_session::ComputerSessions::start(&core, "desk", "goal");
+        assert_eq!(
+            run("복사해").await,
+            json!({"ok":true,"reflex":false,"steered":true,"summary":fast_cu::STEERED})
+        );
+        assert_eq!(handle.take_instructions(), ["복사해"]);
+    }
+    #[cfg(unix)]
+    {
+        mock_fast_claude(&core,&_dir,r#"
+for line in sys.stdin:
+    print(json.dumps(dict(type='result',result=json.dumps(dict(action='done',summary='계획 완료')))),flush=True)
+"#).await;
+        sqlx::query("UPDATE voice_settings SET live_computer_use_ai='fast_claude'")
+            .execute(&core.store.db)
+            .await
+            .unwrap();
+        assert_eq!(warm().await, json!({"ok":true,"warmed":true}));
+        assert_eq!(
+            run("메모장 켜서 안녕이라고 적어줘").await,
+            json!({"ok":true,"reflex":false,"steered":false,"summary":"계획 완료"})
+        );
     }
 }

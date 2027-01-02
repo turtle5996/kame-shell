@@ -64,6 +64,7 @@ pub(super) struct Models {
     pub(super) voice: Option<String>,
     pub(super) language: String,
     pub(super) through_tts: bool,
+    pub(super) spectator: bool,
     pub(super) primary_model: String,
     /// Taken once the primary fails.
     pub(super) fallback: Option<Target>,
@@ -106,6 +107,7 @@ impl Models {
             voice: voice.map(str::to_owned),
             language: self.language.clone(),
             through_tts: self.through_tts,
+            spectator: self.spectator,
             base_url,
         };
         let handle = use_cached_handle.then(|| cache.handle(&fingerprint)).flatten();
@@ -174,6 +176,7 @@ impl Session {
         keys: &kame_voice::ApiKeys,
         fallback_keys: &kame_voice::ApiKeys,
         through_tts: bool,
+        spectator: bool,
         cache: &LiveSessionStore,
     ) -> Result<Self, String> {
         let idle = (settings.live_idle_minutes > 0).then(|| IDLE_UNIT * settings.live_idle_minutes);
@@ -229,6 +232,7 @@ impl Session {
             voice: settings.live_voice.clone(),
             language: settings.language.clone(),
             through_tts,
+            spectator,
             primary_model,
             fallback,
         };

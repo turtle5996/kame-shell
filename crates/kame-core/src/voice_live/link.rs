@@ -66,12 +66,13 @@ pub(super) async fn resume(
     request: Request,
     dialect: &mut dyn Dialect,
     instructions: &str,
+    spectator: bool,
     remember: impl Fn(&dyn Dialect),
 ) -> Result<Upstream, String> {
     let attempt = async {
         let (mut upstream, _) =
             connect_async(request).await.map_err(|error| refused(service, &error))?;
-        send(&mut upstream, service, dialect.setup(instructions)).await?;
+        send(&mut upstream, service, dialect.setup(instructions, spectator)).await?;
         loop {
             let frame = upstream.next().await;
             let Some(event) = parse(service, frame)? else { continue };

@@ -76,10 +76,11 @@ pub(super) async fn converse(
     let mut upstream = open(service, &mut models, &mut current, &core.live_sessions).await?;
     let mut deadline = Instant::now() + CONNECT_TIMEOUT;
     // Those of the start of the call, until another model takes it over.
-    let base_instructions = instructions;
-    let mut instructions = base_instructions.to_owned();
+    let mut spectator = ctx.spectator;
+    let base_instructions = instructions.trim_end_matches(super::instructions::SPECTATOR);
+    let mut instructions = instructions.to_owned();
     let mut turns = Turns::default();
-    upstream.send(current.dialect.setup(&instructions)).await;
+    upstream.send(current.dialect.setup(&instructions, spectator)).await;
     let mut keepalive = current.dialect.keepalive_event();
     // Set while the client is away: when the call is given up.
     let mut parked_until: Option<Instant> = None;
@@ -149,7 +150,7 @@ pub(super) async fn converse(
                 models.after_failure(&mut current, &error, cache)?;
                 upstream = open(service, &mut models, &mut current, cache).await?;
                 deadline = Instant::now() + CONNECT_TIMEOUT;
-                upstream.send(current.dialect.setup(&instructions)).await;
+                upstream.send(current.dialect.setup(&instructions, spectator)).await;
                 keepalive = current.dialect.keepalive_event();
                 continue;
             }
@@ -181,6 +182,9 @@ pub(super) async fn converse(
                     current = models.switch(&current, &error, false, &core.live_sessions)?;
                     instructions = turns.continuation(base_instructions);
                     instructions.extend(notes.reminder());
+                    if spectator {
+                        instructions.push_str(super::instructions::SPECTATOR);
+                    }
                     switched = true;
                     reconnects = 0;
                 }
@@ -195,7 +199,15 @@ pub(super) async fn converse(
                     core.live_sessions.remember(current.fingerprint.as_ref(), dialect);
                 };
                 let request = current.request.clone();
-                match resume(service, request, &mut *current.dialect, &instructions, remember).await
+                match resume(
+                    service,
+                    request,
+                    &mut *current.dialect,
+                    &instructions,
+                    spectator,
+                    remember,
+                )
+                .await
                 {
                     Ok(socket) => break socket,
                     Err(failed) => {
@@ -232,6 +244,20 @@ pub(super) async fn converse(
                     Some(Ok(_)) => continue,
                 };
                 let mut message = serde_json::from_str(&text).map_err(|e| e.to_string());
+                if let Ok(LiveClientMsg::SpectatorMode { active }) = message {
+                    if spectator != active {
+                        // A resumed handle retains the original tool declarations.
+                        core.live_sessions.forget(current.dialect.resumption_handle());
+                        current.fingerprint = None;
+                        models.spectator = active;
+                        instructions = instructions.trim_end_matches(super::instructions::SPECTATOR).to_owned();
+                        if active { instructions.push_str(super::instructions::SPECTATOR); }
+                    }
+                    spectator = active;
+                    voice_ctx.spectator = active;
+                    let note = if active { super::instructions::SPECTATOR } else { "관전 모드를 종료한다. 일반 대화로 복귀한다." };
+                    message = Ok(LiveClientMsg::SilentContext { text: note.into() });
+                }
                 if let Ok(music @ LiveClientMsg::Music { .. }) = message {
                     let Some(command) = playback_command(&player, music) else { continue };
                     last_activity = Instant::now();
@@ -481,6 +507,11 @@ pub(super) async fn converse(
                                 log.add("tool", Some("result"), Some(VOICE_NOTE), &summary).await;
                                 tool_done(VOICE_NOTE, &summary)
                             }
+                        }
+                        Action::Call(call) if spectator_blocks(spectator, &call.name) => {
+                            let err = "화면 조작은 직접 컴퓨터 유즈가 담당합니다.".to_owned();
+                            upstream.send_all(answer(&mut *current.dialect, &call, &Err(err.clone()), recovered)).await;
+                            tool_done(&call.name, &err)
                         }
                         Action::Call(call) if call.name == COMPUTER_TASK => {
                             log.add("tool", Some("call"), Some(COMPUTER_TASK), &asked(&call)).await;

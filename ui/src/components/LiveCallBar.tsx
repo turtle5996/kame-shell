@@ -1,3 +1,4 @@
+import { DirectCuButtons } from "./DirectCuButtons";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { LIVE_NAMES } from "../liveAudio";
@@ -386,6 +387,7 @@ export function LiveCallBar({ live, onOpenFiles }: { live: LiveVoice; onOpenFile
             {LIVE_NAMES[backend]}
           </span>
         )}
+        <DirectCuButtons />
         {noteRecording && <NoteBadge target={noteTarget} className="text-[11px]" />}
         {!failed && (
           <button
@@ -462,6 +464,7 @@ export function LiveCallBar({ live, onOpenFiles }: { live: LiveVoice; onOpenFile
           )}
         </div>
         <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1.5">
+          <DirectCuButtons />
           {!failed && (
             <button
               type="button"

@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useRef, useState } from "react";
-import type { ComputerPointer, ComputerStatus } from "../types";
+import type { ComputerPointer, ComputerStatus, DirectCuNotch } from "../types";
 import type { PointerShape } from "../preferences";
 
 type Payload = ComputerPointer & { shape: PointerShape };
@@ -35,7 +35,18 @@ function Shape({ shape }: { shape: PointerShape }) {
 }
 
 /** The pill at the top that says what a computer task is doing and how to stop it. */
-function StatusPill({ status }: { status: ComputerStatus }) {
+function StatusPill({ status, notch }: { status: ComputerStatus | null; notch: DirectCuNotch | null }) {
+  const focus = notch?.focus && <span className="shrink-0 rounded-full bg-violet-400/20 px-2 py-0.5 text-[11px] text-violet-200">집중</span>;
+  if (!status) {
+    if (!notch) return null;
+    const dot = { idle: "bg-emerald-400", listen: "animate-pulse bg-sky-300", busy: "animate-pulse bg-amber-300", done: "bg-emerald-300", error: "bg-red-400" };
+    return (
+      <div className="absolute top-10 left-1/2 flex max-w-[68vw] -translate-x-1/2 items-center gap-2 rounded-full bg-black/95 px-4 py-2 text-xs font-medium whitespace-nowrap text-white shadow-xl ring-1 ring-white/10">
+        <span className={`size-2 shrink-0 rounded-full ${dot[notch.tone]}`} />
+        {focus}<span className="truncate">{notch.label}</span>
+      </div>
+    );
+  }
   const confirming = status.state === "confirming";
   const aborted = status.state === "aborted";
   return (
@@ -43,7 +54,7 @@ function StatusPill({ status }: { status: ComputerStatus }) {
       className={`absolute top-10 left-1/2 flex max-w-[80vw] -translate-x-1/2 items-center gap-2 px-4 py-2 text-sm font-medium text-white shadow-lg ${
         confirming ? "w-max rounded-2xl" : "rounded-full whitespace-nowrap"
       } ${
-        aborted ? "bg-red-600/85" : confirming ? "border-2 border-amber-400 bg-amber-950/90" : "bg-black/70"
+        aborted ? "bg-red-600/85" : confirming ? "border-2 border-amber-400 bg-amber-950/90" : "bg-black/95 ring-1 ring-white/10"
       }`}
     >
       {aborted ? (
@@ -51,7 +62,8 @@ function StatusPill({ status }: { status: ComputerStatus }) {
       ) : (
         <>
           <span className={`size-2 shrink-0 animate-pulse rounded-full ${confirming ? "bg-amber-400" : "bg-green-400"}`} />
-          <span className={confirming ? "min-w-0 break-words whitespace-pre-wrap" : "truncate"}>{confirming ? status.confirm_prompt : status.status_text}</span>
+          {focus}
+          <span className={confirming ? "min-w-0 break-words whitespace-pre-wrap" : "truncate"}>{confirming ? "승인 필요 · " + status.confirm_prompt : status.status_text || "실행 중…"}</span>
           <span className="shrink-0 text-xs text-white/65">
             {confirming ? '음성으로 "진행해" / "취소" · Esc×2 중단' : "Esc×2 중단"}
           </span>
@@ -88,6 +100,7 @@ export function PointerApp() {
   const [shape, setShape] = useState<PointerShape>("arrow");
   const [ripples, setRipples] = useState<number[]>([]);
   const [bubble, setBubble] = useState<{ id: number; text: string; keys: boolean } | null>(null);
+  const [notch, setNotch] = useState<DirectCuNotch | null>(null);
   const [status, setStatus] = useState<ComputerStatus | null>(null);
   const last = useRef<{ x: number; y: number } | null>(null);
   const counter = useRef(0);
@@ -128,14 +141,37 @@ export function PointerApp() {
     return () => void off.then((f) => f());
   }, []);
 
-  if (!pos && !status) return null;
+  useEffect(() => {
+    let updated = false;
+    const off = listen<DirectCuNotch | null>("kame://pointer-notch", ({ payload }) => {
+      updated = true;
+      setNotch(payload);
+    });
+    void off.then(() => invoke<DirectCuNotch | null>("pointer_notch_current"))
+      .then((value) => { if (!updated) setNotch(value); });
+    return () => void off.then((f) => f());
+  }, []);
+
+  useEffect(() => {
+    if (!pos) return;
+    const timer = window.setTimeout(() => setPos(null), 3000);
+    return () => clearTimeout(timer);
+  }, [pos]);
+
+  useEffect(() => {
+    if (status?.state !== "aborted") return;
+    const timer = window.setTimeout(() => setStatus(null), 1500);
+    return () => clearTimeout(timer);
+  }, [status]);
+
+  if (!pos && !status && !notch) return null;
   const busy = status?.state === "running" || status?.state === "confirming";
   const flip = pos !== null && pos.x > window.innerWidth - 260;
   const pressing = ripples.length > 0;
   return (
     <div className="pointer-events-none fixed inset-0 overflow-hidden select-none">
       <style>{CSS}</style>
-      {status && <StatusPill status={status} />}
+      <StatusPill status={status} notch={notch} />
       {busy && status.highlight_x !== null && status.highlight_y !== null && (
         <Highlight x={status.highlight_x} y={status.highlight_y} label={status.highlight_label} />
       )}

@@ -77,6 +77,10 @@ export interface Preferences {
   overlayScale: number;
   overlayFraming: OverlayFraming;
   /** Draw the AI's virtual cursor on this computer while it uses it. */
+  directCuEnabled: boolean;
+  directCuFocus: boolean;
+  directCuLiveWake: "name" | "context";
+  directCuSound: boolean;
   pointerEnabled: boolean;
   pointerShape: PointerShape;
 }
@@ -155,6 +159,10 @@ const DEFAULTS: Preferences = {
   overlayOpacity: DEFAULT_OVERLAY_OPACITY,
   overlayScale: DEFAULT_OVERLAY_SCALE,
   overlayFraming: "full",
+  directCuEnabled: false,
+  directCuFocus: false,
+  directCuLiveWake: "name",
+  directCuSound: true,
   pointerEnabled: true,
   pointerShape: "arrow",
 };
@@ -225,6 +233,10 @@ function load(): Preferences {
       overlayOpacity: clampOverlayOpacity(stored.overlayOpacity),
       overlayScale: clampOverlayScale(stored.overlayScale),
       overlayFraming: stored.overlayFraming === "bust" ? "bust" : "full",
+      directCuEnabled: stored.directCuEnabled === true,
+      directCuFocus: stored.directCuFocus === true,
+      directCuLiveWake: stored.directCuLiveWake === "context" ? "context" : "name",
+      directCuSound: stored.directCuSound !== false,
       pointerEnabled: stored.pointerEnabled !== false,
       pointerShape: POINTER_SHAPES.find((s) => s === stored.pointerShape) ?? "arrow",
     };

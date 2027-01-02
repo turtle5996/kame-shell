@@ -70,6 +70,7 @@ pub(crate) struct PendingLiveImage {
 /// Context passed when opening `/ws/voice/live` plus saved computer-use defaults.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LiveContext {
+    pub spectator: bool,
     // Copied when a tool starts, so later speech cannot authorize a queued call.
     last_user: Option<std::time::Instant>,
     pub active_node_id: Option<String>,
@@ -93,6 +94,7 @@ pub(crate) struct LiveContext {
 
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct LiveQuery {
+    pub spectator: Option<String>,
     pub node_id: Option<String>,
     /// The node of the device the client runs on.
     pub device_node_id: Option<String>,
@@ -115,6 +117,7 @@ pub(crate) async fn connect(
 ) -> Response {
     let clean = |v: Option<String>| v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
     let ctx = LiveContext {
+        spectator: matches!(query.spectator.as_deref(), Some("1" | "true")),
         active_node_id: clean(query.node_id),
         device_node_id: clean(query.device_node_id),
         active_project_id: clean(query.project_id),
@@ -178,7 +181,14 @@ async fn run(
         && settings.live_backend == gemini::BACKEND
         && settings.tts_backend != "browser";
     let fallback_keys = voice::live_fallback_api_keys(core).await.map_err(text)?;
-    let session = Session::new(&settings, &keys, &fallback_keys, through_tts, &core.live_sessions)?;
+    let session = Session::new(
+        &settings,
+        &keys,
+        &fallback_keys,
+        through_tts,
+        ctx.spectator,
+        &core.live_sessions,
+    )?;
     let speaker = if through_tts {
         // Those of the AI providers: the keys for live calls are only for those.
         let keys = voice::api_keys(core).await.map_err(text)?;

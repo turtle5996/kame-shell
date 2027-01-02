@@ -1062,3 +1062,16 @@ export type ClientEvent =
   | { type: "message.failed"; data: { session_id: string; message_id: string; error: string } }
   | { type: "turn.state"; data: TurnState }
   | { type: "usage.recorded"; data: { session_id: string; usage: Usage } };
+
+export interface DirectCuResult {
+  ok: boolean;
+  reflex: boolean;
+  steered: boolean;
+  summary: string;
+}
+
+export interface DirectCuNotch {
+  focus: boolean;
+  label: string;
+  tone: "idle" | "listen" | "busy" | "done" | "error";
+}

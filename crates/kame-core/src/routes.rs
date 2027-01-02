@@ -69,6 +69,8 @@ pub fn router(core: AppState) -> Router {
         .route("/nodes/{id}/computer-use/lease", post(post_lease))
         .route("/nodes/{id}/computer-use/fence", post(post_fence))
         .route("/nodes/{id}/computer-use", patch(set_computer_use).post(use_computer))
+        .route("/nodes/{id}/computer/warm", post(warm_computer))
+        .route("/nodes/{id}/computer/run", post(run_computer))
         .route("/nodes/{id}/computer/control", post(control_computer))
         .route("/nodes/{id}/primary-ai", patch(set_primary_ai))
         .route("/nodes/{id}/files", delete(delete_file))
@@ -494,6 +496,32 @@ pub(crate) async fn computer_act(
         }
     }
     Ok(reply)
+}
+
+async fn warm_computer(
+    State(core): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>> {
+    let warmed = voice_live::fast_cu::warm_for_node(&core, &id).await?;
+    Ok(Json(serde_json::json!({"ok":true,"warmed":warmed})))
+}
+
+#[derive(Deserialize)]
+struct DirectRun {
+    goal: String,
+    #[serde(rename = "source")]
+    _source: Option<String>,
+}
+
+async fn run_computer(
+    State(core): State<AppState>,
+    Path(id): Path<String>,
+    Json(request): Json<DirectRun>,
+) -> Result<Json<serde_json::Value>> {
+    let result = voice_live::fast_cu::run_direct(&core, &id, &request.goal).await?;
+    Ok(Json(
+        serde_json::json!({"ok":true,"reflex":result.reflex,"steered":result.steered,"summary":result.summary}),
+    ))
 }
 
 async fn use_computer(

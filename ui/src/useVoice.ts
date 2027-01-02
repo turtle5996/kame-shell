@@ -107,7 +107,7 @@ interface Recognition {
 const NOT_ALLOWED = "마이크를 사용할 수 없습니다. 시스템 설정에서 마이크와 음성 인식 권한을 허용하세요.";
 
 /** Speech recognition of the browser itself. */
-function recognize(language: string, handsFree: boolean, onInterim: (text: string) => void): Capture {
+export function recognize(language: string, handsFree: boolean, onInterim: (text: string) => void): Capture {
   const { SpeechRecognition, webkitSpeechRecognition } = window as unknown as Record<
     string,
     (new () => Recognition) | undefined
@@ -206,7 +206,7 @@ function watchSilence(stream: MediaStream, onEnd: (spoke: boolean) => void): () 
 }
 
 /** Records the microphone and has the server turn it into text. */
-function record(language: string, handsFree: boolean, onRecorded: () => void): Capture {
+export function record(language: string, handsFree: boolean, onRecorded: () => void): Capture {
   let recorder: MediaRecorder | undefined;
   let stopped = false;
   let cancelled = false;
@@ -358,7 +358,8 @@ function isShowing({ element }: VoiceTarget): boolean {
  * Talking to the AIs and hearing them. Once per window, as there is one
  * microphone and one speaker. `covered` says that the settings hide the chats.
  */
-export function useVoice(online: boolean, covered: boolean) {
+export function useVoice(online: boolean, settingsOpen: boolean, reserved = false) {
+  const covered = settingsOpen || reserved;
   const [settings, setSettings] = useState(load);
   const [phase, setPhase] = useState<Phase>("idle");
   const [interim, setInterim] = useState("");
@@ -397,7 +398,7 @@ export function useVoice(online: boolean, covered: boolean) {
 
   // Also after the settings close, where they may have been changed.
   useEffect(() => {
-    if (!online || covered) return;
+    if (!online || settingsOpen) return;
     let stale = false;
     api.voiceSettings().then(
       (found) => {
@@ -408,7 +409,7 @@ export function useVoice(online: boolean, covered: boolean) {
     return () => {
       stale = true;
     };
-  }, [online, covered, apply]);
+  }, [online, settingsOpen, apply]);
 
   const hush = useCallback(() => {
     const interrupted = current.current;

@@ -24,6 +24,7 @@ pub(super) struct Fingerprint {
     pub(super) voice: Option<String>,
     pub(super) language: String,
     pub(super) through_tts: bool,
+    pub(super) spectator: bool,
     pub(super) base_url: Option<String>,
 }
 

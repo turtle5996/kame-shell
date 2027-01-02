@@ -138,9 +138,10 @@ impl OpenAi {
 }
 
 impl Dialect for OpenAi {
-    fn setup(&self, instructions: &str) -> Value {
+    fn setup(&self, instructions: &str, spectator: bool) -> Value {
         let tools: Vec<_> = TOOLS
             .iter()
+            .filter(|tool| !super::catalog::spectator_blocks(spectator, tool.name))
             .map(|tool| {
                 json!({
                     "type": "function",
@@ -176,6 +177,10 @@ impl Dialect for OpenAi {
 
     fn on_client(&mut self, message: LiveClientMsg) -> Result<Vec<Value>, String> {
         Ok(match message {
+            LiveClientMsg::SpectatorMode { .. } => return Ok(Vec::new()),
+            LiveClientMsg::SilentContext { text } => vec![Self::add_item(
+                json!({"type":"message","role":"user","content":[{"type":"input_text","text":text}]}),
+            )],
             LiveClientMsg::Audio { data } => {
                 let audio = STANDARD.decode(&data).map_err(|_| "data is not valid Base64")?;
                 let audio = self.audio.push(&audio);
