@@ -171,6 +171,8 @@ class MusicController extends ChangeNotifier {
   List<MusicQueueEntry> _queueItems = [];
   String? _playlistName;
   bool _queueShuffled = false;
+  static const int _maxAutoSkips = 5;
+  int _skipFailures = 0;
   int _index = 0;
   MusicTrack? track;
   bool loading = false;
@@ -327,8 +329,16 @@ class MusicController extends ChangeNotifier {
       }
       _notify();
     });
-    player.errorStream.listen((_) {
-      if (!_disposed && !loading && !_seeking && track != null) _fail();
+    player.errorStream.listen((e) {
+      if (!_disposed && !loading && !_seeking && track != null) {
+        if (!_remote && _index + 1 < _queue.length && _skipFailures < _maxAutoSkips) {
+          _skipFailures++;
+          debugPrint('Music playback error; skipping to next track: $e');
+          unawaited(_playAt(_index + 1));
+          return;
+        }
+        _fail();
+      }
     });
     return player;
   }
@@ -448,6 +458,7 @@ class MusicController extends ChangeNotifier {
   }
 
   Future<void> play(String query) {
+    _skipFailures = 0;
     _queue = [query];
     _queueItems = [];
     _playlistName = null;
@@ -461,6 +472,7 @@ class MusicController extends ChangeNotifier {
     bool shuffle = false,
   ]) async {
     if (list.tracks.isEmpty) return;
+    _skipFailures = 0;
     if (_send?.call({
           'action': 'play_playlist',
           'playlist_id': list.id,
@@ -609,14 +621,54 @@ class MusicController extends ChangeNotifier {
       }
       _history.add(item.query);
       if (_history.length > 30) _history.removeAt(0);
+      _skipFailures = 0;
       track = item;
       loading = false;
       _notify();
       unawaited(_setPlaying(true));
       if (!_remote) unawaited(_prepareNext(api, item));
     } catch (e) {
-      if (generation == _generation) _fail(e);
+      if (generation == _generation) {
+        if (_shouldAutoSkip(e)) {
+          _skipFailures++;
+          debugPrint(
+            'Music track unavailable ($_skipFailures/$_maxAutoSkips); skipping: $e',
+          );
+          unawaited(_playAt(_index + 1));
+          return;
+        }
+        _fail(e);
+      }
     }
+  }
+
+  bool _shouldAutoSkip(Object e) {
+    if (_remote || _index + 1 >= _queue.length || _skipFailures >= _maxAutoSkips) {
+      return false;
+    }
+    if (e is ApiException) {
+      if (e.statusCode == 401 || e.statusCode == 403 || e.statusCode == 0) {
+        return false;
+      }
+      final msg = e.message.toLowerCase();
+      return msg.contains('unavailable') ||
+          msg.contains('blocked') ||
+          msg.contains('private') ||
+          msg.contains('deleted') ||
+          msg.contains('removed') ||
+          msg.contains('copyright') ||
+          msg.contains('age-restricted') ||
+          msg.contains('sign in to confirm') ||
+          msg.contains('not available') ||
+          msg.contains('이용 불가') ||
+          msg.contains('재생할 수 없') ||
+          msg.contains('비공개') ||
+          msg.contains('삭제') ||
+          msg.contains('찾지 못했습니다') ||
+          msg.contains('검색 결과가 없습니다') ||
+          msg.contains('곡 검색 실패');
+    }
+    return e is PlayerException;
   }
 
   /// Has the server look for the next song while this one plays, so that it can
@@ -713,6 +765,7 @@ class MusicController extends ChangeNotifier {
     _remote = false;
     _pendingLive = false;
     _seeking = false;
+    _skipFailures = 0;
     _seekOffset = Duration.zero;
     _position = Duration.zero;
     _trackServer = null;

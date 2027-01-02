@@ -66,6 +66,25 @@ mixin FakeLiveFiles implements KameApi {
     text: liveTexts[id],
   );
 
+  final List<Attachment> uploadedAttachments = [];
+
+  @override
+  Future<Attachment> uploadAttachment({
+    required String name,
+    required String mimeType,
+    required Uint8List bytes,
+  }) async {
+    final item = Attachment(
+      id: 'att-${uploadedAttachments.length + 1}',
+      name: name,
+      mimeType: mimeType,
+      sizeBytes: bytes.length,
+      path: '/tmp/$name',
+    );
+    uploadedAttachments.add(item);
+    return item;
+  }
+
   @override
   Future<LiveFileItem> uploadLiveFile({
     required String name,

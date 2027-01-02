@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 /// Until a song has started, which is to go first.
 const WARM_DELAY: Duration = Duration::from_secs(5);
+const MAX_AUTO_SKIPS: usize = 5;
 
 #[derive(Clone)]
 struct QueueTrack {
@@ -91,11 +92,36 @@ struct Selection {
     track: MusicTrack,
     query: String,
     queue: Option<Queue>,
+    skipped: usize,
 }
 
 async fn resolve(query: String, queue: Option<Queue>) -> Result<Selection> {
     let track = resolve_and_register(&query).await?;
-    Ok(Selection { track, query, queue })
+    Ok(Selection { track, query, queue, skipped: 0 })
+}
+
+async fn resolve_queue(mut queue: Queue) -> Result<Selection> {
+    let mut skipped = 0;
+    loop {
+        let query = queue.items[queue.index].query.clone();
+        match resolve_and_register(&query).await {
+            Ok(track) => return Ok(Selection { track, query, queue: Some(queue), skipped }),
+            Err(err) if super::is_track_unavailable_error(&err) && skipped < MAX_AUTO_SKIPS => {
+                tracing::warn!(
+                    title = %queue.items[queue.index].title,
+                    index = queue.index,
+                    error = %err.message,
+                    "skipping unavailable track in queue"
+                );
+                let Some(next) = queue.next() else {
+                    return Err(err);
+                };
+                queue = next;
+                skipped += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 type Search = BoxFuture<'static, Result<Selection>>;
@@ -241,8 +267,7 @@ impl Player {
                         playlists::find(&db, &key).await?
                     };
                     let queue = Queue::new(list, shuffle, start_index)?;
-                    let query = queue.items[queue.index].query.clone();
-                    resolve(query, Some(queue)).await
+                    resolve_queue(queue).await
                 })
             }
             Command::ShuffleQueue => {
@@ -281,13 +306,12 @@ impl Player {
             }
             Command::Next => {
                 if let Some(queue) = self.queue.as_ref().and_then(Queue::next) {
-                    let query = queue.items[queue.index].query.clone();
-                    Box::pin(resolve(query, Some(queue)))
+                    Box::pin(resolve_queue(queue))
                 } else if let Some(find) = self.recommend() {
                     Box::pin(async move {
                         let track = find.await?;
                         let query = track.url.clone().unwrap_or_else(|| track.title.clone());
-                        Ok(Selection { track, query, queue: None })
+                        Ok(Selection { track, query, queue: None, skipped: 0 })
                     })
                 } else {
                     return Some(self.stop());
@@ -392,7 +416,7 @@ impl Player {
         (call, result.map(|selection| self.play(selection)))
     }
 
-    fn play(&mut self, Selection { track, query, queue }: Selection) -> Applied {
+    fn play(&mut self, Selection { track, query, queue, skipped }: Selection) -> Applied {
         let current = NewTrack::from_track(&track, &query);
         self.history.push_back(current.query.clone());
         if self.history.len() > 30 {
@@ -408,6 +432,15 @@ impl Player {
             None => track.title.clone(),
         };
         let mode = if queue.is_some_and(|q| q.shuffle) { "무작위 재생" } else { "재생" };
+        let text = if skipped > 0 {
+            format!(
+                "이용 불가한 곡 {skipped}개를 건너뛰고 '{label}' {mode}을 요청했습니다. 실제 재생 중 오류가 나면 화면에 표시됩니다."
+            )
+        } else {
+            format!(
+                "'{label}' {mode}을 요청했습니다. 실제 재생 중 오류가 나면 화면에 표시됩니다."
+            )
+        };
         Applied {
             message: LiveServerMsg::Music {
                 action: "play".into(),
@@ -425,9 +458,7 @@ impl Player {
                 queue_shuffled: queue.map(|q| q.shuffle),
                 queue_items: queue.map(Queue::entries),
             },
-            text: format!(
-                "'{label}' {mode}을 요청했습니다. 실제 재생 중 오류가 나면 화면에 표시됩니다."
-            ),
+            text,
             summary: label,
         }
     }
@@ -592,5 +623,39 @@ mod tests {
         let mut rest: Vec<_> = items[2..].iter().map(|i| i["title"].as_str().unwrap()).collect();
         rest.sort();
         assert_eq!(rest, ["C", "D"]);
+    }
+
+    #[tokio::test]
+    async fn unavailable_tracks_in_queue_are_skipped_with_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::open(&dir.path().join("music.db")).await.unwrap();
+        let list = json!({"playlist":"Skip"});
+        playlists::edit(&db, "playlist_create", &list, None).await.unwrap();
+        for query in [
+            format!("fixture:{}", json!({"title":"Playable1"})),
+            format!("fixture:{}", json!({"title":"Blocked1","webpage_url":"fixture_unavailable"})),
+            format!("fixture:{}", json!({"title":"Blocked2","webpage_url":"fixture_unavailable"})),
+            format!("fixture:{}", json!({"title":"Playable2"})),
+        ] {
+            playlists::edit(&db, "playlist_add", &json!({"playlist":"Skip","query":query}), None)
+                .await
+                .unwrap();
+        }
+        let mut player = Player::default();
+        let start = Command::Playlist {
+            key: "Skip".into(),
+            shuffle: false,
+            start_index: 0,
+            by_id: false,
+        };
+        assert_eq!(play_next(&mut player, &db, start).await.unwrap()["title"], "Playable1");
+
+        assert!(player.apply(&db, Command::Next, None, |_| unreachable!()).is_none());
+        let (_, result) = player.wait().await;
+        let applied = result.unwrap();
+        let msg = serde_json::to_value(applied.message).unwrap();
+        assert_eq!(msg["title"], "Playable2");
+        assert_eq!(msg["queue_index"], 3);
+        assert!(applied.text.contains("2개를 건너뛰고"));
     }
 }

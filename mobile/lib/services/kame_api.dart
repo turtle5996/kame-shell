@@ -94,6 +94,11 @@ abstract class KameApi {
   Future<CompactResult> compactSession(String sessionId);
   Future<void> deleteSession(String sessionId);
   Future<List<ChatMessage>> listMessages(String sessionId);
+  Future<Attachment> uploadAttachment({
+    required String name,
+    required String mimeType,
+    required Uint8List bytes,
+  });
   Future<ChatMessage> postMessage(
     String sessionId,
     String content, {
@@ -554,6 +559,24 @@ class HttpKameApi implements KameApi {
       '/sessions/${Uri.encodeComponent(sessionId)}/messages',
     );
     return _asList(data).map(ChatMessage.fromJson).toList();
+  }
+
+  @override
+  Future<Attachment> uploadAttachment({
+    required String name,
+    required String mimeType,
+    required Uint8List bytes,
+  }) async {
+    final data = await _send(
+      'POST',
+      '/attachments',
+      body: {
+        'name': name,
+        'mime_type': mimeType,
+        'data_base64': base64Encode(bytes),
+      },
+    );
+    return Attachment.fromJson(_asMap(data));
   }
 
   @override

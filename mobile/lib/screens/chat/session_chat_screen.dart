@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 
 import '../../models/models.dart';
 import '../../services/kame_api.dart';
+import '../../services/live_file_picker.dart';
 import '../../state/app_controller.dart';
 import '../../theme/kame_theme.dart';
 import '../../widgets/kame_markdown.dart';
@@ -53,12 +54,15 @@ class SessionChatScreen extends StatefulWidget {
     super.key,
     required this.controller,
     required this.sessionId,
+    this.pickFile = pickLocalFile,
   });
 
   final AppController controller;
   final String sessionId;
+  final LiveFilePicker pickFile;
 
   static const int defaultVisibleMessages = 10;
+  static const int maxAttachmentsPerMessage = 20;
 
   @override
   State<SessionChatScreen> createState() => _SessionChatScreenState();
@@ -67,8 +71,10 @@ class SessionChatScreen extends StatefulWidget {
 class _SessionChatScreenState extends State<SessionChatScreen> {
   final TextEditingController _inputController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
+  final List<Attachment> _pendingAttachments = [];
   int _visibleLimit = SessionChatScreen.defaultVisibleMessages;
   bool _startingNewChat = false;
+  bool _uploadingAttachment = false;
   int _lastMessageCount = 0;
   int _lastTailLength = 0;
   int _lastPendingCount = 0;
@@ -121,21 +127,90 @@ class _SessionChatScreenState extends State<SessionChatScreen> {
     });
   }
 
-  Future<void> _send() async {
-    final text = _inputController.text.trim();
-    if (text.isEmpty || widget.controller.isSessionRunning(widget.sessionId)) {
+  Future<void> _attachFile() async {
+    if (_uploadingAttachment ||
+        widget.controller.isSessionRunning(widget.sessionId)) {
       return;
     }
+    final messenger = ScaffoldMessenger.of(context);
+    if (_pendingAttachments.length >=
+        SessionChatScreen.maxAttachmentsPerMessage) {
+      messenger.showSnackBar(
+        const SnackBar(
+          content: Text('메시지 하나에 최대 20개까지 첨부할 수 있습니다.'),
+        ),
+      );
+      return;
+    }
+    setState(() => _uploadingAttachment = true);
+    try {
+      final picked = await widget.pickFile();
+      if (picked == null || !mounted) return;
+      final attachment = await widget.controller.uploadAttachment(
+        name: picked.name,
+        mimeType: picked.mimeType,
+        bytes: picked.bytes,
+      );
+      if (!mounted) return;
+      setState(() => _pendingAttachments.add(attachment));
+    } on LiveFileTooLargeException catch (e) {
+      if (!mounted) return;
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(
+            e.toString(),
+            style: const TextStyle(color: KameColors.danger),
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      final msg = e is ApiException ? e.message : '파일 첨부에 실패했습니다.';
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(
+            '첨부 실패: $msg',
+            style: const TextStyle(color: KameColors.danger),
+          ),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _uploadingAttachment = false);
+    }
+  }
+
+  void _removeAttachment(String id) {
+    setState(() => _pendingAttachments.removeWhere((a) => a.id == id));
+  }
+
+  Future<void> _send() async {
+    final text = _inputController.text.trim();
+    if ((text.isEmpty && _pendingAttachments.isEmpty) ||
+        _uploadingAttachment ||
+        widget.controller.isSessionRunning(widget.sessionId)) {
+      return;
+    }
+    final attachments = List<Attachment>.of(_pendingAttachments);
     _inputController.clear();
+    setState(() => _pendingAttachments.clear());
     final messenger = ScaffoldMessenger.of(context);
     try {
-      await widget.controller.sendMessage(widget.sessionId, text);
+      await widget.controller.sendMessage(
+        widget.sessionId,
+        text,
+        attachments: attachments,
+      );
     } catch (e) {
-      if (mounted && _inputController.text.isEmpty) {
-        _inputController.value = TextEditingValue(
-          text: text,
-          selection: TextSelection.collapsed(offset: text.length),
-        );
+      if (mounted) {
+        if (_inputController.text.isEmpty && text.isNotEmpty) {
+          _inputController.value = TextEditingValue(
+            text: text,
+            selection: TextSelection.collapsed(offset: text.length),
+          );
+        }
+        if (_pendingAttachments.isEmpty && attachments.isNotEmpty) {
+          setState(() => _pendingAttachments.addAll(attachments));
+        }
       }
       final msg = e is ApiException ? e.message : e.toString();
       messenger.showSnackBar(
@@ -550,6 +625,10 @@ class _SessionChatScreenState extends State<SessionChatScreen> {
                 controller: _inputController,
                 running: running,
                 canceling: canceling,
+                uploading: _uploadingAttachment,
+                attachments: _pendingAttachments,
+                onAttach: _attachFile,
+                onRemoveAttachment: _removeAttachment,
                 onSend: _send,
                 onCancel: _cancel,
               ),
@@ -647,17 +726,73 @@ class _MessageBubble extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            if (isUser)
-              SelectableText(
-                message.content,
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 14,
-                  height: 1.42,
-                ),
-              )
-            else
-              KameMarkdown(data: message.content),
+            if (message.attachments.isNotEmpty) ...[
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: message.attachments
+                    .map(
+                      (a) => Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          color: isUser
+                              ? Colors.white.withValues(alpha: 0.14)
+                              : KameColors.panel,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(
+                            color: isUser
+                                ? Colors.white.withValues(alpha: 0.24)
+                                : KameColors.line,
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              a.mimeType.startsWith('image/')
+                                  ? Icons.image_outlined
+                                  : Icons.insert_drive_file_outlined,
+                              size: 13,
+                              color: isUser ? Colors.white : KameColors.muted,
+                            ),
+                            const SizedBox(width: 4),
+                            ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 180),
+                              child: Text(
+                                a.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: isUser
+                                      ? Colors.white
+                                      : KameColors.subtleText,
+                                  fontSize: 11.5,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    )
+                    .toList(),
+              ),
+              if (message.content.isNotEmpty) const SizedBox(height: 6),
+            ],
+            if (message.content.isNotEmpty)
+              if (isUser)
+                SelectableText(
+                  message.content,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 14,
+                    height: 1.42,
+                  ),
+                )
+              else
+                KameMarkdown(data: message.content),
             if (isStreaming) ...[
               const SizedBox(height: 6),
               const Row(
@@ -771,6 +906,10 @@ class _ComposerBar extends StatelessWidget {
     required this.controller,
     required this.running,
     required this.canceling,
+    required this.uploading,
+    required this.attachments,
+    required this.onAttach,
+    required this.onRemoveAttachment,
     required this.onSend,
     required this.onCancel,
   });
@@ -778,6 +917,10 @@ class _ComposerBar extends StatelessWidget {
   final TextEditingController controller;
   final bool running;
   final bool canceling;
+  final bool uploading;
+  final List<Attachment> attachments;
+  final VoidCallback onAttach;
+  final ValueChanged<String> onRemoveAttachment;
   final VoidCallback onSend;
   final VoidCallback onCancel;
 
@@ -791,50 +934,114 @@ class _ComposerBar extends StatelessWidget {
           color: KameColors.panel,
           border: Border(top: BorderSide(color: KameColors.line)),
         ),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.end,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Expanded(
-              child: TextField(
-                key: const Key('chat.composer.input'),
-                controller: controller,
-                minLines: 1,
-                maxLines: 5,
-                keyboardType: TextInputType.multiline,
-                textInputAction: TextInputAction.newline,
-                decoration: const InputDecoration(
-                  hintText: '메시지를 입력하세요...',
-                  isDense: true,
+            if (attachments.isNotEmpty) ...[
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: attachments
+                      .map(
+                        (a) => Padding(
+                          padding: const EdgeInsets.only(right: 6, bottom: 8),
+                          child: InputChip(
+                            key: Key('chat.composer.attachment.${a.id}'),
+                            avatar: Icon(
+                              a.mimeType.startsWith('image/')
+                                  ? Icons.image_outlined
+                                  : Icons.insert_drive_file_outlined,
+                              size: 15,
+                              color: KameColors.muted,
+                            ),
+                            label: ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 160),
+                              child: Text(
+                                a.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 12),
+                              ),
+                            ),
+                            backgroundColor: KameColors.raised,
+                            side: const BorderSide(color: KameColors.line),
+                            deleteIconColor: KameColors.muted,
+                            onDeleted: running || uploading
+                                ? null
+                                : () => onRemoveAttachment(a.id),
+                          ),
+                        ),
+                      )
+                      .toList(),
                 ),
               ),
-            ),
-            const SizedBox(width: 8),
-            if (running)
-              FilledButton.icon(
-                key: const Key('chat.composer.cancel'),
-                onPressed: canceling ? null : onCancel,
-                style: FilledButton.styleFrom(
-                  backgroundColor: KameColors.danger.withValues(alpha: 0.2),
-                  foregroundColor: KameColors.danger,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 11,
+            ],
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                IconButton(
+                  key: const Key('chat.composer.attach'),
+                  tooltip: '파일 첨부',
+                  onPressed: running || uploading ? null : onAttach,
+                  icon: uploading
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: KameColors.shell,
+                          ),
+                        )
+                      : const Icon(
+                          Icons.attach_file,
+                          size: 20,
+                          color: KameColors.muted,
+                        ),
+                ),
+                Expanded(
+                  child: TextField(
+                    key: const Key('chat.composer.input'),
+                    controller: controller,
+                    minLines: 1,
+                    maxLines: 5,
+                    keyboardType: TextInputType.multiline,
+                    textInputAction: TextInputAction.newline,
+                    decoration: const InputDecoration(
+                      hintText: '메시지를 입력하세요...',
+                      isDense: true,
+                    ),
                   ),
                 ),
-                icon: const Icon(Icons.stop_circle_outlined, size: 18),
-                label: const Text('중지'),
-              )
-            else
-              IconButton.filled(
-                key: const Key('chat.composer.send'),
-                tooltip: '전송',
-                onPressed: onSend,
-                style: IconButton.styleFrom(
-                  backgroundColor: KameColors.deep,
-                  foregroundColor: Colors.white,
-                ),
-                icon: const Icon(Icons.send_rounded, size: 19),
-              ),
+                const SizedBox(width: 8),
+                if (running)
+                  FilledButton.icon(
+                    key: const Key('chat.composer.cancel'),
+                    onPressed: canceling ? null : onCancel,
+                    style: FilledButton.styleFrom(
+                      backgroundColor: KameColors.danger.withValues(alpha: 0.2),
+                      foregroundColor: KameColors.danger,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 11,
+                      ),
+                    ),
+                    icon: const Icon(Icons.stop_circle_outlined, size: 18),
+                    label: const Text('중지'),
+                  )
+                else
+                  IconButton.filled(
+                    key: const Key('chat.composer.send'),
+                    tooltip: '전송',
+                    onPressed: uploading ? null : onSend,
+                    style: IconButton.styleFrom(
+                      backgroundColor: KameColors.deep,
+                      foregroundColor: Colors.white,
+                    ),
+                    icon: const Icon(Icons.send_rounded, size: 19),
+                  ),
+              ],
+            ),
           ],
         ),
       ),

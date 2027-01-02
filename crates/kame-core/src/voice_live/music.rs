@@ -286,12 +286,50 @@ fn extract_youtube_id(url: &str) -> Option<String> {
     valid_video_id(&id).then_some(id)
 }
 
-fn first_unseen<'a>(meta: &'a Value, excluded: &HashSet<String>) -> Option<&'a str> {
+fn unseen_ids<'a>(meta: &'a Value, excluded: &HashSet<String>) -> Vec<&'a str> {
     meta["entries"]
-        .as_array()?
-        .iter()
+        .as_array()
+        .into_iter()
+        .flatten()
         .filter_map(|entry| entry["id"].as_str())
-        .find(|id| valid_video_id(id) && !excluded.contains(*id))
+        .filter(|id| valid_video_id(id) && !excluded.contains(*id))
+        .collect()
+}
+
+#[cfg(test)]
+fn first_unseen<'a>(meta: &'a Value, excluded: &HashSet<String>) -> Option<&'a str> {
+    unseen_ids(meta, excluded).into_iter().next()
+}
+
+const MAX_RECOMMENDATION_ATTEMPTS: usize = 5;
+
+pub(crate) fn is_track_unavailable_error(err: &AppError) -> bool {
+    if !matches!(err.status, StatusCode::NOT_FOUND | StatusCode::BAD_GATEWAY) {
+        return false;
+    }
+    if err.status == StatusCode::NOT_FOUND {
+        return true;
+    }
+    let msg = err.message.to_ascii_lowercase();
+    [
+        "video unavailable",
+        "not available",
+        "blocked it",
+        "copyright",
+        "private video",
+        "members-only",
+        "sign in to confirm your age",
+        "age-restricted",
+        "has been removed",
+        "deleted video",
+        "no longer available",
+        "terminated",
+    ]
+    .iter()
+    .any(|pattern| msg.contains(pattern))
+        || err.message.contains("곡 검색 실패:")
+        || err.message.contains("곡을 찾지 못했습니다")
+        || err.message.contains("검색 결과가 없습니다")
 }
 
 async fn find_recommendation(target: &str, excluded: &HashSet<String>) -> Option<MusicTrack> {
@@ -308,8 +346,17 @@ async fn find_recommendation(target: &str, excluded: &HashSet<String>) -> Option
         return None;
     }
     let meta = serde_json::from_slice(&output.stdout).ok()?;
-    let id = first_unseen(&meta, excluded)?;
-    resolve_and_register(&format!("https://www.youtube.com/watch?v={id}")).await.ok()
+    for id in unseen_ids(&meta, excluded).into_iter().take(MAX_RECOMMENDATION_ATTEMPTS) {
+        match resolve_and_register(&format!("https://www.youtube.com/watch?v={id}")).await {
+            Ok(track) => return Some(track),
+            Err(err) if is_track_unavailable_error(&err) => {
+                tracing::debug!(video_id = id, error = %err.message, "skipping unavailable recommendation");
+                continue;
+            }
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 pub(crate) async fn recommend_next(
@@ -487,6 +534,13 @@ pub(crate) async fn resolve_and_register(query: &str) -> CoreResult<MusicTrack> 
     }
 
     // Exercise the full live session without launching external programs in tests.
+    #[cfg(test)]
+    if query == "fixture_unavailable" {
+        return Err(AppError::new(
+            StatusCode::BAD_GATEWAY,
+            "곡 검색 실패: ERROR: [youtube] xyz: Video unavailable. It was blocked",
+        ));
+    }
     #[cfg(test)]
     if let Some(info) = query.strip_prefix("fixture:") {
         return Ok(register(parse_track(query, info.to_owned())?));

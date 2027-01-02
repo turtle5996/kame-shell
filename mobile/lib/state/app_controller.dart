@@ -1303,9 +1303,29 @@ class AppController extends ChangeNotifier {
     _messagesBySession[sessionId] = current;
   }
 
-  Future<void> sendMessage(String sessionId, String content) async {
+  Future<Attachment> uploadAttachment({
+    required String name,
+    required String mimeType,
+    required Uint8List bytes,
+  }) async {
+    final client = _api;
+    if (client == null) {
+      throw const ApiException('서버 연결이 설정되지 않았습니다.');
+    }
+    return client.uploadAttachment(
+      name: name,
+      mimeType: mimeType,
+      bytes: bytes,
+    );
+  }
+
+  Future<void> sendMessage(
+    String sessionId,
+    String content, {
+    List<Attachment> attachments = const [],
+  }) async {
     final trimmed = content.trim();
-    if (trimmed.isEmpty) return;
+    if (trimmed.isEmpty && attachments.isEmpty) return;
     final client = _api;
     if (client == null) {
       throw const ApiException('서버 연결이 설정되지 않았습니다.');
@@ -1318,6 +1338,7 @@ class AppController extends ChangeNotifier {
       sessionId: sessionId,
       role: 'user',
       content: trimmed,
+      attachments: List.unmodifiable(attachments),
       createdAt: nowIso,
     );
 
@@ -1331,7 +1352,11 @@ class AppController extends ChangeNotifier {
     _notify();
 
     try {
-      final reply = await client.postMessage(sessionId, trimmed);
+      final reply = await client.postMessage(
+        sessionId,
+        trimmed,
+        attachments: attachments,
+      );
       _streamingMessageIdBySession.remove(sessionId);
       if (reply.id.isNotEmpty) {
         _upsertMessage(sessionId, reply);
