@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math';
 
 import 'package:audio_session/audio_session.dart';
 import 'package:flutter/foundation.dart';
@@ -9,6 +10,18 @@ import '../models/models.dart';
 import '../services/kame_api.dart';
 
 typedef MusicSender = bool Function(Map<String, dynamic> command);
+
+class MusicQueueEntry {
+  const MusicQueueEntry({required this.title, this.channel});
+  final String title;
+  final String? channel;
+
+  factory MusicQueueEntry.fromJson(Map<String, dynamic> json) =>
+      MusicQueueEntry(
+        title: json['title'] as String? ?? '음악',
+        channel: json['channel'] as String?,
+      );
+}
 
 Uri musicStreamUri(ServerConnection server, String id, {double? startSecs}) {
   final base = Uri.parse(
@@ -41,6 +54,9 @@ class MusicController extends ChangeNotifier {
   StreamSubscription<Duration>? _positionSub;
   final _history = <String>[];
   List<String> _queue = [];
+  List<MusicQueueEntry> _queueItems = [];
+  String? _playlistName;
+  bool _queueShuffled = false;
   int _index = 0;
   MusicTrack? track;
   bool loading = false;
@@ -49,6 +65,15 @@ class MusicController extends ChangeNotifier {
   bool get playing => _player?.playing == true;
   bool get canPrevious => _index > 0;
   bool get visible => track != null || loading || error != null;
+  List<MusicQueueEntry> get queueItems => List.unmodifiable(_queueItems);
+  int get queueIndex => _index;
+  String? get playlistName => _playlistName;
+  bool get queueShuffled => _queueShuffled;
+  bool get hasQueue => _queueItems.isNotEmpty;
+  String? get nextTrackTitle {
+    if (_index + 1 < _queueItems.length) return _queueItems[_index + 1].title;
+    return null;
+  }
   Duration get position => _position;
   Duration? get duration {
     final secs = track?.durationSecs;
@@ -241,6 +266,22 @@ class MusicController extends ChangeNotifier {
     _notify();
   }
 
+  void _applyQueueMeta(Map<String, dynamic> message) {
+    final name = message['playlist_name'];
+    if (name is String) _playlistName = name;
+    final shuffled = message['queue_shuffled'];
+    if (shuffled is bool) _queueShuffled = shuffled;
+    final rawItems = message['queue_items'];
+    if (rawItems is List) {
+      _queueItems = rawItems
+          .whereType<Map<String, dynamic>>()
+          .map(MusicQueueEntry.fromJson)
+          .toList();
+    }
+    final qIndex = message['queue_index'];
+    if (qIndex is int) _index = qIndex;
+  }
+
   void receive(Map<String, dynamic> message) {
     if (_disposed || _callServer == null) return;
     switch (message['action']) {
@@ -248,11 +289,20 @@ class MusicController extends ChangeNotifier {
         if (message['track_id'] is! String) return;
         _pendingLive = false;
         final item = MusicTrack.fromJson(message);
-        if (!_remote) _queue = [];
+        if (!_remote) {
+          _queue = [];
+          _queueItems = [];
+          _playlistName = null;
+          _queueShuffled = false;
+        }
         _queue.add(item.query);
         _index = _queue.length - 1;
+        _applyQueueMeta(message);
         _remote = true;
         unawaited(_load((_) async => item, server: _callServer));
+      case 'queue':
+        _applyQueueMeta(message);
+        _notify();
       case 'pause':
       case 'resume':
         unawaited(_setPlaying(message['action'] == 'resume'));
@@ -278,21 +328,31 @@ class MusicController extends ChangeNotifier {
 
   Future<void> play(String query) {
     _queue = [query];
+    _queueItems = [];
+    _playlistName = null;
+    _queueShuffled = false;
     return _playAt(0);
   }
 
-  Future<void> playPlaylist(MusicPlaylist list, [int index = 0]) async {
+  Future<void> playPlaylist(
+    MusicPlaylist list, [
+    int index = 0,
+    bool shuffle = false,
+  ]) async {
     if (list.tracks.isEmpty) return;
-    if (index == 0 &&
-        _send?.call({
-              'action': 'play_playlist',
-              'playlist_id': list.id,
-              'shuffle': false,
-            }) ==
-            true) {
+    if (_send?.call({
+          'action': 'play_playlist',
+          'playlist_id': list.id,
+          'shuffle': shuffle,
+          if (!shuffle) 'start_index': index,
+        }) ==
+        true) {
       _generation++;
       _queue = [];
-      _index = 0;
+      _queueItems = [];
+      _playlistName = list.name;
+      _queueShuffled = shuffle;
+      _index = shuffle ? 0 : index;
       _remote = true;
       track = null;
       error = null;
@@ -302,8 +362,49 @@ class MusicController extends ChangeNotifier {
       await _player?.stop();
       return;
     }
-    _queue = list.tracks.map((t) => t.query).toList();
-    await _playAt(index);
+    final ordered = List<MusicTrack>.from(list.tracks);
+    var startIndex = index;
+    if (shuffle) {
+      final rng = Random();
+      for (var i = ordered.length - 1; i > 0; i--) {
+        final j = rng.nextInt(i + 1);
+        final tmp = ordered[i];
+        ordered[i] = ordered[j];
+        ordered[j] = tmp;
+      }
+      startIndex = 0;
+    }
+    _playlistName = list.name;
+    _queueShuffled = shuffle;
+    _queue = ordered.map((t) => t.query).toList();
+    _queueItems = ordered
+        .map((t) => MusicQueueEntry(title: t.title, channel: t.channel))
+        .toList();
+    await _playAt(startIndex);
+  }
+
+  void shuffleQueue() {
+    if (_remote && _send?.call({'action': 'shuffle_queue'}) == true) return;
+    final restStart = _index + 1;
+    if (restStart >= _queue.length - 1) return;
+    final rng = Random();
+    for (var i = _queue.length - 1; i > restStart; i--) {
+      final j = restStart + rng.nextInt(i - restStart + 1);
+      final qTmp = _queue[i];
+      _queue[i] = _queue[j];
+      _queue[j] = qTmp;
+      if (i < _queueItems.length && j < _queueItems.length) {
+        final itemTmp = _queueItems[i];
+        _queueItems[i] = _queueItems[j];
+        _queueItems[j] = itemTmp;
+      }
+    }
+    _queueShuffled = true;
+    final (api, current) = (_api(), track);
+    if (api != null && current != null && !_remote) {
+      unawaited(_prepareNext(api, current));
+    }
+    _notify();
   }
 
   Future<void> _playAt(int index) {
@@ -378,6 +479,11 @@ class MusicController extends ChangeNotifier {
       if (append) {
         _queue.add(item.query);
         _index = _queue.length - 1;
+        if (_queueItems.isNotEmpty) {
+          _queueItems.add(
+            MusicQueueEntry(title: item.title, channel: item.channel),
+          );
+        }
       }
       _history.add(item.query);
       if (_history.length > 30) _history.removeAt(0);
@@ -492,6 +598,9 @@ class MusicController extends ChangeNotifier {
     error = null;
     _index = 0;
     _queue = [];
+    _queueItems = [];
+    _playlistName = null;
+    _queueShuffled = false;
     unawaited(_player?.stop());
     _notify();
   }

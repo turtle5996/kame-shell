@@ -98,6 +98,140 @@ class MiniPlayer extends StatelessWidget {
   const MiniPlayer(this.controller, {super.key, this.expanded = false});
   final AppController controller;
   final bool expanded;
+
+  void _showQueueSheet(BuildContext context) {
+    final music = controller.music;
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (context) => ListenableBuilder(
+        listenable: music,
+        builder: (context, _) {
+          final items = music.queueItems;
+          final currentIdx = music.queueIndex;
+          return SafeArea(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 8, 8),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          music.playlistName == null
+                              ? '재생 대기열 (${items.length}곡)'
+                              : '${music.playlistName} · ${items.length}곡',
+                          style: const TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w600,
+                          ),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      TextButton.icon(
+                        onPressed: items.length > currentIdx + 2
+                            ? music.shuffleQueue
+                            : null,
+                        icon: Icon(
+                          Icons.shuffle,
+                          size: 18,
+                          color: music.queueShuffled
+                              ? KameColors.shell
+                              : null,
+                        ),
+                        label: const Text('남은 곡 셔플'),
+                      ),
+                    ],
+                  ),
+                ),
+                const Divider(height: 1),
+                Flexible(
+                  child: ListView.builder(
+                    shrinkWrap: true,
+                    itemCount: items.length + (music.autoplay ? 1 : 0),
+                    itemBuilder: (context, i) {
+                      if (i == items.length) {
+                        return const ListTile(
+                          dense: true,
+                          leading: Icon(
+                            Icons.autorenew,
+                            size: 18,
+                            color: KameColors.muted,
+                          ),
+                          title: Text(
+                            '재생목록이 끝나면 추천곡을 자동 재생합니다.',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: KameColors.muted,
+                            ),
+                          ),
+                        );
+                      }
+                      final item = items[i];
+                      final isCurrent = i == currentIdx;
+                      final isNext = i == currentIdx + 1;
+                      final isPast = i < currentIdx;
+                      return ListTile(
+                        dense: true,
+                        leading: Text(
+                          '${i + 1}',
+                          style: TextStyle(
+                            color: isCurrent
+                                ? KameColors.shell
+                                : KameColors.muted,
+                            fontWeight: isCurrent ? FontWeight.bold : null,
+                          ),
+                        ),
+                        title: Text(
+                          item.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: isCurrent
+                                ? KameColors.shell
+                                : isPast
+                                ? KameColors.muted
+                                : null,
+                            fontWeight: isCurrent ? FontWeight.w600 : null,
+                          ),
+                        ),
+                        subtitle: item.channel == null
+                            ? null
+                            : Text(
+                                item.channel!,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                        trailing: isCurrent
+                            ? const Text(
+                                '재생 중',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: KameColors.shell,
+                                ),
+                              )
+                            : isNext
+                            ? const Text(
+                                '다음',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: KameColors.muted,
+                                ),
+                              )
+                            : null,
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final music = controller.music;
@@ -161,12 +295,42 @@ class MiniPlayer extends StatelessWidget {
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                               ),
+                            if (expanded && music.hasQueue)
+                              Text(
+                                music.nextTrackTitle != null
+                                    ? '다음: ${music.nextTrackTitle}'
+                                    : (music.autoplay
+                                          ? '다음: 추천곡 자동재생'
+                                          : '마지막 곡'),
+                                style: const TextStyle(
+                                  fontSize: 11,
+                                  color: KameColors.shell,
+                                ),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
                           ],
                         ),
                       ),
                     ),
                   ),
                   if (ready) ...[
+                    if (expanded && music.hasQueue) ...[
+                      IconButton(
+                        tooltip: '남은 곡 셔플',
+                        onPressed: music.shuffleQueue,
+                        icon: Icon(
+                          Icons.shuffle,
+                          size: 20,
+                          color: music.queueShuffled ? KameColors.shell : null,
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: '재생 순서 보기',
+                        onPressed: () => _showQueueSheet(context),
+                        icon: const Icon(Icons.format_list_numbered, size: 20),
+                      ),
+                    ],
                     IconButton(
                       tooltip: '이전 곡',
                       onPressed: music.canPrevious ? music.previous : null,
@@ -221,11 +385,54 @@ class PlaylistsScreen extends StatefulWidget {
 }
 
 class _PlaylistsScreenState extends State<PlaylistsScreen> {
+  final _paneKey = GlobalKey<PlaylistsPaneState>();
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('음악과 재생목록'),
+        actions: [
+          IconButton(
+            tooltip: '새 재생목록',
+            onPressed: () => _paneKey.currentState?.createPlaylist(),
+            icon: const Icon(Icons.playlist_add),
+          ),
+        ],
+      ),
+      bottomNavigationBar: SafeArea(
+        top: false,
+        child: MiniPlayer(widget.controller, expanded: true),
+      ),
+      body: PlaylistsPane(widget.controller, key: _paneKey),
+    );
+  }
+}
+
+class PlaylistsPane extends StatefulWidget {
+  const PlaylistsPane(
+    this.controller, {
+    super.key,
+    this.showCreateAction = false,
+  });
+
+  final AppController controller;
+  final bool showCreateAction;
+
+  @override
+  State<PlaylistsPane> createState() => PlaylistsPaneState();
+}
+
+class PlaylistsPaneState extends State<PlaylistsPane> {
   List<MusicPlaylist> _lists = [];
   bool _busy = false;
   String? _error;
   KameApi? _api;
   final _query = TextEditingController();
+
+  void createPlaylist() {
+    if (!_busy) _edit();
+  }
 
   @override
   void initState() {
@@ -358,118 +565,117 @@ class _PlaylistsScreenState extends State<PlaylistsScreen> {
       music.play(_query.text.trim());
     }
 
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('음악과 재생목록'),
-        actions: [
-          IconButton(
-            tooltip: '새 재생목록',
-            onPressed: _busy ? null : () => _edit(),
-            icon: const Icon(Icons.playlist_add),
+    return RefreshIndicator(
+      onRefresh: _refresh,
+      child: ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.all(14),
+        children: [
+          TextField(
+            controller: _query,
+            textInputAction: TextInputAction.search,
+            onSubmitted: (_) => play(),
+            decoration: InputDecoration(
+              labelText: '곡 제목 또는 YouTube URL',
+              suffixIcon: IconButton(
+                tooltip: '바로 재생',
+                onPressed: play,
+                icon: const Icon(Icons.play_circle_fill),
+              ),
+            ),
           ),
-        ],
-      ),
-      bottomNavigationBar: SafeArea(
-        top: false,
-        child: MiniPlayer(widget.controller, expanded: true),
-      ),
-      body: RefreshIndicator(
-        onRefresh: _refresh,
-        child: ListView(
-          physics: const AlwaysScrollableScrollPhysics(),
-          padding: const EdgeInsets.all(14),
-          children: [
-            TextField(
-              controller: _query,
-              textInputAction: TextInputAction.search,
-              onSubmitted: (_) => play(),
-              decoration: InputDecoration(
-                labelText: '곡 제목 또는 YouTube URL',
-                suffixIcon: IconButton(
-                  tooltip: '바로 재생',
-                  onPressed: play,
-                  icon: const Icon(Icons.play_circle_fill),
-                ),
+          ListenableBuilder(
+            listenable: music,
+            builder: (context, _) => SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('추천곡 자동 재생'),
+              subtitle: const Text('마지막 곡이 끝나면 비슷한 음악을 이어 듣습니다.'),
+              value: music.autoplay,
+              onChanged: music.setAutoplay,
+            ),
+          ),
+          if (widget.showCreateAction && _lists.isNotEmpty)
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton.icon(
+                onPressed: _busy ? null : () => _edit(),
+                icon: const Icon(Icons.playlist_add, size: 18),
+                label: const Text('새 재생목록'),
               ),
             ),
-            ListenableBuilder(
-              listenable: music,
-              builder: (context, _) => SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('추천곡 자동 재생'),
-                subtitle: const Text('마지막 곡이 끝나면 비슷한 음악을 이어 듣습니다.'),
-                value: music.autoplay,
-                onChanged: music.setAutoplay,
+          if (_busy) const LinearProgressIndicator(),
+          if (_error != null)
+            ListTile(
+              title: Text(
+                _error!,
+                style: const TextStyle(color: KameColors.danger),
+              ),
+              trailing: IconButton(
+                onPressed: _refresh,
+                icon: const Icon(Icons.refresh),
               ),
             ),
-            if (_busy) const LinearProgressIndicator(),
-            if (_error != null)
-              ListTile(
-                title: Text(
-                  _error!,
-                  style: const TextStyle(color: KameColors.danger),
-                ),
-                trailing: IconButton(
-                  onPressed: _refresh,
-                  icon: const Icon(Icons.refresh),
-                ),
+          if (!_busy && _error == null && _lists.isEmpty)
+            OutlinedButton.icon(
+              onPressed: () => _edit(),
+              icon: const Icon(Icons.add),
+              label: const Text('첫 재생목록 만들기'),
+            ),
+          for (final list in _lists)
+            ExpansionTile(
+              key: PageStorageKey(list.id),
+              tilePadding: EdgeInsets.zero,
+              leading: IconButton(
+                tooltip: '목록 재생',
+                onPressed:
+                    list.tracks.isEmpty ? null : () => music.playPlaylist(list),
+                icon: const Icon(Icons.play_circle_outline),
               ),
-            if (!_busy && _error == null && _lists.isEmpty)
-              OutlinedButton.icon(
-                onPressed: () => _edit(),
-                icon: const Icon(Icons.add),
-                label: const Text('첫 재생목록 만들기'),
-              ),
-            for (final list in _lists)
-              ExpansionTile(
-                key: PageStorageKey(list.id),
-                tilePadding: EdgeInsets.zero,
-                leading: IconButton(
-                  tooltip: '목록 재생',
-                  onPressed: list.tracks.isEmpty
-                      ? null
-                      : () => music.playPlaylist(list),
-                  icon: const Icon(Icons.play_circle_outline),
-                ),
-                title: Text(list.name),
-                subtitle: Text('${list.tracks.length}곡'),
-                children: [
-                  Row(
-                    children: [
-                      TextButton.icon(
-                        onPressed: _busy ? null : () => _edit(list),
-                        icon: const Icon(Icons.add),
-                        label: const Text('곡 또는 재생목록 추가'),
-                      ),
-                      const Spacer(),
-                      IconButton(
-                        tooltip: '재생목록 삭제',
-                        onPressed: _busy ? null : () => _delete(list),
-                        icon: const Icon(Icons.delete_outline),
-                      ),
-                    ],
-                  ),
-                  for (final (i, t) in list.tracks.indexed)
-                    ListTile(
-                      contentPadding: EdgeInsets.zero,
-                      leading: Text('${i + 1}'),
-                      title: Text(
-                        t.title,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      subtitle: t.channel == null ? null : Text(t.channel!),
-                      onTap: () => music.playPlaylist(list, i),
-                      trailing: IconButton(
-                        tooltip: '곡 삭제',
-                        onPressed: _busy ? null : () => _delete(list, t),
-                        icon: const Icon(Icons.remove_circle_outline),
-                      ),
+              title: Text(list.name),
+              subtitle: Text('${list.tracks.length}곡'),
+              children: [
+                Row(
+                  children: [
+                    TextButton.icon(
+                      onPressed: list.tracks.isEmpty
+                          ? null
+                          : () => music.playPlaylist(list, 0, true),
+                      icon: const Icon(Icons.shuffle, size: 18),
+                      label: const Text('셔플 재생'),
                     ),
-                ],
-              ),
-          ],
-        ),
+                    TextButton.icon(
+                      onPressed: _busy ? null : () => _edit(list),
+                      icon: const Icon(Icons.add),
+                      label: const Text('곡 또는 재생목록 추가'),
+                    ),
+                    const Spacer(),
+                    IconButton(
+                      tooltip: '재생목록 삭제',
+                      onPressed: _busy ? null : () => _delete(list),
+                      icon: const Icon(Icons.delete_outline),
+                    ),
+                  ],
+                ),
+                for (final (i, t) in list.tracks.indexed)
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: Text('${i + 1}'),
+                    title: Text(
+                      t.title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    subtitle: t.channel == null ? null : Text(t.channel!),
+                    onTap: () => music.playPlaylist(list, i),
+                    trailing: IconButton(
+                      tooltip: '곡 삭제',
+                      onPressed: _busy ? null : () => _delete(list, t),
+                      icon: const Icon(Icons.remove_circle_outline),
+                    ),
+                  ),
+              ],
+            ),
+        ],
       ),
     );
   }

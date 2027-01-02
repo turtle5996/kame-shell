@@ -134,10 +134,10 @@ export function PlaylistPane() {
                   </form>
                   {!list.tracks.length && <p className="py-6 text-center text-muted">첫 곡을 추가해 보세요.</p>}
                   <ol className="divide-y divide-line overflow-y-auto">
-                    {list.tracks.map((track) => (
+                    {list.tracks.map((track, idx) => (
                       <li key={track.id} className="flex items-center gap-2 py-3">
                         <button type="button" className="p-1 text-shell hover:text-text" aria-label={`${track.title} 재생`}
-                          onClick={() => void live.playMusic(track.query)}>▶</button>
+                          onClick={() => live.playPlaylist(list.id, false, idx)}>▶</button>
                         <div className="min-w-0 flex-1">
                           <p className="truncate" title={track.title}>{track.title}</p>
                           {track.channel && <p className="truncate text-[11px] text-muted">{track.channel}</p>}

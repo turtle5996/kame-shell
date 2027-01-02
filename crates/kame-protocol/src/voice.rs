@@ -319,7 +319,7 @@ pub enum LiveClientMsg {
     #[serde(rename = "avatar_interaction")]
     AvatarInteraction { kind: String },
     Music {
-        /// `ended`, `next`, `pause`, `resume`, `stop`, `volume`, `autoplay`, or `play_playlist`.
+        /// `ended`, `next`, `pause`, `resume`, `stop`, `volume`, `autoplay`, `shuffle_queue`, or `play_playlist`.
         action: String,
         #[serde(default)]
         track_id: Option<String>,
@@ -327,6 +327,8 @@ pub enum LiveClientMsg {
         playlist_id: Option<String>,
         #[serde(default)]
         shuffle: Option<bool>,
+        #[serde(default)]
+        start_index: Option<usize>,
         #[serde(default)]
         volume: Option<f32>,
         #[serde(default)]
@@ -373,7 +375,7 @@ pub enum LiveServerMsg {
     FileAdded { file: LiveFileItem },
     /// Controls YouTube Music playback mixed on the client alongside live voice.
     Music {
-        /// `play`, `pause`, `resume`, `stop`, `autoplay` or `volume`.
+        /// `play`, `pause`, `resume`, `stop`, `autoplay`, `queue` or `volume`.
         action: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         track_id: Option<String>,
@@ -397,11 +399,23 @@ pub enum LiveServerMsg {
         queue_index: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         queue_len: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        queue_shuffled: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        queue_items: Option<Vec<MusicQueueEntry>>,
     },
     /// The call was ended cleanly (for example, the AI hung up when asked).
     Ended,
     /// The connection is closed afterwards if it cannot go on.
     Error { message: String },
+}
+
+/// Summary of one track in the active music playback queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MusicQueueEntry {
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
 }
 
 /// A dictated note or shared file in the Live Box.

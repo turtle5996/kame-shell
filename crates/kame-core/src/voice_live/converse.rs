@@ -728,7 +728,15 @@ impl Running {
 
 /// What the client's music controls ask for, if that makes sense now.
 fn playback_command(player: &music::Player, message: LiveClientMsg) -> Option<PlaybackCommand> {
-    let LiveClientMsg::Music { action, track_id, playlist_id, shuffle, volume, autoplay } = message
+    let LiveClientMsg::Music {
+        action,
+        track_id,
+        playlist_id,
+        shuffle,
+        start_index,
+        volume,
+        autoplay,
+    } = message
     else {
         return None;
     };
@@ -736,6 +744,7 @@ fn playback_command(player: &music::Player, message: LiveClientMsg) -> Option<Pl
         "ended" if player.ended(track_id.as_deref()) => PlaybackCommand::Next,
         "next" => PlaybackCommand::Next,
         "autoplay" => PlaybackCommand::Autoplay(autoplay?),
+        "shuffle_queue" => PlaybackCommand::ShuffleQueue,
         "pause" => PlaybackCommand::Pause,
         "resume" => PlaybackCommand::Resume,
         "stop" => PlaybackCommand::Stop,
@@ -743,6 +752,7 @@ fn playback_command(player: &music::Player, message: LiveClientMsg) -> Option<Pl
         "play_playlist" => PlaybackCommand::Playlist {
             key: playlist_id?,
             shuffle: shuffle.unwrap_or(false),
+            start_index: start_index.unwrap_or(0),
             by_id: true,
         },
         _ => return None,

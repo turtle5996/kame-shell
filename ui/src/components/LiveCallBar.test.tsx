@@ -30,6 +30,7 @@ function makeLive(more: Partial<LiveVoice> = {}): LiveVoice {
     nextMusic: vi.fn(),
     seekMusic: vi.fn(),
     playPlaylist: vi.fn(),
+    shuffleQueue: vi.fn(),
     active: true,
     reconnecting: false,
     backend: "gemini_live",
@@ -193,6 +194,7 @@ test("volume settings exclude the player and playlists during playback", async (
     music: {
       trackId: "t", title: "제목", channel: "가수", paused: false, url: "https://example.test/watch",
       playlistId: "a", playlistName: "목록 가", queueIndex: 0, queueLen: 2,
+      queueShuffled: false, queueItems: [{ title: "제목", channel: "가수" }, { title: "다음 곡" }],
     },
   });
   await openVolume(live);

@@ -5,6 +5,11 @@ import { createMusicPlayer } from "./musicPlayer";
 import { getPreferences, setPreferences, usePreferences } from "./preferences";
 import type { MusicPlaylistTrack, ResolvedMusicTrack } from "./types";
 
+interface QueueEntry {
+  title: string;
+  channel?: string | null;
+}
+
 interface LiveMusicState {
   trackId: string;
   title: string;
@@ -16,15 +21,23 @@ interface LiveMusicState {
   playlistName: string | null;
   queueIndex: number | null;
   queueLen: number | null;
+  queueShuffled: boolean;
+  queueItems: QueueEntry[];
 }
 
 type MusicCommand =
   | { action: "autoplay"; autoplay: boolean }
-  | { action: "pause" | "resume" | "stop" | "next" }
-  | { action: "play_playlist"; playlist_id: string; shuffle: boolean }
+  | { action: "pause" | "resume" | "stop" | "next" | "shuffle_queue" }
+  | { action: "play_playlist"; playlist_id: string; shuffle: boolean; start_index?: number }
   | { action: "ended"; track_id: string };
 
-type Queue = { playlistId: string; playlistName: string; tracks: MusicPlaylistTrack[]; index: number };
+type Queue = {
+  playlistId: string;
+  playlistName: string;
+  tracks: MusicPlaylistTrack[];
+  index: number;
+  shuffle: boolean;
+};
 type MusicEvent = Extract<LiveEvent, { type: "music" }>;
 
 function createController(
@@ -75,7 +88,17 @@ function createController(
     pendingStops = 0;
     if (source !== "live") return;
     source = "standalone";
-    if (current) show({ ...current, playlistId: null, playlistName: null, queueIndex: null, queueLen: null });
+    if (current) {
+      show({
+        ...current,
+        playlistId: null,
+        playlistName: null,
+        queueIndex: null,
+        queueLen: null,
+        queueShuffled: false,
+        queueItems: [],
+      });
+    }
   }
 
   // Create the audio context in a user gesture and keep it until provider teardown.
@@ -117,7 +140,12 @@ function createController(
       durationSecs: track.duration_secs ?? current?.durationSecs ?? null,
       paused: false, playlistId: event?.playlist_id ?? queue?.playlistId ?? null,
       playlistName: event?.playlist_name ?? queue?.playlistName ?? null,
-      queueIndex: event?.queue_index ?? queue?.index ?? null, queueLen: event?.queue_len ?? queue?.tracks.length ?? null,
+      queueIndex: event?.queue_index ?? queue?.index ?? null,
+      queueLen: event?.queue_len ?? queue?.tracks.length ?? null,
+      queueShuffled: event?.queue_shuffled ?? queue?.shuffle ?? false,
+      queueItems: event?.queue_items
+        ?? queue?.tracks.map((item) => ({ title: item.title, channel: item.channel ?? null }))
+        ?? [],
     });
     prepare().play(url.toString(), track.track_id, track.title);
   }
@@ -197,8 +225,13 @@ function createController(
     } else reset();
   }
 
-  function playPlaylist(playlistId: string, shuffle = false) {
-    if (send?.({ action: "play_playlist", playlist_id: playlistId, shuffle })) {
+  function playPlaylist(playlistId: string, shuffle = false, startIndex = 0) {
+    if (send?.({
+      action: "play_playlist",
+      playlist_id: playlistId,
+      shuffle,
+      ...(shuffle ? {} : { start_index: startIndex }),
+    })) {
       request++;
       setLoading(false);
       setError("");
@@ -210,15 +243,38 @@ function createController(
       const list = lists.find((item) => item.id === playlistId);
       if (!list?.tracks.length) throw new Error("재생할 곡이 없습니다.");
       const tracks = [...list.tracks];
+      let index = 0;
       if (shuffle) {
         for (let i = tracks.length - 1; i > 0; i--) {
           const j = Math.floor(Math.random() * (i + 1));
           [tracks[i], tracks[j]] = [tracks[j]!, tracks[i]!];
         }
+      } else {
+        index = Math.max(0, Math.min(startIndex, tracks.length - 1));
       }
-      queue = { playlistId, playlistName: list.name, tracks, index: 0 };
-      return api.resolveMusicTrack(tracks[0]!.query, target);
+      queue = { playlistId, playlistName: list.name, tracks, index, shuffle };
+      return api.resolveMusicTrack(tracks[index]!.query, target);
     });
+  }
+
+  function shuffleQueue() {
+    if (source === "live" && send?.({ action: "shuffle_queue" })) return;
+    if (!queue || !current) return;
+    const rest = queue.tracks.slice(queue.index + 1);
+    if (rest.length <= 1) return;
+    for (let i = rest.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [rest[i], rest[j]] = [rest[j]!, rest[i]!];
+    }
+    queue = { ...queue, tracks: [...queue.tracks.slice(0, queue.index + 1), ...rest], shuffle: true };
+    show({
+      ...current,
+      queueIndex: queue.index,
+      queueLen: queue.tracks.length,
+      queueShuffled: true,
+      queueItems: queue.tracks.map((item) => ({ title: item.title, channel: item.channel ?? null })),
+    });
+    prepareNext();
   }
 
   function control(action: "pause" | "resume" | "stop", remote = false) {
@@ -234,7 +290,7 @@ function createController(
   return {
     controls: {
       playMusic: (query: string) => load((target) => api.resolveMusicTrack(query, target)),
-      playPlaylist, nextMusic, seekMusic,
+      playPlaylist, shuffleQueue, nextMusic, seekMusic,
       stopMusic: () => control("stop"),
       pauseMusic: () => control("pause"),
       resumeMusic: () => control("resume"),
@@ -273,6 +329,16 @@ function createController(
         setPreferences({ liveMusicVolume: event.volume });
       } else if (event.action === "autoplay" && typeof event.autoplay === "boolean") {
         setPreferences({ liveMusicAutoplay: event.autoplay });
+      } else if (event.action === "queue" && current && event.queue_items) {
+        show({
+          ...current,
+          playlistId: event.playlist_id ?? current.playlistId,
+          playlistName: event.playlist_name ?? current.playlistName,
+          queueIndex: event.queue_index ?? current.queueIndex,
+          queueLen: event.queue_len ?? event.queue_items.length,
+          queueShuffled: event.queue_shuffled ?? current.queueShuffled,
+          queueItems: event.queue_items,
+        });
       } else if (event.action === "pause" || event.action === "resume" || event.action === "stop") {
         control(event.action, true);
       }

@@ -19,6 +19,7 @@ const musicServer = { url: "https://call.test", token: "test" };
 const music = {
   trackId: "t", title: "제목", channel: "가수", paused: false, url: "https://example.test/watch",
   playlistId: "b", playlistName: list.name, queueIndex: 0, queueLen: 2,
+  queueShuffled: false, queueItems: [{ title: "제목", channel: "가수" }, { title: "두번째" }],
 };
 let root: Root;
 let box: HTMLElement;
@@ -31,7 +32,7 @@ beforeEach(() => {
   document.body.append(box);
   root = createRoot(box);
   live = {
-    status: "live", musicServer, music, playMusic: vi.fn(async () => {}), playPlaylist: vi.fn(), pauseMusic: vi.fn(),
+    status: "live", musicServer, music, playMusic: vi.fn(async () => {}), playPlaylist: vi.fn(), shuffleQueue: vi.fn(), pauseMusic: vi.fn(),
     resumeMusic: vi.fn(), nextMusic: vi.fn(), stopMusic: vi.fn(),
   } as unknown as LiveVoice;
   vi.spyOn(api, "ownNode").mockRejectedValue(new Error());
@@ -72,7 +73,7 @@ test("PlaylistView edits tracks on the preferred server outside a call", async (
   await click("셔플 재생");
   expect(live.playPlaylist).toHaveBeenCalledWith("b", true);
   await click("노래 재생");
-  expect(live.playMusic).toHaveBeenCalledWith("url");
+  expect(live.playPlaylist).toHaveBeenCalledWith("b", false, 0);
   await type("바로 재생할 곡", "가수 신곡");
   await click("곡 바로 재생");
   expect(live.playMusic).toHaveBeenCalledWith("가수 신곡");

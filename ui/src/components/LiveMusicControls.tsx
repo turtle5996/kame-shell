@@ -18,6 +18,7 @@ export function LiveMusicControls({ live }: { live: LiveVoice }) {
   const { liveCallServer, liveMusicAutoplay, liveMusicVolume } = usePreferences();
   const server = musicServer ?? liveCallServer;
   const [picker, setPicker] = useState(false);
+  const [showQueue, setShowQueue] = useState(false);
   const [scrubSecs, setScrubSecs] = useState<number | null>(null);
   const [lists, setLists] = useState<MusicPlaylist[]>();
   const [name, setName] = useState("");
@@ -142,6 +143,28 @@ export function LiveMusicControls({ live }: { live: LiveVoice }) {
             </button>
             {(music.playlistId || liveMusicAutoplay) && <button type="button" className={MUSIC_BUTTON} onClick={live.nextMusic}>다음 곡</button>}
             <button type="button" className={MUSIC_BUTTON} onClick={live.stopMusic}>정지</button>
+            {music.queueItems.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  aria-pressed={music.queueShuffled}
+                  title="남은 대기열 셔플"
+                  className={`${MUSIC_BUTTON} ${music.queueShuffled ? "border-shell/40 bg-shell/10 text-shell" : ""}`}
+                  onClick={live.shuffleQueue}
+                >
+                  셔플
+                </button>
+                <button
+                  type="button"
+                  aria-expanded={showQueue}
+                  title="재생 순서 보기"
+                  className={`${MUSIC_BUTTON} ${showQueue ? "border-shell/40 bg-shell/10 text-shell" : ""}`}
+                  onClick={() => setShowQueue(!showQueue)}
+                >
+                  순서
+                </button>
+              </>
+            )}
             <button type="button" className={`${MUSIC_BUTTON} ml-auto text-shell`} disabled={busy}
               title="현재 곡을 재생목록에 추가"
               ref={toggle} aria-expanded={picker}
@@ -151,6 +174,42 @@ export function LiveMusicControls({ live }: { live: LiveVoice }) {
                 setPicker(!picker);
               }}>+ 재생목록</button>
           </div>
+          {music.queueItems.length > 0 && music.queueIndex != null && (
+            <div className="truncate text-[11px] text-muted">
+              {music.queueIndex + 1 < music.queueItems.length
+                ? `다음 곡: ${music.queueItems[music.queueIndex + 1]!.title}`
+                : liveMusicAutoplay
+                  ? "다음: 추천곡 자동재생"
+                  : "마지막 곡"}
+            </div>
+          )}
+          {showQueue && music.queueItems.length > 0 && (
+            <div className="max-h-40 space-y-0.5 overflow-y-auto rounded-lg border border-line bg-panel p-1.5">
+              {music.queueItems.map((item, idx) => {
+                const isCurrent = idx === music.queueIndex;
+                const isNext = music.queueIndex != null && idx === music.queueIndex + 1;
+                const isPast = music.queueIndex != null && idx < music.queueIndex;
+                return (
+                  <div
+                    key={`${idx}-${item.title}`}
+                    className={`flex items-center gap-2 rounded-md px-1.5 py-1 text-[11px] ${
+                      isCurrent ? "bg-shell/10 font-medium text-shell" : isPast ? "text-muted opacity-60" : ""
+                    }`}
+                  >
+                    <span className="w-4 shrink-0 text-right tabular-nums text-muted">{idx + 1}</span>
+                    <span className="min-w-0 flex-1 truncate" title={item.title}>{item.title}</span>
+                    {isCurrent && <span className="shrink-0 text-[10px]">재생 중</span>}
+                    {isNext && <span className="shrink-0 text-[10px] text-muted">다음</span>}
+                  </div>
+                );
+              })}
+              {liveMusicAutoplay && (
+                <div className="border-t border-line px-1.5 pt-1 text-[11px] text-muted">
+                  재생목록 종료 후 추천곡 자동재생
+                </div>
+              )}
+            </div>
+          )}
           {picker && (
             <div ref={container} className="space-y-1 rounded-lg border border-line bg-panel p-1.5">
               {!lists ? <p role="status">재생목록을 불러오는 중…</p> : (

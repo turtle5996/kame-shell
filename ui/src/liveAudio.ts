@@ -205,7 +205,7 @@ export type LiveEvent =
   /** Controls the separate stereo music stream. */
   | {
       type: "music";
-      action: "play" | "pause" | "resume" | "stop" | "volume" | "autoplay";
+      action: "play" | "pause" | "resume" | "stop" | "volume" | "autoplay" | "queue";
       autoplay?: boolean;
       track_id?: string;
       url?: string;
@@ -213,6 +213,8 @@ export type LiveEvent =
       playlist_name?: string;
       queue_index?: number;
       queue_len?: number;
+      queue_shuffled?: boolean;
+      queue_items?: Array<{ title: string; channel?: string | null }>;
       title?: string;
       channel?: string;
       duration_secs?: number;

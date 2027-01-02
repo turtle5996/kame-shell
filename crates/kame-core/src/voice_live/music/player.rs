@@ -8,7 +8,7 @@ use crate::{
     voice_live::dialect::ToolCall,
 };
 use futures::future::BoxFuture;
-use kame_protocol::LiveServerMsg;
+use kame_protocol::{LiveServerMsg, MusicQueueEntry};
 use serde_json::Value;
 use sqlx::SqlitePool;
 use std::{collections::VecDeque, sync::Arc, time::Duration};
@@ -18,28 +18,46 @@ use uuid::Uuid;
 const WARM_DELAY: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
+struct QueueTrack {
+    query: String,
+    title: String,
+    channel: Option<String>,
+}
+
+#[derive(Clone)]
 struct Queue {
     playlist_id: String,
     playlist_name: String,
-    items: Arc<[String]>,
+    items: Arc<[QueueTrack]>,
     index: usize,
     shuffle: bool,
 }
 
 impl Queue {
-    fn new(list: MusicPlaylist, shuffle: bool) -> Result<Self> {
-        let mut items: Vec<_> = list.tracks.into_iter().map(|track| track.query).collect();
+    fn new(list: MusicPlaylist, shuffle: bool, start_index: usize) -> Result<Self> {
+        let mut items: Vec<_> = list
+            .tracks
+            .into_iter()
+            .map(|track| QueueTrack {
+                query: track.query,
+                title: track.title,
+                channel: track.channel,
+            })
+            .collect();
         if items.is_empty() {
             return Err(AppError::bad_request("재생목록이 비어 있습니다."));
         }
-        if shuffle {
+        let index = if shuffle {
             items.sort_by_cached_key(|_| Uuid::new_v4());
-        }
+            0
+        } else {
+            start_index.min(items.len() - 1)
+        };
         Ok(Self {
             playlist_id: list.id,
             playlist_name: list.name,
             items: items.into(),
-            index: 0,
+            index,
             shuffle,
         })
     }
@@ -47,6 +65,25 @@ impl Queue {
     fn next(&self) -> Option<Self> {
         let index = self.index + 1;
         (index < self.items.len()).then(|| Self { index, ..self.clone() })
+    }
+
+    fn shuffle_remaining(&mut self) -> bool {
+        let rest_start = self.index + 1;
+        if rest_start >= self.items.len() {
+            return false;
+        }
+        let mut items: Vec<_> = self.items.iter().cloned().collect();
+        items[rest_start..].sort_by_cached_key(|_| Uuid::new_v4());
+        self.items = items.into();
+        self.shuffle = true;
+        true
+    }
+
+    fn entries(&self) -> Vec<MusicQueueEntry> {
+        self.items
+            .iter()
+            .map(|item| MusicQueueEntry { title: item.title.clone(), channel: item.channel.clone() })
+            .collect()
     }
 }
 
@@ -75,7 +112,8 @@ pub(in crate::voice_live) struct Player {
 
 pub(in crate::voice_live) enum Command {
     Play(String),
-    Playlist { key: String, shuffle: bool, by_id: bool },
+    Playlist { key: String, shuffle: bool, start_index: usize, by_id: bool },
+    ShuffleQueue,
     Next,
     Pause,
     Resume,
@@ -94,6 +132,7 @@ impl Command {
                 shuffle: args["shuffle"]
                     .as_bool()
                     .unwrap_or_else(|| text("shuffle").eq_ignore_ascii_case("true")),
+                start_index: 0,
                 by_id: false,
             }),
             "next" => Ok(Self::Next),
@@ -145,6 +184,8 @@ fn control(
             playlist_name: None,
             queue_index: None,
             queue_len: None,
+            queue_shuffled: None,
+            queue_items: None,
         },
         text: text.into(),
         summary: summary.into(),
@@ -178,14 +219,17 @@ impl Player {
         call: Option<ToolCall>,
         cancel: impl FnOnce(ToolCall),
     ) -> Option<Applied> {
-        if !matches!(command, Command::Volume(_) | Command::Resume | Command::Autoplay(_)) {
+        if !matches!(
+            command,
+            Command::Volume(_) | Command::Resume | Command::Autoplay(_) | Command::ShuffleQueue
+        ) {
             if let Some(old) = self.cancel() {
                 cancel(old);
             }
         }
         let search: Search = match command {
             Command::Play(query) => Box::pin(resolve(query, None)),
-            Command::Playlist { key, shuffle, by_id } => {
+            Command::Playlist { key, shuffle, start_index, by_id } => {
                 let db = db.clone();
                 Box::pin(async move {
                     let list = if by_id {
@@ -196,13 +240,49 @@ impl Player {
                     } else {
                         playlists::find(&db, &key).await?
                     };
-                    let queue = Queue::new(list, shuffle)?;
-                    resolve(queue.items[0].clone(), Some(queue)).await
+                    let queue = Queue::new(list, shuffle, start_index)?;
+                    let query = queue.items[queue.index].query.clone();
+                    resolve(query, Some(queue)).await
                 })
+            }
+            Command::ShuffleQueue => {
+                let Some(queue) = self.queue.as_mut() else {
+                    return Some(control(
+                        "queue",
+                        None,
+                        None,
+                        "셔플할 재생목록이 없습니다.",
+                        "대기열 없음",
+                    ));
+                };
+                queue.shuffle_remaining();
+                let message = LiveServerMsg::Music {
+                    action: "queue".into(),
+                    track_id: None,
+                    title: None,
+                    channel: None,
+                    duration_secs: None,
+                    url: None,
+                    volume: None,
+                    autoplay: None,
+                    playlist_id: Some(queue.playlist_id.clone()),
+                    playlist_name: Some(queue.playlist_name.clone()),
+                    queue_index: Some(queue.index),
+                    queue_len: Some(queue.items.len()),
+                    queue_shuffled: Some(queue.shuffle),
+                    queue_items: Some(queue.entries()),
+                };
+                self.warm_next();
+                return Some(Applied {
+                    message,
+                    text: "남은 재생목록 순서를 섞었습니다.".into(),
+                    summary: "대기열 셔플".into(),
+                });
             }
             Command::Next => {
                 if let Some(queue) = self.queue.as_ref().and_then(Queue::next) {
-                    Box::pin(resolve(queue.items[queue.index].clone(), Some(queue)))
+                    let query = queue.items[queue.index].query.clone();
+                    Box::pin(resolve(query, Some(queue)))
                 } else if let Some(find) = self.recommend() {
                     Box::pin(async move {
                         let track = find.await?;
@@ -282,7 +362,7 @@ impl Player {
         }
         let find = match self.queue.as_ref().and_then(Queue::next) {
             Some(queue) => {
-                let query = queue.items[queue.index].clone();
+                let query = queue.items[queue.index].query.clone();
                 Box::pin(async move { resolve_and_register(&query).await })
             }
             None => match self.recommend() {
@@ -342,6 +422,8 @@ impl Player {
                 playlist_name: queue.map(|q| q.playlist_name.clone()),
                 queue_index: queue.map(|q| q.index),
                 queue_len: queue.map(|q| q.items.len()),
+                queue_shuffled: queue.map(|q| q.shuffle),
+                queue_items: queue.map(Queue::entries),
             },
             text: format!(
                 "'{label}' {mode}을 요청했습니다. 실제 재생 중 오류가 나면 화면에 표시됩니다."
@@ -472,5 +554,43 @@ mod tests {
             assert!(matches!(command, Command::Autoplay(enabled) if enabled == expected));
         }
         assert!(Command::tool("autoplay", &json!({})).is_err());
+    }
+
+    #[tokio::test]
+    async fn playlist_start_index_and_shuffle_queue_keep_current_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::open(&dir.path().join("music.db")).await.unwrap();
+        let list = json!({"playlist":"Order"});
+        playlists::edit(&db, "playlist_create", &list, None).await.unwrap();
+        for title in ["A", "B", "C", "D"] {
+            let meta = json!({"title": title});
+            let input = json!({"playlist":"Order", "query":format!("fixture:{meta}")});
+            playlists::edit(&db, "playlist_add", &input, None).await.unwrap();
+        }
+        let mut player = Player::default();
+        let start = Command::Playlist {
+            key: "Order".into(),
+            shuffle: false,
+            start_index: 1,
+            by_id: false,
+        };
+        let msg = play_next(&mut player, &db, start).await.unwrap();
+        assert_eq!(msg["title"], "B");
+        assert_eq!(msg["queue_index"], 1);
+        assert_eq!(msg["queue_len"], 4);
+        assert_eq!(msg["queue_shuffled"], false);
+        assert_eq!(msg["queue_items"].as_array().unwrap().len(), 4);
+
+        let shuffled = player.apply(&db, Command::ShuffleQueue, None, |_| unreachable!()).unwrap();
+        let shuffled_msg = serde_json::to_value(shuffled.message).unwrap();
+        assert_eq!(shuffled_msg["action"], "queue");
+        assert_eq!(shuffled_msg["queue_index"], 1);
+        assert_eq!(shuffled_msg["queue_shuffled"], true);
+        let items = shuffled_msg["queue_items"].as_array().unwrap();
+        assert_eq!(items[0]["title"], "A");
+        assert_eq!(items[1]["title"], "B");
+        let mut rest: Vec<_> = items[2..].iter().map(|i| i["title"].as_str().unwrap()).collect();
+        rest.sort();
+        assert_eq!(rest, ["C", "D"]);
     }
 }
