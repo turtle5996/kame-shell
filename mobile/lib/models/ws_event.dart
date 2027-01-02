@@ -19,6 +19,9 @@ class WsEvent {
 
   Map<String, dynamic> toJson() => {'type': type, 'data': data};
 
+  ComputerStatusEvent? get asComputerStatus =>
+      type == 'computer.status' ? ComputerStatusEvent.fromJson(data) : null;
+
   Node? get asNode => type == 'node.status' ? Node.fromJson(data) : null;
 
   String? get deletedNodeId =>

@@ -23,7 +23,7 @@ use crate::{
 use automations::{create_automation, delete_automation, list_automations};
 use delegate::computer_task;
 use files::live_file;
-use kame_protocol::{ClientEvent, ComputerControl, CreateProject, SpawnWorkerRequest};
+use kame_protocol::{ClientEvent, ComputerControl, CreateProject, SpawnWorkerRequest, SteerKind};
 use lookup::default_node;
 use report::describe_worker;
 use search::web_search;
@@ -188,11 +188,22 @@ pub(super) async fn run_tool(
             Ok(summary)
         }
         COMPUTER_CONTROL => {
-            let control = match call.required("action")?.as_str() {
-                "steer" => ComputerControl::Steer { instruction: call.required("instruction")? },
+            let mut control = match call.required("action")?.as_str() {
+                "steer" => {
+                    let kind = call
+                        .optional("kind")
+                        .map(|kind| serde_json::from_value::<SteerKind>(Value::String(kind)))
+                        .transpose()
+                        .map_err(|_| AppError::bad_request("invalid steering kind"))?;
+                    ComputerControl::Steer {
+                        kind,
+                        approval_id: call.optional("approval_id"),
+                        instruction: call.optional("instruction").unwrap_or_default(),
+                    }
+                }
                 "abort" => ComputerControl::Abort,
-                "approve" => ComputerControl::Approve,
-                "reject" => ComputerControl::Reject,
+                "approve" => ComputerControl::Approve { approval_id: call.optional("approval_id") },
+                "reject" => ComputerControl::Reject { approval_id: call.optional("approval_id") },
                 _ => {
                     return Err(AppError::bad_request(
                         "action must be one of: steer, abort, approve, reject",
@@ -207,7 +218,45 @@ pub(super) async fn run_tool(
                     node.clone_from(only);
                 }
             }
-            core.computer_sessions.control(core, &node, control).map(str::to_owned)
+            match &mut control {
+                ComputerControl::Approve { approval_id }
+                | ComputerControl::Reject { approval_id }
+                | ComputerControl::Steer {
+                    kind: Some(SteerKind::Approve | SteerKind::Deny),
+                    approval_id,
+                    ..
+                } => {
+                    let expired = || AppError::conflict("확인 요청 후 사용자의 답변이 필요합니다.");
+                    let (id, created, _) =
+                        core.computer_sessions.pending(&node).ok_or_else(expired)?;
+                    if ctx.last_user.is_none_or(|heard| heard <= created)
+                        || approval_id.as_ref().is_some_and(|given| given != &id)
+                    {
+                        return Err(expired());
+                    }
+                    *approval_id = Some(id);
+                }
+                _ => {}
+            }
+            let mut completion = None;
+            let message = core.computer_sessions.control_with_completion(
+                core,
+                &node,
+                control,
+                &mut completion,
+            )?;
+            let Some(done) = completion else { return Ok(message.into()) };
+            let (summary, shot) = done
+                .await
+                .map_err(|_| AppError::conflict("승인된 작업의 결과를 확인하지 못했습니다."))??;
+            if let Some(shot) = shot {
+                ctx.pending_images.lock().unwrap().push(super::PendingLiveImage {
+                    mime_type: shot.mime_type,
+                    data: shot.data_base64,
+                    name: Some("screen".into()),
+                });
+            }
+            Ok(summary)
         }
         COMPUTER_TASK => {
             computer_task(

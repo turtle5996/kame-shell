@@ -8,6 +8,14 @@ import 'package:kame_mobile/services/kame_api.dart';
 /// The live box in memory, for the API fakes of the tests.
 mixin FakeLiveFiles implements KameApi {
   @override
+  Future<void> controlComputer(
+    String nodeId, {
+    required String action,
+    String? approvalId,
+    String? instruction,
+  }) async {}
+
+  @override
   Future<AndroidUpdateInfo?> getLatestAndroidUpdate() async => null;
 
   @override

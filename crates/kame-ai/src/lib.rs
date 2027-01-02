@@ -1,7 +1,7 @@
 //! Unified AI execution layer: every backend is an [`AiProvider`].
 
 mod api;
-mod cli;
+pub mod cli;
 mod http;
 mod local;
 mod models;

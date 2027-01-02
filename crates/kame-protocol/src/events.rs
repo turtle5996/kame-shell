@@ -122,6 +122,12 @@ pub enum ClientEvent {
         highlight_label: Option<String>,
         /// What the user is asked to approve while `confirming`.
         confirm_prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        epoch: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval_id: Option<String>,
     },
 }
 

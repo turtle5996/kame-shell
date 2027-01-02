@@ -9,8 +9,15 @@ import { Card, Empty, FIELD, Guide, Row, Segmented, Switch } from "./SettingsPar
 
 const SHAPE_LABELS: Record<PointerShape, string> = { arrow: "화살표", clover: "클로버", dot: "점" };
 
+const AUTO_AI = "fast_cli";
+// Also the fallback order when the server's primary AI is not a supported CLI.
+const FAST_CLIS = [
+  { id: "fast_codex", provider: "codex-cli", name: "Codex" },
+  { id: "fast_claude", provider: "claude-cli", name: "Claude" },
+  { id: "fast_agy", provider: "agy-cli", name: "Antigravity" },
+];
 const DIRECT_AI = "gemini_flash_direct";
-const DIRECT_LABEL = "Gemini Flash 직접 실행 (초고속 · API)";
+const DIRECT_LABEL = "Gemini Flash 직접 실행 (API 키 필요)";
 const DIRECT_DEFAULT_MODEL = "gemini-3.5-flash-lite";
 const DIRECT_MODELS = [DIRECT_DEFAULT_MODEL, "gemini-2.5-flash"];
 const EFFORT_OPTIONS: [string, string][] = [
@@ -20,6 +27,7 @@ const EFFORT_OPTIONS: [string, string][] = [
   ["high", "높음"],
   ["max", "최대"],
 ];
+const FAST_EFFORT_OPTIONS: [string, string][] = [["", "기본(낮음)"], ...EFFORT_OPTIONS.slice(1)];
 
 interface Props {
   nodes: Node[];
@@ -39,6 +47,7 @@ export function ComputerUseSettings({ nodes, profiles, online, active, onCompute
   const [testError, setTestError] = useState("");
 
   const [models, setModels] = useState<string[]>([]);
+  const [detectedProvider, setDetectedProvider] = useState("");
   const [loadingModels, setLoadingModels] = useState(false);
   const [modelsFailed, setModelsFailed] = useState(false);
   const modelReq = useRef(0);
@@ -136,42 +145,56 @@ export function ComputerUseSettings({ nodes, profiles, online, active, onCompute
     () => nodes.find((n) => n.is_main_host) ?? machines.find((n) => n.mode !== "offline") ?? nodes[0],
     [nodes, machines],
   );
-  const targetNode = selected ?? mainNode;
-
+  const server = selected ?? nodes.find((n) => n.mode === "hub") ?? mainNode;
   const savedAi = activeConfig?.live_computer_use_ai ?? "";
+  const direct = savedAi === DIRECT_AI;
+  const auto = !savedAi || savedAi === AUTO_AI;
+  const fixedCli = FAST_CLIS.find((cli) => cli.id === savedAi);
+  const fast = auto || !!fixedCli;
   const selectedProfile = useMemo(() => {
-    if (savedAi) {
-      const lower = savedAi.toLowerCase();
-      return (
-        profiles.find((p) => p.id === savedAi || p.name.toLowerCase() === lower) ??
-        profiles.find((p) => p.provider.toLowerCase().includes(lower)) ??
-        null
-      );
-    }
-    if (targetNode?.primary_ai_profile_id) {
-      return profiles.find((p) => p.id === targetNode.primary_ai_profile_id) ?? null;
-    }
-    return null;
-  }, [savedAi, profiles, targetNode]);
+    if (fast || direct) return null;
+    const lower = savedAi.toLowerCase();
+    return (
+      profiles.find((p) => p.id === savedAi || p.name.toLowerCase() === lower) ??
+      profiles.find((p) => p.provider.toLowerCase().includes(lower)) ??
+      null
+    );
+  }, [savedAi, profiles, fast, direct]);
 
-  const modelNodeId =
-    selectedProfile?.default_node_id && nodes.some((n) => n.id === selectedProfile.default_node_id)
-      ? selectedProfile.default_node_id
-      : targetNode?.id;
+  const primary = auto ? profiles.find((p) => p.id === server?.primary_ai_profile_id) : undefined;
+  const primaryCli = FAST_CLIS.find((cli) => cli.provider === primary?.provider);
+  const knownProvider = fixedCli?.provider ?? selectedProfile?.provider;
+  const profileNodeId = selectedProfile?.default_node_id;
+  const modelNodeId = fast
+    ? server?.id
+    : profileNodeId && nodes.some((n) => n.id === profileNodeId)
+      ? profileNodeId
+      : (selected ?? mainNode)?.id;
+  const ready = online && !!activeConfig;
 
   const loadModels = useCallback(async () => {
-    if (!online || !modelNodeId || !selectedProfile?.provider) {
-      modelReq.current++;
+    const id = ++modelReq.current;
+    setModels([]);
+    setDetectedProvider("");
+    setModelsFailed(false);
+    if (!ready || !modelNodeId || (!auto && !knownProvider)) {
       setLoadingModels(false);
-      setModels([]);
-      setModelsFailed(false);
       return;
     }
-    const id = ++modelReq.current;
     setLoadingModels(true);
-    setModelsFailed(false);
     try {
-      const res = await api.listProviderModels(modelNodeId, selectedProfile.provider);
+      let provider = knownProvider;
+      if (!provider) {
+        const installed = await api.providers(modelNodeId);
+        if (id !== modelReq.current) return;
+        const order = primaryCli ? [primaryCli, ...FAST_CLIS] : FAST_CLIS;
+        provider = order.find((cli) =>
+          installed.some((p) => p.provider === cli.provider && (p.configured || (!p.cli_path && p.detected_binary))),
+        )?.provider;
+        if (!provider) return;
+        setDetectedProvider(provider);
+      }
+      const res = await api.listProviderModels(modelNodeId, provider);
       if (id !== modelReq.current) return;
       setModels(res.models ?? []);
     } catch {
@@ -181,7 +204,7 @@ export function ComputerUseSettings({ nodes, profiles, online, active, onCompute
     } finally {
       if (id === modelReq.current) setLoadingModels(false);
     }
-  }, [online, modelNodeId, selectedProfile?.provider]);
+  }, [ready, modelNodeId, auto, knownProvider, primaryCli]);
 
   useEffect(() => {
     if (!active) return;
@@ -192,10 +215,9 @@ export function ComputerUseSettings({ nodes, profiles, online, active, onCompute
     };
   }, [active, loadModels]);
 
-  const provider = selectedProfile?.provider ?? "";
+  const provider = knownProvider ?? (auto ? detectedProvider : "");
   const savedModel = activeConfig?.live_computer_use_model ?? "";
   const currentModel = savedModel && provider ? baseModel(provider, savedModel) : savedModel;
-  const direct = savedAi === DIRECT_AI;
   const entries = useMemo(() => {
     if (direct) {
       return [...new Set([...DIRECT_MODELS, ...(currentModel ? [currentModel] : [])])].map((id) => ({
@@ -212,18 +234,19 @@ export function ComputerUseSettings({ nodes, profiles, online, active, onCompute
   const older = entries.filter((e) => e.older);
   const modelKnown = !currentModel || entries.some((e) => e.id === currentModel);
 
-  const aiKnown = !savedAi || direct || profiles.some((p) => p.id === savedAi);
-  const disabled = !online || !activeConfig || saving;
+  const aiKnown = fast || direct || profiles.some((p) => p.id === savedAi);
+  const disabled = !ready || saving;
 
-  const modelHint = direct
-    ? "설정 → 음성에 저장한 Gemini API 키로 직접 호출합니다."
-    : modelsFailed
-    ? "CLI에서 모델 목록을 불러오지 못했습니다. 새로고침을 눌러 다시 시도하세요."
-    : selectedProfile
-      ? !savedAi && !selected
-        ? `${targetNode?.name ?? "메인 호스트"}의 기본 AI(${selectedProfile.name}) 기준 목록입니다. 실행 시 각 노드의 기본 AI를 따릅니다.`
-        : `${selectedProfile.name} CLI에서 불러온 모델 목록입니다.`
-      : "AI를 선택하거나 기본 AI가 지정되어 있으면 모델 목록을 불러옵니다.";
+  const cliName = selectedProfile?.name ?? FAST_CLIS.find((cli) => cli.provider === provider)?.name;
+  let modelHint = "AI를 선택하면 모델 목록을 불러옵니다.";
+  if (direct) modelHint = "설정 → 음성에 저장한 Gemini API 키로 직접 호출합니다.";
+  else if (modelsFailed) modelHint = "CLI에서 모델 목록을 불러오지 못했습니다. 새로고침을 눌러 다시 시도하세요.";
+  else if (cliName) modelHint = `${cliName} CLI에서 불러온 모델 목록입니다.`;
+  else if (auto) modelHint = loadingModels || !ready
+    ? "설치된 CLI를 확인합니다."
+    : savedAi === AUTO_AI
+      ? "설치된 CLI가 없어 빠른 실행을 시작할 수 없습니다."
+      : "설치된 CLI가 없어 일반 채팅으로 실행합니다.";
 
   return (
     <>
@@ -330,7 +353,14 @@ export function ComputerUseSettings({ nodes, profiles, online, active, onCompute
           <Empty>{online ? "불러오는 중…" : "서버에 연결되면 표시됩니다."}</Empty>
         ) : (
           <>
-            <Row title="실행 AI" hint="비워 두면 작업할 노드의 기본 AI를 사용합니다.">
+            <Row
+              title="실행 AI"
+              hint={!savedAi
+                ? "프로젝트가 열려 있으면 일반 채팅을 사용하고, 그 외에는 빠른 CLI를 먼저 시도합니다."
+                : auto
+                ? `프로젝트에서도 빠른 CLI 자동은 ${selected?.name ?? "허브"}의 기본 AI를 우선 사용합니다. 지원하지 않는 AI이면 설치된 Codex, Claude, Antigravity 순으로 선택합니다.`
+                : "프로젝트에서도 빠른 실행은 서버에 설치된 CLI를 사용합니다. Gemini Flash 직접 실행에는 API 키가 필요합니다."}
+            >
               <select
                 aria-label="컴퓨터 유즈 실행 AI"
                 value={savedAi}
@@ -338,9 +368,13 @@ export function ComputerUseSettings({ nodes, profiles, online, active, onCompute
                 onChange={(e) =>
                   void update({ live_computer_use_ai: e.target.value, live_computer_use_model: "" })
                 }
-                className={`${FIELD} max-w-64`}
+                className={`${FIELD} max-w-80`}
               >
-                <option value="">현재 노드의 기본 AI</option>
+                <option value="">노드 기본 AI (GUI는 빠른 CLI 자동)</option>
+                <option value={AUTO_AI}>빠른 CLI 자동 (API 키 없음 · 추천)</option>
+                {FAST_CLIS.map((cli) => (
+                  <option key={cli.id} value={cli.id}>{cli.name} 빠른 실행 (API 키 없음)</option>
+                ))}
                 <option value={DIRECT_AI}>{DIRECT_LABEL}</option>
                 {profiles.map((profile) => (
                   <option key={profile.id} value={profile.id}>
@@ -356,7 +390,7 @@ export function ComputerUseSettings({ nodes, profiles, online, active, onCompute
                 <select
                   aria-label="컴퓨터 유즈 모델"
                   value={currentModel}
-                  disabled={disabled || (!direct && !selectedProfile && !currentModel)}
+                  disabled={disabled || (!direct && !provider && !currentModel)}
                   onChange={(e) => void update({ live_computer_use_model: e.target.value })}
                   className={`${FIELD} max-w-64`}
                 >
@@ -381,7 +415,7 @@ export function ComputerUseSettings({ nodes, profiles, online, active, onCompute
                 {!direct && <button
                   type="button"
                   onClick={() => void loadModels()}
-                  disabled={loadingModels || !online || !selectedProfile}
+                  disabled={loadingModels || !ready || (!auto && !provider)}
                   aria-label="모델 목록 새로고침"
                   title="모델 목록 새로고침"
                   className="grid size-8 shrink-0 place-items-center rounded-md border border-line text-muted hover:bg-raised hover:text-text disabled:opacity-50"
@@ -397,7 +431,7 @@ export function ComputerUseSettings({ nodes, profiles, online, active, onCompute
               <Segmented
                 label="컴퓨터 유즈 추론 강도"
                 value={activeConfig?.live_computer_use_effort ?? ""}
-                options={EFFORT_OPTIONS}
+                options={fast ? FAST_EFFORT_OPTIONS : EFFORT_OPTIONS}
                 disabled={disabled || direct}
                 onChange={(effort) => void update({ live_computer_use_effort: effort })}
               />

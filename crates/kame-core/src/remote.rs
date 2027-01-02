@@ -169,7 +169,52 @@ impl Remote {
         self.send(request).await
     }
 
-    /// Sends a [`Self::request`] and returns the JSON it is answered with.
+    /// Only a missing endpoint permits a retry via the legacy protocol.
+    pub(crate) async fn probe_computer(&self, request: RequestBuilder) -> Result<Option<Value>> {
+        match self.fetch_inner(request, MAX_RESPONSE, true).await {
+            Ok((_, bytes)) => {
+                serde_json::from_slice(&bytes).map(Some).map_err(|_| self.unrecognized())
+            }
+            Err(e)
+                if matches!(e.status, StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Retry only against the same v2 endpoint. Once delivery is uncertain,
+    /// even a missing route on the second attempt must never trigger v1 input.
+    pub(crate) async fn send_act(
+        &self,
+        path: &str,
+        req: &kame_protocol::ComputerActRequest,
+        timeout: Duration,
+    ) -> Result<Option<kame_protocol::ComputerActResponse>> {
+        let attempt = || async {
+            let request = self.request(Method::POST, path).json(req).timeout(timeout);
+            let Some(value) = self.probe_computer(request).await? else { return Ok(None) };
+            let reply: kame_protocol::ComputerActResponse = self.decode(value)?;
+            if reply.seq != req.seq {
+                return Err(self.unrecognized());
+            }
+            Ok(Some(reply))
+        };
+        match attempt().await {
+            Err(error)
+                if error.status.is_server_error()
+                    || error.status == StatusCode::REQUEST_TIMEOUT =>
+            {
+                match attempt().await {
+                    Ok(Some(reply)) => Ok(Some(reply)),
+                    _ => Err(error),
+                }
+            }
+            result => result,
+        }
+    }
+
     pub async fn send(&self, request: RequestBuilder) -> Result<Value> {
         let (_, bytes) = self.fetch(request, MAX_RESPONSE).await?;
         serde_json::from_slice(&bytes).map_err(|_| self.unrecognized())
@@ -180,6 +225,15 @@ impl Remote {
         &self,
         request: RequestBuilder,
         limit: usize,
+    ) -> Result<(HeaderMap, Vec<u8>)> {
+        self.fetch_inner(request, limit, false).await
+    }
+
+    async fn fetch_inner(
+        &self,
+        request: RequestBuilder,
+        limit: usize,
+        probe: bool,
     ) -> Result<(HeaderMap, Vec<u8>)> {
         let unreachable = |error: reqwest::Error| {
             let reason = if error.is_timeout() { "응답 시간 초과" } else { "연결 실패" };
@@ -193,6 +247,9 @@ impl Remote {
         };
         let mut response = request.send().await.map_err(unreachable)?;
         let status = response.status();
+        if probe && matches!(status, StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED) {
+            return Err(AppError::new(status, "지원하지 않는 컴퓨터 제어 경로입니다."));
+        }
         if status == StatusCode::UNAUTHORIZED {
             return Err(self.unauthorized());
         }
@@ -342,4 +399,81 @@ pub(crate) async fn of(core: &Core, node_id: &str) -> Result<Option<Remote>> {
         return Ok(None);
     }
     Remote::open(core, &node).await?.require_token().map(Some)
+}
+
+#[cfg(test)]
+mod computer_tests {
+    use super::*;
+    use axum::{routing::post, Router};
+
+    #[tokio::test]
+    async fn ambiguous_act_reuses_the_exact_request_once_and_never_downgrades() {
+        use axum::{response::IntoResponse, Json};
+        use serde_json::json;
+        for mode in ["timeout", "502", "missing", "unknown"] {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let first = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let app = Router::new().route(
+                "/api/v1/act",
+                post(move |Json(body): Json<Value>| {
+                    let initial = first.swap(false, std::sync::atomic::Ordering::SeqCst);
+                    tx.send(body).unwrap();
+                    async move {
+                        if initial && mode == "timeout" {
+                            std::future::pending::<()>().await;
+                        }
+                        if initial || mode == "unknown" {
+                            StatusCode::BAD_GATEWAY.into_response()
+                        } else if mode == "missing" {
+                            StatusCode::NOT_FOUND.into_response()
+                        } else {
+                            Json(json!({"seq":42,"status":"canceled"})).into_response()
+                        }
+                    }
+                }),
+            );
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            let remote =
+                Remote::connect("test".into(), "test".into(), &format!("http://{address}"), None)
+                    .unwrap();
+            let req = serde_json::from_value(json!({
+                "task_id":"owner","epoch":3,"seq":42,"approval_id":"once","target_label":"delete",
+                "action":{"type":"click","x":5,"y":2}
+            }))
+            .unwrap();
+            let result = remote.send_act("/act", &req, Duration::from_millis(300)).await;
+            if matches!(mode, "missing" | "unknown") {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(
+                    result.unwrap().unwrap().status,
+                    kame_protocol::ComputerActStatus::Canceled
+                );
+            }
+            for _ in 0..2 {
+                assert_eq!(rx.try_recv().unwrap(), serde_json::to_value(&req).unwrap());
+            }
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn computer_use_fallback_only_for_missing_routes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/api/v1/old", axum::routing::get(|| async {}))
+            .route("/api/v1/denied", post(|| async { StatusCode::FORBIDDEN }))
+            .route("/api/v1/failed", post(|| async { StatusCode::BAD_GATEWAY }));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let remote =
+            Remote::connect("test".into(), "test".into(), &format!("http://{address}"), None)
+                .unwrap();
+        for path in ["/missing", "/old", "/denied", "/failed"] {
+            let result = remote.probe_computer(remote.request(Method::POST, path)).await;
+            assert_eq!(matches!(result, Ok(None)), matches!(path, "/missing" | "/old"), "{path}");
+        }
+    }
 }

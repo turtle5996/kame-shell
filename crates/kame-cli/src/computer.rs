@@ -13,6 +13,53 @@ use std::{
 
 #[derive(Debug, PartialEq, Subcommand)]
 pub enum Computer {
+    /// Inspect the active window and list short-lived element IDs.
+    Observe {
+        #[arg(long)]
+        screenshot: bool,
+        #[arg(long)]
+        ocr: bool,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Submit a JSON computer action. Wait for approval on desktop or mobile when required.
+    Act {
+        #[arg(value_parser=parse_action)]
+        action: ComputerUseAction,
+    },
+    Invoke {
+        element_id: String,
+    },
+    SetValue {
+        element_id: String,
+        #[arg(allow_hyphen_values = true)]
+        value: String,
+    },
+    DoubleClick {
+        #[arg(allow_negative_numbers = true)]
+        x: i32,
+        #[arg(allow_negative_numbers = true)]
+        y: i32,
+    },
+    RightClick {
+        #[arg(allow_negative_numbers = true)]
+        x: i32,
+        #[arg(allow_negative_numbers = true)]
+        y: i32,
+    },
+    Scroll {
+        #[arg(allow_negative_numbers = true)]
+        x: i32,
+        #[arg(allow_negative_numbers = true)]
+        y: i32,
+        #[arg(allow_negative_numbers = true)]
+        delta_x: i32,
+        #[arg(allow_negative_numbers = true)]
+        delta_y: i32,
+    },
+    Open {
+        target: String,
+    },
     /// Save a PNG of the main display and print its path.
     Screenshot {
         /// Where to save it, instead of a new file in the temporary directory.
@@ -40,10 +87,51 @@ pub enum Computer {
     },
 }
 
+fn parse_action(raw: &str) -> Result<ComputerUseAction, String> {
+    serde_json::from_str(raw).map_err(|e| e.to_string())
+}
+
+fn element_row(e: &kame_protocol::UiElement) -> String {
+    format!(
+        "[{}] {} {:?} {},{} {}x{} {}{}{}{}",
+        e.id,
+        e.role.replace(char::is_control, " "),
+        e.label,
+        e.x,
+        e.y,
+        e.width,
+        e.height,
+        e.source,
+        if e.enabled { "" } else { " disabled" },
+        if e.focused { " focused" } else { "" },
+        e.value.as_ref().map(|value| format!(" value={value:?}")).unwrap_or_default()
+    )
+}
+
 impl Computer {
     /// The request to send, and where a screenshot goes.
     fn into_action(self) -> (ComputerUseAction, Option<PathBuf>) {
         let action = match self {
+            Self::Observe { screenshot, ocr, out } => {
+                return (
+                    ComputerUseAction::Observe {
+                        include_screenshot: screenshot || out.is_some(),
+                        include_ocr: ocr,
+                    },
+                    out,
+                )
+            }
+            Self::Act { action, .. } => action,
+            Self::Invoke { element_id } => ComputerUseAction::InvokeElement { element_id },
+            Self::SetValue { element_id, value } => {
+                ComputerUseAction::SetElementValue { element_id, value }
+            }
+            Self::Open { target } => ComputerUseAction::Open { target },
+            Self::DoubleClick { x, y } => ComputerUseAction::DoubleClick { x, y },
+            Self::RightClick { x, y } => ComputerUseAction::RightClick { x, y },
+            Self::Scroll { x, y, delta_x, delta_y } => {
+                ComputerUseAction::Scroll { x, y, delta_x, delta_y }
+            }
             Self::Screenshot { out } => return (ComputerUseAction::Screenshot, out),
             Self::Windows => ComputerUseAction::ListWindows,
             Self::Click { x, y } => ComputerUseAction::Click { x, y },
@@ -60,9 +148,42 @@ pub async fn run(
     command: Computer,
     as_json: bool,
 ) -> Result<()> {
+    let legacy = matches!(&command, Computer::Screenshot { .. } | Computer::Windows);
     let (action, out) = command.into_action();
-    match client.use_computer(node, &action).await? {
-        ComputerUseResult::TextLocations { .. } => bail!("unexpected text search result"),
+    match client.use_computer(node, &action, legacy).await? {
+        ComputerUseResult::Observation(mut obs) => {
+            let path = obs.screenshot.take().map(|shot| save(&shot, out.as_deref())).transpose()?;
+            if as_json {
+                let mut data = serde_json::to_value(obs)?;
+                data["path"] = json!(path);
+                println!("{data}");
+            } else {
+                println!(
+                    "{:?} {:?} {} {:?}",
+                    obs.app, obs.window_title, obs.screen_hash, obs.capabilities
+                );
+                for e in &obs.elements {
+                    println!("{}", element_row(e));
+                }
+                if let Some(path) = path {
+                    println!("{}", path.display());
+                }
+            }
+        }
+        ComputerUseResult::TextLocations { screenshot, points } => {
+            let path = save(&screenshot, out.as_deref())?;
+            if as_json {
+                println!(
+                    "{}",
+                    json!({"path":path,"points":points,"width":screenshot.width,"height":screenshot.height,"scale":screenshot.scale})
+                );
+            } else {
+                println!("{}", path.display());
+                for [x, y] in points {
+                    println!("{x} {y}");
+                }
+            }
+        }
         ComputerUseResult::Screenshot(shot) => {
             let path = save(&shot, out.as_deref())?;
             let Screenshot { width, height, scale, .. } = shot;
@@ -131,6 +252,44 @@ mod tests {
         let Command::Computer { node, command } = args.command else { panic!() };
         let (action, out) = command.into_action();
         Ok((node, action, out))
+    }
+
+    #[test]
+    fn observation_and_element_commands() {
+        assert_eq!(
+            parse(&["observe", "--ocr", "--out", "a.png"]).unwrap().1,
+            ComputerUseAction::Observe { include_screenshot: true, include_ocr: true }
+        );
+        assert_eq!(
+            parse(&["invoke", "e4"]).unwrap().1,
+            parse(&["act", r#"{"type":"invoke_element","element_id":"e4"}"#]).unwrap().1
+        );
+        assert!(matches!(
+            parse(&["set-value", "e2", "hello world"]).unwrap().1,
+            ComputerUseAction::SetElementValue { .. }
+        ));
+        for value in ["-5", "--flag", "-"] {
+            assert_eq!(
+                parse(&["set-value", "e2", value]).unwrap().1,
+                ComputerUseAction::SetElementValue { element_id: "e2".into(), value: value.into() }
+            );
+        }
+        let e = kame_protocol::UiElement {
+            id: "e4".into(),
+            label: "one\ntwo".into(),
+            role: "button".into(),
+            source: "ax".into(),
+            value: None,
+            enabled: true,
+            focused: false,
+            x: 1,
+            y: 2,
+            width: 3,
+            height: 4,
+        };
+        assert_eq!(element_row(&e), r#"[e4] button "one\ntwo" 1,2 3x4 ax"#);
+        let e = kame_protocol::UiElement { value: Some("a\nb".into()), focused: true, ..e };
+        assert_eq!(element_row(&e), r#"[e4] button "one\ntwo" 1,2 3x4 ax focused value="a\nb""#);
     }
 
     #[test]

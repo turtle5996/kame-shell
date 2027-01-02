@@ -337,7 +337,7 @@ pub(crate) async fn build_system_prompt(
         }
         if here.computer_use_enabled {
             prompt.push_str(
-                "Computer Use enabled: run `kame computer <screenshot|windows|click|type|hotkey>` \
+                "Computer Use enabled: run `kame computer <observe|invoke|set-value|screenshot|windows|click|type|hotkey>` \
                  (read saved screenshot PNG to inspect screen).\n",
             );
         }

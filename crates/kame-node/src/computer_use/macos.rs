@@ -1,19 +1,16 @@
 //! Uses the system's own `osascript` and `screencapture`, and CoreGraphics for
 //! the mouse (see [`mouse`]). macOS asks the user to allow Accessibility, Automation and Screen Recording for the host program.
 
+mod ax;
 mod mouse;
 
-use super::ComputerUseDriver;
+use super::{ComputerUseDriver, InputCheck};
 use crate::{NodeError, Result};
 use async_trait::async_trait;
 use base64::{prelude::BASE64_STANDARD, Engine};
-use kame_protocol::{Screenshot, WindowInfo};
-use std::{process::Stdio, time::Duration};
-use tokio::{
-    io::AsyncWriteExt,
-    process::Command,
-    sync::Mutex,
-};
+use kame_protocol::{ScreenObservation, Screenshot, UiElement, WindowInfo};
+use std::{path::Path, process::Stdio, time::Duration};
+use tokio::{io::AsyncWriteExt, process::Command, sync::Mutex};
 
 const MAX_SCREENSHOT_BYTES: u64 = 32 * 1024 * 1024;
 /// Cap the longest edge sent to vision models to cut upload and token latency.
@@ -24,6 +21,35 @@ const LIVE_JPEG_QUALITY: &str = "65";
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// Programs read the clipboard shortly after they receive the shortcut.
 const PASTE_DELAY: Duration = Duration::from_millis(50);
+
+// Resolve the name reported by NSWorkspace to the running bundle, since
+// Launch Services may only recognize its unlocalized name.
+const RUNNING_APPS: &str = r#"
+ObjC.import("AppKit");
+const apps = $.NSWorkspace.sharedWorkspace.runningApplications;
+const rows = [];
+for (let i = 0; i < apps.count; i++) {
+    const app = apps.objectAtIndex(i);
+    if (Number(app.activationPolicy) !== 0) continue;
+    const path = ObjC.unwrap(app.bundleURL.path);
+    if (path) rows.push([ObjC.unwrap(app.localizedName) || "",
+                         ObjC.unwrap(app.executableURL.lastPathComponent) || "", path]);
+}
+JSON.stringify(rows);
+"#;
+
+fn running_bundle<'a>(apps: &'a [[String; 3]], name: &str) -> Option<&'a str> {
+    let matches = |s: &str| !s.is_empty() && s.eq_ignore_ascii_case(name);
+    apps.iter()
+        .find(|[localized, _, _]| matches(localized))
+        .or_else(|| {
+            apps.iter().find(|[_, process, path]| {
+                matches(process)
+                    || Path::new(path).file_stem().and_then(|s| s.to_str()).is_some_and(matches)
+            })
+        })
+        .map(|row| row[2].as_str())
+}
 
 const LIST_WINDOWS: &str = r#"
 const events = Application("System Events");
@@ -46,13 +72,62 @@ for (const process of events.processes.whose({ visible: true })()) {
 JSON.stringify(windows);
 "#;
 
-const MAIN_DISPLAY_SCALE: &str =
-    r#"ObjC.import("AppKit"); $.NSScreen.screens.objectAtIndex(0).backingScaleFactor"#;
-
 pub struct MacDriver;
 
 #[async_trait]
 impl ComputerUseDriver for MacDriver {
+    async fn observe(
+        &self,
+        _include_screenshot: bool,
+        include_ocr: bool,
+    ) -> Result<ScreenObservation> {
+        // The shared observer needs the JPEG for hashing even for a text-only response.
+        let dir = tempfile::Builder::new().prefix("kame-screen-").tempdir()?;
+        let path = dir.path().join("screen.jpg");
+        let (mut observation, frame) = tokio::join!(ax::observe(), read_frame(&path));
+        let frame = match frame {
+            Ok(frame) => frame,
+            // Elements are of use without Screen Recording or a working capture.
+            Err(NodeError::PermissionDenied(_)) => return Ok(observation),
+            Err(_) if !observation.elements.is_empty() => return Ok(observation),
+            Err(error) => return Err(error),
+        };
+        let recognize = async {
+            if include_ocr || observation.elements.len() < 5 {
+                return read_lines(&path, &frame).await.ok();
+            }
+            None
+        };
+        let (shot, lines) = tokio::join!(frame.encode(&path), recognize);
+        observation.screenshot = Some(shot);
+        observation.capabilities.push("screenshot".into());
+        if let Some(lines) = lines {
+            observation.capabilities.push("ocr".into());
+            observation.elements.extend(lines);
+        }
+        Ok(observation)
+    }
+
+    async fn keyboard_focus(&self) -> Result<(String, Vec<UiElement>)> {
+        Ok(ax::keyboard_focus().await)
+    }
+    async fn frontmost(&self) -> String {
+        ax::frontmost().await.1
+    }
+    async fn hit_test(&self, x: i32, y: i32) -> Result<(String, Vec<UiElement>)> {
+        ax::hit_test(x, y).await
+    }
+
+    async fn native_action(
+        &self,
+        element: &UiElement,
+        point: (i32, i32),
+        value: Option<&str>,
+        check: InputCheck,
+    ) -> Result<bool> {
+        ax::action(element, point, value, check).await
+    }
+
     async fn screenshot(&self) -> Result<Screenshot> {
         capture(None).await.map(|(screenshot, _)| screenshot)
     }
@@ -65,32 +140,48 @@ impl ComputerUseDriver for MacDriver {
         serde_json::from_str(&osascript("JavaScript", LIST_WINDOWS).await?).map_err(unexpected)
     }
 
-    async fn open(&self, target: &str) -> Result<()> {
+    async fn activate(&self, app: &str, check: InputCheck) -> Result<()> {
+        let apps: Vec<[String; 3]> =
+            serde_json::from_str(&osascript("JavaScript", RUNNING_APPS).await?)
+                .map_err(unexpected)?;
+        let path = running_bundle(&apps, app)
+            .ok_or_else(|| NodeError::Conflict("application closed".into()))?;
+        let mut command = Command::new("/usr/bin/open");
+        command.arg(path);
+        super::ensure_input(&check)?;
+        run(command, "").await.map(drop)
+    }
+
+    async fn open(&self, target: &str, check: InputCheck) -> Result<()> {
         let mut command = Command::new("/usr/bin/open");
         if !super::is_web_url(target) {
             command.arg("-a");
         }
         command.arg(target);
+        super::ensure_input(&check)?;
         run(command, "").await.map(drop)
     }
 
-    async fn click(&self, x: i32, y: i32) -> Result<()> {
-        mouse::click(x, y, mouse::Button::Left, 1).await
+    async fn pointer_checked(
+        &self,
+        action: super::ComputerUseAction,
+        check: InputCheck,
+    ) -> Result<()> {
+        use super::ComputerUseAction::*;
+        super::ensure_input(&check)?;
+        match action {
+            Click { x, y } => mouse::click(x, y, mouse::Button::Left, 1, check).await,
+            DoubleClick { x, y } => mouse::click(x, y, mouse::Button::Left, 2, check).await,
+            RightClick { x, y } => mouse::click(x, y, mouse::Button::Right, 1, check).await,
+            Scroll { x, y, delta_x, delta_y } => mouse::scroll(x, y, delta_x, delta_y, check).await,
+            _ => super::unsupported("pointer"),
+        }
     }
-
-    async fn double_click(&self, x: i32, y: i32) -> Result<()> {
-        mouse::click(x, y, mouse::Button::Left, 2).await
-    }
-
-    async fn right_click(&self, x: i32, y: i32) -> Result<()> {
-        mouse::click(x, y, mouse::Button::Right, 1).await
-    }
-
-    async fn scroll(&self, x: i32, y: i32, delta_x: i32, delta_y: i32) -> Result<()> {
-        mouse::scroll(x, y, delta_x, delta_y).await
-    }
-
     async fn type_text(&self, text: &str) -> Result<()> {
+        self.type_text_checked(text, std::sync::Arc::new(|| true)).await
+    }
+
+    async fn type_text_checked(&self, text: &str, check: InputCheck) -> Result<()> {
         // Two texts at once would save and restore each other's clipboard.
         static TYPING: Mutex<()> = Mutex::const_new(());
         let text = typeable(text)?.to_owned();
@@ -98,7 +189,7 @@ impl ComputerUseDriver for MacDriver {
         // that asked for this goes away.
         let typing = tokio::spawn(async move {
             let _guard = TYPING.lock().await;
-            paste(&SystemClipboard, &text).await
+            paste(&SystemClipboard, &text, check.as_ref()).await
         });
         typing.await.map_err(|e| NodeError::ComputerUse(format!("typing failed: {e}")))?
     }
@@ -113,55 +204,133 @@ async fn capture(label: Option<String>) -> Result<(Screenshot, Vec<[i32; 2]>)> {
     // A private directory, removed with its content on every way out.
     let dir = tempfile::Builder::new().prefix("kame-screen-").tempdir()?;
     let jpg_path = dir.path().join("screen.jpg");
+    let frame = read_frame(&jpg_path).await?;
+    let recognize = async {
+        let Some(label) = label else { return Ok(Vec::new()) };
+        let Frame { original, orig_w, orig_h, disp_scale } = frame.clone();
+        tokio::task::spawn_blocking(move || find_text(&original, label, orig_w, orig_h, disp_scale))
+            .await
+            .map_err(|e| NodeError::ComputerUse(e.to_string()))?
+    };
+    let (shot, points) = tokio::join!(frame.encode(&jpg_path), recognize);
+    Ok((shot, points?))
+}
+
+#[derive(Clone)]
+struct Frame {
+    original: std::sync::Arc<Vec<u8>>,
+    orig_w: u32,
+    orig_h: u32,
+    disp_scale: f64,
+}
+
+async fn read_frame(jpg_path: &Path) -> Result<Frame> {
     let mut command = Command::new("/usr/sbin/screencapture");
-    command.args(["-x", "-m", "-t", "jpg"]).arg(&jpg_path);
+    command.args(["-x", "-m", "-t", "jpg"]).arg(jpg_path);
     run(command, "").await?;
 
-    let meta = tokio::fs::metadata(&jpg_path).await.map_err(|_| {
-        NodeError::ComputerUse("no screenshot was taken; is Screen Recording allowed?".into())
+    let meta = tokio::fs::metadata(jpg_path).await.map_err(|_| {
+        NodeError::PermissionDenied("no screenshot was taken; is Screen Recording allowed?".into())
     })?;
     let size = meta.len();
     if size > MAX_SCREENSHOT_BYTES {
         return Err(NodeError::TooLarge { size, limit: MAX_SCREENSHOT_BYTES });
     }
-    let original = std::sync::Arc::new(tokio::fs::read(&jpg_path).await?);
+    let original = std::sync::Arc::new(tokio::fs::read(jpg_path).await?);
     let unreadable = || NodeError::ComputerUse("screencapture did not write a JPEG".into());
     let (orig_w, orig_h) = jpeg_size(&original).ok_or_else(unreadable)?;
-    let disp_scale = display_scale(orig_w, orig_h).await?;
+    let disp_scale = display_scale(orig_w)?;
 
-    let recognize = async {
-        let Some(label) = label else { return Ok(Vec::new()) };
-        let original = original.clone();
-        tokio::task::spawn_blocking(move || find_text(&original, label, orig_w, orig_h, disp_scale))
-            .await
-            .map_err(|e| NodeError::ComputerUse(e.to_string()))?
-    };
-    let encode = async {
+    Ok(Frame { original, orig_w, orig_h, disp_scale })
+}
+
+impl Frame {
+    async fn encode(&self, jpg_path: &Path) -> Screenshot {
+        let Self { ref original, orig_w, orig_h, disp_scale } = *self;
         if orig_w.max(orig_h) > MAX_SCREENSHOT_EDGE {
-            let small_path = dir.path().join("small.jpg");
+            let small_path = jpg_path.with_file_name("small.jpg");
             if let Some((jpeg, width, height)) =
-                compress_screenshot(&jpg_path, &small_path, orig_w, orig_h).await
+                compress_screenshot(jpg_path, &small_path, orig_w, orig_h).await
             {
                 let effective_scale = disp_scale * (width as f64 / orig_w as f64);
-                return Ok(Screenshot {
+                return Screenshot {
                     mime_type: "image/jpeg".into(),
                     data_base64: BASE64_STANDARD.encode(jpeg),
                     width,
                     height,
                     scale: effective_scale,
-                });
+                };
             }
         }
 
-        Ok(Screenshot {
+        Screenshot {
             mime_type: "image/jpeg".into(),
             data_base64: BASE64_STANDARD.encode(original.as_slice()),
             width: orig_w,
             height: orig_h,
             scale: disp_scale,
-        })
-    };
-    tokio::try_join!(encode, recognize)
+        }
+    }
+}
+
+// vision.m's exact-match API stops at two hits. Use the same Vision settings
+// for all lines, on the original JPEG, before conversion to screen points.
+const READ_LINES: &str = r#"
+ObjC.import("Vision");
+function run(argv) {
+    const url = $.NSURL.fileURLWithPath(argv[0]);
+    const handler = $.VNImageRequestHandler.alloc.initWithURLOptions(url, $.NSDictionary.dictionary);
+    const request = $.VNRecognizeTextRequest.alloc.init;
+    request.recognitionLevel = 0;
+    request.recognitionLanguages = ["ko-KR", "en-US"];
+    request.usesLanguageCorrection = false;
+    const requests = $.NSArray.arrayWithObject(request);
+    if (!handler.performRequestsError(requests, null)) throw new Error("Vision failed");
+    const lines = request.results;
+    const out = [];
+    for (let i = 0; i < lines.count && out.length < 120; i++) {
+        const line = lines.objectAtIndex(i);
+        const text = line.topCandidates(1).firstObject;
+        if (!text || text.confidence < 0.5) continue;
+        const label = ObjC.unwrap(text.string).trim();
+        const box = line.boundingBox;
+        if (label) out.push([label, box.origin.x, 1 - box.origin.y - box.size.height,
+                             box.size.width, box.size.height]);
+    }
+    return JSON.stringify(out);
+}
+"#;
+
+type Line = (String, f64, f64, f64, f64);
+
+async fn read_lines(path: &Path, frame: &Frame) -> Result<Vec<UiElement>> {
+    let mut command = Command::new("/usr/bin/osascript");
+    command.args(["-l", "JavaScript", "-"]).arg(path);
+    let lines: Vec<Line> =
+        serde_json::from_str(&run(command, READ_LINES).await?).map_err(unexpected)?;
+    Ok(lines.into_iter().filter_map(|line| ocr_element(line, frame)).collect())
+}
+
+fn ocr_element((label, x, y, w, h): Line, frame: &Frame) -> Option<UiElement> {
+    let horizontal =
+        |v: f64| (v.clamp(0.0, 1.0) * frame.orig_w as f64 / frame.disp_scale).round() as i32;
+    let vertical =
+        |v: f64| (v.clamp(0.0, 1.0) * frame.orig_h as f64 / frame.disp_scale).round() as i32;
+    let width = horizontal(x + w) - horizontal(x);
+    let height = vertical(y + h) - vertical(y);
+    (width > 0 && height > 0).then(|| UiElement {
+        id: String::new(),
+        role: "text".into(),
+        label,
+        value: None,
+        enabled: true,
+        focused: false,
+        x: horizontal(x),
+        y: vertical(y),
+        width,
+        height,
+        source: "ocr".into(),
+    })
 }
 
 fn find_text(
@@ -217,7 +386,7 @@ pub(super) async fn live_frame(max_height: u32) -> Result<Screenshot> {
     command.args(["-x", "-m", "-t", "jpg"]).arg(&path);
     run(command, "").await?;
     let original = tokio::fs::read(&path).await.map_err(|_| {
-        NodeError::ComputerUse("no screenshot was taken; is Screen Recording allowed?".into())
+        NodeError::PermissionDenied("no screenshot was taken; is Screen Recording allowed?".into())
     })?;
     let unreadable = || NodeError::ComputerUse("the screenshot is not a JPEG".into());
     let (orig_w, orig_h) = jpeg_size(&original).ok_or_else(unreadable)?;
@@ -235,7 +404,7 @@ pub(super) async fn live_frame(max_height: u32) -> Result<Screenshot> {
     run(command, "").await?;
     let jpeg = tokio::fs::read(&small).await?;
     let (width, height) = jpeg_size(&jpeg).ok_or_else(unreadable)?;
-    let scale = display_scale(orig_w, orig_h).await? * (f64::from(width) / f64::from(orig_w));
+    let scale = display_scale(orig_w)? * (f64::from(width) / f64::from(orig_w));
     Ok(Screenshot {
         mime_type: "image/jpeg".into(),
         data_base64: BASE64_STANDARD.encode(jpeg),
@@ -249,20 +418,29 @@ fn unexpected(error: impl std::fmt::Display) -> NodeError {
     NodeError::ComputerUse(format!("unexpected osascript output: {error}"))
 }
 
-/// Main-display backing scale factor cached by pixel resolution `(orig_w, orig_h)`.
-/// Re-queries when resolution changes (e.g. monitor plug/unplug or scaled display mode).
-async fn display_scale(orig_w: u32, orig_h: u32) -> Result<f64> {
-    static CACHE: Mutex<Option<(u32, u32, f64)>> = Mutex::const_new(None);
-    let mut cache = CACHE.lock().await;
-    if let Some((w, h, scale)) = *cache {
-        if w == orig_w && h == orig_h {
-            return Ok(scale);
-        }
+fn display_scale(captured_width: u32) -> Result<f64> {
+    #[repr(C)]
+    struct Rect {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
     }
-    let raw = osascript("JavaScript", MAIN_DISPLAY_SCALE).await?;
-    let scale: f64 = raw.trim().parse().map_err(unexpected)?;
-    *cache = Some((orig_w, orig_h, scale));
-    Ok(scale)
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayPixelsWide(id: u32) -> usize;
+        fn CGDisplayBounds(id: u32) -> Rect;
+    }
+    let (pixels, points) = unsafe {
+        let id = CGMainDisplayID();
+        (CGDisplayPixelsWide(id), CGDisplayBounds(id).width)
+    };
+    if pixels == 0 || !points.is_finite() || points <= 0.0 {
+        return Err(NodeError::ComputerUse("invalid display size".into()));
+    }
+    // Some scaled modes report logical pixels here. Use the actual frame width.
+    Ok(f64::from(captured_width) / points)
 }
 
 /// Downsamples a captured JPEG using macOS `sips`.
@@ -408,10 +586,24 @@ fn clipboard_command(program: &str) -> Command {
 /// Enters text through the clipboard, because `keystroke` types something else
 /// for characters that are not on the keyboard, and for all of them while a
 /// Korean input source is active. Only a text clipboard can be restored.
-async fn paste(clipboard: &impl Clipboard, text: &str) -> Result<()> {
+async fn paste(
+    clipboard: &impl Clipboard,
+    text: &str,
+    check: &(dyn Fn() -> bool + Sync),
+) -> Result<()> {
+    if !check() {
+        return Err(NodeError::Conflict("typing canceled".into()));
+    }
     let previous = clipboard.read().await?;
+    if !check() {
+        return Err(NodeError::Conflict("typing canceled".into()));
+    }
     let pasted = async {
         clipboard.write(text).await?;
+        // A fence or lease change can arrive while pbpaste/pbcopy are running.
+        if !check() {
+            return Err(NodeError::Conflict("typing canceled".into()));
+        }
         clipboard.press_paste().await?;
         tokio::time::sleep(PASTE_DELAY).await;
         Ok(())
@@ -506,6 +698,7 @@ async fn osascript(language: &str, script: &str) -> Result<String> {
 }
 
 async fn run(mut command: Command, stdin: &str) -> Result<String> {
+    let program = command.as_std().get_program().to_owned();
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -524,6 +717,20 @@ async fn run(mut command: Command, stdin: &str) -> Result<String> {
         .map_err(|_| NodeError::ComputerUse("macOS did not respond in time".into()))??;
     if !output.status.success() {
         let message = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        if message.contains("Accessibility permission")
+            || message.contains("not authorized to send Apple events")
+            || message.contains("not allowed assistive access")
+            || program == "/usr/sbin/screencapture"
+        {
+            return Err(NodeError::PermissionDenied(if message.is_empty() {
+                "Screen Recording permission is required".into()
+            } else {
+                message
+            }));
+        }
+        if program == "/usr/bin/open" && !message.is_empty() {
+            return Err(NodeError::Invalid(message));
+        }
         return Err(NodeError::ComputerUse(if message.is_empty() {
             format!("failed with {}", output.status)
         } else {
@@ -536,6 +743,46 @@ async fn run(mut command: Command, stdin: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn localized_activation_resolves_running_bundle() {
+        // JXA exposes NSInteger values as strings on some macOS versions.
+        let script = RUNNING_APPS.replace(
+            "$.NSWorkspace.sharedWorkspace.runningApplications",
+            r#"({
+            count: "1", objectAtIndex: () => ({
+                activationPolicy: "0", localizedName: $("메모"),
+                bundleURL: { path: $("/System/Applications/Notes.app") },
+                executableURL: { lastPathComponent: $("Notes") }
+            })
+        })"#,
+        );
+        let output = osascript("JavaScript", &script).await.unwrap();
+        let running: Vec<[String; 3]> = serde_json::from_str(&output).unwrap();
+        assert_eq!(running_bundle(&running, "메모"), Some("/System/Applications/Notes.app"));
+        let apps = [
+            ["메모".into(), "Notes".into(), "/System/Applications/Notes.app".into()],
+            ["미리보기".into(), "Preview".into(), "/System/Applications/Preview.app".into()],
+            ["카카오톡".into(), "Kakao".into(), "/Applications/KakaoTalk.app".into()],
+        ];
+        for [localized, process, path] in &apps {
+            for name in [localized, process] {
+                assert_eq!(running_bundle(&apps, name), Some(path.as_str()));
+            }
+        }
+        assert_eq!(running_bundle(&apps, "kakaotalk"), Some("/Applications/KakaoTalk.app"));
+        assert_eq!(running_bundle(&apps, "Closed"), None);
+    }
+
+    #[test]
+    fn ocr_boxes_use_original_display_points_and_clip_to_the_screen() {
+        let frame =
+            Frame { original: Default::default(), orig_w: 3000, orig_h: 2000, disp_scale: 2.0 };
+        let item = ocr_element(("저장".into(), 0.9, 0.2, 0.2, 0.05), &frame).unwrap();
+        assert_eq!((item.x, item.y, item.width, item.height), (1350, 200, 150, 50));
+        assert_eq!((item.source.as_str(), item.label.as_str()), ("ocr", "저장"));
+        assert!(ocr_element(("a".into(), 0.2, 0.2, 0.0, 0.05), &frame).is_none());
+    }
 
     /// Records what would happen on the desktop.
     #[derive(Default)]
@@ -570,15 +817,25 @@ mod tests {
         {
             let clipboard = FakeClipboard::default();
             clipboard.write("이전 내용").await.unwrap();
-            paste(&clipboard, typeable(text).unwrap()).await.unwrap();
+            paste(&clipboard, typeable(text).unwrap(), &|| true).await.unwrap();
             assert_eq!(*clipboard.pasted.lock().unwrap(), [text]);
             assert_eq!(clipboard.read().await.unwrap(), "이전 내용");
         }
 
         let clipboard = FakeClipboard { refuses_input: true, ..Default::default() };
         clipboard.write("before").await.unwrap();
-        let error = paste(&clipboard, "한글").await;
+        let error = paste(&clipboard, "한글", &|| true).await;
         assert!(matches!(error, Err(NodeError::ComputerUse(m)) if m == "not allowed"));
+        assert_eq!(clipboard.read().await.unwrap(), "before");
+    }
+
+    #[tokio::test]
+    async fn canceled_between_copy_and_paste_restores_without_sending_input() {
+        let clipboard = FakeClipboard::default();
+        clipboard.write("before").await.unwrap();
+        let check = || *clipboard.content.lock().unwrap() != "new";
+        assert!(matches!(paste(&clipboard, "new", &check).await, Err(NodeError::Conflict(_))));
+        assert!(clipboard.pasted.lock().unwrap().is_empty());
         assert_eq!(clipboard.read().await.unwrap(), "before");
     }
 
@@ -629,8 +886,8 @@ mod tests {
     fn jpeg_size_parses_sof_and_rejects_bad_inputs() {
         // SOI + standalone RST0 + SOF0 (length 11: 8-bit, 720x1280, 1 component)
         let mut sof0 = vec![
-            0xFF, 0xD8, 0xFF, 0xD0, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x02, 0xD0, 0x05, 0x00,
-            0x01, 0x01, 0x11, 0x00,
+            0xFF, 0xD8, 0xFF, 0xD0, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x02, 0xD0, 0x05, 0x00, 0x01,
+            0x01, 0x11, 0x00,
         ];
         assert_eq!(jpeg_size(&sof0), Some((1280, 720)));
         sof0.truncate(10);
@@ -643,7 +900,8 @@ mod tests {
 
     #[test]
     fn png_size_rejects_zero_dimensions() {
-        let mut hdr = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x00\x00\x00\x00\x10".to_vec();
+        let mut hdr =
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x00\x00\x00\x00\x10".to_vec();
         assert_eq!(png_size(&hdr), None);
         hdr[16..20].copy_from_slice(&32u32.to_be_bytes());
         assert_eq!(png_size(&hdr), Some((32, 16)));

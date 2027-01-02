@@ -8,7 +8,7 @@ mod client;
 mod converse;
 mod dialect;
 mod expressions;
-mod fast_cu;
+pub(crate) mod fast_cu;
 pub(crate) mod gemini;
 mod instructions;
 mod link;
@@ -70,6 +70,8 @@ pub(crate) struct PendingLiveImage {
 /// Context passed when opening `/ws/voice/live` plus saved computer-use defaults.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LiveContext {
+    // Copied when a tool starts, so later speech cannot authorize a queued call.
+    last_user: Option<std::time::Instant>,
     pub active_node_id: Option<String>,
     /// The node of the machine the user is on, as far as the client knows it.
     pub device_node_id: Option<String>,

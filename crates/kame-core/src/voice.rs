@@ -132,6 +132,13 @@ async fn put_settings(
     if let Some(template) = filled(&change.custom_tts_cmd) {
         kame_voice::check_command(&template)?;
     }
+    if let Some(ai) = change.live_computer_use_ai.as_deref().map(str::trim) {
+        if ai.starts_with("fast_")
+            && !matches!(ai, "fast_cli" | "fast_codex" | "fast_claude" | "fast_agy")
+        {
+            return Err(AppError::bad_request("unknown live_computer_use_ai"));
+        }
+    }
     if let Some(effort) = filled(&change.live_computer_use_effort) {
         if !EFFORT_LEVELS.contains(&effort.trim()) {
             return Err(AppError::bad_request(format!(
@@ -555,6 +562,7 @@ mod tests {
             ("language", "xx"),
             ("live_backend", "siri"),
             ("live_output", "speaker"),
+            ("live_computer_use_ai", " fast_unknown "),
             ("live_computer_use_effort", "extreme"),
             ("custom_tts_url", "file:///etc/passwd"),
             ("custom_tts_cmd", "sh -c 'tts {text}'"),

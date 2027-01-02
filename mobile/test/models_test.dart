@@ -2,6 +2,29 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:kame_mobile/models/models.dart';
 
 void main() {
+  test('computer.status preserves the approval and task identifiers', () {
+    final status = WsEvent.fromJson({
+      'type': 'computer.status',
+      'data': {
+        'node_id': 'n',
+        'state': 'confirming',
+        'status_text': 'Waiting',
+        'confirm_prompt': 'Click?',
+        'task_id': 't',
+        'epoch': 42,
+        'approval_id': 'a',
+      },
+    }).asComputerStatus!;
+    expect(status.nodeId, 'n');
+    expect(status.state, 'confirming');
+    expect(status.statusText, 'Waiting');
+    expect(status.confirmPrompt, 'Click?');
+    expect(status.taskId, 't');
+    expect(status.epoch, 42);
+    expect(status.approvalId, 'a');
+  });
+
+
   group('Core models', () {
     test('Node parses full JSON and optional metrics defensively', () {
       final node = Node.fromJson({

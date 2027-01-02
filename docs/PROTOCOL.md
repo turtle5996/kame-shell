@@ -63,6 +63,24 @@
 
 ### 1.1 Computer Use 동작
 
+#### 작업 단위 제어
+
+기본 경로는 `/api/v1/nodes/:id/computer-use`입니다. 아래 경로에 JSON 본문을 POST합니다.
+
+| 경로 | 요청과 응답 |
+|---|---|
+| `/lease` | `{"task_id":"t","ttl_ms":15000}`로 독점 권한을 얻거나 갱신합니다. 최대 30초이며 `granted`, `owner_task_id`, `expires_in_ms`를 반환합니다. 해제하려면 같은 본문에 `"release":true`를 추가합니다. |
+| `/act` | `{"task_id":"t","epoch":1,"seq":1,"action":{"type":"observe","include_screenshot":false,"include_ocr":true}}`처럼 보냅니다. 응답은 `seq`, `status`와 선택적인 `result`, `error`를 포함합니다. `done`, `needs_approval`, `lease_conflict`, `rejected_stale`, `canceled`를 구분합니다. |
+| `/fence` | `{"task_id":"t","reason":"steer","min_epoch":2}`는 이전 세대의 입력을 차단합니다. `abort`와 `disconnect`는 해당 작업 ID를 영구 차단합니다. `{"reason":"local_esc"}`는 현재 작업을 종료하고 5초 동안 새 입력을 막습니다. |
+
+`observe` 결과의 `app`, `window_title`, `elements`, `screen_hash`, `capabilities`로 화면을 확인합니다. `include_screenshot`이 참이면 `screenshot`도 받습니다. 요소 ID는 다음 관찰 또는 30초 후 만료됩니다. `invoke_element`, `set_element_value`는 `element_id`를 받고 후자는 `value`도 필요합니다. `click_verified`는 좌표에 `expected_label`, `expected_role`, `expected_app`을 선택적으로 지정합니다.
+
+같은 `task_id`와 `epoch`에서 `seq`를 증가시킵니다. 통신 재시도는 같은 번호와 동일한 동작, 옵션, `target_label`을 사용합니다. 저장된 결과와 다른 요청이면 `409`입니다. 구형 노드는 허브가 권한과 실행 결과를 관리하며 전달 여부가 불분명한 오류도 재전송하지 않습니다.
+
+`needs_approval`이면 `approval_summary`와 일회용 `approval_id`가 발급됩니다. 허브는 `computer.status`의 `confirming` 상태로 사용자에게 묻습니다. 클라이언트는 `POST /api/v1/nodes/:id/computer/control`에 `{"action":"approve","approval_id":"…"}` 또는 `reject`를 보냅니다. 허브는 60초 동안 기다리고 승인되면 기존 요청에 ID만 추가해 한 번 재시도합니다. 노드는 75초간 요청을 보관하며 대상이 바뀌면 거부합니다. CLI는 `cli-` 작업의 `/act`에 `X-Kame-Wait-Approval: 1` 헤더를 보내 허브에 확인을 맡깁니다. AI에는 승인 ID를 전달하지 않습니다.
+
+#### 단일 동작
+
 | 요청 본문 | 응답 |
 |---|---|
 | `{"type": "screenshot"}` | `{"type": "screenshot", "mime_type", "data_base64", "width", "height", "scale"}` (주 디스플레이) |
@@ -74,7 +92,7 @@
 
 - macOS의 `type_text`는 클립보드에 텍스트를 넣고 `Cmd+V`로 붙여넣은 뒤 이전 클립보드를 복원합니다. 복원되는 것은 텍스트뿐이며 이미지 · 파일 등은 사라집니다.
 - Windows의 `type_text`는 클립보드를 쓰지 않고 유니코드 입력을 보냅니다. `cmd`는 Windows 키이며, 좌표는 배율과 관계없이 실제 픽셀입니다. 잠금 화면 · UAC 창 · 관리자 권한 프로그램은 조작할 수 없어 `502`입니다.
-- CLI: `kame computer screenshot [--out <path>] | windows | click <x> <y> | type <text...> | hotkey <keys...>` (`--node <이름|ID>` 생략 시 접속한 서버의 노드). 스크린샷은 임시 폴더의 `kame-shot-*.png`에 저장하고 절대 경로와 크기를 출력합니다.
+- CLI: `kame computer observe [--ocr] [--screenshot] | invoke <id> | set-value <id> <value> | screenshot [--out <path>] | windows | click <x> <y> | type <text...> | hotkey <keys...>` (`--node <이름|ID>` 생략 시 접속한 서버의 노드). 스크린샷은 임시 폴더의 `kame-shot-*.png`에 저장하고 절대 경로와 크기를 출력합니다.
 - 채팅이 실행되는 노드에서 켜져 있을 때만 CLI AI의 시스템 프롬프트에 사용법 한 줄을 추가하고, `claude-cli`에 `Bash(kame computer:*)`와 저장된 스크린샷 읽기를 허용합니다.
 - 좌표는 주 디스플레이 왼쪽 위를 원점으로 하는 화면 포인트입니다. 스크린샷의 픽셀 위치는 `scale`로 나눠 사용합니다 (Retina는 `2.0`).
 - 오류: 플랫폼 미지원 `501`, 헤드리스 노드 · 잘못된 입력 `400`, 비활성화 상태 `403`, OS 권한 거부 등 실행 실패 `502`. 원격 노드는 이 서버와 원격 서버 양쪽에서 켜져 있어야 하며, 전달 오류는 1.6을 따릅니다.

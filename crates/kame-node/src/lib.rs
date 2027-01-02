@@ -48,6 +48,8 @@ pub enum NodeError {
     Unsupported(String),
     #[error("computer use: {0}")]
     ComputerUse(String),
+    #[error("{0}")]
+    PermissionDenied(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }

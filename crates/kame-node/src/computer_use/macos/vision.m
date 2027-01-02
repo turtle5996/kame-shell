@@ -21,7 +21,7 @@ int kame_find_text(const unsigned char *bytes, size_t length, const char *target
                 NSString *value = [text.string stringByTrimmingCharactersInSet:
                     NSCharacterSet.whitespaceAndNewlineCharacterSet];
                 if (!text || [value caseInsensitiveCompare:label] != NSOrderedSame) continue;
-                if (text.confidence < 0.7) return -2;
+                if (text.confidence < 0.5) return -2;
                 centers[count * 2] = CGRectGetMidX(line.boundingBox);
                 centers[count * 2 + 1] = 1.0 - CGRectGetMidY(line.boundingBox);
                 if (++count == 2) break;

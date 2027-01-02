@@ -105,6 +105,8 @@ pub(super) async fn converse(
         let _ = finished.send((call, result, vec![]));
     };
     let cancel_music = |call| finish(call, Err("음악 검색이 취소됐습니다.".into()));
+    let mut voice_ctx = ctx.clone();
+    let mut announced = std::collections::HashMap::<String, String>::new();
     let mut events = core.events.subscribe();
     let mut next_worker_check = Instant::now() + WORKER_CHECK_INTERVAL;
     // Set by `goAway`: when the connection is replaced at the latest.
@@ -338,6 +340,7 @@ pub(super) async fn converse(
                             }
                             if let LiveServerMsg::Transcript { role, text } = &message {
                                 if *role == Role::User {
+                                    if !text.trim().is_empty(){voice_ctx.last_user=Some(std::time::Instant::now());}
                                     speaker.new_turn();
                                     notes.heard(text).await;
                                 }
@@ -484,7 +487,7 @@ pub(super) async fn converse(
                             let ack = "작업을 시작했고 아직 끝나지 않았습니다. 이미 한마디 했다면 덧붙이지 말고 결과를 기다리세요.".to_owned();
                             upstream.send_all(answer(&mut *current.dialect, &call, &Ok(ack), recovered)).await;
                             running.start(&call, recovered.then_some(spoke));
-                            start_tool(core, call, ctx.clone(), finished.clone(), interrupt.subscribe());
+                            start_tool(core, call, voice_ctx.clone(), finished.clone(), interrupt.subscribe());
                             tool_running(COMPUTER_TASK)
                         }
                         Action::Call(call) => {
@@ -494,7 +497,7 @@ pub(super) async fn converse(
                             if name == QUICK_ACTION && (parked_until.is_some() || hang_up_at.is_some()) {
                                 finish(call, Err("통화가 끊겨 조작을 취소했습니다.".into()));
                             } else {
-                                start_tool(core, call, ctx.clone(), finished.clone(), interrupt.subscribe());
+                                start_tool(core, call, voice_ctx.clone(), finished.clone(), interrupt.subscribe());
                             }
                             tool_running(&name)
                         }
@@ -587,16 +590,19 @@ pub(super) async fn converse(
                     {
                         vec![worker]
                     }
-                    Err(RecvError::Lagged(_)) => {
+                    Ok(ClientEvent::ComputerStatus{..}) | Err(RecvError::Lagged(_)) => {
+                        let lagged=event.is_err();
+                        for status in core.computer_sessions.snapshot() {
+                            let ClientEvent::ComputerStatus{node_id,confirm_prompt:Some(prompt),approval_id:Some(id),..}=status else {continue};
+                            // Quick actions already return the confirmation as their tool result.
+                            if announced.get(&node_id)==Some(&id) || !matches!(core.computer_sessions.pending(&node_id),Some((ref current,_,false)) if current==&id){continue;}
+                            last_activity=Instant::now();
+                            let text=confirmation_note(&node_id,&prompt);
+                            announced.insert(node_id,id);
+                            upstream.inject(&mut *current.dialect,text,"could not ask the live session to confirm").await;
+                        }
+                        if !lagged {continue;}
                         collect_finished_workers(core, &ctx.started_workers).await
-                    }
-                    Ok(ClientEvent::ComputerStatus {
-                        node_id, state, confirm_prompt: Some(prompt), ..
-                    }) if state == "confirming" => {
-                        last_activity = Instant::now();
-                        let text = confirmation_note(&node_id, &prompt);
-                        upstream.inject(&mut *current.dialect, text, "could not ask the live session to confirm").await;
-                        continue;
                     }
                     _ => continue,
                 };

@@ -83,7 +83,7 @@ impl Event {
 }
 
 fn not_allowed() -> NodeError {
-    NodeError::ComputerUse(
+    NodeError::PermissionDenied(
         "Accessibility permission is required (System Settings > Privacy & Security)".into(),
     )
 }
@@ -121,7 +121,10 @@ fn scroll_events(at: Point, delta_x: i32, delta_y: i32) -> Result<Vec<Event>> {
 
 /// Posts the events one after another, on a thread that may block and that goes
 /// on when the client goes away, so no button stays down.
-async fn post(events: impl FnOnce() -> Result<Vec<Event>> + Send + 'static) -> Result<()> {
+async fn post(
+    check: super::InputCheck,
+    events: impl FnOnce() -> Result<Vec<Event>> + Send + 'static,
+) -> Result<()> {
     static MOUSE: Mutex<()> = Mutex::new(());
     let task = tokio::task::spawn_blocking(move || {
         let _one = MOUSE.lock().unwrap_or_else(|e| e.into_inner());
@@ -129,7 +132,11 @@ async fn post(events: impl FnOnce() -> Result<Vec<Event>> + Send + 'static) -> R
             return Err(not_allowed());
         }
         // All exist before the first is posted.
-        for event in events()? {
+        for (index, event) in events()?.into_iter().enumerate() {
+            // Index zero moves the pointer. Even positive indices release a held button.
+            if index == 0 || index % 2 == 1 {
+                super::super::ensure_input(&check)?;
+            }
             unsafe { CGEventPost(HID_EVENT_TAP, event.0) };
             std::thread::sleep(PAUSE);
         }
@@ -138,13 +145,25 @@ async fn post(events: impl FnOnce() -> Result<Vec<Event>> + Send + 'static) -> R
     task.await.map_err(|e| NodeError::ComputerUse(format!("mouse input failed: {e}")))?
 }
 
-pub(super) async fn click(x: i32, y: i32, button: Button, times: i64) -> Result<()> {
-    post(move || click_events(point(x, y), button, times)).await
+pub(super) async fn click(
+    x: i32,
+    y: i32,
+    button: Button,
+    times: i64,
+    check: super::InputCheck,
+) -> Result<()> {
+    post(check, move || click_events(point(x, y), button, times)).await
 }
 
 /// Positive deltas are up and right.
-pub(super) async fn scroll(x: i32, y: i32, delta_x: i32, delta_y: i32) -> Result<()> {
-    post(move || scroll_events(point(x, y), delta_x, delta_y)).await
+pub(super) async fn scroll(
+    x: i32,
+    y: i32,
+    delta_x: i32,
+    delta_y: i32,
+    check: super::InputCheck,
+) -> Result<()> {
+    post(check, move || scroll_events(point(x, y), delta_x, delta_y)).await
 }
 
 /// Only creates events; none is posted to the real desktop.

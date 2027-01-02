@@ -992,3 +992,33 @@ class LiveCallDetail {
     'entries': entries.map((e) => e.toJson()).toList(),
   };
 }
+
+class ComputerStatusEvent {
+  const ComputerStatusEvent({
+    required this.nodeId,
+    required this.state,
+    this.statusText,
+    this.confirmPrompt,
+    this.taskId,
+    this.epoch,
+    this.approvalId,
+  });
+  final String nodeId;
+  final String state;
+  final String? statusText, confirmPrompt, taskId, approvalId;
+  final int? epoch;
+
+  factory ComputerStatusEvent.fromJson(Map<String, dynamic> json) {
+    String? field(String key) =>
+        json[key] is String ? json[key] as String : null;
+    return ComputerStatusEvent(
+      nodeId: field('node_id') ?? '',
+      state: field('state') ?? '',
+      statusText: field('status_text'),
+      confirmPrompt: field('confirm_prompt'),
+      taskId: field('task_id'),
+      epoch: int.tryParse('${json['epoch']}'),
+      approvalId: field('approval_id'),
+    );
+  }
+}

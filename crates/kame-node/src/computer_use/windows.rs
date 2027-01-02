@@ -4,11 +4,13 @@
 //!
 //! Positions are physical pixels, whatever the scaling of the display.
 
-use super::ComputerUseDriver;
+mod uia;
+
+use super::{type_in_chunks, ComputerUseDriver, InputCheck};
 use crate::{NodeError, Result};
 use async_trait::async_trait;
 use base64::{prelude::BASE64_STANDARD, Engine};
-use kame_protocol::{Screenshot, WindowInfo};
+use kame_protocol::{ScreenObservation, Screenshot, UiElement, WindowInfo};
 use std::{ffi::c_void, mem::size_of, path::Path, ptr::null_mut, sync::Mutex, time::Duration};
 use windows_sys::{
     core::{BOOL, GUID, PWSTR},
@@ -22,9 +24,8 @@ use windows_sys::{
                 HALFTONE, SRCCOPY,
             },
             GdiPlus::{
-                EncoderParameter, EncoderParameters, GdipCreateBitmapFromHBITMAP,
-                GdipDisposeImage, GdipSaveImageToFile, GdiplusShutdown, GdiplusStartup,
-                GdiplusStartupInput,
+                EncoderParameter, EncoderParameters, GdipCreateBitmapFromHBITMAP, GdipDisposeImage,
+                GdipSaveImageToFile, GdiplusShutdown, GdiplusStartup, GdiplusStartupInput,
             },
         },
         Security::{
@@ -69,25 +70,108 @@ pub struct WindowsDriver;
 
 #[async_trait]
 impl ComputerUseDriver for WindowsDriver {
+    async fn observe(
+        &self,
+        _include_screenshot: bool,
+        _include_ocr: bool,
+    ) -> Result<ScreenObservation> {
+        // The shared observer hashes the frame before optionally removing it.
+        let (window, app, title, frame) = on_desktop(|| {
+            let window = unsafe { GetForegroundWindow() };
+            Ok((
+                window as isize,
+                program(window).unwrap_or_default(),
+                window_title(window),
+                screenshot()?,
+            ))
+        })
+        .await?;
+        let tree = uia::tree(window).await;
+        Ok(uia::observation(app, title, frame, tree))
+    }
+
+    async fn frontmost(&self) -> String {
+        on_desktop(|| Ok(program(unsafe { GetForegroundWindow() }).unwrap_or_default()))
+            .await
+            .unwrap_or_default()
+    }
+    async fn activate(&self, app: &str, check: InputCheck) -> Result<()> {
+        let app = app.to_owned();
+        on_desktop(move || {
+            let window = window_handles()
+                .into_iter()
+                .find(|&w| {
+                    (unsafe { IsWindowVisible(w) }) != 0
+                        && program(w).is_some_and(|p| p.eq_ignore_ascii_case(&app))
+                })
+                .ok_or_else(|| NodeError::Conflict("window closed".into()))?;
+            super::ensure_input(&check)?;
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(window) };
+            Ok(())
+        })
+        .await
+    }
+    async fn keyboard_focus(&self) -> Result<(String, Vec<UiElement>)> {
+        let (window, app) = on_desktop(|| {
+            let w = unsafe { GetForegroundWindow() };
+            Ok((w as isize, program(w).unwrap_or_default()))
+        })
+        .await?;
+        Ok((app, uia::tree(window).await.unwrap_or_default()))
+    }
+    async fn hit_test(&self, x: i32, y: i32) -> Result<(String, Vec<UiElement>)> {
+        let app = on_desktop(|| Ok(program(unsafe { GetForegroundWindow() }).unwrap_or_default()))
+            .await?;
+        Ok((app, uia::hit_test(x, y).await))
+    }
+
+    async fn native_action(
+        &self,
+        element: &UiElement,
+        (x, y): (i32, i32),
+        value: Option<&str>,
+        check: InputCheck,
+    ) -> Result<bool> {
+        if element.source != "uia" {
+            return Ok(false);
+        }
+        let guard = move || {
+            let window = unsafe { GetForegroundWindow() };
+            refuse_elevated(window)?;
+            refuse_elevated(unsafe { WindowFromPoint(POINT { x, y }) })?;
+            Ok(window as isize)
+        };
+        let window = on_desktop(guard).await?;
+        uia::action(element, x, y, value, async move {
+            if on_desktop(guard).await? != window || !check() {
+                return Err(NodeError::Conflict("UI Automation action canceled".into()));
+            }
+            Ok(())
+        })
+        .await
+    }
+
     async fn screenshot(&self) -> Result<Screenshot> {
         on_desktop(screenshot).await
     }
 
-    async fn open(&self, target: &str) -> Result<()> {
+    async fn open(&self, target: &str, check: InputCheck) -> Result<()> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         // The target goes through the environment, so it is never read as a script.
-        let status = tokio::process::Command::new("powershell")
+        let mut command = tokio::process::Command::new("powershell");
+        command
             .args(["-NoProfile", "-NonInteractive", "-Command"])
             .arg("$ErrorActionPreference = 'Stop'; Start-Process -FilePath $env:KAME_OPEN_TARGET")
             .env("KAME_OPEN_TARGET", target)
             .creation_flags(CREATE_NO_WINDOW)
-            .kill_on_drop(true)
-            .status();
+            .kill_on_drop(true);
+        super::ensure_input(&check)?;
+        let status = command.status();
         let status = tokio::time::timeout(Duration::from_secs(15), status)
             .await
             .map_err(|_| NodeError::ComputerUse("Windows did not respond in time".into()))??;
         if !status.success() {
-            return Err(NodeError::ComputerUse(format!("cannot open `{target}`")));
+            return Err(NodeError::Invalid(format!("cannot open `{target}`")));
         }
         Ok(())
     }
@@ -96,37 +180,49 @@ impl ComputerUseDriver for WindowsDriver {
         on_desktop(|| Ok(windows())).await
     }
 
-    async fn click(&self, x: i32, y: i32) -> Result<()> {
-        on_desktop(move || click(x, y, false, 1)).await
+    async fn pointer_checked(
+        &self,
+        action: super::ComputerUseAction,
+        check: InputCheck,
+    ) -> Result<()> {
+        use super::ComputerUseAction::*;
+        super::ensure_input(&check)?;
+        match action {
+            Click { x, y } => on_desktop(move || click(x, y, false, 1, check)).await,
+            DoubleClick { x, y } => on_desktop(move || click(x, y, false, 2, check)).await,
+            RightClick { x, y } => on_desktop(move || click(x, y, true, 1, check)).await,
+            Scroll { x, y, delta_x, delta_y } => {
+                on_desktop(move || scroll(x, y, delta_x, delta_y, check)).await
+            }
+            _ => super::unsupported("pointer"),
+        }
     }
-
-    async fn double_click(&self, x: i32, y: i32) -> Result<()> {
-        on_desktop(move || click(x, y, false, 2)).await
-    }
-
-    async fn right_click(&self, x: i32, y: i32) -> Result<()> {
-        on_desktop(move || click(x, y, true, 1)).await
-    }
-
-    async fn scroll(&self, x: i32, y: i32, delta_x: i32, delta_y: i32) -> Result<()> {
-        on_desktop(move || scroll(x, y, delta_x, delta_y)).await
-    }
-
     async fn type_text(&self, text: &str) -> Result<()> {
+        self.type_text_checked(text, std::sync::Arc::new(|| true)).await
+    }
+
+    async fn type_text_checked(&self, text: &str, check: InputCheck) -> Result<()> {
         if text.chars().any(char::is_control) {
             return Err(NodeError::Invalid(
                 "type_text does not accept control characters; press Return or Tab with a hotkey"
                     .into(),
             ));
         }
-        let text = text.to_owned();
-        on_desktop(move || type_text(&text)).await
+        type_in_chunks(text, CHARS_AT_ONCE, &check, |part| {
+            let check = check.clone();
+            on_desktop(move || {
+                super::ensure_input(&check)?;
+                type_text(&part)
+            })
+        })
+        .await
     }
 
-    async fn hotkey(&self, keys: &[String]) -> Result<()> {
+    async fn hotkey_checked(&self, keys: &[String], check: InputCheck) -> Result<()> {
         let keys = chord(keys)?;
         on_desktop(move || {
             refuse_elevated(unsafe { GetForegroundWindow() })?;
+            super::ensure_input(&check)?;
             press(&keys)
         })
         .await
@@ -143,7 +239,7 @@ async fn on_desktop<T: Send + 'static>(
         // The lock screen and UAC prompts are on a desktop that cannot be opened.
         let desktop = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
         if desktop.is_null() {
-            return Err(NodeError::ComputerUse(
+            return Err(NodeError::PermissionDenied(
                 "the desktop is not available: the PC is locked or shows a UAC prompt".into(),
             ));
         }
@@ -197,7 +293,17 @@ fn capture(size: impl FnOnce(i32, i32) -> (i32, i32), quality: u32) -> Result<Sc
         SetStretchBltMode(memory, HALFTONE);
         SetBrushOrgEx(memory, 0, 0, null_mut());
         let copied = StretchBlt(
-            memory, 0, 0, width, height, screen, 0, 0, screen_w, screen_h, SRCCOPY | CAPTUREBLT,
+            memory,
+            0,
+            0,
+            width,
+            height,
+            screen,
+            0,
+            0,
+            screen_w,
+            screen_h,
+            SRCCOPY | CAPTUREBLT,
         );
         let copied = if copied == 0 { Err(failed("the screenshot")) } else { Ok(()) };
         // GDI+ cannot read a bitmap that is still selected.
@@ -232,8 +338,8 @@ fn fit_height(width: i32, height: i32, max_height: i32) -> (i32, i32) {
     if height <= max_height {
         return (width, height);
     }
-    let scaled = (i64::from(width) * i64::from(max_height) + i64::from(height) / 2)
-        / i64::from(height);
+    let scaled =
+        (i64::from(width) * i64::from(max_height) + i64::from(height) / 2) / i64::from(height);
     (scaled.max(1) as i32, max_height)
 }
 
@@ -270,14 +376,23 @@ unsafe fn save_jpeg(bitmap: *mut c_void, path: &Path, mut quality: u32) -> Resul
 
 // ---- windows ----
 
-fn windows() -> Vec<WindowInfo> {
+fn window_handles() -> Vec<HWND> {
     unsafe extern "system" fn add(window: HWND, found: LPARAM) -> BOOL {
         (*(found as *mut Vec<HWND>)).push(window);
         1
     }
     let mut found: Vec<HWND> = Vec::new();
     unsafe { EnumWindows(Some(add), &raw mut found as LPARAM) };
-    found.into_iter().filter_map(describe).collect()
+    found
+}
+fn windows() -> Vec<WindowInfo> {
+    window_handles().into_iter().filter_map(describe).collect()
+}
+
+fn window_title(window: HWND) -> String {
+    let mut title = [0u16; 512];
+    let length = unsafe { GetWindowTextW(window, title.as_mut_ptr(), title.len() as i32) };
+    String::from_utf16_lossy(&title[..length as usize])
 }
 
 /// `None` for what the user does not see as a window.
@@ -290,9 +405,8 @@ fn describe(window: HWND) -> Option<WindowInfo> {
         let mut cloaked = 0u32;
         let size = size_of::<u32>() as u32;
         DwmGetWindowAttribute(window, DWMWA_CLOAKED as u32, (&raw mut cloaked).cast(), size);
-        let mut title = [0u16; 512];
-        let length = GetWindowTextW(window, title.as_mut_ptr(), title.len() as i32);
-        if cloaked != 0 || length <= 0 {
+        let title = window_title(window);
+        if cloaked != 0 || title.is_empty() {
             return None;
         }
         // Without the invisible border that `GetWindowRect` includes.
@@ -305,7 +419,7 @@ fn describe(window: HWND) -> Option<WindowInfo> {
         let (width, height) = (area.right - area.left, area.bottom - area.top);
         (width > 0 && height > 0).then(|| WindowInfo {
             app: program(window).unwrap_or_default(),
-            title: String::from_utf16_lossy(&title[..length as usize]),
+            title,
             x: area.left,
             y: area.top,
             width,
@@ -372,7 +486,7 @@ fn refuse_elevated(window: HWND) -> Result<()> {
     let ours = integrity(unsafe { GetCurrentProcess() });
     if let (Some(theirs), Some(ours)) = (theirs, ours) {
         if theirs > ours {
-            return Err(NodeError::ComputerUse(format!(
+            return Err(NodeError::PermissionDenied(format!(
                 "{} runs as administrator, so Windows does not let kame-shell control it",
                 program(window).unwrap_or_else(|| "this program".into())
             )));
@@ -409,7 +523,8 @@ fn mouse(flags: MOUSE_EVENT_FLAGS, data: i32) -> INPUT {
     }
 }
 
-fn click(x: i32, y: i32, right: bool, times: usize) -> Result<()> {
+fn click(x: i32, y: i32, right: bool, times: usize, check: InputCheck) -> Result<()> {
+    super::ensure_input(&check)?;
     hover(x, y)?;
     // Left-handed users swap the buttons, which applies to this input, too.
     let (down, up) = if right != (unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0) {
@@ -417,13 +532,21 @@ fn click(x: i32, y: i32, right: bool, times: usize) -> Result<()> {
     } else {
         (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
     };
-    send(&[mouse(down, 0), mouse(up, 0)].repeat(times))
+    for _ in 0..times {
+        super::ensure_input(&check)?;
+        send(&[mouse(down, 0), mouse(up, 0)]).inspect_err(|_| {
+            let _ = send(&[mouse(up, 0)]);
+        })?;
+    }
+    Ok(())
 }
 
-fn scroll(x: i32, y: i32, delta_x: i32, delta_y: i32) -> Result<()> {
+fn scroll(x: i32, y: i32, delta_x: i32, delta_y: i32, check: InputCheck) -> Result<()> {
+    super::ensure_input(&check)?;
     hover(x, y)?;
     for (flags, delta) in [(MOUSEEVENTF_WHEEL, delta_y), (MOUSEEVENTF_HWHEEL, delta_x)] {
         if delta != 0 {
+            super::ensure_input(&check)?;
             send(&[mouse(flags, delta.saturating_mul(WHEEL_LINE))])?;
         }
     }
@@ -431,29 +554,27 @@ fn scroll(x: i32, y: i32, delta_x: i32, delta_y: i32) -> Result<()> {
 }
 
 /// As characters rather than keys, so neither the keyboard layout nor the Korean
-/// input method changes them, and the clipboard is left alone.
+/// input method changes them, and the clipboard is left alone. Takes at most
+/// [`CHARS_AT_ONCE`].
 fn type_text(text: &str) -> Result<()> {
-    let chars: Vec<char> = text.chars().collect();
-    for part in chars.chunks(CHARS_AT_ONCE) {
-        // The focus can move while typing.
-        refuse_elevated(unsafe { GetForegroundWindow() })?;
-        let mut inputs = Vec::new();
-        for char in part {
-            for unit in char.encode_utf16(&mut [0; 2]) {
-                inputs.push(key(0, *unit, KEYEVENTF_UNICODE));
-                inputs.push(key(0, *unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
-            }
-        }
-        send(&inputs)?;
-        std::thread::sleep(TYPING_DELAY);
+    // The focus can move while typing.
+    refuse_elevated(unsafe { GetForegroundWindow() })?;
+    let mut inputs = Vec::new();
+    for unit in text.encode_utf16() {
+        inputs.push(key(0, unit, KEYEVENTF_UNICODE));
+        inputs.push(key(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
     }
+    send(&inputs)?;
+    std::thread::sleep(TYPING_DELAY);
     Ok(())
 }
 
 fn key(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 },
+        },
     }
 }
 
@@ -550,10 +671,8 @@ fn key_code(name: &str) -> Option<VIRTUAL_KEY> {
 
 /// Keys that share their scan code with one on the number pad.
 fn is_extended(vk: VIRTUAL_KEY) -> bool {
-    [
-        VK_LWIN, VK_DELETE, VK_HOME, VK_END, VK_PRIOR, VK_NEXT, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN,
-    ]
-    .contains(&vk)
+    [VK_LWIN, VK_DELETE, VK_HOME, VK_END, VK_PRIOR, VK_NEXT, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN]
+        .contains(&vk)
 }
 
 #[cfg(test)]
@@ -591,6 +710,17 @@ mod tests {
     #[test]
     fn the_own_integrity_is_known() {
         assert!(integrity(unsafe { GetCurrentProcess() }).is_some());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a foreground window with UI Automation controls"]
+    async fn reads_ui_automation_on_the_real_desktop() {
+        let obs = WindowsDriver.observe(false, false).await.unwrap();
+        assert!(obs.screenshot.is_some());
+        assert!(obs.capabilities.iter().any(|cap| cap == "uia"));
+        let e = &obs.elements[0];
+        let (_, hit) = WindowsDriver.hit_test(e.x + e.width / 2, e.y + e.height / 2).await.unwrap();
+        assert_eq!(hit[0].source, "uia");
     }
 
     /// Needs a desktop: `cargo test -p kame-node -- --ignored`.

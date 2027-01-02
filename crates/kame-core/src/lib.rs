@@ -61,18 +61,18 @@ use anyhow::{Context, Result};
 use discord::DiscordAdapter;
 use discord_gateway::DiscordGatewayManager;
 use discord_voice::DiscordVoiceManager;
-use slack::{SlackAdapter, SlackBotManager};
-use telegram::{TelegramAdapter, TelegramBotManager};
 use kame_ai::{AiConfig, Pricing, ProviderFactory};
 use kame_browser::Browser;
 use kame_node::{computer_use, ComputerUseDriver, Machine};
 use kame_protocol::ClientEvent;
+use slack::{SlackAdapter, SlackBotManager};
 use std::{
     collections::HashMap,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
+use telegram::{TelegramAdapter, TelegramBotManager};
 use tokio::{net::TcpListener, sync::broadcast};
 
 pub use failover::{remote_main_host, RemoteMainHost};
@@ -89,7 +89,7 @@ pub struct Core {
     pub local_node_id: String,
     events: broadcast::Sender<ClientEvent>,
     pub(crate) providers: Box<dyn ProviderFactory>,
-    pub(crate) computer: Box<dyn ComputerUseDriver>,
+    pub(crate) computer: Arc<dyn ComputerUseDriver>,
     pub(crate) browser: Browser,
     pub(crate) discord: DiscordAdapter,
     pub(crate) discord_gateway: DiscordGatewayManager,
@@ -118,7 +118,11 @@ pub struct Core {
     pub(crate) ai_updates: ai_update::AiUpdates,
     pub(crate) releases: release::Releases,
     pub(crate) repo_ids: worktrees::RepoIds,
+    pub(crate) legacy_gates:
+        std::sync::Mutex<std::collections::HashMap<String, Arc<computer_use::ExecutionGate>>>,
+    pub(crate) computer_gate: Arc<computer_use::ExecutionGate>,
     pub(crate) computer_sessions: computer_session::ComputerSessions,
+    pub(crate) fast_planners: voice_live::fast_cu::Pool,
     pub(crate) live_sessions: voice_live::LiveSessionStore,
 }
 
@@ -162,7 +166,7 @@ impl Core {
             local_node_id,
             events,
             providers,
-            computer,
+            computer: computer.into(),
             browser,
             discord: DiscordAdapter::new()?,
             discord_gateway: Default::default(),
@@ -187,7 +191,10 @@ impl Core {
             ai_updates: Default::default(),
             releases: Default::default(),
             repo_ids: Default::default(),
+            legacy_gates: Default::default(),
+            computer_gate: Default::default(),
             computer_sessions: Default::default(),
+            fast_planners: Default::default(),
             live_sessions: Default::default(),
         }))
     }

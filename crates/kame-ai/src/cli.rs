@@ -361,7 +361,7 @@ fn find(program: impl AsRef<OsStr>) -> Option<PathBuf> {
 }
 
 /// A child process that ends with us and can find its interpreter (e.g. `node`).
-pub(crate) fn command(program: &Path) -> Command {
+pub fn command(program: &Path) -> Command {
     let mut command = Command::new(program);
     command.env("PATH", search_path()).kill_on_drop(true);
     #[cfg(windows)]

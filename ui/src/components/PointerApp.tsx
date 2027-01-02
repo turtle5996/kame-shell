@@ -40,7 +40,9 @@ function StatusPill({ status }: { status: ComputerStatus }) {
   const aborted = status.state === "aborted";
   return (
     <div
-      className={`absolute top-10 left-1/2 flex max-w-[80vw] -translate-x-1/2 items-center gap-2 rounded-full px-4 py-2 text-sm font-medium whitespace-nowrap text-white shadow-lg ${
+      className={`absolute top-10 left-1/2 flex max-w-[80vw] -translate-x-1/2 items-center gap-2 px-4 py-2 text-sm font-medium text-white shadow-lg ${
+        confirming ? "w-max rounded-2xl" : "rounded-full whitespace-nowrap"
+      } ${
         aborted ? "bg-red-600/85" : confirming ? "border-2 border-amber-400 bg-amber-950/90" : "bg-black/70"
       }`}
     >
@@ -49,7 +51,7 @@ function StatusPill({ status }: { status: ComputerStatus }) {
       ) : (
         <>
           <span className={`size-2 shrink-0 animate-pulse rounded-full ${confirming ? "bg-amber-400" : "bg-green-400"}`} />
-          <span className="truncate">{confirming ? status.confirm_prompt : status.status_text}</span>
+          <span className={confirming ? "min-w-0 break-words whitespace-pre-wrap" : "truncate"}>{confirming ? status.confirm_prompt : status.status_text}</span>
           <span className="shrink-0 text-xs text-white/65">
             {confirming ? '음성으로 "진행해" / "취소" · Esc×2 중단' : "Esc×2 중단"}
           </span>

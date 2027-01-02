@@ -190,7 +190,8 @@ impl ProviderFactory for FakeFactory {
         Ok(Arc::new(FakeAi(p.backend_type, p.provider, env)))
     }
     fn environment_key(&self, provider: Provider, _: bool) -> Option<String> {
-        let has_key = provider.backend_type() == BackendType::Api && self.0.lock().unwrap().contains(&provider);
+        let has_key = provider.backend_type() == BackendType::Api
+            && self.0.lock().unwrap().contains(&provider);
         has_key.then(|| "fake-key".into())
     }
     fn detect_binary(&self, provider: Provider) -> Option<std::path::PathBuf> {
@@ -387,9 +388,13 @@ async fn reboot_keeps_the_same_main_host() {
     let dir = tempfile::tempdir().unwrap();
     let mut ids = Vec::new();
     for _ in 0..2 {
-        let core = Core::open(dir.path(), TOKEN.into(), Box::new(FakeFactory(Arc::new(Mutex::new(USUAL.to_vec())))))
-            .await
-            .unwrap();
+        let core = Core::open(
+            dir.path(),
+            TOKEN.into(),
+            Box::new(FakeFactory(Arc::new(Mutex::new(USUAL.to_vec())))),
+        )
+        .await
+        .unwrap();
         assert_eq!(core.store.nodes().await.unwrap().len(), 1);
         assert_eq!(core.store.profiles().await.unwrap().len(), 3);
         ids.push(core.store.main_host_id().await.unwrap());
@@ -690,10 +695,16 @@ async fn wake_on_lan_settings_are_saved_and_validated() {
     let change = async |body: Value| server.call(Method::PATCH, "/nodes/pc", body).await;
     let refused = async || server.post("/nodes/pc/wake", Value::Null).await.0;
 
-    assert_eq!(change(json!({"wol_mac": "aa-bb-cc-dd-ee-ff"})).await.1["wol_mac"], "AA:BB:CC:DD:EE:FF");
+    assert_eq!(
+        change(json!({"wol_mac": "aa-bb-cc-dd-ee-ff"})).await.1["wol_mac"],
+        "AA:BB:CC:DD:EE:FF"
+    );
     assert_eq!(refused().await, StatusCode::BAD_REQUEST); // still off
     let (_, node) = change(json!({"wol_enabled": true, "wol_relay_node_id": "hub"})).await;
-    assert_eq!((&node["wol_mac"], &node["wol_relay_node_id"]), (&json!("AA:BB:CC:DD:EE:FF"), &json!("hub")));
+    assert_eq!(
+        (&node["wol_mac"], &node["wol_relay_node_id"]),
+        (&json!("AA:BB:CC:DD:EE:FF"), &json!("hub"))
+    );
     for bad in [
         json!({"wol_mac": "AA:BB"}),
         json!({"wol_broadcast": "nas"}),
@@ -710,10 +721,7 @@ async fn wake_on_lan_settings_are_saved_and_validated() {
     assert!(node["wol_mac"].is_null() && node["wol_relay_node_id"].is_null(), "{node}");
     assert_eq!(refused().await, StatusCode::BAD_REQUEST); // no MAC address
     assert_eq!(server.post("/nodes/nope/wake", Value::Null).await.0, StatusCode::NOT_FOUND);
-    assert_eq!(
-        server.post("/wol/send", json!({"mac": "nope"})).await.0,
-        StatusCode::BAD_REQUEST
-    );
+    assert_eq!(server.post("/wol/send", json!({"mac": "nope"})).await.0, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -736,7 +744,10 @@ async fn servers_are_woken_by_the_relay_or_by_all() {
     let (status, result) = a.post("/nodes/pc/wake", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{result}");
     assert_eq!(result["ok"], true);
-    assert_eq!((&result["sent_from"], &result["failed"]), (&json!(["hub", "myserver"]), &json!([])));
+    assert_eq!(
+        (&result["sent_from"], &result["failed"]),
+        (&json!(["hub", "myserver"]), &json!([]))
+    );
     packet().await;
     packet().await;
 
@@ -748,7 +759,11 @@ async fn servers_are_woken_by_the_relay_or_by_all() {
     }
 
     // A relay that cannot be reached is a result, not an error.
-    a.post("/nodes", json!({"name": "gone", "os": "linux", "address": "127.0.0.1:1", "api_token": "t"})).await;
+    a.post(
+        "/nodes",
+        json!({"name": "gone", "os": "linux", "address": "127.0.0.1:1", "api_token": "t"}),
+    )
+    .await;
     a.call(Method::PATCH, "/nodes/pc", json!({"wol_relay_node_id": "gone"})).await;
     let (status, result) = a.post("/nodes/pc/wake", Value::Null).await;
     assert_eq!((status, &result["ok"]), (StatusCode::OK, &json!(false)));
@@ -818,6 +833,13 @@ async fn computer_use_is_opt_in_and_announced() {
         (&json!(true), &json!(false))
     );
     assert_eq!(server.post(path, windows.clone()).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        server
+            .post("/nodes/hub/computer-use/lease", json!({"task_id":"disabled","ttl_ms":3000}))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
 
     let set = async |enabled: bool| {
         server.call(Method::PATCH, path, json!({"computer_use_enabled": enabled})).await
@@ -836,12 +858,10 @@ async fn computer_use_is_opt_in_and_announced() {
     assert_eq!(next_event(&mut ws).await, activity("computer_use", true));
     assert_eq!(next_event(&mut ws).await, activity("computer_use", false));
 
-    // What the platform cannot do is an error, and still ends the activity.
+    // Unverified v1 clicks never publish a pointer.
     let (status, _) = server.post(path, json!({"type": "click", "x": 1, "y": 1})).await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(next_event(&mut ws).await, activity("computer_use", true));
-    // The virtual cursor is shown before the input lands.
-    assert!(matches!(next_event(&mut ws).await, ClientEvent::ComputerPointer { .. }));
     assert_eq!(next_event(&mut ws).await, activity("computer_use", false));
 
     assert_eq!(set(false).await.1["computer_use_enabled"], false);
@@ -1866,6 +1886,113 @@ async fn failed_remote_chats_are_reported() {
 }
 
 #[tokio::test]
+async fn legacy_desktop_requires_a_bound_approval_and_never_replays_uncertain_input() {
+    use axum::{
+        routing::{get, post},
+        Json, Router,
+    };
+    let (hub, node) = paired().await;
+    let base = "/nodes/myserver/computer-use";
+    let enabled = hub.call(Method::PATCH, base, json!({"computer_use_enabled":true})).await;
+    assert_eq!(enabled.0, StatusCode::OK);
+    let identity = node.get("/node").await.1;
+    let path = format!("/api/v1/nodes/{}/computer-use", identity["id"].as_str().unwrap());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    // Pause the legacy identity lookup after the v2 probe returns 404.
+    let pause = Arc::new(Mutex::new(0usize));
+    let countdown = pause.clone();
+    let barrier = Arc::new(Barrier::new(2));
+    let lookup = barrier.clone();
+    let app = Router::new()
+        .route(
+            "/api/v1/node",
+            get(move || {
+                let identity = identity.clone();
+                let lookup = lookup.clone();
+                let block = {
+                    let mut remaining = countdown.lock().unwrap();
+                    let last = *remaining == 1;
+                    *remaining = remaining.saturating_sub(1);
+                    last
+                };
+                async move {
+                    if block {
+                        lookup.wait().await;
+                        lookup.wait().await;
+                    }
+                    Json(identity)
+                }
+            }),
+        )
+        .route(
+            &path,
+            post(move |Json(action): Json<Value>| async move {
+                tx.send(action).unwrap();
+                StatusCode::BAD_GATEWAY
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    assert_eq!(
+        hub.call(Method::PATCH, "/nodes/myserver", json!({"address":address})).await.0,
+        StatusCode::OK
+    );
+    let act = format!("{base}/act");
+    let mut request = json!({"task_id":"one","epoch":1,"seq":1,
+        "action":{"type":"click","x":1,"y":2},"target_label":"삭제"});
+    assert_eq!(hub.post(&act, request.clone()).await.1["status"], "lease_conflict");
+    let lease = format!("{base}/lease");
+    assert_eq!(hub.post(&lease, json!({"task_id":"one","ttl_ms":30000})).await.1["granted"], true);
+    assert_eq!(hub.post(&lease, json!({"task_id":"two","ttl_ms":30000})).await.1["granted"], false);
+    let (_, challenge) = hub.post(&act, request.clone()).await;
+    assert_eq!(challenge["status"], "needs_approval", "{challenge}");
+    assert!(challenge["approval_id"].is_string());
+    request["approval_id"] = challenge["approval_id"].clone();
+    for (key, value) in [
+        ("task_id", json!("two")),
+        ("epoch", json!(2)),
+        ("target_label", json!("제거")),
+        ("action", json!({"type":"click","x":3,"y":4})),
+    ] {
+        let mut changed = request.clone();
+        changed[key] = value;
+        let (status, body) = hub.post(&act, changed).await;
+        match key {
+            "task_id" => assert_eq!(body["status"], "lease_conflict"),
+            "epoch" => assert_eq!(body["status"], "rejected_stale"),
+            _ => assert_eq!(status, StatusCode::CONFLICT),
+        }
+    }
+    assert!(rx.try_recv().is_err());
+    assert_eq!(hub.post(&act, request.clone()).await.0, StatusCode::BAD_GATEWAY);
+    assert_eq!(rx.try_recv().unwrap(), request["action"]);
+    assert_eq!(hub.post(&act, request.clone()).await.0, StatusCode::BAD_GATEWAY);
+    request["target_label"] = json!("Next");
+    assert_eq!(hub.post(&act, request).await.0, StatusCode::CONFLICT);
+    *pause.lock().unwrap() = 2;
+    let next = hub.post(
+        &act,
+        json!({"task_id":"one","epoch":1,"seq":2,
+        "action":{"type":"type_text","text":"hello"}}),
+    );
+    let cancel = async {
+        barrier.wait().await;
+        let response =
+            hub.post(&format!("{base}/fence"), json!({"task_id":"one","reason":"abort"})).await;
+        assert_eq!(response.0, StatusCode::OK);
+        barrier.wait().await;
+    };
+    let ((_, reply), ()) =
+        tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(next, cancel) })
+            .await
+            .unwrap();
+    assert_eq!(reply["status"], "rejected_stale", "{reply}");
+    assert_eq!(hub.post(&lease, json!({"task_id":"one","ttl_ms":30000})).await.1["granted"], false);
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn remote_files_and_desktops_are_proxied() {
     let (a, b) = paired().await;
     let root = b.dir.path().join("app");
@@ -1921,16 +2048,18 @@ async fn remote_files_and_desktops_are_proxied() {
     let desktop = "/nodes/myserver/computer-use";
     let windows = json!({"type": "list_windows"});
     assert_eq!(a.post(desktop, windows.clone()).await.0, StatusCode::FORBIDDEN);
-    let (status, updated) = a.call(Method::PATCH, desktop, json!({"computer_use_enabled": true})).await;
+    let (status, updated) =
+        a.call(Method::PATCH, desktop, json!({"computer_use_enabled": true})).await;
     assert_eq!((status, &updated["computer_use_enabled"]), (StatusCode::OK, &json!(true)));
     assert_eq!(b.get("/node").await.1["computer_use_enabled"], json!(true));
     let (status, result) = a.post(desktop, windows.clone()).await;
     assert_eq!((status, &result["windows"][0]["app"]), (StatusCode::OK, &json!("Editor")));
     let click = json!({"type": "click", "x": 1, "y": 1});
-    assert_eq!(a.post(desktop, click).await.0, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(a.post(desktop, click).await.0, StatusCode::FORBIDDEN);
 
     // Turning it off on the hub also revokes it on the remote machine.
-    let (status, updated) = a.call(Method::PATCH, desktop, json!({"computer_use_enabled": false})).await;
+    let (status, updated) =
+        a.call(Method::PATCH, desktop, json!({"computer_use_enabled": false})).await;
     assert_eq!((status, &updated["computer_use_enabled"]), (StatusCode::OK, &json!(false)));
     assert_eq!(b.get("/node").await.1["computer_use_enabled"], json!(false));
     assert_eq!(a.post(desktop, windows).await.0, StatusCode::FORBIDDEN);
@@ -2055,7 +2184,7 @@ async fn chats_know_the_cluster_and_their_persona() {
     assert!(!claude.contains("Computer Use") && !claude.contains("kame computer"), "{claude}");
     let path = "/nodes/hub/computer-use";
     server.call(Method::PATCH, path, json!({"computer_use_enabled": true})).await;
-    let line = "Computer Use enabled: run `kame computer <screenshot|windows|click|type|hotkey>` \
+    let line = "Computer Use enabled: run `kame computer <observe|invoke|set-value|screenshot|windows|click|type|hotkey>` \
                 (read saved screenshot PNG to inspect screen).\n";
     let without_session = |text: &str| text.split(" KAME_SESSION_ID=").next().unwrap().to_owned();
     let with_computer = context("claude").await.replacen(line, "", 1);
@@ -4676,7 +4805,8 @@ impl Server {
 async fn live_files_are_stored_edited_and_deleted() {
     let server = Server::start().await;
     assert_eq!(server.get(LIVE_FILES).await, (StatusCode::OK, json!([])));
-    let note = server.write_note("20261231-090000-abcdef12.md", "# 메모\n\n- 대상 프로젝트: app\n\n본문\n");
+    let note = server
+        .write_note("20261231-090000-abcdef12.md", "# 메모\n\n- 대상 프로젝트: app\n\n본문\n");
     tokio::time::sleep(Duration::from_millis(20)).await;
     let (status, file) = server.put_in_box("../../내 문서.md", "", "# 제목\n내용".as_bytes()).await;
     assert_eq!(status, StatusCode::CREATED, "{file}");
@@ -4697,7 +4827,10 @@ async fn live_files_are_stored_edited_and_deleted() {
     let (status, edited) = server.call(Method::PUT, &note, edit).await;
     assert_eq!(status, StatusCode::OK, "{edited}");
     assert_eq!(edited["text"], "# 새 메모\n\n고침\n");
-    assert_eq!((&edited["item"]["title"], &edited["item"]["preview"]), (&json!("새 메모"), &json!("고침")));
+    assert_eq!(
+        (&edited["item"]["title"], &edited["item"]["preview"]),
+        (&json!("새 메모"), &json!("고침"))
+    );
     assert_eq!(server.get(&note).await.1, edited);
     assert_eq!(server.get(LIVE_FILES).await.1[0]["name"], "20261231-090000-abcdef12.md");
     let too_long = json!({"content": "x".repeat(512 * 1024 + 1)});
@@ -4736,9 +4869,12 @@ async fn live_files_have_limits() {
 
     server.write_note("a.md", "x");
     std::fs::write(server.dir.path().join("data/secret.md"), "x").unwrap();
-    for bad in ["note:..%2Fsecret.md", "note:%2Fetc%2Fpasswd", "note:..%5Csecret.md", "note:a%00.md"] {
+    for bad in
+        ["note:..%2Fsecret.md", "note:%2Fetc%2Fpasswd", "note:..%5Csecret.md", "note:a%00.md"]
+    {
         for (method, end) in [(Method::GET, ""), (Method::DELETE, ""), (Method::GET, "/download")] {
-            let (status, _) = server.call(method, &format!("{LIVE_FILES}/{bad}{end}"), Value::Null).await;
+            let (status, _) =
+                server.call(method, &format!("{LIVE_FILES}/{bad}{end}"), Value::Null).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}{end}");
         }
     }
@@ -4782,7 +4918,11 @@ async fn live_files_are_downloaded_with_a_token_in_the_url() {
         format!("{path}?token={TOKEN}"),
         format!("{LIVE_FILES}?token={TOKEN}"),
     ] {
-        assert_eq!(get(url(&refused)).await.unwrap().status(), StatusCode::UNAUTHORIZED, "{refused}");
+        assert_eq!(
+            get(url(&refused)).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED,
+            "{refused}"
+        );
     }
 }
 
@@ -4873,8 +5013,7 @@ async fn live_files_follow_a_worker_to_another_server() {
     let other = nodes.as_array().unwrap().iter().find(|n| n["is_main_host"] == false).unwrap();
     let (_, image) = a.put_in_box("a.png", "image/png", b"\x89PNG").await;
     let path = format!("{LIVE_FILES}/{}/dispatch", image["id"].as_str().unwrap());
-    let (status, sent) =
-        a.post(&path, json!({"mode": "worker", "node_id": other["id"]})).await;
+    let (status, sent) = a.post(&path, json!({"mode": "worker", "node_id": other["id"]})).await;
     assert_eq!(status, StatusCode::OK, "{sent}");
     let asked = a.asked_in(&sent["session_id"]).await;
     let text = asked["content"].as_str().unwrap();

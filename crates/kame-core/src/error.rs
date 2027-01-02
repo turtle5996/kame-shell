@@ -71,7 +71,8 @@ impl From<sqlx::Error> for AppError {
 impl From<NodeError> for AppError {
     fn from(error: NodeError) -> Self {
         let status = match &error {
-            NodeError::OutsideProject(_)
+            NodeError::PermissionDenied(_)
+            | NodeError::OutsideProject(_)
             | NodeError::GitInternals
             | NodeError::ComputerUseDisabled(_) => StatusCode::FORBIDDEN,
             NodeError::NotFound(_) => StatusCode::NOT_FOUND,

@@ -30,7 +30,14 @@ fn has_gui(os: Os, env: impl Fn(&str) -> Option<String>) -> bool {
         Os::Macos => console_user_is_logged_in(),
         // Not `SESSIONNAME`, which programs started by a scheduled task do not have.
         Os::Windows => in_a_logon_session(),
-        Os::Linux => env("DISPLAY").or_else(|| env("WAYLAND_DISPLAY")).is_some(),
+        // X11 forwarding sets a display with a host, like `localhost:10.0`. That is
+        // the screen of whoever connected, not one of this machine.
+        Os::Linux => {
+            env("WAYLAND_DISPLAY").is_some()
+                || env("DISPLAY").is_some_and(|display| {
+                    [":", "unix:", "unix/"].iter().any(|local| display.starts_with(local))
+                })
+        }
     }
 }
 
@@ -86,6 +93,10 @@ mod tests {
         assert!(!gui(Os::Linux, &[]));
         assert!(!gui(Os::Linux, &[("DISPLAY", "")]));
         assert!(gui(Os::Linux, &[("DISPLAY", ":0")]));
+        assert!(gui(Os::Linux, &[("DISPLAY", ":1.0"), ("SSH_CONNECTION", "a 1 b 22")]));
+        for forwarded in ["localhost:10.0", "127.0.0.1:10.0", "desk.example:0", "[::1]:10"] {
+            assert!(!gui(Os::Linux, &[("DISPLAY", forwarded)]), "{forwarded}");
+        }
         assert!(gui(Os::Linux, &[("DISPLAY", ""), ("WAYLAND_DISPLAY", "wayland-0")]));
     }
 

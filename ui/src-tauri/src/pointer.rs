@@ -123,10 +123,15 @@ fn show(app: &AppHandle, payload: Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether the AI may act on this computer, in a long task or a single action.
+fn is_active(state: &str) -> bool {
+    matches!(state, "running" | "confirming")
+}
+
 fn status(app: &AppHandle, payload: Value) -> Result<(), String> {
     let state = app.state::<PointerState>();
     let task = payload["state"].as_str().unwrap_or_default().to_owned();
-    let active = matches!(task.as_str(), "running" | "confirming");
+    let active = is_active(&task);
     *state.last_status.lock().map_err(|e| e.to_string())? = Some(Instant::now());
     *state.pending_status.lock().map_err(|e| e.to_string())? = Some(payload.clone());
     let generation = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -171,9 +176,99 @@ fn escape_down() -> bool {
     unsafe { GetAsyncKeyState(VK_ESCAPE) < 0 }
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(target_os = "linux")]
+fn escape_down() -> bool {
+    x11::escape_down()
+}
+
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 fn escape_down() -> bool {
     false
+}
+
+/// Whether a key is down in the 256-bit map `XQueryKeymap` fills in.
+#[cfg(any(target_os = "linux", test))]
+fn key_in_map(keys: &[u8; 32], code: u8) -> bool {
+    keys[usize::from(code / 8)] & (1 << (code % 8)) != 0
+}
+
+/// The keyboard as the X server knows it. libX11 is loaded when it is first needed,
+/// so neither the build nor a system without X11 depends on it. Under Wayland only
+/// keys pressed in XWayland windows are seen.
+#[cfg(target_os = "linux")]
+mod x11 {
+    use std::{
+        ffi::{c_char, c_int, c_uchar, c_ulong, c_void, CStr},
+        mem::transmute,
+        ptr::{null, NonNull},
+        sync::{Mutex, OnceLock},
+    };
+
+    #[link(name = "dl")]
+    extern "C" {
+        fn dlopen(file: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+    const RTLD_NOW: c_int = 2;
+    const XK_ESCAPE: c_ulong = 0xff1b;
+
+    type OpenDisplay = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+    type KeysymToKeycode = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_uchar;
+    type QueryKeymap = unsafe extern "C" fn(*mut c_void, *mut c_char) -> c_int;
+
+    struct Keyboard {
+        display: NonNull<c_void>,
+        query_keymap: QueryKeymap,
+        escape: u8,
+    }
+
+    // SAFETY: the connection is this module's own, and only used under the mutex.
+    unsafe impl Send for Keyboard {}
+
+    fn symbol(library: NonNull<c_void>, name: &CStr) -> Result<NonNull<c_void>, String> {
+        // SAFETY: the library is open, and the name ends with a NUL.
+        NonNull::new(unsafe { dlsym(library.as_ptr(), name.as_ptr()) })
+            .ok_or_else(|| format!("libX11 has no {name:?}"))
+    }
+
+    fn open() -> Result<Keyboard, String> {
+        if std::env::var_os("DISPLAY").is_none_or(|display| display.is_empty()) {
+            return Err("DISPLAY is not set".into());
+        }
+        // SAFETY: the name ends with a NUL.
+        let library = NonNull::new(unsafe { dlopen(c"libX11.so.6".as_ptr(), RTLD_NOW) })
+            .ok_or("libX11.so.6 cannot be loaded")?;
+        let open_display = symbol(library, c"XOpenDisplay")?;
+        let to_keycode = symbol(library, c"XKeysymToKeycode")?;
+        let query_keymap = symbol(library, c"XQueryKeymap")?;
+        // SAFETY: these are the types Xlib.h declares, and the library is never closed.
+        unsafe {
+            let open_display = transmute::<*mut c_void, OpenDisplay>(open_display.as_ptr());
+            let to_keycode = transmute::<*mut c_void, KeysymToKeycode>(to_keycode.as_ptr());
+            let query_keymap = transmute::<*mut c_void, QueryKeymap>(query_keymap.as_ptr());
+            let display = NonNull::new(open_display(null())).ok_or("the X display cannot be opened")?;
+            match to_keycode(display.as_ptr(), XK_ESCAPE) {
+                0 => Err("the keyboard has no Esc".into()),
+                escape => Ok(Keyboard { display, query_keymap, escape }),
+            }
+        }
+    }
+
+    pub fn escape_down() -> bool {
+        /// Opened once, and kept for as long as the app runs.
+        static KEYBOARD: OnceLock<Option<Mutex<Keyboard>>> = OnceLock::new();
+        let keyboard = KEYBOARD.get_or_init(|| {
+            open()
+                .map(Mutex::new)
+                .inspect_err(|e| eprintln!("pointer: Esc Esc is not available: {e}"))
+                .ok()
+        });
+        let Some(Ok(keyboard)) = keyboard.as_ref().map(Mutex::lock) else { return false };
+        let mut keys = [0u8; 32];
+        // SAFETY: the display is open, and the buffer has the 32 bytes that are written.
+        unsafe { (keyboard.query_keymap)(keyboard.display.as_ptr(), keys.as_mut_ptr().cast()) };
+        super::key_in_map(&keys, keyboard.escape)
+    }
 }
 
 /// Finds two presses in quick succession among samples of a key.
@@ -265,6 +360,21 @@ pub fn pointer_status_take(state: State<PointerState>) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn esc_is_watched_while_running_or_confirming() {
+        assert!(is_active("running") && is_active("confirming"));
+        assert!(!is_active("idle") && !is_active("aborted") && !is_active(""));
+    }
+
+    #[test]
+    fn a_key_is_found_in_the_keymap() {
+        let mut keys = [0; 32];
+        // Esc is keycode 9 on a PC keyboard: the second bit of the second byte.
+        keys[1] = 0b10;
+        assert!(key_in_map(&keys, 9));
+        assert!(!key_in_map(&keys, 8) && !key_in_map(&keys, 1) && !key_in_map(&keys, 255));
+    }
 
     #[test]
     fn two_quick_presses_are_one_abort() {

@@ -1009,6 +1009,9 @@ export interface PermissionRequest {
 
 /** Where a computer task stands; shown on the screen it runs on. */
 export interface ComputerStatus {
+  task_id?: string | null;
+  epoch?: number | null;
+  approval_id?: string | null;
   node_id: string;
   state: "running" | "confirming" | "aborted" | "idle";
   status_text: string | null;

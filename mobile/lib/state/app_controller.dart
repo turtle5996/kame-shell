@@ -92,6 +92,9 @@ class AppController extends ChangeNotifier {
   LiveCallController get liveCall => _liveCall;
 
   KameApi? _api;
+  final computerStatuses = ValueNotifier<Map<String, ComputerStatusEvent>>(
+    const {},
+  );
   KameWsClient? _wsClient;
   StreamSubscription<WsEvent>? _wsEventSub;
   StreamSubscription<WsLinkState>? _wsLinkSub;
@@ -606,6 +609,7 @@ class AppController extends ChangeNotifier {
     _wsLinkSub?.cancel();
     _wsClient?.dispose();
     _wsClient = null;
+    computerStatuses.value = const {};
 
     final conn = _connection;
     if (conn == null || !conn.isConfigured) {
@@ -626,6 +630,7 @@ class AppController extends ChangeNotifier {
       if (client != _wsClient || _disposed) return;
       final api = _api;
       _linkState = state;
+      if (state != WsLinkState.online) computerStatuses.value = const {};
       if (state == WsLinkState.offline && api != null) {
         reconnect = true;
         unawaited(_failover(api));
@@ -1582,6 +1587,7 @@ class AppController extends ChangeNotifier {
     _wsLinkSub?.cancel();
     _wsClient?.dispose();
     _wsClient = null;
+    computerStatuses.value = const {};
     _api?.close();
     _api = null;
     _connection = null;
@@ -1628,6 +1634,21 @@ class AppController extends ChangeNotifier {
 
   void handleWsEvent(WsEvent event) {
     switch (event.type) {
+      case 'computer.status':
+        final status = event.asComputerStatus!;
+        if (status.nodeId.isEmpty) return;
+        final next = Map.of(computerStatuses.value);
+        if (status.state == 'running' ||
+            status.state == 'confirming' ||
+            (status.state == 'idle' && (status.statusText?.isNotEmpty ?? false))) {
+          next[status.nodeId] = status;
+        } else if (status.state == 'idle' || status.state == 'aborted') {
+          next.remove(status.nodeId);
+        } else {
+          return;
+        }
+        computerStatuses.value = Map.unmodifiable(next);
+        return;
       case 'node.status':
         final updated = event.asNode;
         if (updated == null) return;
@@ -1830,6 +1851,7 @@ class AppController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    computerStatuses.dispose();
     _push.dispose();
     _liveCall.removeListener(_notify);
     _liveCall.dispose();

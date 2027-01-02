@@ -162,14 +162,17 @@ pub(super) const TOOLS: [Tool; 24] = [
             "네가 직접 화면을 보고 조작하는 빠른 GUI 도구로 1인칭으로 말한다(예: \"지금 열어볼게요\", \"눌러볼게요\"). \
              screenshot(현재 화면 확인), list_windows(창 목록), open(앱·URL 열기), click, double_click, right_click, \
              scroll, type(지금 포커스된 곳에 입력), hotkey(예: 탭 닫기 cmd+w)를 CLI·별도 에이전트 없이 즉시 실행한다. \
-             맥에서 글자가 있는 버튼은 click, double_click, right_click에 target으로 보이는 문구만 지정한다. 예를 들어 이어하기를 누를 때 target은 이어하기다. \
-             아이콘·스크롤이나 글자 탐색 미지원 기기만 최신 화면의 0~1000 좌표를 쓴다. 클릭은 자동으로 결과 화면을 돌려준다. 다음 동작은 결과를 본 뒤에만 한다. \
+             모든 클릭은 target_label에 보이는 문구나 아이콘 기능을 적는다. 맥에서 글자로 찾을 때는 target에도 같은 문구를 적는다. \
+             아이콘·스크롤이나 글자 탐색 미지원 기기만 최신 화면의 0~1000 좌표를 쓴다. \
+             클릭은 자동으로 결과 화면을 돌려준다. 다음 동작은 결과를 본 뒤에만 한다. \
              아주 길거나 여러 번 반복되는 자율 작업은 kame_computer_task로 넘긴다. \
              되돌릴 수 없는 동작(삭제·전송·결제·앱 종료 cmd+q 등)은 실행 전 사용자에게 먼저 확인한다. \
+             pending_approval이면 아직 실행되지 않았다. summary의 내용을 사용자에게 확인한 뒤 kame_computer_control에 approve 또는 reject로 답한다. 원래 동작을 다시 호출하지 않는다. \
              사용자의 요청 문장이 완전히 끝났을 때만 호출하며, 단계마다 \"완료했어요\"라고 말하지 않는다.",
         parameters: &[
             ("action", "screenshot, list_windows, open, click, double_click, right_click, scroll, type, hotkey 중 하나", true),
             ("target", "맥에서 글자 클릭 시 화면의 정확한 문구(x,y 생략). open일 때는 http(s) URL 또는 앱 이름", false),
+            ("target_label", "click, double_click, right_click 시 필수. 대상의 정확한 문구 또는 아이콘 기능", false),
             ("keys", "hotkey: `+`로 이은 키. 예: cmd+w, ctrl+t, enter", false),
             ("x", "click/double_click/right_click/scroll: 화면 가로 위치, 0(왼쪽)~1000(오른쪽)", false),
             ("y", "click/double_click/right_click/scroll: 화면 세로 위치, 0(위)~1000(아래)", false),
@@ -315,6 +318,7 @@ pub(super) const TOOLS: [Tool; 24] = [
         parameters: &[
             ("action", "steer, abort, approve, reject 중 하나", true),
             ("instruction", "steer: 새 지시. 맥락 없이도 이해되도록 쓴다.", false),
+            ("kind", "steer 시 redirect, correct, cancel, approve, deny, comment 또는 replace, append, constrain", false),
             ("node", "노드의 이름 또는 ID. 생략하면 작업이 진행 중인 노드", false),
         ],
     },

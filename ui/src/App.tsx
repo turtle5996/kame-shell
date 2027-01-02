@@ -1,3 +1,4 @@
+import { ComputerApprovals } from "./components/ComputerApprovals";
 import { FloatingMusicPlayer } from "./components/LiveMusicControls";
 import { api } from "./api";
 import { inWorkspace } from "./useWorktrees";
@@ -160,7 +161,7 @@ export function App() {
   const configuredLiveBackend = isLiveBackend(voice.settings.live_backend)
     ? voice.settings.live_backend
     : defaultLiveBackend;
-  usePointerBridge(core.machineNodeId);
+  const approvals = usePointerBridge(core.machineNodeId, core.link === "online");
   useOverlayBridge({
     live,
     activeNodeName: nodes.find((n) => n.id === liveContextRef.current.nodeId)?.name ?? "",
@@ -368,6 +369,7 @@ export function App() {
     <VoiceContext value={voice}>
     <LiveVoiceContext value={live}>
     <div className="relative h-screen overflow-hidden">
+      <ComputerApprovals approvals={approvals} nodes={nodes} />
       {/* Stays mounted below the settings, so chats and previews carry on. */}
       <div className={`flex h-full flex-col ${settings ? "invisible" : ""}`} inert={settings !== null}>
         <div className="flex min-h-0 flex-1">

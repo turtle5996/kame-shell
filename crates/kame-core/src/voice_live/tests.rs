@@ -101,6 +101,14 @@ fn gemini_setup() {
     assert_eq!(tools[4]["parameters"]["required"], json!(["query"]));
     assert_eq!(tools[5]["name"], COMPUTER_TASK);
     assert_eq!(tools[5]["parameters"]["required"], json!(["goal"]));
+    let quick = tools.iter().find(|tool| tool["name"] == QUICK_ACTION).unwrap();
+    assert_eq!(quick["parameters"]["properties"]["target_label"]["type"], "STRING");
+    assert_eq!(quick["parameters"]["required"], json!(["action"]));
+    assert!(quick["parameters"].get("anyOf").is_none());
+    assert!(quick["parameters"]["properties"]["target_label"]["description"]
+        .as_str()
+        .unwrap()
+        .contains("필수"));
 }
 
 #[test]
@@ -326,6 +334,10 @@ fn openai_setup() {
     assert!(session["audio"]["output"].get("voice").is_none());
     let voiced = OpenAi::new("gpt-x", Some("marin")).setup("be brief");
     assert_eq!(voiced["session"]["audio"]["output"]["voice"], "marin");
+    let quick =
+        session["tools"].as_array().unwrap().iter().find(|t| t["name"] == QUICK_ACTION).unwrap();
+    assert!(quick["parameters"].get("anyOf").is_none());
+    assert_eq!(quick["parameters"]["required"], json!(["action"]));
     assert_eq!(session["tools"][0]["type"], "function");
     assert_eq!(session["tools"][0]["name"], ASK_NODE);
     assert_eq!(session["tools"][1]["parameters"]["type"], "object");
@@ -1801,6 +1813,8 @@ struct Desktop {
     log: Arc<std::sync::Mutex<Vec<String>>>,
     /// Screenshots fail.
     blind: bool,
+    ambiguous_open: bool,
+    hotkey_failure: Option<u16>,
     labels: Arc<Mutex<VecDeque<Vec<[i32; 2]>>>>,
     block_search: bool,
 }
@@ -1817,6 +1831,33 @@ impl Desktop {
 
 #[async_trait]
 impl kame_node::ComputerUseDriver for Desktop {
+    async fn keyboard_focus(&self) -> kame_node::Result<(String, Vec<kame_protocol::UiElement>)> {
+        let (app, mut hit) = self.hit_test(0, 0).await?;
+        hit[0].focused = true;
+        Ok((app, hit))
+    }
+    async fn hit_test(
+        &self,
+        x: i32,
+        y: i32,
+    ) -> kame_node::Result<(String, Vec<kame_protocol::UiElement>)> {
+        Ok((
+            "Editor".into(),
+            vec![kame_protocol::UiElement {
+                id: String::new(),
+                role: "button".into(),
+                label: "Next".into(),
+                source: "ax".into(),
+                x,
+                y,
+                width: 10,
+                height: 10,
+                enabled: true,
+                focused: false,
+                value: None,
+            }],
+        ))
+    }
     async fn screenshot(&self) -> kame_node::Result<Screenshot> {
         if self.blind {
             return Err(kame_node::NodeError::ComputerUse("no screen".into()));
@@ -1851,8 +1892,19 @@ impl kame_node::ComputerUseDriver for Desktop {
         };
         Ok((shot, points))
     }
-    async fn open(&self, target: &str) -> kame_node::Result<()> {
-        self.record(format!("open {target}"))
+    async fn open(
+        &self,
+        target: &str,
+        _check: kame_node::computer_use::InputCheck,
+    ) -> kame_node::Result<()> {
+        self.record(format!("open {target}"))?;
+        if self.ambiguous_open {
+            return Err(kame_node::NodeError::ComputerUse("lost reply".into()));
+        }
+        Ok(())
+    }
+    async fn list_windows(&self) -> kame_node::Result<Vec<kame_protocol::WindowInfo>> {
+        Ok(vec![])
     }
     async fn click(&self, x: i32, y: i32) -> kame_node::Result<()> {
         self.record(format!("click {x} {y}"))
@@ -1867,7 +1919,12 @@ impl kame_node::ComputerUseDriver for Desktop {
         self.record(format!("scroll {x} {y} by {dx} {dy}"))
     }
     async fn hotkey(&self, keys: &[String]) -> kame_node::Result<()> {
-        self.record(format!("hotkey {}", keys.join("+")))
+        match self.hotkey_failure {
+            Some(403) => Err(kame_node::NodeError::PermissionDenied("Accessibility denied".into())),
+            Some(501) => Err(kame_node::NodeError::Unsupported("unsupported OS".into())),
+            Some(502) => Err(kame_node::NodeError::ComputerUse("lost reply".into())),
+            _ => self.record(format!("hotkey {}", keys.join("+"))),
+        }
     }
 }
 
@@ -1884,18 +1941,298 @@ async fn with_desktop(desktop: &Desktop) -> (AppState, tempfile::TempDir) {
 }
 
 #[tokio::test]
+async fn cli_wait_rejects_incoming_approval() {
+    let desktop = Desktop::default();
+    let (core, _dir) = with_desktop(&desktop).await;
+    assert!(core.computer_gate.acquire_or_renew("cli-test", 15000).granted);
+    let addr = serve(crate::router(core)).await;
+    let reply = reqwest::Client::new()
+        .post(format!("http://{addr}/api/v1/nodes/desk/computer-use/act"))
+        .bearer_auth("t")
+        .header("x-kame-wait-approval", "1")
+        .json(&json!({"task_id":"cli-test","epoch":1,"seq":1,"approval_id":"stale",
+            "action":{"type":"type_text","text":"Allow"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(desktop.done().is_empty());
+}
+
+#[tokio::test]
+async fn cli_waits_for_ui_and_never_returns_challenge() {
+    for decision in ["approve", "reject", "disable"] {
+        let desktop = Desktop::default();
+        let (core, _dir) = with_desktop(&desktop).await;
+        let addr = serve(crate::router(core.clone())).await;
+        let url = format!("http://{addr}/api/v1/nodes/desk/computer-use");
+        let client = reqwest::Client::new();
+        let mut events = core.events.subscribe();
+        assert!(core.computer_gate.acquire_or_renew("cli-test", 15000).granted);
+        let act=client.post(format!("{url}/act")).bearer_auth("t").header("x-kame-wait-approval","1").json(&json!({"task_id":"cli-test","epoch":1,"seq":1,"action":{"type":"hotkey","keys":["cmd","q"]}}));
+        let response =
+            tokio::spawn(async move { act.send().await.unwrap().json::<Value>().await.unwrap() });
+        wait_for_computer_status(&mut events, "confirming").await;
+        assert!(desktop.done().is_empty());
+        let id = core.computer_sessions.pending("desk").unwrap().0;
+        if decision == "disable" {
+            client
+                .patch(url)
+                .bearer_auth("t")
+                .json(&json!({"computer_use_enabled":false}))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+        } else {
+            client
+                .post(format!("http://{addr}/api/v1/nodes/desk/computer/control"))
+                .bearer_auth("t")
+                .json(&json!({"action":decision,"approval_id":id}))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+        }
+        let reply = timeout(Duration::from_secs(4), response).await.unwrap().unwrap();
+        assert!(reply.get("approval_id").is_none());
+        assert_eq!(reply["status"], if decision == "approve" { "done" } else { "canceled" });
+        assert_eq!(desktop.done().len(), usize::from(decision == "approve"));
+        assert!(!core.computer_gate.acquire_or_renew("cli-test", 15000).granted);
+    }
+}
+
+#[tokio::test]
+async fn computer_use_local_esc_stops_both_protocols() {
+    let desktop = Desktop::default();
+    let (core, _dir) = with_desktop(&desktop).await;
+    let addr = serve(crate::router(core)).await;
+    let client = reqwest::Client::new();
+    let post = async |path: &str, body: Value| {
+        client
+            .post(format!("http://{addr}/api/v1/nodes/desk/computer-use{path}"))
+            .bearer_auth("t")
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+    };
+    let lease = post("/lease", json!({"task_id":"one","ttl_ms":6000})).await;
+    assert_eq!(lease.json::<Value>().await.unwrap()["granted"], true);
+    let click = json!({"type":"click","x":1,"y":2});
+    let act = async |seq| {
+        post(
+            "/act",
+            json!({"task_id":"one","epoch":1,"seq":seq,"action":click,"target_label":"설정"}),
+        )
+        .await
+        .json::<Value>()
+        .await
+        .unwrap()
+    };
+    assert_eq!(act(1).await["status"], "done");
+    assert_eq!(act(1).await["status"], "done");
+    assert_eq!(post("", click.clone()).await.status().as_u16(), 409);
+    for read in [
+        json!({"type":"screenshot"}),
+        json!({"type":"find_text","target":"설정"}),
+        json!({"type":"list_windows"}),
+    ] {
+        assert!(post("", read).await.status().is_success());
+    }
+    assert!(post("/fence", json!({"reason":"local_esc"})).await.status().is_success());
+    assert_eq!(act(2).await["status"], "rejected_stale");
+    assert_eq!(post("", click).await.status().as_u16(), 409);
+    assert_eq!(desktop.done(), ["click 1 2", "screenshot", "find 설정", "screenshot"]);
+}
+
+async fn wait_for_computer_status(
+    events: &mut tokio::sync::broadcast::Receiver<ClientEvent>,
+    expected: &str,
+) {
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if matches!(events.recv().await.unwrap(), ClientEvent::ComputerStatus { state, .. } if state == expected) {
+                return;
+            }
+        }
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn reconnect_replays_pending_approval_and_ui_can_resolve_it() {
+    let desktop = Desktop::default();
+    let (core, _dir) = with_desktop(&desktop).await;
+    let address = serve(crate::router(core.clone())).await;
+    let request = call("1", QUICK_ACTION, json!({"action":"hotkey","keys":"cmd+q"}));
+    let pending = run_tool(&core, &request, &LiveContext::default()).await.unwrap();
+    assert!(!pending.contains("approval_id"));
+    let id = core.computer_sessions.pending("desk").unwrap().0;
+    for _ in 0..2 {
+        let url = format!("ws://{address}/ws/client?token=t");
+        let mut ws = Client(connect_async(url).await.unwrap().0);
+        assert_eq!(ws.next().await.unwrap()["type"], "node.status");
+        let event = ws.next().await.unwrap();
+        assert_eq!(event["type"], "computer.status");
+        assert_eq!(event["data"]["state"], "confirming");
+        assert_eq!(event["data"]["approval_id"], id);
+    }
+    let mut events = core.events.subscribe();
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/api/v1/nodes/desk/computer/control"))
+        .bearer_auth("t")
+        .json(&json!({"action":"approve","approval_id":id}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 204);
+    wait_for_computer_status(&mut events, "idle").await;
+    assert_eq!(desktop.done(), ["hotkey cmd+q"]);
+}
+
+#[tokio::test]
+async fn quick_approval_survives_speech_and_only_runs_the_stored_action_once() {
+    for answer in ["approve", "reject", "abort", "steer"] {
+        let desktop = Desktop::default();
+        let (core, _dir) = with_desktop(&desktop).await;
+        let mut events = core.events.subscribe();
+        let ctx = LiveContext::default();
+        let request = call("1", QUICK_ACTION, json!({"action":"hotkey","keys":"cmd+q"}));
+        let (finished, mut results) = mpsc::unbounded_channel();
+        let (interrupt, rx) = watch::channel(());
+        start_tool(&core, request, ctx.clone(), finished, rx);
+        let limit = Duration::from_secs(3);
+        let (_, result, images) = timeout(limit, results.recv()).await.unwrap().unwrap();
+        let pending: Value = serde_json::from_str(&result.unwrap()).unwrap();
+        assert_eq!(pending["status"], "pending_approval");
+        assert!(images.is_empty());
+        assert!(pending.get("approval_id").is_none());
+        let id = core.computer_sessions.pending("desk").unwrap().0;
+        assert!(!id.is_empty());
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|e| matches!(e,
+            ClientEvent::ComputerStatus {
+                state, approval_id: Some(ui_id), confirm_prompt: Some(prompt), ..
+            } if state == "confirming" && ui_id == id && prompt == pending["summary"]
+        )));
+        // The user starts speaking, which interrupts quick tools.
+        interrupt.send_replace(());
+        let control = async |args| run_tool(&core, &call("2", COMPUTER_CONTROL, args), &ctx).await;
+        assert!(control(json!({"action":"approve"})).await.is_err());
+        assert!(control(json!({"action":"reject","approval_id":" "})).await.is_err());
+        assert!(control(json!({"action":"approve","approval_id":"stale"})).await.is_err());
+        assert!(control(json!({"action":"steer","kind":"approve"})).await.is_err());
+        assert!(control(json!({"action":"steer","kind":"deny","approval_id":"stale"}))
+            .await
+            .is_err());
+        assert!(core.computer_sessions.is_active(&core.local_node_id));
+        assert!(desktop.done().is_empty());
+        assert!(control(json!({"action":"approve","approval_id":id})).await.is_err());
+        let heard = LiveContext { last_user: Some(std::time::Instant::now()), ..ctx.clone() };
+        let control =
+            async |args| run_tool(&core, &call("2", COMPUTER_CONTROL, args), &heard).await;
+        assert!(control(json!({"action":"approve","approval_id":"stale"})).await.is_err());
+        control(json!({"action":answer,"kind":"approve","keys":"cmd+w"})).await.unwrap();
+        assert!(control(json!({"action":"approve","approval_id":id})).await.is_err());
+        let terminal = if answer == "abort" { "aborted" } else { "idle" };
+        wait_for_computer_status(&mut events, terminal).await;
+        assert!(!core.computer_sessions.is_active(&core.local_node_id));
+        if matches!(answer, "approve" | "steer") {
+            assert_eq!(desktop.done(), ["hotkey cmd+q"]);
+        } else {
+            assert!(desktop.done().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn quick_coordinate_clicks_require_a_label_and_gate_it() {
+    let desktop = Desktop::default();
+    let (core, _dir) = with_desktop(&desktop).await;
+    let ctx = LiveContext::default();
+    let run = async |args| run_tool(&core, &call("1", QUICK_ACTION, args), &ctx).await;
+    for action in ["click", "double_click", "right_click"] {
+        assert!(run(json!({"action":action,"target":"삭제"})).await.is_err());
+        assert!(run(json!({"action":action,"target":"삭제","target_label":"설정"})).await.is_err());
+        assert!(run(json!({"action":action,"x":50,"y":100,"target_label":" "})).await.is_err());
+    }
+    assert!(desktop.done().is_empty());
+    let mut events = core.events.subscribe();
+    let click = json!({"action":"click","x":50,"y":100,"target_label":"삭제"});
+    for answer in ["reject", "approve"] {
+        let result = run(click.clone()).await.unwrap();
+        let pending: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(pending["status"], "pending_approval");
+        assert!(pending["summary"].as_str().unwrap().contains("삭제"));
+        assert!(desktop.done().iter().all(|a| a == "screenshot"));
+        let args = json!({"action": answer});
+        let heard = LiveContext { last_user: Some(std::time::Instant::now()), ..ctx.clone() };
+        run_tool(&core, &call("2", COMPUTER_CONTROL, args), &heard).await.unwrap();
+        wait_for_computer_status(&mut events, "idle").await;
+    }
+    assert_eq!(desktop.done(), ["screenshot", "screenshot", "click 50 50", "screenshot"]);
+    assert_eq!(ctx.pending_images.lock().unwrap().len(), 1);
+    assert!(run(click).await.unwrap().contains("다시 누르지 않았습니다"));
+}
+
+#[tokio::test]
+async fn approved_quick_input_reports_driver_outcome_to_voice_and_status() {
+    for (code, detail) in
+        [(403, "Accessibility denied"), (501, "unsupported OS"), (502, "lost reply")]
+    {
+        let desktop = Desktop { hotkey_failure: Some(code), ..Default::default() };
+        let (core, _dir) = with_desktop(&desktop).await;
+        let ctx = LiveContext::default();
+        let mut events = core.events.subscribe();
+        let request = call("1", QUICK_ACTION, json!({"action":"hotkey","keys":"cmd+q"}));
+        let pending: Value =
+            serde_json::from_str(&run_tool(&core, &request, &ctx).await.unwrap()).unwrap();
+        let approve = call("2", COMPUTER_CONTROL, json!({"action":"approve"}));
+        assert!(pending.get("approval_id").is_none());
+        let heard = LiveContext { last_user: Some(std::time::Instant::now()), ..ctx.clone() };
+        let result = run_tool(&core, &approve, &heard).await;
+        if code == 502 {
+            let message = result.unwrap();
+            assert!(message.contains(detail) && message.contains("이미 전달"));
+            assert_eq!(desktop.done(), ["screenshot"]);
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.status.as_u16(), code);
+            assert!(error.message.contains(detail));
+            assert!(desktop.done().is_empty());
+        }
+        assert_eq!(ctx.pending_images.lock().unwrap().len(), usize::from(code == 502));
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(event,
+            ClientEvent::ComputerStatus {state, status_text: Some(text), ..} if state == "idle" && text.contains(detail))));
+    }
+}
+
+#[tokio::test]
+async fn quick_uncertain_input_returns_verification_screen() {
+    let desktop = Desktop { ambiguous_open: true, ..Default::default() };
+    let (core, _dir) = with_desktop(&desktop).await;
+    let ctx = LiveContext::default();
+    let request = call("1", QUICK_ACTION, json!({"action":"open","target":"Safari"}));
+    let reply = run_tool(&core, &request, &ctx).await.unwrap();
+    assert!(reply.contains("이미 전달") && reply.contains("lost reply"));
+    assert_eq!(desktop.done(), ["open Safari", "screenshot"]);
+    assert_eq!(ctx.pending_images.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn quick_actions_go_straight_to_the_desktop() {
     let desktop = Desktop::default();
     let (core, _dir) = with_desktop(&desktop).await;
     let ctx = LiveContext::default();
     let run = async |arguments| run_tool(&core, &call("1", QUICK_ACTION, arguments), &ctx).await;
     for arguments in [
-        json!({"action": "open", "target": "https://example.com"}),
+        json!({"action": "open", "target": "https://example.com", "target_label":"삭제"}),
         json!({"action": "hotkey", "keys": "cmd + w"}),
         json!({"action": "screenshot"}),
         // Thousandths of a 2000x1000 image with two pixels to a point; reuses cached dimensions.
-        json!({"action": "click", "x": "500", "y": 100}),
-        json!({"action": "double_click", "x": 250, "y": 200, "capture": "true"}),
+        json!({"action": "click", "target_label":"설정", "x": "500", "y": 100}),
+        json!({"action": "double_click", "target_label":"파일", "x": 250, "y": 200, "capture": "true"}),
     ] {
         run(arguments).await.unwrap();
     }
@@ -1914,12 +2251,12 @@ async fn quick_actions_go_straight_to_the_desktop() {
         ]
     );
     assert_eq!(ctx.pending_images.lock().unwrap().len(), 3);
-    let reply = run(json!({"action":"click", "x":250, "y":200})).await.unwrap();
+    let reply =
+        run(json!({"action":"click", "target_label":"파일", "x":250, "y":200})).await.unwrap();
     assert!(reply.contains("다시 누르지 않았습니다"), "{reply}");
     for bad in [
-        json!({"action": "hotkey", "keys": "cmd+q"}),
         json!({"action": "open", "target": "/bin/sh"}),
-        json!({"action": "click", "x": "1001", "y": "0"}),
+        json!({"action": "click", "target_label":"파일", "x": "1001", "y": "0"}),
         json!({"action": "type"}),
         json!({"action": "scroll", "x": 100, "y": 100}),
     ] {
@@ -1942,7 +2279,13 @@ async fn live_model_receives_click_frame_before_choosing_its_next_action() {
         "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
         vec![
             setup(),
-            ("go", vec![quick("a", json!({"action":"click","target":"이어하기"}))]),
+            (
+                "go",
+                vec![quick(
+                    "a",
+                    json!({"action":"click","target":"이어하기","target_label":"이어하기"}),
+                )],
+            ),
             (r#""video":{"data":"/9j/"#, vec![]),
             ("functionResponses", vec![quick("b", json!({"action":"hotkey","keys":"space"}))]),
             ("functionResponses", vec![]),
@@ -1976,8 +2319,11 @@ async fn quick_click_locates_a_label_and_verifies_with_no_task_badge() {
     let (core, _dir) = with_desktop(&desktop).await;
     let mut events = core.events.subscribe();
     let ctx = LiveContext::default();
-    let request =
-        call("click", QUICK_ACTION, json!({"action":"click","target":"이어하기","x":236,"y":260}));
+    let request = call(
+        "click",
+        QUICK_ACTION,
+        json!({"action":"click","target":"이어하기","target_label":"이어하기","x":236,"y":260}),
+    );
     let button = [103, 251];
     // Still present during the first check, gone on the second.
     desktop.labels.lock().unwrap().extend([vec![button], vec![button], vec![]]);
@@ -2018,7 +2364,11 @@ async fn quick_click_does_not_repeat_an_unchanged_label_or_fall_back_to_guessed_
     let desktop = Desktop::default();
     let (core, _dir) = with_desktop(&desktop).await;
     let ctx = LiveContext::default();
-    let request = call("click", QUICK_ACTION, json!({"action":"click","target":"설정"}));
+    let request = call(
+        "click",
+        QUICK_ACTION,
+        json!({"action":"click","target":"설정","target_label":"설정"}),
+    );
     desktop.labels.lock().unwrap().extend(vec![vec![[103, 251]]; 4]);
     let reply = run_tool(&core, &request, &ctx).await.unwrap();
     assert!(reply.contains("그대로"), "{reply}");
@@ -2037,7 +2387,11 @@ async fn quick_input_stops_on_interruption_and_leaves_background_tasks_alone() {
     let desktop = Desktop { block_search: true, ..Default::default() };
     let (core, _dir) = with_desktop(&desktop).await;
     let ctx = LiveContext::default();
-    let request = call("click", QUICK_ACTION, json!({"action":"click","target":"설정"}));
+    let request = call(
+        "click",
+        QUICK_ACTION,
+        json!({"action":"click","target":"설정","target_label":"설정"}),
+    );
     let (finished, mut results) = mpsc::unbounded_channel();
     let (interrupt, rx) = watch::channel(());
     start_tool(&core, request.clone(), ctx.clone(), finished, rx);
@@ -2129,8 +2483,8 @@ async fn flash_actions_are_followed_by_one_screenshot() {
         (
             200,
             json!([
-                flash_call("double_click", json!({"x": "500", "y": "500"})),
-                flash_call("right_click", json!({"x": 0, "y": 1000})),
+                flash_call("double_click", json!({"target_label":"파일", "x": "500", "y": "500"})),
+                flash_call("right_click", json!({"target_label":"설정", "x": 0, "y": 1000})),
                 flash_call("scroll", json!({"x": "500", "y": "500", "delta_y": "-5"})),
                 flash_call("scroll", json!({"x": 500, "y": 500, "delta_y": 999, "delta_x": 2})),
             ]),
@@ -2249,7 +2603,7 @@ async fn gemini_flash_runs_computer_tasks_directly() {
             };
             let parts = match turn {
                 1 | 2 => calls("screenshot", json!({})),
-                3 => calls("click", json!({"x": "1000", "y": "1000"})),
+                3 => calls("click", json!({"target_label":"설정", "x": "1000", "y": "1000"})),
                 _ => json!([{"text": " 끝났어요 "}]),
             };
             axum::Json(json!({"candidates": [{"content": {"role": "model", "parts": parts}}]}))
@@ -2261,6 +2615,14 @@ async fn gemini_flash_runs_computer_tasks_directly() {
     assert_eq!(desktop.done(), ["screenshot", "screenshot", "click 999 499", "screenshot"]);
     let asked = asked.lock().unwrap().clone();
     assert_eq!(asked.len(), 4);
+    let tools = asked[0]["tools"][0]["functionDeclarations"].as_array().unwrap();
+    for name in ["click", "double_click", "right_click"] {
+        let click = tools.iter().find(|tool| tool["name"] == name).unwrap();
+        assert!(click["parameters"]["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("target_label")));
+    }
     assert_eq!(asked[0]["contents"][0]["parts"][0]["text"], "버튼 눌러");
     assert_eq!(asked[1]["contents"][1]["parts"][0]["thoughtSignature"], "s");
     assert_eq!(asked[1]["contents"][2]["parts"][1]["inlineData"]["data"], "AAA=");
@@ -2314,15 +2676,20 @@ impl Running {
 
     async fn control(&self, arguments: Value) -> std::result::Result<String, String> {
         let control = call("2", COMPUTER_CONTROL, arguments);
-        run_tool(&self.core, &control, &self.ctx).await.map_err(|e| e.to_string())
+        let heard = LiveContext { last_user: Some(std::time::Instant::now()), ..self.ctx.clone() };
+        run_tool(&self.core, &control, &heard).await.map_err(|e| e.to_string())
     }
 
-    async fn confirmation(&mut self) -> String {
+    async fn confirmation(&mut self) -> (String, String) {
         loop {
             let event = timeout(Duration::from_secs(10), self.events.recv()).await.unwrap();
-            if let ClientEvent::ComputerStatus { confirm_prompt: Some(prompt), .. } = event.unwrap()
+            if let ClientEvent::ComputerStatus {
+                confirm_prompt: Some(prompt),
+                approval_id: Some(id),
+                ..
+            } = event.unwrap()
             {
-                return prompt;
+                return (prompt, id);
             }
         }
     }
@@ -2370,6 +2737,66 @@ async fn a_running_task_is_aborted() {
 }
 
 #[tokio::test]
+async fn advisory_confirmation_cannot_authorize_node_input() {
+    let desktop = Desktop::default();
+    let mut running = Running::start(&desktop).await;
+    let (_, reply) = running.request().await;
+    reply
+        .send(json!([
+            flash_call("request_confirmation", json!({"summary":"문서 정리"})),
+            flash_call("click", json!({"target_label":"삭제","x":50,"y":20})),
+        ]))
+        .unwrap();
+    let (_, advisory) = running.confirmation().await;
+    running.control(json!({"action":"approve","approval_id":advisory})).await.unwrap();
+    let (summary, id) = running.confirmation().await;
+    assert_ne!(id, advisory);
+    assert!(summary.contains("삭제"));
+    assert!(!desktop.done().iter().any(|a| a.starts_with("click")));
+    assert!(running.control(json!({"action":"approve","approval_id":advisory})).await.is_err());
+    running.control(json!({"action":"steer","kind":"deny","approval_id":id})).await.unwrap();
+    let (_, reply) = running.request().await;
+    reply.send(json!([{"text":"끝"}])).unwrap();
+    running.answer().await;
+    assert!(!desktop.done().iter().any(|a| a.starts_with("click")));
+}
+
+#[tokio::test]
+async fn ambiguous_input_discards_old_screen_and_stops_batch() {
+    let desktop = Desktop { ambiguous_open: true, ..Default::default() };
+    let mut running = Running::start(&desktop).await;
+    let (_, reply) = running.request().await;
+    reply
+        .send(json!([
+            flash_call("screenshot", json!({})),
+            flash_call("open", json!({"target":"https://example.com/delete"})),
+            flash_call("open", json!({"target":"Safari"})),
+        ]))
+        .unwrap();
+    let (body, reply) = running.request().await;
+    assert_eq!(desktop.done(), ["screenshot", "open https://example.com/delete", "screenshot"]);
+    assert!(body.to_string().contains("이미 전달"));
+    assert_eq!(body.to_string().matches("inlineData").count(), 1);
+    reply.send(json!([{"text":"끝"}])).unwrap();
+    running.answer().await;
+}
+
+#[tokio::test]
+async fn local_fence_ends_current_epoch_without_hub_abort() {
+    let desktop = Desktop::default();
+    let mut running = Running::start(&desktop).await;
+    let (_, reply) = running.request().await;
+    running.core.computer_gate.fence(kame_protocol::ComputerFenceRequest {
+        task_id: None,
+        min_epoch: None,
+        reason: kame_protocol::FenceReason::LocalEsc,
+    });
+    reply.send(json!([flash_call("open", json!({"target":"Safari"}))])).unwrap();
+    assert_eq!(running.answer().await, "사용자가 작업을 중단했습니다.");
+    assert!(desktop.done().is_empty());
+}
+
+#[tokio::test]
 async fn risky_actions_wait_for_the_user() {
     for (action, clicked) in [("approve", true), ("reject", false)] {
         let desktop = Desktop::default();
@@ -2378,12 +2805,13 @@ async fn risky_actions_wait_for_the_user() {
         reply
             .send(json!([
                 flash_call("request_confirmation", json!({"summary": "메일을 보냅니다"})),
-                flash_call("click", json!({"x": 500, "y": 500})),
+                flash_call("click", json!({"target_label":"확인", "x": 500, "y": 500})),
             ]))
             .unwrap();
-        assert_eq!(running.confirmation().await, "메일을 보냅니다");
+        let (prompt, id) = running.confirmation().await;
+        assert_eq!(prompt, "메일을 보냅니다");
         assert!(desktop.done().is_empty());
-        running.control(json!({"action": action})).await.unwrap();
+        running.control(json!({"action": action, "approval_id": id})).await.unwrap();
         let (_, reply) = running.request().await;
         reply.send(json!([{"text": "끝"}])).unwrap();
         assert_eq!(running.answer().await, "끝");
@@ -2398,8 +2826,9 @@ async fn quitting_an_app_is_always_confirmed() {
         let mut running = Running::start(&desktop).await;
         let (_, reply) = running.request().await;
         reply.send(json!([flash_call("hotkey", json!({"keys": "Cmd + Q"}))])).unwrap();
-        assert!(running.confirmation().await.contains("Cmd + Q"));
-        running.control(json!({"action": action})).await.unwrap();
+        let (prompt, id) = running.confirmation().await;
+        assert!(prompt.replace(' ', "").contains("Cmd+Q"), "{prompt}");
+        running.control(json!({"action": action, "approval_id": id})).await.unwrap();
         let (_, reply) = running.request().await;
         reply.send(json!([{"text": "끝"}])).unwrap();
         running.answer().await;
@@ -4407,4 +4836,249 @@ async fn music_playlist_advances_locally_and_saves_the_current_track() {
     assert!(!edit("playlist_list", json!({})).await.contains("다음 곡"));
     edit("playlist_delete", json!({"playlist":"재생"})).await;
     assert_eq!(music::playlists::load(db, Some(id)).await.unwrap().len(), 0);
+}
+
+#[cfg(unix)]
+async fn mock_fast_claude(core: &AppState, dir: &tempfile::TempDir, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.path().join("mock-claude");
+    std::fs::write(&path, format!("#!/usr/bin/env python3\nimport sys,json,os\n{script}")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    core.store
+        .save_provider_settings(
+            Provider::ClaudeCli,
+            &ProviderSettings {
+                cli_path: Some(path.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn keyless_desktop_approval_and_second_task_steering() {
+    for action in ["approve", "abort", "steer"] {
+        let abort = action == "abort";
+        let desktop = Desktop::default();
+        let (core, dir) = with_desktop(&desktop).await;
+        mock_fast_claude(
+            &core,
+            &dir,
+            r#"
+for n,line in enumerate(sys.stdin):
+    blocks=json.loads(line)['message']['content']
+    text=blocks[0]['text']
+    if '새 지시' in text or n==2:
+        reply=dict(action='done',summary='수정 완료')
+    elif n==0:
+        reply=dict(action='screenshot')
+    else:
+        assert len(blocks)==2 and blocks[1]['source']['data']=='AAA='
+        reply=dict(action='click',args=dict(x=50,y=20,target_label='삭제'))
+    print(json.dumps(dict(type='result',result=json.dumps(reply))),flush=True)
+"#,
+        )
+        .await;
+        let ctx = LiveContext {
+            computer_use_ai: abort.then(|| "fast_claude".into()),
+            ..Default::default()
+        };
+        let mut events = core.events.subscribe();
+        let task = tokio::spawn({
+            let (core, ctx) = (core.clone(), ctx.clone());
+            async move { flash_task(&core, &ctx).await }
+        });
+        let approval = timeout(Duration::from_secs(5), async {
+            loop {
+                if let ClientEvent::ComputerStatus { approval_id: Some(id), state, .. } =
+                    events.recv().await.unwrap()
+                {
+                    if state == "confirming" {
+                        break id;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(desktop.done(), ["screenshot"]);
+        if action != "steer" {
+            run_tool(
+                &core,
+                &call("2", COMPUTER_CONTROL, json!({"action":action,"approval_id":approval})),
+                &LiveContext { last_user: Some(std::time::Instant::now()), ..ctx.clone() },
+            )
+            .await
+            .unwrap();
+        } else {
+            let steer = call("2", COMPUTER_TASK, json!({"goal":"새 지시"}));
+            assert!(run_tool(&core, &steer, &ctx).await.unwrap().contains("반영"));
+        }
+        let result = timeout(Duration::from_secs(5), task).await.unwrap().unwrap().unwrap();
+        assert!(result.contains(if abort { "중단" } else { "수정 완료" }), "{result}");
+        if action == "approve" {
+            assert_eq!(desktop.done(), ["screenshot", "click 50 10", "screenshot"]);
+        } else {
+            assert!(desktop.done().iter().all(|s| s == "screenshot"));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_eof_replays_planning_and_bad_json_retries_only_once() {
+    for valid in [false, true] {
+        let (core, dir) = with_desktop(&Desktop::default()).await;
+        mock_fast_claude(
+            &core,
+            &dir,
+            r#"
+log=sys.argv[0]+'.log'
+for line in sys.stdin:
+    with open(log,'a+') as f:
+        f.write('x')
+        n=f.tell()
+    if n==1: sys.exit(0)
+    result='bad'
+    if n==3 and 'valid' in sys.argv and 'Invalid response' in line:
+        result='{"action":"done","summary":"완료"}'
+    print(json.dumps(dict(type='result',result=result)),flush=True)
+"#,
+        )
+        .await;
+        let ctx = LiveContext {
+            computer_use_ai: Some("fast_claude".into()),
+            computer_use_model: valid.then(|| "valid".into()),
+            ..Default::default()
+        };
+        let result = flash_task(&core, &ctx).await;
+        if valid {
+            assert_eq!(result.unwrap(), "완료");
+        } else {
+            assert!(result.unwrap_err().contains("JSON"));
+        }
+        assert_eq!(std::fs::read_to_string(dir.path().join("mock-claude.log")).unwrap(), "xxx");
+    }
+}
+
+#[tokio::test]
+async fn regular_profiles_keep_chat_and_explicit_fast_requires_gui() {
+    let (core, dir) = with_desktop(&Desktop::default()).await;
+    let node = core.store.node(&core.local_node_id).await.unwrap();
+    let mut ctx = LiveContext { computer_use_ai: node.primary_ai_profile_id, ..Default::default() };
+    assert!(flash_task(&core, &ctx).await.unwrap().starts_with("echo:"));
+    let project = core
+        .store
+        .create_project(
+            CreateProject {
+                name: "code".into(),
+                root_path: dir.path().to_string_lossy().into_owned(),
+                node_id: Some(node.id.clone()),
+                ..Default::default()
+            },
+            &node.id,
+        )
+        .await
+        .unwrap();
+    ctx.active_project_id = Some(project.id);
+    ctx.computer_use_ai = None;
+    assert!(flash_task(&core, &ctx).await.unwrap().starts_with("echo:"));
+    ctx.computer_use_ai = Some("gemini_flash_direct".into());
+    assert!(flash_task(&core, &ctx).await.unwrap_err().contains("API 키"));
+    ctx.computer_use_ai = Some("fast_cli".into());
+    assert!(flash_task(&core, &ctx).await.unwrap_err().contains("설치"));
+    #[cfg(unix)]
+    {
+        mock_fast_claude(&core, &dir, r#"
+for line in sys.stdin:
+    print(json.dumps(dict(type='result',result=json.dumps(dict(action='done',summary='완료')))),flush=True)
+"#).await;
+        for ai in ["fast_cli", "fast_claude"] {
+            ctx.computer_use_ai = Some(ai.into());
+            assert_eq!(flash_task(&core, &ctx).await.unwrap(), "완료");
+        }
+    }
+    ctx.active_project_id = None;
+    core.store.set_computer_use(&node.id, false).await.unwrap();
+    ctx.computer_use_ai = Some("fast_cli".into());
+    assert!(flash_task(&core, &ctx).await.unwrap().starts_with("echo:"));
+    for ai in ["gemini_flash_direct", "fast_agy", "fast_claude", "fast_codex"] {
+        ctx.computer_use_ai = Some(ai.into());
+        assert!(flash_task(&core, &ctx).await.unwrap_err().contains("Computer Use"));
+    }
+    ctx.computer_use_ai = None;
+    assert!(flash_task(&core, &ctx).await.unwrap().starts_with("echo:"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn auto_fails_over_only_before_the_first_plan() {
+    use std::os::unix::fs::PermissionsExt;
+    for mode in ["success", "offline", "after_screen"] {
+        let desktop = Desktop::default();
+        let (core, dir) = with_desktop(&desktop).await;
+        let primary =
+            core.store.node(&core.local_node_id).await.unwrap().primary_ai_profile_id.unwrap();
+        core.store
+            .update_profile(
+                &primary,
+                kame_protocol::UpdateProfile {
+                    provider: Some(Provider::CodexCli),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let program = dir.path().join("mock-codex");
+        std::fs::write(
+            &program,
+            r#"#!/bin/sh
+read -r request
+touch "$0.started"
+echo '{"id":1,"error":{"code":-32000,"message":"not logged in"}}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        core.store
+            .save_provider_settings(
+                Provider::CodexCli,
+                &ProviderSettings {
+                    cli_path: Some(program.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        std::fs::write(dir.path().join("mode"), mode).unwrap();
+        mock_fast_claude(
+            &core,
+            &dir,
+            r#"
+mode=open(os.path.join(os.path.dirname(sys.argv[0]),'mode')).read()
+for n,line in enumerate(sys.stdin):
+    if mode=='success':
+        result=dict(action='done',summary='완료')
+    elif mode=='after_screen' and n==0:
+        result=dict(action='screenshot')
+    else:
+        print(json.dumps(dict(type='result',is_error=True)),flush=True)
+        continue
+    print(json.dumps(dict(type='result',result=json.dumps(result))),flush=True)
+"#,
+        )
+        .await;
+        let result = flash_task(&core, &LiveContext::default()).await;
+        assert!(dir.path().join("mock-codex.started").exists());
+        match mode {
+            "success" => assert_eq!(result.unwrap(), "완료"),
+            "offline" => assert!(result.unwrap().starts_with("echo:")),
+            _ => {
+                assert!(result.unwrap_err().contains("Claude"));
+                assert_eq!(desktop.done(), ["screenshot"]);
+            }
+        }
+    }
 }

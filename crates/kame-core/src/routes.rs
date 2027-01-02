@@ -1,15 +1,15 @@
 use crate::{
     activity::Activity,
-    ai_update, attachments, automations, browse, browser, chat, checkpoints, compact, discord, discord_voice,
-    discovery,
+    ai_update, attachments, automations, browse, browser, chat, checkpoints, compact, discord,
+    discord_voice, discovery,
     error::{AppError, Result},
-    failover, google, live_sync, mesh, overview, pair, permissions, persona, ping, preview, push, quota, remote,
+    failover, google, live_sync, mesh, overview, pair, permissions, persona, ping, preview, push,
+    quota, remote,
     remote_exec::RemoteFile,
     settings, shared_memory, slack,
     store::{is_synced, non_empty},
-    tasks, telegram, terminal, transfer, update, voice, voice_live, voice_live_files, voice_live_log, wol, workers,
-    worktrees, AppState,
-    Core,
+    tasks, telegram, terminal, transfer, update, voice, voice_live, voice_live_files,
+    voice_live_log, wol, workers, worktrees, AppState, Core,
 };
 use axum::{
     extract::{
@@ -47,11 +47,7 @@ pub fn router(core: AppState) -> Router {
         .allow_origin(ALLOWED_ORIGINS.map(HeaderValue::from_static))
         .allow_methods([Method::GET, Method::POST, Method::PUT, Method::PATCH, Method::DELETE])
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::RANGE])
-        .expose_headers([
-            header::CONTENT_RANGE,
-            header::ACCEPT_RANGES,
-            header::CONTENT_LENGTH,
-        ]);
+        .expose_headers([header::CONTENT_RANGE, header::ACCEPT_RANGES, header::CONTENT_LENGTH]);
 
     let api = Router::new()
         .route("/node", get(own_node))
@@ -69,6 +65,9 @@ pub fn router(core: AppState) -> Router {
         .route("/nodes/{id}/providers/{provider}/models", get(node_provider_models))
         .route("/nodes/{id}/set-main", post(set_main))
         .route("/nodes/{id}/heartbeat", post(heartbeat))
+        .route("/nodes/{id}/computer-use/act", post(post_act))
+        .route("/nodes/{id}/computer-use/lease", post(post_lease))
+        .route("/nodes/{id}/computer-use/fence", post(post_fence))
         .route("/nodes/{id}/computer-use", patch(set_computer_use).post(use_computer))
         .route("/nodes/{id}/computer/control", post(control_computer))
         .route("/nodes/{id}/primary-ai", patch(set_primary_ai))
@@ -242,6 +241,10 @@ async fn update_node(
         || body.wol_broadcast.is_some()
         || body.wol_relay_node_id.is_some();
     let node = core.store.update_node(&id, body).await?;
+    if !node.has_gui {
+        desktop_gate(&core, &id).set_consent(false);
+        let _ = core.computer_sessions.control(&core, &id, ComputerControl::Abort);
+    }
     core.emit(ClientEvent::NodeStatus(node.clone()));
     if wol_changed {
         // Any server may be the one that is asked to wake it.
@@ -320,6 +323,13 @@ async fn set_primary_ai(
 
 // ---- computer use ----
 
+pub(crate) fn desktop_gate(core: &Core, id: &str) -> std::sync::Arc<computer_use::ExecutionGate> {
+    if id == core.local_node_id {
+        return core.computer_gate.clone();
+    }
+    core.legacy_gates.lock().unwrap().entry(id.to_owned()).or_default().clone()
+}
+
 async fn set_computer_use(
     State(core): State<AppState>,
     Path(id): Path<String>,
@@ -327,6 +337,10 @@ async fn set_computer_use(
 ) -> Result<Json<Node>> {
     if !core.store.node(&id).await?.has_gui {
         return Err(kame_node::NodeError::NoGui(id).into());
+    }
+    if !body.computer_use_enabled {
+        desktop_gate(&core, &id).set_consent(false);
+        let _ = core.computer_sessions.control(&core, &id, ComputerControl::Abort);
     }
     let enabled = match remote::of(&core, &id).await? {
         Some(remote) => match remote.set_computer_use(body.computer_use_enabled).await {
@@ -337,8 +351,149 @@ async fn set_computer_use(
         None => body.computer_use_enabled,
     };
     let node = core.store.set_computer_use(&id, enabled).await?;
+    desktop_gate(&core, &id).set_consent(enabled);
+    if !enabled {
+        let _ = core.computer_sessions.control(&core, &id, ComputerControl::Abort);
+    }
     core.emit(ClientEvent::NodeStatus(node.clone()));
     Ok(Json(node))
+}
+
+async fn post_act(
+    State(core): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(mut req): Json<ComputerActRequest>,
+) -> Result<Json<ComputerActResponse>> {
+    let cli = headers.contains_key("x-kame-wait-approval")
+        && req.task_id.starts_with("cli-")
+        && req.epoch == 1;
+    if !cli {
+        return computer_act(&core, &id, req).await.map(Json);
+    }
+    if req.approval_id.take().is_some_and(|id| !id.is_empty()) {
+        return Err(AppError::bad_request("CLI wait cannot accept an approval_id"));
+    }
+    let mut reply = computer_act(&core, &id, req.clone()).await?;
+    if reply.status != ComputerActStatus::NeedsApproval {
+        return Ok(Json(reply));
+    }
+    let challenge = reply
+        .approval_id
+        .take()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::conflict("missing approval challenge"))?;
+    use crate::computer_session::{ComputerSessions, Status};
+    let (mut session, _guard) = ComputerSessions::cli(&core, &id, req.task_id.clone())?;
+    session.wait_lease().await?;
+    let answer = session.await_node_confirm(challenge.clone());
+    session.emit_status(
+        &core,
+        "confirming",
+        Status {
+            confirm_prompt: Some(
+                reply.approval_summary.clone().unwrap_or_else(|| "이 동작을 실행할까요?".into()),
+            ),
+            ..Default::default()
+        },
+    );
+    let approved = tokio::select! {
+        biased;
+        _=session.interrupted()=>false,
+        answer=tokio::time::timeout(Duration::from_secs(60),answer)=>matches!(answer,Ok(Ok(true))),
+    };
+    session.forget_confirm();
+    if !approved || session.is_aborted() || session.epoch() != req.epoch {
+        reply.status = ComputerActStatus::Canceled;
+        reply.error = Some("denied, canceled or timed out".into());
+        return Ok(Json(reply));
+    }
+    req.approval_id = Some(challenge);
+    let mut result = computer_act(&core, &id, req).await?;
+    result.approval_id = None;
+    Ok(Json(result))
+}
+
+async fn post_lease(
+    State(core): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ComputerLeaseRequest>,
+) -> Result<Json<ComputerLeaseResponse>> {
+    computer_use::authorize(&core.store.node(&id).await?)?;
+    computer_lease(&core, &id, req).await.map(Json)
+}
+
+async fn post_fence(
+    State(core): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ComputerFenceRequest>,
+) -> Result<Json<()>> {
+    computer_fence(&core, &id, req).await.map(Json)
+}
+
+pub(crate) async fn computer_fence(
+    core: &AppState,
+    id: &str,
+    req: ComputerFenceRequest,
+) -> Result<()> {
+    desktop_gate(core, id).fence(req.clone());
+    if id != core.local_node_id {
+        let remote = remote::of(core, id).await?.ok_or_else(|| AppError::not_found("node", id))?;
+        remote.computer_fence(&req).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn computer_lease(
+    core: &AppState,
+    id: &str,
+    req: ComputerLeaseRequest,
+) -> Result<ComputerLeaseResponse> {
+    if id == core.local_node_id {
+        return Ok(core.computer_gate.handle_lease(req));
+    }
+    let remote = remote::of(core, id).await?.ok_or_else(|| AppError::not_found("node", id))?;
+    Ok(remote
+        .computer_lease(&req)
+        .await?
+        .unwrap_or_else(|| desktop_gate(core, id).handle_lease(req)))
+}
+
+pub(crate) async fn computer_act(
+    core: &AppState,
+    id: &str,
+    req: ComputerActRequest,
+) -> Result<ComputerActResponse> {
+    let node = core.store.node(id).await?;
+    computer_use::authorize(&node)?;
+    let remote = remote::of(core, id).await?;
+    let _activity = Activity::begin(core, id, "computer_use").await?;
+    let pointer = pointer_event(id, &req.action);
+    let reply = if let Some(remote) = remote {
+        if let Some(reply) = remote.computer_act(&req).await? {
+            reply
+        } else {
+            // Finish identity discovery before the gate's final cancellation check.
+            let own_id = remote.own_id().await?;
+            let action = req.action.clone();
+            let forward = Box::pin(async move {
+                remote
+                    .use_computer_at(&own_id, &action)
+                    .await
+                    .and_then(|value| remote.decode(value))
+                    .map_err(|e| kame_node::NodeError::ComputerUse(e.message))
+            });
+            computer_use::execute_legacy(&desktop_gate(core, id), &node, req, forward).await?
+        }
+    } else {
+        computer_use::execute_gated(&core.computer_gate, core.computer.clone(), &node, req).await?
+    };
+    if reply.status == ComputerActStatus::Done {
+        if let Some(event) = pointer {
+            core.emit(event);
+        }
+    }
+    Ok(reply)
 }
 
 async fn use_computer(
@@ -369,16 +524,64 @@ pub(crate) async fn computer_action(
     let remote = remote::of(core, &node.id).await?;
     // Refused actions never reach the node, so they are not activity either.
     computer_use::authorize(&node)?;
+    // Remote v1 inputs must not bypass a lease held in this hub for an older node.
+    if remote.is_some()
+        && !matches!(
+            action,
+            ComputerUseAction::Observe { .. }
+                | ComputerUseAction::Screenshot
+                | ComputerUseAction::FindText { .. }
+                | ComputerUseAction::ListWindows
+        )
+    {
+        let mut lease = ComputerLeaseRequest {
+            task_id: uuid::Uuid::new_v4().to_string(),
+            ttl_ms: 30000,
+            release: false,
+        };
+        if !computer_lease(core, node_id, lease.clone()).await?.granted {
+            return Err(AppError::conflict("desktop is busy"));
+        }
+        let req = ComputerActRequest {
+            task_id: lease.task_id.clone(),
+            seq: 1,
+            epoch: 1,
+            action: action.clone(),
+            approval_id: None,
+            target_label: None,
+        };
+        let reply = computer_act(core, node_id, req).await;
+        lease.release = true;
+        let _ = computer_lease(core, node_id, lease).await;
+        let reply = reply?;
+        return match reply.status {
+            ComputerActStatus::Done => {
+                reply.result.ok_or_else(|| AppError::conflict("missing desktop result"))
+            }
+            ComputerActStatus::NeedsApproval => {
+                Err(AppError::new(StatusCode::FORBIDDEN, "approval required via computer-use/act"))
+            }
+            _ => Err(AppError::conflict("input canceled")),
+        };
+    }
     let _activity = Activity::begin(core, &node.id, "computer_use").await?;
-    // Shown before the input lands, so the cursor is there when it happens.
-    if let Some(event) = pointer_event(&node.id, action) {
+    let result = match remote {
+        // The user's consent given on that machine is checked there as well.
+        Some(remote) => {
+            remote.decode(remote.use_computer_at(&remote.own_id().await?, action).await?)?
+        }
+        None => core
+            .computer_gate
+            .execute_v1(core.computer.clone(), &node, action.clone())
+            .await?
+            .ok_or_else(|| {
+                AppError::conflict("컴퓨터가 다른 작업에서 사용 중이거나 중단되었습니다.")
+            })?,
+    };
+    if let Some(event) = pointer_event(node_id, action) {
         core.emit(event);
     }
-    Ok(match remote {
-        // The user's consent given on that machine is checked there as well.
-        Some(remote) => remote.decode(remote.use_computer(action).await?)?,
-        None => computer_use::execute(core.computer.as_ref(), &node, action.clone()).await?,
-    })
+    Ok(result)
 }
 
 /// What the virtual cursor shows for an action; none for those without input.
@@ -386,13 +589,18 @@ fn pointer_event(node_id: &str, action: &ComputerUseAction) -> Option<ClientEven
     let preview = |text: &str| Some(text.chars().take(40).collect::<String>());
     let (action, x, y, text) = match action {
         ComputerUseAction::Open { target } => ("open", None, None, preview(target)),
-        ComputerUseAction::Click { x, y } => ("click", Some(*x), Some(*y), None),
+        ComputerUseAction::ClickVerified { x, y, .. } | ComputerUseAction::Click { x, y } => {
+            ("click", Some(*x), Some(*y), None)
+        }
         ComputerUseAction::DoubleClick { x, y } => ("double_click", Some(*x), Some(*y), None),
         ComputerUseAction::RightClick { x, y } => ("right_click", Some(*x), Some(*y), None),
         ComputerUseAction::Scroll { x, y, .. } => ("scroll", Some(*x), Some(*y), None),
         ComputerUseAction::TypeText { text } => ("type", None, None, preview(text)),
         ComputerUseAction::Hotkey { keys } => ("hotkey", None, None, Some(keys.join("+"))),
-        ComputerUseAction::Screenshot
+        ComputerUseAction::Observe { .. }
+        | ComputerUseAction::InvokeElement { .. }
+        | ComputerUseAction::SetElementValue { .. }
+        | ComputerUseAction::Screenshot
         | ComputerUseAction::FindText { .. }
         | ComputerUseAction::ListWindows => return None,
     };
@@ -508,10 +716,8 @@ async fn download_file(file: ProjectFile) -> Result<Response> {
         ProjectFile::Remote(file) => file.download().await?,
     };
     let mut headers = HeaderMap::new();
-    headers.insert(
-        header::CONTENT_TYPE,
-        header::HeaderValue::from_static("application/octet-stream"),
-    );
+    headers
+        .insert(header::CONTENT_TYPE, header::HeaderValue::from_static("application/octet-stream"));
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, header::HeaderValue::from_static("nosniff"));
     headers.insert(header::REFERRER_POLICY, header::HeaderValue::from_static("no-referrer"));
     if let Ok(value) =
@@ -833,11 +1039,13 @@ async fn list_node_providers(
 }
 
 /// Copies the AIs of a node whose providers were just listed.
-async fn sync_listed(core: &Core, remote: &remote::Remote, statuses: &[ProviderStatus]) -> Result<()> {
+async fn sync_listed(
+    core: &Core,
+    remote: &remote::Remote,
+    statuses: &[ProviderStatus],
+) -> Result<()> {
     let mut profiles = core.store.profiles().await?;
-    profiles.retain(|p| {
-        is_synced(&p.id) && p.default_node_id.as_deref() == Some(remote.node_id())
-    });
+    profiles.retain(|p| is_synced(&p.id) && p.default_node_id.as_deref() == Some(remote.node_id()));
     let is_missing = statuses.iter().any(|s| {
         s.configured
             && discovery::is_preset_provider(s.provider)
@@ -980,6 +1188,11 @@ async fn push_events(core: AppState, mut socket: WebSocket) {
             return;
         }
     }
+    for status in core.computer_sessions.snapshot() {
+        if send_event(&mut socket, &status).await.is_err() {
+            return;
+        }
+    }
     let mut keepalive = tokio::time::interval_at(Instant::now() + KEEPALIVE, KEEPALIVE);
     keepalive.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut last_rx = Instant::now();
@@ -991,8 +1204,8 @@ async fn push_events(core: AppState, mut socket: WebSocket) {
             }
             event = events.recv() => match event {
                 Ok(event) => if send_event(&mut socket, &event).await.is_err() { return },
-                // Lost deltas are repaired by `message.done`, which has the full text.
-                Err(RecvError::Lagged(missed)) => tracing::debug!(missed, "slow WebSocket client"),
+                // Reconnecting restores the current computer session snapshot.
+                Err(RecvError::Lagged(_)) => return,
                 Err(RecvError::Closed) => return,
             },
             frame = socket.recv() => match frame {

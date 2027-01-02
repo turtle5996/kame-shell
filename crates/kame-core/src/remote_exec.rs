@@ -235,8 +235,40 @@ impl Remote {
         self.decode(self.execute(Method::PATCH, &path, &body, ACTION_TIMEOUT).await?)
     }
 
-    pub async fn use_computer(&self, action: &ComputerUseAction) -> Result<Value> {
-        let path = format!("/nodes/{}/computer-use", self.own_id().await?);
+    async fn computer_v2<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<Option<T>> {
+        let path = format!("/nodes/{}/computer-use/{path}", self.own_id().await?);
+        let request = self.request(Method::POST, &path).json(body).timeout(ACTION_TIMEOUT);
+        self.probe_computer(request).await?.map(|v| self.decode(v)).transpose()
+    }
+
+    pub async fn computer_act(
+        &self,
+        req: &kame_protocol::ComputerActRequest,
+    ) -> Result<Option<kame_protocol::ComputerActResponse>> {
+        let path = format!("/nodes/{}/computer-use/act", self.own_id().await?);
+        self.send_act(&path, req, ACTION_TIMEOUT).await
+    }
+
+    pub async fn computer_lease(
+        &self,
+        req: &kame_protocol::ComputerLeaseRequest,
+    ) -> Result<Option<kame_protocol::ComputerLeaseResponse>> {
+        self.computer_v2("lease", req).await
+    }
+
+    pub async fn computer_fence(
+        &self,
+        req: &kame_protocol::ComputerFenceRequest,
+    ) -> Result<Option<()>> {
+        self.computer_v2("fence", req).await
+    }
+
+    pub async fn use_computer_at(&self, own_id: &str, action: &ComputerUseAction) -> Result<Value> {
+        let path = format!("/nodes/{own_id}/computer-use");
         self.execute(Method::POST, &path, action, ACTION_TIMEOUT).await
     }
 }
@@ -387,7 +419,8 @@ async fn relay(
                         .ok()
                         .and_then(|v| remote.decode(v).ok())
                         .unwrap_or_default();
-                    let map = workers::project_map(&local_projects, &session.node_id, &remote_projects);
+                    let map =
+                        workers::project_map(&local_projects, &session.node_id, &remote_projects);
                     remote_map = Some((own_id, map));
                 }
                 let (own_id, map) = remote_map.as_ref().unwrap();

@@ -72,6 +72,13 @@ abstract class KameApi {
   Future<HealthInfo> health();
   Future<Node> getOwnNode();
   Future<List<Node>> listNodes();
+  Future<void> controlComputer(
+    String nodeId, {
+    required String action,
+    String? approvalId,
+    String? instruction,
+  });
+
   Future<NodePingResult> pingNode(String id);
   Future<WolResult> wakeNode(String id);
   Future<List<Worker>> listWorkers();
@@ -436,6 +443,24 @@ class HttpKameApi implements KameApi {
   Future<List<Node>> listNodes() async {
     final data = await _send('GET', '/nodes');
     return _asList(data).map(Node.fromJson).toList();
+  }
+
+  @override
+  Future<void> controlComputer(
+    String nodeId, {
+    required String action,
+    String? approvalId,
+    String? instruction,
+  }) async {
+    await _send(
+      'POST',
+      '/nodes/${Uri.encodeComponent(nodeId)}/computer/control',
+      body: {
+        'action': action,
+        'approval_id': ?approvalId,
+        'instruction': ?instruction,
+      },
+    );
   }
 
   @override

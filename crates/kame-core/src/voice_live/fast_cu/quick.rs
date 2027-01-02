@@ -1,8 +1,10 @@
 //! Live actions are decisions about one frame. Never replay them in a queue.
 use super::*;
+use crate::computer_session::SessionGuard;
 use crate::voice_live::dialect::is_yes;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use kame_protocol::{Node, Os};
+use kame_protocol::{ComputerActResponse, Node, Os};
+use std::sync::{Arc, OnceLock};
 use tokio::time::{sleep, Instant};
 
 const SETTLE: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 160 });
@@ -11,7 +13,7 @@ const RECHECK: Duration = Duration::from_millis(if cfg!(test) { 0 } else { 300 }
 #[derive(Debug, Default)]
 pub(in crate::voice_live) struct QuickState {
     frame: Option<(Instant, Screenshot)>,
-    unverified: Option<(Instant, [i32; 2])>,
+    unverified: Option<([i32; 2], Arc<OnceLock<Instant>>)>,
 }
 
 type Reply = (String, Option<PendingLiveImage>);
@@ -44,16 +46,16 @@ pub(in crate::voice_live) async fn quick_action(
             routes::computer_action(core, &node.id, &ComputerUseAction::ListWindows).await?;
         return Ok((describe(&windows), None));
     }
-    if name == "hotkey" && args["keys"].as_str().is_some_and(quits) {
-        return Err(AppError::bad_request(
-            "앱 종료 단축키는 바로 실행하지 않습니다. 사용자에게 먼저 확인하세요.",
-        ));
+    // Element handles and verified targets belong to the fast planner session.
+    if matches!(name, "observe" | "invoke_element" | "set_value" | "click_verified") {
+        return Err(AppError::bad_request("이 동작은 컴퓨터 작업에서만 사용할 수 있습니다."));
     }
-    let (mut session, _guard) = ComputerSessions::quick(core, &node.id)?;
+    let active = ComputerSessions::quick(core, &node.id)?;
+    let mut cancel = active.0.cancellation();
     tokio::select! {
         biased;
-        _ = session.interrupted() => Err(AppError::conflict(ABORTED)),
-        result = input(core, node, name, args, state) => result,
+        _ = cancel.wait_for(|v|*v) => Err(AppError::conflict(ABORTED)),
+        result = input(core, node, name, args, state, active) => result,
     }
 }
 
@@ -63,10 +65,27 @@ async fn input(
     name: &str,
     args: &Value,
     state: &mut QuickState,
+    (mut session, guard): (SessionHandle, SessionGuard),
 ) -> Result<Reply> {
+    let epoch = session.epoch();
     let id = &node.id;
     let click = matches!(name, "click" | "double_click" | "right_click");
     let label = args["target"].as_str().map(str::trim).filter(|s| click && !s.is_empty());
+    let target_label = if click {
+        let text = args["target_label"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                AppError::bad_request("클릭할 때는 target_label에 문구나 아이콘 기능을 적으세요.")
+            })?;
+        if label.is_some_and(|target| target != text) {
+            return Err(AppError::bad_request("클릭 대상과 대상 문구가 일치하지 않습니다."));
+        }
+        Some(text.to_owned())
+    } else {
+        None
+    };
     let mut before = None;
     let action = if let Some(target) = label {
         if node.os != Os::Macos {
@@ -112,23 +131,51 @@ async fn input(
         _ => None,
     };
     if let Some((at, ref shot)) = check {
-        if state
-            .unverified
-            .is_some_and(|(time, old)| time.elapsed() < Duration::from_secs(30) && near(old, at))
-        {
+        if state.unverified.as_ref().is_some_and(|(old, sent)| {
+            near(*old, at) && sent.get().is_some_and(|t| t.elapsed() < Duration::from_secs(30))
+        }) {
             return Ok(state.show(shot.clone(), "이전 클릭의 효과가 확인되지 않아 같은 곳을 다시 누르지 않았습니다. 다른 대상을 찾거나 사용자에게 확인하세요."));
         }
         // Keep the guard even if the user interrupts during verification.
-        state.unverified = Some((Instant::now(), at));
+        state.unverified = Some((at, Arc::new(OnceLock::from(Instant::now()))));
     }
     state.frame = None;
-    routes::computer_action(core, id, &action).await?;
+    let started = Instant::now();
+    let request = ComputerActRequest {
+        task_id: session.task_id().to_owned(),
+        epoch,
+        seq: session.next_seq(),
+        action,
+        target_label,
+        approval_id: None,
+    };
+    let reply = match submit(core, id, &mut session, &request).await {
+        Err(error) if ambiguous(&error) => {
+            let (message, shot) = verify_unknown(core, id, error).await?;
+            return Ok(state.show(shot, &message));
+        }
+        result => result?,
+    };
+    if reply.status == ComputerActStatus::NeedsApproval {
+        // No click was sent. Start the repeat guard only if approval leads to input.
+        let sent = check.map(|(at, _)| {
+            let sent = Arc::new(OnceLock::new());
+            state.unverified = Some((at, sent.clone()));
+            sent
+        });
+        return defer(core, id, session, guard, request, reply, sent);
+    }
+    let action_ms = started.elapsed().as_millis() as u64;
     let capture = args["capture"] == true || args["capture"].as_str().is_some_and(is_yes);
+    let settle_start = Instant::now();
+    if click || capture {
+        sleep(SETTLE).await;
+    }
+    tracing::info!(%id,epoch,action=name,model_ms=0u64,action_ms,settle_ms=settle_start.elapsed().as_millis() as u64,"quick computer step");
     if !click && !capture {
         return Ok(("입력을 보냈습니다. 결과는 확인하지 않았습니다.".into(), None));
     }
 
-    sleep(SETTLE).await;
     let mut rechecked = false;
     loop {
         let observed = match label {
@@ -167,6 +214,129 @@ async fn input(
         };
         return Ok(state.show(after, message));
     }
+}
+
+async fn verify_unknown(
+    core: &AppState,
+    node: &str,
+    error: AppError,
+) -> Result<(String, Screenshot)> {
+    let message = format!("{VERIFY_INPUT} {}", error.message);
+    let shot = screenshot(core, node).await.map_err(|capture| {
+        AppError::conflict(format!("{message} 화면 확인 실패 · {}", capture.message))
+    })?;
+    Ok((message, shot))
+}
+
+async fn submit(
+    core: &AppState,
+    node: &str,
+    session: &mut SessionHandle,
+    request: &ComputerActRequest,
+) -> Result<ComputerActResponse> {
+    session.wait_lease().await?;
+    if session.epoch() != request.epoch || session.is_aborted() || session.is_steered() {
+        return Err(AppError::conflict(ABORTED));
+    }
+    let reply = tokio::select! {
+        biased;
+        _ = session.interrupted() => return Err(AppError::conflict(ABORTED)),
+        result = routes::computer_act(core, node, request.clone()) => result?,
+    };
+    match reply.status {
+        ComputerActStatus::Done if reply.result.is_some() => Ok(reply),
+        ComputerActStatus::NeedsApproval if request.approval_id.is_none() => Ok(reply),
+        ComputerActStatus::NeedsApproval => Err(AppError::conflict(
+            reply.error.unwrap_or_else(|| "승인 요청이 만료되었거나 일치하지 않습니다.".into()),
+        )),
+        ComputerActStatus::Done | ComputerActStatus::Canceled => Err(AppError::new(
+            axum::http::StatusCode::BAD_GATEWAY,
+            reply.error.unwrap_or_else(|| "기기에서 실행 결과를 받지 못했습니다.".into()),
+        )),
+        _ => Err(AppError::conflict(
+            reply
+                .error
+                .unwrap_or_else(|| format!("컴퓨터 조작이 거부되었습니다 ({:?}).", reply.status)),
+        )),
+    }
+}
+
+// Register before returning. Speaking the answer interrupts the original live tool,
+// so the pending input must own its session and lease independently.
+fn defer(
+    core: &AppState,
+    node: &str,
+    mut session: SessionHandle,
+    guard: SessionGuard,
+    mut request: ComputerActRequest,
+    reply: ComputerActResponse,
+    click_sent: Option<Arc<OnceLock<Instant>>>,
+) -> Result<Reply> {
+    let id = reply
+        .approval_id
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| AppError::conflict("기기에서 승인 요청 ID를 보내지 않았습니다."))?;
+    let summary = reply.approval_summary.unwrap_or_else(|| "이 동작을 실행할까요?".into());
+    let (finish, completion) = tokio::sync::oneshot::channel();
+    let answer = session.register_confirm(id.clone(), Some(completion));
+    session.emit_status(
+        core,
+        "confirming",
+        Status { confirm_prompt: Some(summary.clone()), ..Default::default() },
+    );
+    let result = json!({
+        "status": "pending_approval", "node": node, "summary": summary,
+    });
+    request.approval_id = Some(id);
+    let core = core.clone();
+    let node = node.to_owned();
+    let deadline = Instant::now() + CONFIRM_TIMEOUT;
+    tokio::spawn(async move {
+        let mut guard = guard;
+        let approved = tokio::select! {
+            biased;
+            _ = session.interrupted() => false,
+            _ = tokio::time::sleep_until(deadline) => {
+                guard.outcome = Some("승인 시간이 만료되어 실행하지 않았습니다.".into());
+                false
+            },
+            answer = answer => matches!(answer, Ok(true)),
+        };
+        session.forget_confirm();
+        if approved {
+            session.emit_status(&core, "running", status_of(&request.action));
+            if let Some(sent) = &click_sent {
+                let _ = sent.set(Instant::now());
+            }
+            let outcome = match submit(&core, &node, &mut session, &request).await {
+                Err(error) if ambiguous(&error) => {
+                    verify_unknown(&core, &node, error).await.map(|(msg, shot)| (msg, Some(shot)))
+                }
+                Err(error) => Err(error),
+                Ok(_) if click_sent.is_some() => {
+                    sleep(SETTLE).await;
+                    match screenshot(&core, &node).await {
+                        Ok(shot) => Ok((
+                            "클릭을 보냈습니다. 화면에서 결과를 확인하세요.".into(),
+                            Some(shot),
+                        )),
+                        Err(error) => Ok((
+                            format!("클릭을 보냈지만 화면 확인에 실패했습니다. {}", error.message),
+                            None,
+                        )),
+                    }
+                }
+                Ok(_) => Ok(("입력을 보냈습니다. 결과는 확인하지 않았습니다.".into(), None)),
+            };
+            guard.outcome = Some(match &outcome {
+                Ok((message, _)) => message.clone(),
+                Err(error) => format!("실행 실패 · {}", error.message),
+            });
+            drop(guard);
+            let _ = finish.send(outcome);
+        }
+    });
+    Ok((result.to_string(), None))
 }
 
 fn near([x, y]: [i32; 2], [a, b]: [i32; 2]) -> bool {

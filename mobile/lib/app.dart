@@ -14,6 +14,7 @@ import 'screens/voice/live_call_screen.dart';
 import 'services/notification_service.dart';
 import 'state/app_controller.dart';
 import 'theme/kame_theme.dart';
+import 'widgets/computer_approval_banner.dart';
 
 class KameApp extends StatelessWidget {
   const KameApp({super.key, required this.controller});
@@ -29,7 +30,10 @@ class KameApp extends StatelessWidget {
       builder: (context, child) => GestureDetector(
         behavior: HitTestBehavior.translucent,
         onTap: () => FocusManager.instance.primaryFocus?.unfocus(),
-        child: child ?? const SizedBox.shrink(),
+        child: ComputerApprovalHost(
+          controller: controller,
+          child: child ?? const SizedBox.shrink(),
+        ),
       ),
       home: KameShellHome(controller: controller),
     );

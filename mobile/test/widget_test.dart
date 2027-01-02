@@ -2,11 +2,15 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kame_mobile/app.dart';
 import 'package:kame_mobile/models/models.dart';
+import 'package:kame_mobile/screens/voice/live_call_screen.dart';
 import 'package:kame_mobile/services/kame_api.dart';
 import 'package:kame_mobile/services/storage.dart';
+import 'package:kame_mobile/services/kame_ws.dart';
 import 'package:kame_mobile/state/app_controller.dart';
 import 'package:kame_mobile/theme/kame_theme.dart';
+import 'package:kame_mobile/widgets/computer_approval_banner.dart';
 
+import 'live_call_controller_test.dart' show FakeWsChannel;
 import 'support/fake_live_files.dart';
 
 class _MemoryStorage implements AppStorage {
@@ -56,6 +60,17 @@ class _FakeApi with FakeLiveFiles implements KameApi {
   final List<String> wokenIds = [];
   final List<String> pingedIds = [];
   int quotaRefreshCalls = 0;
+  final computerControls = <(String, String, String?)>[];
+
+  @override
+  Future<void> controlComputer(
+    String nodeId, {
+    required String action,
+    String? approvalId,
+    String? instruction,
+  }) async {
+    computerControls.add((nodeId, action, approvalId));
+  }
 
   static const List<Node> _defaultNodes = [
     Node(
@@ -337,6 +352,162 @@ Future<AppController> _pumpApp(WidgetTester tester, _FakeApi api, _MemoryStorage
 }
 
 void main() {
+  testWidgets('reconnecting restores the pending computer approval from the snapshot', (tester) async {
+    const connection = ServerConnection(url: 'http://100.64.0.10:7878', token: 'tok');
+    final sockets = <FakeWsChannel>[];
+    final api = _FakeApi();
+    final controller = AppController(
+      storage: _MemoryStorage(connection: connection),
+      initialConnection: connection,
+      apiFactory: (_) => api,
+      wsFactory: (c) => KameWsClient(
+        baseUrl: c.url,
+        token: c.token,
+        connector: (_) {
+          final channel = FakeWsChannel();
+          sockets.add(channel);
+          return channel;
+        },
+      ),
+    );
+    await controller.initialize();
+    await tester.pumpWidget(KameApp(controller: controller));
+    await tester.pumpAndSettle();
+    const pending = {
+      'type': 'computer.status',
+      'data': {
+        'node_id': 'n1',
+        'state': 'confirming',
+        'approval_id': 'pending',
+        'confirm_prompt': '파일을 삭제할까요?',
+      },
+    };
+    sockets.single.emitJson(pending);
+    await tester.pumpAndSettle();
+    expect(find.text('승인'), findsOneWidget);
+    sockets.single.closeFromServer();
+    await tester.pumpAndSettle();
+    expect(find.text('승인'), findsNothing);
+    await tester.pump(const Duration(seconds: 1));
+    expect(sockets, hasLength(2));
+    sockets.last.emitJson(pending);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('승인'));
+    await tester.pumpAndSettle();
+    expect(api.computerControls, [('n1', 'approve', 'pending')]);
+    await tester.pumpWidget(const SizedBox.shrink());
+    controller.dispose();
+  });
+
+  testWidgets('the computer approval stays above pushed routes and the keyboard', (tester) async {
+    tester.view
+      ..devicePixelRatio = 1
+      ..physicalSize = const Size(390, 844)
+      ..padding = const FakeViewPadding(top: 47)
+      ..viewPadding = const FakeViewPadding(top: 47);
+    addTearDown(tester.view.reset);
+    final api = _FakeApi();
+    final controller = await _pumpApp(
+      tester,
+      api,
+      _MemoryStorage(
+        connection: const ServerConnection(url: 'http://100.64.0.10:7878', token: 'tok'),
+      ),
+    );
+    final navigator = tester.state<NavigatorState>(find.byType(Navigator).first);
+    navigator.push(
+      MaterialPageRoute<void>(
+        builder: (_) => LiveCallScreen(liveCall: controller.liveCall, appController: controller),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final top = tester.getTopLeft(find.byType(LiveCallScreen)).dy;
+
+    Future<void> ask(String id) async {
+      controller.handleWsEvent(WsEvent(type: 'computer.status', data: {
+        'node_id': 'n1',
+        'state': 'confirming',
+        'approval_id': id,
+        'confirm_prompt': '메일 앱에서 보내기를 누를까요?',
+      }));
+      await tester.pumpAndSettle();
+    }
+
+    await ask('first');
+    // The call screen is still open, and below the banner instead of under it.
+    expect(find.byType(LiveCallScreen), findsOneWidget);
+    expect(find.text('메일 앱에서 보내기를 누를까요?').hitTestable(), findsOneWidget);
+    final banner = tester.getRect(find.byType(ComputerApprovalBanner));
+    expect(tester.getTopLeft(find.byType(LiveCallScreen)).dy, banner.bottom);
+    expect(tester.getTopLeft(find.text('turtleserver · 컴퓨터 작업 승인')).dy, greaterThan(47));
+    await tester.tap(find.text('승인'));
+    await tester.pump();
+    // The server has not told the next state yet; a second tap sends nothing.
+    await tester.tap(find.text('승인'));
+    await tester.pumpAndSettle();
+    expect(api.computerControls, [('n1', 'approve', 'first')]);
+
+    tester.view.viewInsets = const FakeViewPadding(bottom: 336);
+    await ask('second');
+    expect(tester.takeException(), isNull);
+    await tester.tap(find.text('거절'));
+    await tester.pumpAndSettle();
+    expect(api.computerControls.last, ('n1', 'reject', 'second'));
+    tester.view.resetViewInsets();
+
+    // A modal route does not cover it either.
+    showDialog<void>(context: navigator.context, builder: (_) => const AlertDialog(title: Text('대화상자')));
+    await ask('third');
+    expect(find.text('대화상자'), findsOneWidget);
+    await tester.tap(find.text('승인'));
+    await tester.pumpAndSettle();
+    expect(api.computerControls.last, ('n1', 'approve', 'third'));
+    expect(find.text('대화상자'), findsOneWidget);
+
+    controller.handleWsEvent(const WsEvent(type: 'computer.status', data: {'node_id': 'n1', 'state': 'aborted'}));
+    await tester.pumpAndSettle();
+    expect(find.text('승인'), findsNothing);
+    expect(tester.getTopLeft(find.byType(LiveCallScreen)).dy, top);
+  });
+
+  testWidgets('Computer controls use the current approval and clear on idle', (tester) async {
+    final api = _FakeApi();
+    final storage = _MemoryStorage(
+      connection: const ServerConnection(url: 'http://100.64.0.10:7878', token: 'tok'),
+    );
+    final controller = await _pumpApp(tester, api, storage);
+    Future<void> show(String state, [String? id]) async {
+      controller.handleWsEvent(WsEvent(type: 'computer.status', data: {
+        'node_id': 'n1',
+        'state': state,
+        'approval_id': id,
+        'confirm_prompt': '파일을 삭제할까요?',
+        'status_text': '화면 확인 중',
+      }));
+      await tester.pumpAndSettle();
+    }
+
+    await show('confirming', 'first');
+    expect(find.text('turtleserver · 컴퓨터 작업 승인'), findsOneWidget);
+    expect(find.text('파일을 삭제할까요?'), findsOneWidget);
+    await tester.tap(find.text('거절'));
+    await show('confirming', 'next');
+    await tester.tap(find.text('승인'));
+    await show('running');
+    await tester.tap(find.text('중단'));
+    await show('idle');
+    expect(find.text('turtleserver · 화면 확인 중'), findsOneWidget);
+    await tester.tap(find.byIcon(Icons.close));
+    await tester.pumpAndSettle();
+    expect(find.text('turtleserver · 화면 확인 중'), findsNothing);
+    expect(find.text('중단'), findsNothing);
+    expect(api.computerControls, [
+      ('n1', 'reject', 'first'),
+      ('n1', 'approve', 'next'),
+      ('n1', 'abort', null),
+    ]);
+  });
+
   testWidgets('5-tab shell renders Korean labels and pending approval badge', (tester) async {
     final api = _FakeApi();
     final storage = _MemoryStorage(
