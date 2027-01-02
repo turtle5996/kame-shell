@@ -180,11 +180,12 @@ function fallbackSink(context: AudioContext, gain: GainNode, progress: Progress)
 interface MusicOptions {
   onEnded: (trackId: string) => void;
   onError?: (message: string) => void;
+  onProgress?: (elapsedSecs: number, trackId: string) => void;
   speakerDeviceId?: string;
   volume?: number;
 }
 
-export function createMusicPlayer({ onEnded, onError, speakerDeviceId, volume = 0.6 }: MusicOptions) {
+export function createMusicPlayer({ onEnded, onError, onProgress, speakerDeviceId, volume = 0.6 }: MusicOptions) {
   let context: AudioContext;
   try {
     context = new AudioContext({ sampleRate: RATE });
@@ -231,6 +232,8 @@ export function createMusicPlayer({ onEnded, onError, speakerDeviceId, volume = 
     let sink: Sink | undefined;
     let paused = false;
     let buffered = 0;
+    let playedFrames = 0;
+    let lastReportedFrames = 0;
     let wake: (() => void) | undefined;
     const session = {
       stop() {
@@ -259,6 +262,11 @@ export function createMusicPlayer({ onEnded, onError, speakerDeviceId, volume = 
         onEnded(trackId);
       } else {
         buffered -= frames;
+        playedFrames += frames;
+        if (playedFrames - lastReportedFrames >= RATE / 4) {
+          lastReportedFrames = playedFrames;
+          onProgress?.(playedFrames / RATE, trackId);
+        }
         wake?.();
       }
     };

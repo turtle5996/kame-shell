@@ -10,6 +10,7 @@ interface LiveMusicState {
   title: string;
   channel: string | null;
   url: string | null;
+  durationSecs?: number | null;
   paused: boolean;
   playlistId: string | null;
   playlistName: string | null;
@@ -28,6 +29,7 @@ type MusicEvent = Extract<LiveEvent, { type: "music" }>;
 
 function createController(
   setMusic: (value: LiveMusicState | null) => void,
+  setPosition: (value: number) => void,
   setServer: (value?: MusicServer) => void,
   setLoading: (value: boolean) => void,
   setError: (message: string) => void,
@@ -41,6 +43,8 @@ function createController(
   let queue: Queue | undefined;
   let history: string[] = [];
   let request = 0;
+  let seekOffset = 0;
+  let lastTrack: ResolvedMusicTrack | undefined;
   /** Stops the server has yet to echo. What it says about playback until then is outdated. */
   let pendingStops = 0;
 
@@ -58,6 +62,9 @@ function createController(
     player?.stop();
     queue = undefined;
     source = "standalone";
+    seekOffset = 0;
+    lastTrack = undefined;
+    setPosition(0);
     show(null);
     setLoading(false);
     setError(message);
@@ -78,6 +85,10 @@ function createController(
       speakerDeviceId: prefs.speakerDeviceId,
       volume: prefs.liveMusicVolume,
       onError: reset,
+      onProgress(elapsed, trackId) {
+        if (current?.trackId !== trackId) return;
+        setPosition(seekOffset + elapsed);
+      },
       onEnded(trackId) {
         if (current?.trackId !== trackId) return;
         if (source === "live" && send?.({ action: "ended", track_id: trackId })) {
@@ -90,20 +101,44 @@ function createController(
     return player;
   }
 
-  function play(track: ResolvedMusicTrack, target: MusicServer, event?: MusicEvent) {
+  function play(track: ResolvedMusicTrack, target: MusicServer, event?: MusicEvent, startSecs = 0) {
     server = target;
+    lastTrack = track;
     source = event ? "live" : "standalone";
+    seekOffset = Math.max(0, startSecs);
     const url = new URL(`${server.url}/api/v1/voice/live/music/${encodeURIComponent(track.track_id)}/stream`);
     if (server.token) url.searchParams.set("token", server.token);
     url.searchParams.set("format", "pcm");
-    if (track.url) history = [...history, track.url].slice(-30);
+    if (seekOffset > 0) url.searchParams.set("start", seekOffset.toFixed(2));
+    if (track.url && seekOffset === 0) history = [...history, track.url].slice(-30);
+    setPosition(seekOffset);
     show({
       trackId: track.track_id, title: track.title, channel: track.channel ?? null, url: track.url ?? null,
+      durationSecs: track.duration_secs ?? current?.durationSecs ?? null,
       paused: false, playlistId: event?.playlist_id ?? queue?.playlistId ?? null,
       playlistName: event?.playlist_name ?? queue?.playlistName ?? null,
       queueIndex: event?.queue_index ?? queue?.index ?? null, queueLen: event?.queue_len ?? queue?.tracks.length ?? null,
     });
     prepare().play(url.toString(), track.track_id, track.title);
+  }
+
+  function seekMusic(seconds: number) {
+    if (!current || !lastTrack || !server || !Number.isFinite(seconds)) return;
+    const max = current.durationSecs != null && current.durationSecs > 0
+      ? Math.max(0, current.durationSecs - 0.5)
+      : seconds;
+    const target = Math.max(0, Math.min(seconds, max));
+    const wasPaused = current.paused;
+    seekOffset = target;
+    setPosition(target);
+    const url = new URL(`${server.url}/api/v1/voice/live/music/${encodeURIComponent(lastTrack.track_id)}/stream`);
+    if (server.token) url.searchParams.set("token", server.token);
+    url.searchParams.set("format", "pcm");
+    if (target > 0) url.searchParams.set("start", target.toFixed(2));
+    const p = prepare();
+    p.play(url.toString(), lastTrack.track_id, lastTrack.title);
+    if (wasPaused) p.pause();
+    show({ ...current, paused: wasPaused });
   }
 
   async function load(
@@ -199,7 +234,7 @@ function createController(
   return {
     controls: {
       playMusic: (query: string) => load((target) => api.resolveMusicTrack(query, target)),
-      playPlaylist, nextMusic,
+      playPlaylist, nextMusic, seekMusic,
       stopMusic: () => control("stop"),
       pauseMusic: () => control("pause"),
       resumeMusic: () => control("resume"),
@@ -252,18 +287,19 @@ function createController(
 
 export function useMusicPlayer() {
   const [music, setMusic] = useState<LiveMusicState | null>(null);
+  const [musicPosition, setPosition] = useState(0);
   const [musicServer, setServer] = useState<MusicServer>();
   const [musicLoading, setLoading] = useState(false);
   const [musicError, setError] = useState("");
-  const [controller] = useState(() => createController(setMusic, setServer, setLoading, setError));
+  const [controller] = useState(() => createController(setMusic, setPosition, setServer, setLoading, setError));
   const { liveMusicAutoplay, liveMusicVolume, speakerDeviceId } = usePreferences();
   useEffect(() => controller.close, [controller]);
   useEffect(() => { controller.setVolume(liveMusicVolume); }, [controller, liveMusicVolume]);
   useEffect(() => { controller.setSpeaker(speakerDeviceId); }, [controller, speakerDeviceId]);
   useEffect(() => { controller.setAutoplay(liveMusicAutoplay); }, [controller, liveMusicAutoplay]);
   const playback = useMemo(
-    () => ({ music, musicServer, musicLoading, musicError, ...controller.controls }),
-    [controller, music, musicServer, musicLoading, musicError],
+    () => ({ music, musicPosition, musicServer, musicLoading, musicError, ...controller.controls }),
+    [controller, music, musicPosition, musicServer, musicLoading, musicError],
   );
   return { controller, playback };
 }

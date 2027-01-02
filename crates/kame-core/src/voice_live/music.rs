@@ -147,6 +147,18 @@ async fn next_recommended(
 #[derive(Debug, Default, Deserialize)]
 struct StreamQuery {
     format: Option<String>,
+    /// Start offset in seconds for seeking within the track.
+    #[serde(default)]
+    start: Option<f64>,
+}
+
+fn clamp_start_secs(start: Option<f64>, duration_secs: Option<u64>) -> Option<f64> {
+    let start = start.filter(|s| s.is_finite() && *s > 0.0)?;
+    let clamped = match duration_secs {
+        Some(duration) if duration > 0 => start.min((duration as f64 - 0.5).max(0.0)),
+        _ => start,
+    };
+    (clamped > 0.0).then_some(clamped)
 }
 
 fn program(name: &str) -> CoreResult<PathBuf> {
@@ -583,13 +595,17 @@ struct PlayHandle {
 /// Starts converting a song. YouTube refuses `ffmpeg` itself (403), and static
 /// builds of it crash when looking up a host, so `yt-dlp` downloads the song.
 /// Everything ends when the returned process is dropped.
-fn play(track: &MusicTrack, is_pcm: bool) -> CoreResult<PlayHandle> {
+fn play(track: &MusicTrack, is_pcm: bool, start_secs: Option<f64>) -> CoreResult<PlayHandle> {
     let failed = |e: std::io::Error| {
         AppError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("음악 재생 실패: {e}"))
     };
     let song = prepared(track);
     let mut convert = kame_voice::program_command(&program("ffmpeg")?);
-    convert.args(["-loglevel", "error", "-i", "pipe:0", "-vn", "-ar", "48000", "-ac", "2"]);
+    convert.args(["-loglevel", "error", "-i", "pipe:0"]);
+    if let Some(start) = start_secs {
+        convert.arg("-ss").arg(format!("{start:.3}"));
+    }
+    convert.args(["-vn", "-ar", "48000", "-ac", "2"]);
     if is_pcm {
         convert.args(["-f", "s16le", "pipe:1"]);
     } else {
@@ -665,7 +681,7 @@ fn play(track: &MusicTrack, is_pcm: bool) -> CoreResult<PlayHandle> {
 #[cfg(test)]
 pub(crate) async fn play_for_test(query: &str) -> (MusicTrack, usize) {
     let track = resolve_and_register(query).await.unwrap();
-    let mut handle = play(&track, true).unwrap();
+    let mut handle = play(&track, true, None).unwrap();
     let mut pcm = Vec::new();
     handle.stdout.read_to_end(&mut pcm).await.unwrap();
     (track, pcm.len())
@@ -696,8 +712,10 @@ async fn stream_track(
     })?;
 
     let is_pcm = query.format.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("pcm"));
+    let start_secs = clamp_start_secs(query.start, track.duration_secs);
     let title = track.title.clone();
-    let PlayHandle { mut stdout, mut convert, convert_err, download_err } = play(&track, is_pcm)?;
+    let PlayHandle { mut stdout, mut convert, convert_err, download_err } =
+        play(&track, is_pcm, start_secs)?;
 
     // Wait for the first audio chunk before sending HTTP 200 so extraction or
     // decoding failures come back as a real error response instead of silence.
@@ -892,11 +910,22 @@ mod tests {
         let at = Instant::now();
         let track = resolve_and_register(query).await.unwrap();
         assert!(prepared(&track).is_some());
-        let mut handle = play(&track, false).unwrap();
+        let mut handle = play(&track, false, None).unwrap();
         let mut first = vec![0; STREAM_CHUNK_SIZE];
         assert!(handle.stdout.read(&mut first).await.unwrap() > 0);
         eprintln!("started after {:?}", at.elapsed());
         assert!(at.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn clamp_start_secs_bounds_seek_offset() {
+        assert_eq!(clamp_start_secs(None, Some(120)), None);
+        assert_eq!(clamp_start_secs(Some(0.0), Some(120)), None);
+        assert_eq!(clamp_start_secs(Some(-5.0), Some(120)), None);
+        assert_eq!(clamp_start_secs(Some(f64::NAN), Some(120)), None);
+        assert_eq!(clamp_start_secs(Some(42.5), Some(120)), Some(42.5));
+        assert_eq!(clamp_start_secs(Some(150.0), Some(120)), Some(119.5));
+        assert_eq!(clamp_start_secs(Some(30.0), None), Some(30.0));
     }
 
     #[test]

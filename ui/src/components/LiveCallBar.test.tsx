@@ -19,6 +19,7 @@ function makeLive(more: Partial<LiveVoice> = {}): LiveVoice {
   return {
     status: "live",
     music: null,
+    musicPosition: 0,
     musicServer: undefined,
     musicLoading: false,
     musicError: "",
@@ -27,6 +28,7 @@ function makeLive(more: Partial<LiveVoice> = {}): LiveVoice {
     resumeMusic: vi.fn(),
     stopMusic: vi.fn(),
     nextMusic: vi.fn(),
+    seekMusic: vi.fn(),
     playPlaylist: vi.fn(),
     active: true,
     reconnecting: false,

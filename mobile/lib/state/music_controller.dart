@@ -10,9 +10,15 @@ import '../services/kame_api.dart';
 
 typedef MusicSender = bool Function(Map<String, dynamic> command);
 
-Uri musicStreamUri(ServerConnection server, String id) => Uri.parse(
-  '${normalizeBaseUrl(server.url)}/api/v1/voice/live/music/${Uri.encodeComponent(id)}/stream',
-);
+Uri musicStreamUri(ServerConnection server, String id, {double? startSecs}) {
+  final base = Uri.parse(
+    '${normalizeBaseUrl(server.url)}/api/v1/voice/live/music/${Uri.encodeComponent(id)}/stream',
+  );
+  if (startSecs != null && startSecs > 0) {
+    return base.replace(queryParameters: {'start': startSecs.toStringAsFixed(2)});
+  }
+  return base;
+}
 
 /// One player survives tab changes and voice call reconnects. Only the server
 /// that resolved a track can serve its temporary stream ID.
@@ -24,10 +30,15 @@ class MusicController extends ChangeNotifier {
   AudioPlayer? _player;
   MusicSender? _send;
   ServerConnection? _callServer;
+  ServerConnection? _trackServer;
   bool _remote = false;
   bool _disposed = false;
+  bool _seeking = false;
   int _generation = 0;
   double _volume = 1;
+  Duration _seekOffset = Duration.zero;
+  Duration _position = Duration.zero;
+  StreamSubscription<Duration>? _positionSub;
   final _history = <String>[];
   List<String> _queue = [];
   int _index = 0;
@@ -38,6 +49,13 @@ class MusicController extends ChangeNotifier {
   bool get playing => _player?.playing == true;
   bool get canPrevious => _index > 0;
   bool get visible => track != null || loading || error != null;
+  Duration get position => _position;
+  Duration? get duration {
+    final secs = track?.durationSecs;
+    if (secs != null && secs > 0) return Duration(seconds: secs);
+    return _player?.duration;
+  }
+  bool get canSeek => track != null && !loading && (duration?.inSeconds ?? 0) > 0;
 
   static const _notification = OptionalMethodChannel(
     'kame_shell/music_notification',
@@ -86,15 +104,13 @@ class MusicController extends ChangeNotifier {
       return;
     }
     final player = _player!;
-    final position = player.position.inMilliseconds;
-    final duration =
-        player.duration?.inMilliseconds ??
-        (item.durationSecs == null ? null : item.durationSecs! * 1000);
+    final positionMs = _position.inMilliseconds;
+    final durationMs = duration?.inMilliseconds;
     final advancing =
-        playing && player.processingState == ProcessingState.ready && !loading;
+        playing && player.processingState == ProcessingState.ready && !loading && !_seeking;
     // Android extrapolates between playback events. Send corrections at most
     // once per five-second window, except on state changes and explicit seeks.
-    final update = (item, playing, advancing, duration, position ~/ 5000);
+    final update = (item, playing, advancing, durationMs, positionMs ~/ 5000);
     if (!force && _lastUpdate == update) return;
     _lastUpdate = update;
     unawaited(
@@ -104,8 +120,8 @@ class MusicController extends ChangeNotifier {
         'art': _artUrl(item.query),
         'playing': playing,
         'advancing': advancing,
-        'duration': duration,
-        'position': position,
+        'duration': durationMs,
+        'position': positionMs,
       }),
     );
   }
@@ -128,12 +144,7 @@ class MusicController extends ChangeNotifier {
       case 'seek':
         final ms = call.arguments;
         if (ms is! int || ms < 0) return;
-        try {
-          await _player?.seek(Duration(milliseconds: ms));
-        } on PlayerException {
-          // The stream may no longer be seekable.
-        }
-        _syncNotification(force: true);
+        await seek(Duration(milliseconds: ms));
     }
   }
 
@@ -156,8 +167,20 @@ class MusicController extends ChangeNotifier {
         (_) => _syncNotification(),
       );
     }
+    _positionSub = player.positionStream.listen((pos) {
+      if (_disposed || loading || _seeking || track == null) return;
+      final total = _seekOffset + pos;
+      final max = duration;
+      final clamped = max != null && total > max ? max : total;
+      if ((clamped - _position).abs() < const Duration(milliseconds: 250) &&
+          clamped != Duration.zero) {
+        return;
+      }
+      _position = clamped;
+      _notify();
+    });
     player.playerStateStream.listen((state) {
-      if (_disposed) return;
+      if (_disposed || _seeking) return;
       if (state.processingState == ProcessingState.completed &&
           track != null &&
           !loading) {
@@ -166,7 +189,7 @@ class MusicController extends ChangeNotifier {
       _notify();
     });
     player.errorStream.listen((_) {
-      if (!_disposed && !loading && track != null) _fail();
+      if (!_disposed && !loading && !_seeking && track != null) _fail();
     });
     return player;
   }
@@ -329,6 +352,9 @@ class MusicController extends ChangeNotifier {
     final target = server ?? _server();
     final api = _api();
     loading = true;
+    _seeking = false;
+    _seekOffset = Duration.zero;
+    _position = Duration.zero;
     error = null;
     track = null;
     _notify();
@@ -341,6 +367,7 @@ class MusicController extends ChangeNotifier {
       if (generation != _generation) return;
       final item = await resolve(api);
       if (generation != _generation) return;
+      _trackServer = target;
       await player.setUrl(
         musicStreamUri(target, item.id).toString(),
         headers: {'Authorization': 'Bearer ${target.token}'},
@@ -384,6 +411,51 @@ class MusicController extends ChangeNotifier {
     _notify();
   }
 
+  Future<void> seek(Duration target) async {
+    final item = track;
+    final server = _trackServer ?? _server();
+    final player = _player;
+    if (item == null || server == null || player == null || loading) return;
+    final max = duration;
+    var clamped = target < Duration.zero ? Duration.zero : target;
+    if (max != null && max > Duration.zero) {
+      final limit = max > const Duration(milliseconds: 500)
+          ? max - const Duration(milliseconds: 500)
+          : max;
+      if (clamped > limit) clamped = limit;
+    }
+    final generation = ++_generation;
+    final wasPlaying = playing;
+    _seeking = true;
+    _seekOffset = clamped;
+    _position = clamped;
+    _notify();
+    try {
+      await player.stop();
+      if (generation != _generation) return;
+      await player.setUrl(
+        musicStreamUri(
+          server,
+          item.id,
+          startSecs: clamped.inMilliseconds / 1000.0,
+        ).toString(),
+        headers: {'Authorization': 'Bearer ${server.token}'},
+      );
+      if (generation != _generation) return;
+      await player.setVolume(_volume);
+      if (generation != _generation) return;
+      _seeking = false;
+      if (wasPlaying) unawaited(_setPlaying(true));
+      _syncNotification(force: true);
+      notifyListeners();
+    } catch (e) {
+      if (generation == _generation) {
+        _seeking = false;
+        _fail(e);
+      }
+    }
+  }
+
   void toggle() {
     final play = !playing;
     if (_remote) _send?.call({'action': play ? 'resume' : 'pause'});
@@ -411,6 +483,10 @@ class MusicController extends ChangeNotifier {
     if (!remote) _leaveRemote();
     _remote = false;
     _pendingLive = false;
+    _seeking = false;
+    _seekOffset = Duration.zero;
+    _position = Duration.zero;
+    _trackServer = null;
     loading = false;
     track = null;
     error = null;
@@ -430,6 +506,8 @@ class MusicController extends ChangeNotifier {
       _notificationEvents = null;
       _notification.setMethodCallHandler(null);
     }
+    unawaited(_positionSub?.cancel());
+    _positionSub = null;
     unawaited(_player?.dispose());
     super.dispose();
   }

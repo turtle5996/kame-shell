@@ -16,6 +16,84 @@ class PlaylistsButton extends StatelessWidget {
   );
 }
 
+String _formatDuration(Duration duration) {
+  final total = duration.isNegative ? 0 : duration.inSeconds;
+  final m = total ~/ 60;
+  final s = total % 60;
+  return '$m:${s.toString().padLeft(2, '0')}';
+}
+
+class _MusicProgressBar extends StatefulWidget {
+  const _MusicProgressBar({
+    required this.position,
+    required this.duration,
+    required this.onSeek,
+  });
+
+  final Duration position;
+  final Duration duration;
+  final ValueChanged<Duration> onSeek;
+
+  @override
+  State<_MusicProgressBar> createState() => _MusicProgressBarState();
+}
+
+class _MusicProgressBarState extends State<_MusicProgressBar> {
+  double? _dragMs;
+
+  @override
+  Widget build(BuildContext context) {
+    final maxMs = widget.duration.inMilliseconds.toDouble();
+    final currentMs = (_dragMs ?? widget.position.inMilliseconds.toDouble())
+        .clamp(0.0, maxMs);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
+      child: Row(
+        children: [
+          Text(
+            _formatDuration(Duration(milliseconds: currentMs.round())),
+            style: const TextStyle(
+              fontSize: 11,
+              color: KameColors.muted,
+              fontFeatures: [FontFeature.tabularFigures()],
+            ),
+          ),
+          Expanded(
+            child: SliderTheme(
+              data: SliderTheme.of(context).copyWith(
+                trackHeight: 2.5,
+                thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
+                overlayShape: const RoundSliderOverlayShape(overlayRadius: 12),
+                activeTrackColor: KameColors.shell,
+                inactiveTrackColor: KameColors.line,
+                thumbColor: KameColors.shell,
+              ),
+              child: Slider(
+                min: 0,
+                max: maxMs,
+                value: currentMs,
+                onChanged: (value) => setState(() => _dragMs = value),
+                onChangeEnd: (value) {
+                  setState(() => _dragMs = null);
+                  widget.onSeek(Duration(milliseconds: value.round()));
+                },
+              ),
+            ),
+          ),
+          Text(
+            _formatDuration(widget.duration),
+            style: const TextStyle(
+              fontSize: 11,
+              color: KameColors.muted,
+              fontFeatures: [FontFeature.tabularFigures()],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class MiniPlayer extends StatelessWidget {
   const MiniPlayer(this.controller, {super.key, this.expanded = false});
   final AppController controller;
@@ -28,79 +106,98 @@ class MiniPlayer extends StatelessWidget {
       builder: (context, _) {
         if (!music.visible) return const SizedBox.shrink();
         final ready = music.track != null && !music.loading;
+        final totalDuration = music.duration;
+        final showSeek =
+            ready && totalDuration != null && totalDuration.inSeconds > 0;
         return Material(
           color: KameColors.raised,
-          child: Row(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
             children: [
-              const SizedBox(width: 12),
-              if (music.loading)
-                const SizedBox.square(
-                  dimension: 18,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                )
-              else
-                Icon(
-                  music.error != null ? Icons.error_outline : Icons.graphic_eq,
-                  color: music.error != null
-                      ? KameColors.danger
-                      : KameColors.shell,
-                  size: 20,
-                ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: InkWell(
-                  onTap: expanded
-                      ? null
-                      : () => PlaylistsScreen.open(context, controller),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 10),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          music.error ?? music.track?.title ?? '곡을 불러오는 중…',
-                          maxLines: expanded ? 3 : 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontWeight: FontWeight.w600),
-                        ),
-                        if (music.track?.channel case final channel?)
-                          Text(
-                            channel,
-                            style: const TextStyle(
-                              fontSize: 12,
-                              color: KameColors.muted,
+              Row(
+                children: [
+                  const SizedBox(width: 12),
+                  if (music.loading)
+                    const SizedBox.square(
+                      dimension: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  else
+                    Icon(
+                      music.error != null
+                          ? Icons.error_outline
+                          : Icons.graphic_eq,
+                      color: music.error != null
+                          ? KameColors.danger
+                          : KameColors.shell,
+                      size: 20,
+                    ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: InkWell(
+                      onTap: expanded
+                          ? null
+                          : () => PlaylistsScreen.open(context, controller),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 10),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              music.error ?? music.track?.title ?? '곡을 불러오는 중…',
+                              maxLines: expanded ? 3 : 1,
+                              overflow: TextOverflow.ellipsis,
+                              style:
+                                  const TextStyle(fontWeight: FontWeight.w600),
                             ),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                      ],
+                            if (music.track?.channel case final channel?)
+                              Text(
+                                channel,
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  color: KameColors.muted,
+                                ),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                          ],
+                        ),
+                      ),
                     ),
                   ),
-                ),
+                  if (ready) ...[
+                    IconButton(
+                      tooltip: '이전 곡',
+                      onPressed: music.canPrevious ? music.previous : null,
+                      icon: const Icon(Icons.skip_previous),
+                    ),
+                    IconButton(
+                      tooltip: music.playing ? '일시 정지' : '재생',
+                      onPressed: music.toggle,
+                      icon: Icon(
+                        music.playing ? Icons.pause : Icons.play_arrow,
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: '다음 곡',
+                      onPressed: music.next,
+                      icon: const Icon(Icons.skip_next),
+                    ),
+                  ],
+                  IconButton(
+                    tooltip: '닫기',
+                    onPressed: music.stop,
+                    icon: const Icon(Icons.close, size: 18),
+                  ),
+                ],
               ),
-              if (ready) ...[
-                IconButton(
-                  tooltip: '이전 곡',
-                  onPressed: music.canPrevious ? music.previous : null,
-                  icon: const Icon(Icons.skip_previous),
+              if (showSeek)
+                _MusicProgressBar(
+                  position: music.position,
+                  duration: totalDuration,
+                  onSeek: music.seek,
                 ),
-                IconButton(
-                  tooltip: music.playing ? '일시 정지' : '재생',
-                  onPressed: music.toggle,
-                  icon: Icon(music.playing ? Icons.pause : Icons.play_arrow),
-                ),
-                IconButton(
-                  tooltip: '다음 곡',
-                  onPressed: music.next,
-                  icon: const Icon(Icons.skip_next),
-                ),
-              ],
-              IconButton(
-                tooltip: '닫기',
-                onPressed: music.stop,
-                icon: const Icon(Icons.close, size: 18),
-              ),
             ],
           ),
         );

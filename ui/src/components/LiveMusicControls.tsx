@@ -6,11 +6,19 @@ import type { LiveVoice } from "../useLiveVoice";
 
 export const MUSIC_BUTTON = "shrink-0 rounded-lg border border-line px-2 py-1 hover:bg-line disabled:opacity-40";
 
+function formatDuration(seconds: number): string {
+  const safe = Math.max(0, Math.floor(seconds));
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
 export function LiveMusicControls({ live }: { live: LiveVoice }) {
-  const { music, musicServer, musicLoading, musicError } = live;
+  const { music, musicPosition, musicServer, musicLoading, musicError } = live;
   const { liveCallServer, liveMusicAutoplay, liveMusicVolume } = usePreferences();
   const server = musicServer ?? liveCallServer;
   const [picker, setPicker] = useState(false);
+  const [scrubSecs, setScrubSecs] = useState<number | null>(null);
   const [lists, setLists] = useState<MusicPlaylist[]>();
   const [name, setName] = useState("");
   const container = useRef<HTMLDivElement>(null);
@@ -96,6 +104,38 @@ export function LiveMusicControls({ live }: { live: LiveVoice }) {
               </span>
             )}
           </div>
+          {music.durationSecs != null && music.durationSecs > 0 && (
+            <div className="flex items-center gap-2">
+              <span className="w-8 shrink-0 text-right tabular-nums text-[11px] text-muted">
+                {formatDuration(Math.min(scrubSecs ?? musicPosition, music.durationSecs))}
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={music.durationSecs}
+                step={1}
+                aria-label="재생 위치"
+                className="min-w-0 flex-1 accent-shell"
+                value={Math.min(scrubSecs ?? musicPosition, music.durationSecs)}
+                onChange={(e) => setScrubSecs(Number(e.target.value))}
+                onPointerUp={(e) => {
+                  const target = Number((e.target as HTMLInputElement).value);
+                  setScrubSecs(null);
+                  live.seekMusic(target);
+                }}
+                onKeyUp={(e) => {
+                  if (e.key.startsWith("Arrow") || e.key === "Home" || e.key === "End") {
+                    const target = Number((e.target as HTMLInputElement).value);
+                    setScrubSecs(null);
+                    live.seekMusic(target);
+                  }
+                }}
+              />
+              <span className="w-8 shrink-0 tabular-nums text-[11px] text-muted">
+                {formatDuration(music.durationSecs)}
+              </span>
+            </div>
+          )}
           <div className="flex flex-wrap items-center gap-1">
             <button type="button" className={MUSIC_BUTTON} onClick={music.paused ? live.resumeMusic : live.pauseMusic}>
               {music.paused ? "이어듣기" : "일시정지"}

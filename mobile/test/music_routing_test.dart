@@ -37,6 +37,8 @@ class _Player implements AudioPlayer {
   @override
   Stream<PlayerException> get errorStream => const Stream.empty();
   @override
+  Stream<Duration> get positionStream => const Stream.empty();
+  @override
   bool playing = false;
   String? stream;
   Map<String, String>? auth;
@@ -185,7 +187,8 @@ void main() {
       await command('pause');
       expect(music.playing, isFalse);
       await command('seek', 2300);
-      expect(player.position.inMilliseconds, 2300);
+      expect(music.position.inMilliseconds, 2300);
+      expect(player.stream, contains('start=2.30'));
       expect(calls.last.arguments, containsPair('position', 2300));
       await command('play');
       expect(music.playing, isTrue);
