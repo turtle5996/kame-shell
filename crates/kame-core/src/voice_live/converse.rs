@@ -3,7 +3,7 @@
 use super::{
     calls::Seat,
     catalog::*,
-    client::{tool_done, tool_running, WebSocket},
+    client::{tool_done, tool_running, tool_running_for, WebSocket},
     dialect::{Action, Dialect, ToolCall, ToolResult},
     expressions::resolve_expression,
     gemini,
@@ -15,7 +15,7 @@ use super::{
     speaker::Speaker,
     tools::{
         background_result_message, background_result_note, collect_finished_workers,
-        report_worker_done, start_tool, Finished,
+        report_worker_done, request_target, start_tool, Finished,
     },
     LiveContext,
 };
@@ -59,6 +59,9 @@ const HANG_UP_DELAY: Duration =
     if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(2) };
 /// How much longer the farewell may take if TTS says it.
 const HANG_UP_WAIT: Duration = Duration::from_secs(13);
+/// Answers a computer task right away, so that the talk can go on while it runs.
+const COMPUTER_TASK_ACK: &str =
+    "작업을 시작했습니다. 지금은 말하지 말고 결과가 도착할 때까지 조용히 기다리세요.";
 
 /// Passes everything on until one side leaves. An error ends the session.
 pub(super) async fn converse(
@@ -77,6 +80,7 @@ pub(super) async fn converse(
     let mut deadline = Instant::now() + CONNECT_TIMEOUT;
     // Those of the start of the call, until another model takes it over.
     let mut spectator = ctx.spectator;
+    let mut tools_have_cu = !spectator;
     let base_instructions = instructions.trim_end_matches(super::instructions::SPECTATOR);
     let mut instructions = instructions.to_owned();
     let mut turns = Turns::default();
@@ -117,6 +121,8 @@ pub(super) async fn converse(
     let mut connected_at = Instant::now();
     // The backend said that the session cannot go on, so it is not resumed.
     let mut failed = false;
+    // Reconnects on the same model solely to refresh tool declarations (e.g. exiting spectator).
+    let mut refresh_tools = false;
     loop {
         if client.broken {
             interrupt.send_replace(());
@@ -151,10 +157,13 @@ pub(super) async fn converse(
                 upstream = open(service, &mut models, &mut current, cache).await?;
                 deadline = Instant::now() + CONNECT_TIMEOUT;
                 upstream.send(current.dialect.setup(&instructions, spectator)).await;
+                tools_have_cu = !spectator;
                 keepalive = current.dialect.keepalive_event();
                 continue;
             }
-            let mut give_up = std::mem::take(&mut failed) || !current.dialect.can_resume();
+            let refreshing = std::mem::take(&mut refresh_tools);
+            let mut give_up =
+                !refreshing && (std::mem::take(&mut failed) || !current.dialect.can_resume());
             if give_up && !models.has_next() {
                 return Err(error);
             }
@@ -217,6 +226,7 @@ pub(super) async fn converse(
                 }
             };
             upstream.sent_at = Instant::now();
+            tools_have_cu = !spectator;
             tracing::info!(service, "live session resumed");
             connected_at = Instant::now();
             go_away = None;
@@ -245,16 +255,30 @@ pub(super) async fn converse(
                 };
                 let mut message = serde_json::from_str(&text).map_err(|e| e.to_string());
                 if let Ok(LiveClientMsg::SpectatorMode { active }) = message {
-                    if spectator != active {
-                        // A resumed handle retains the original tool declarations.
-                        core.live_sessions.forget(current.dialect.resumption_handle());
-                        current.fingerprint = None;
-                        models.spectator = active;
-                        instructions = instructions.trim_end_matches(super::instructions::SPECTATOR).to_owned();
-                        if active { instructions.push_str(super::instructions::SPECTATOR); }
+                    if spectator == active {
+                        continue;
                     }
+                    // A resumed handle retains the original tool declarations.
+                    core.live_sessions.forget(current.dialect.resumption_handle());
+                    current.fingerprint = None;
+                    models.spectator = active;
+                    instructions = instructions.trim_end_matches(super::instructions::SPECTATOR).to_owned();
+                    if active { instructions.push_str(super::instructions::SPECTATOR); }
                     spectator = active;
                     voice_ctx.spectator = active;
+                    if !active && !tools_have_cu {
+                        if current.dialect.can_update_session() {
+                            upstream.send(current.dialect.setup(&instructions, false)).await;
+                            tools_have_cu = true;
+                        } else {
+                            current.dialect.clear_resumption_handle();
+                            instructions = turns.continuation(base_instructions);
+                            instructions.extend(notes.reminder());
+                            refresh_tools = true;
+                            upstream.lost = Some("관전 모드 종료로 도구를 갱신합니다.".into());
+                            continue;
+                        }
+                    }
                     let note = if active { super::instructions::SPECTATOR } else { "관전 모드를 종료한다. 일반 대화로 복귀한다." };
                     message = Ok(LiveClientMsg::SilentContext { text: note.into() });
                 }
@@ -501,21 +525,147 @@ pub(super) async fn converse(
                             }
                             if let Some(dispatch) = dispatch {
                                 running.count += 1;
+                                let status = tool_running_for(VOICE_NOTE, dispatch.target.as_deref());
                                 dispatch.start(core, call, finished.clone());
-                                tool_running(VOICE_NOTE)
+                                status
                             } else {
                                 log.add("tool", Some("result"), Some(VOICE_NOTE), &summary).await;
                                 tool_done(VOICE_NOTE, &summary)
                             }
+                        }
+                        Action::Call(call) if call.name == DIRECT_CU => {
+                            log.add("tool", Some("call"), Some(DIRECT_CU), &asked(&call)).await;
+                            let parsed = if !voice_ctx.direct_cu_supported {
+                                Err("이 기기에서는 컴퓨터 유즈 상시 대기 모드를 지원하지 않습니다. 원하는 화면 조작을 바로 말씀해 주세요.")
+                            } else {
+                                match call.arguments["action"].as_str().map(str::trim) {
+                                    Some("start") => Ok((
+                                        true,
+                                        None,
+                                        "컴퓨터 유즈 상시 대기 모드를 켰습니다. 이제 관전 모드로 전환되었으니 직접 화면을 조작하지 말고, 사용자가 직접 부르거나 말을 걸 때만 답하며 [컴퓨터 유즈] 업데이트에는 응답하지 마세요.",
+                                        "음성 조작 대기 시작",
+                                    )),
+                                    Some("stop") => Ok((
+                                        false,
+                                        Some(false),
+                                        "컴퓨터 유즈 상시 대기 모드를 껐습니다. 관전 모드가 해제되어 일반 대화로 복귀했습니다.",
+                                        "음성 조작 종료",
+                                    )),
+                                    Some("focus_on") => Ok((
+                                        true,
+                                        Some(true),
+                                        "컴퓨터 유즈 집중 모드를 켰습니다. 이제 관전 모드로 전환되었으니 직접 화면을 조작하지 말고, 사용자가 직접 부르거나 말을 걸 때만 답하며 [컴퓨터 유즈] 업데이트에는 응답하지 마세요.",
+                                        "음성 조작 집중 켜짐",
+                                    )),
+                                    Some("focus_off") => Ok((
+                                        spectator,
+                                        Some(false),
+                                        if spectator {
+                                            "컴퓨터 유즈 집중 모드를 끄고 자동 감지 대기 상태로 유지합니다. 관전 모드가 유지되므로 직접 화면을 조작하지 말고 [컴퓨터 유즈] 업데이트에는 응답하지 마세요."
+                                        } else {
+                                            "컴퓨터 유즈 집중 모드를 껐습니다."
+                                        },
+                                        "음성 조작 집중 꺼짐",
+                                    )),
+                                    _ => Err("action은 start, stop, focus_on, focus_off 중 하나여야 합니다."),
+                                }
+                            };
+                            let (result, summary, needs_refresh) = match parsed {
+                                Ok((active, focus, reply, summary)) => {
+                                    if spectator != active {
+                                        core.live_sessions.forget(current.dialect.resumption_handle());
+                                        current.fingerprint = None;
+                                        models.spectator = active;
+                                        instructions = instructions
+                                            .trim_end_matches(super::instructions::SPECTATOR)
+                                            .to_owned();
+                                        if active {
+                                            instructions.push_str(super::instructions::SPECTATOR);
+                                        }
+                                        spectator = active;
+                                        voice_ctx.spectator = active;
+                                    }
+                                    let needs_refresh = !active && !tools_have_cu;
+                                    client.tell(LiveServerMsg::DirectCu { active, focus }).await;
+                                    (Ok(reply.to_owned()), summary, needs_refresh)
+                                }
+                                Err(error) => (Err(error.to_owned()), error, false),
+                            };
+                            let (Ok(text) | Err(text)) = &result;
+                            log.add("tool", Some("result"), Some(DIRECT_CU), text).await;
+                            if needs_refresh && current.dialect.can_update_session() {
+                                upstream.send(current.dialect.setup(&instructions, false)).await;
+                                tools_have_cu = true;
+                            }
+                            if recovered {
+                                if let Ok(events) = current.dialect.on_client(
+                                    LiveClientMsg::SilentContext { text: text.clone() },
+                                ) {
+                                    upstream.send_all(events).await;
+                                }
+                            } else {
+                                upstream
+                                    .send_all(current.dialect.tool_result(&call, &result))
+                                    .await;
+                            }
+                            if needs_refresh && !tools_have_cu {
+                                current.dialect.clear_resumption_handle();
+                                instructions = turns.continuation(base_instructions);
+                                instructions.extend(notes.reminder());
+                                refresh_tools = true;
+                                upstream.lost = Some("관전 모드 종료로 도구를 갱신합니다.".into());
+                            }
+                            tool_done(DIRECT_CU, summary)
                         }
                         Action::Call(call) if spectator_blocks(spectator, &call.name) => {
                             let err = "화면 조작은 직접 컴퓨터 유즈가 담당합니다.".to_owned();
                             upstream.send_all(answer(&mut *current.dialect, &call, &Err(err.clone()), recovered)).await;
                             tool_done(&call.name, &err)
                         }
+                        Action::Call(call) if call.name == COMPUTER_CONTROL => {
+                            if let Some((goal, node)) =
+                                super::tools::steer_fallback_goal(core, &voice_ctx, &call).await
+                            {
+                                log.add("tool", Some("call"), Some(COMPUTER_TASK), &goal).await;
+                                let ack = COMPUTER_TASK_ACK.to_owned();
+                                upstream
+                                    .send_all(answer(&mut *current.dialect, &call, &Ok(ack), recovered))
+                                    .await;
+                                let mut args = json!({ "goal": goal });
+                                if let Some(node) = node {
+                                    args["node"] = json!(node);
+                                }
+                                let bg_call = ToolCall {
+                                    id: call.id,
+                                    name: COMPUTER_TASK.into(),
+                                    arguments: args,
+                                };
+                                running.start(&bg_call, recovered.then_some(spoke));
+                                start_tool(
+                                    core,
+                                    bg_call,
+                                    voice_ctx.clone(),
+                                    finished.clone(),
+                                    interrupt.subscribe(),
+                                );
+                                tool_running(COMPUTER_TASK)
+                            } else {
+                                let name = call.name.clone();
+                                log.add("tool", Some("call"), Some(&name), &asked(&call)).await;
+                                running.start(&call, recovered.then_some(spoke));
+                                start_tool(
+                                    core,
+                                    call,
+                                    voice_ctx.clone(),
+                                    finished.clone(),
+                                    interrupt.subscribe(),
+                                );
+                                tool_running(&name)
+                            }
+                        }
                         Action::Call(call) if call.name == COMPUTER_TASK => {
                             log.add("tool", Some("call"), Some(COMPUTER_TASK), &asked(&call)).await;
-                            let ack = "작업을 시작했고 아직 끝나지 않았습니다. 이미 한마디 했다면 덧붙이지 말고 결과를 기다리세요.".to_owned();
+                            let ack = COMPUTER_TASK_ACK.to_owned();
                             upstream.send_all(answer(&mut *current.dialect, &call, &Ok(ack), recovered)).await;
                             running.start(&call, recovered.then_some(spoke));
                             start_tool(core, call, voice_ctx.clone(), finished.clone(), interrupt.subscribe());
@@ -540,9 +690,22 @@ pub(super) async fn converse(
                         Action::Call(call) => {
                             let name = call.name.clone();
                             log.add("tool", Some("call"), Some(&name), &asked(&call)).await;
-                            running.start(&call, recovered.then_some(spoke));
-                            start_tool(core, call, voice_ctx.clone(), finished.clone(), interrupt.subscribe());
-                            tool_running(&name)
+                            if let Some(error) = notes.blocks(&name) {
+                                log.add("tool", Some("result"), Some(&name), &error).await;
+                                let result = Err(error.clone());
+                                upstream.send_all(answer(&mut *current.dialect, &call, &result, recovered)).await;
+                                if recovered {
+                                    // Ours to follow, unlike what a tool returned.
+                                    let text = format!("[도구 실행 거부 알림] {error}");
+                                    upstream.inject(&mut *current.dialect, text, "could not send tool result to live session").await;
+                                }
+                                tool_done(&name, &error)
+                            } else {
+                                let target = request_target(core, &voice_ctx, &call).await;
+                                running.start(&call, recovered.then_some(spoke));
+                                start_tool(core, call, voice_ctx.clone(), finished.clone(), interrupt.subscribe());
+                                tool_running_for(&name, target.as_deref())
+                            }
                         }
                         Action::RecoveredCall(_) => unreachable!("handled as a call"),
                         Action::GoAway(left) => {

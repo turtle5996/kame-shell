@@ -97,10 +97,12 @@ export function App() {
     nodeId: string | null;
     deviceNodeId: string | null;
     projectId: string | null;
+    directCuSupported: boolean;
   }>({
     nodeId: null,
     deviceNodeId: null,
     projectId: null,
+    directCuSupported: false,
   });
   const live = useLiveVoice(liveContextRef.current);
   // A call has the microphone and the speaker for itself, as the settings do.
@@ -150,6 +152,7 @@ export function App() {
   liveContextRef.current.nodeId =
     target?.project?.node_id ?? current?.node.id ?? mainHost?.id ?? null;
   liveContextRef.current.deviceNodeId = core.machineNodeId;
+  liveContextRef.current.directCuSupported = core.link === "online" && Boolean(core.machineNodeId);
   liveContextRef.current.projectId = target?.project?.id ?? null;
   const [defaultLiveBackend, setDefaultLiveBackend] = useState<string | null>(null);
   useEffect(() => {

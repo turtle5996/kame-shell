@@ -33,7 +33,7 @@ use tokio::sync::{mpsc, watch};
 pub(super) use delegate::{ask_node, AiChoice};
 pub(crate) use delegate::{voice_session, COMPUTER_TASK_TAG, COMPUTER_THREAD_PREFIX};
 pub(crate) use lookup::plain_key;
-pub(super) use lookup::{computer_node, find_node, find_project, runs_on};
+pub(super) use lookup::{computer_node, find_node, find_project, request_target, runs_on};
 pub(super) use quotas::format_quotas;
 pub(super) use report::{
     background_result_message, background_result_note, collect_finished_workers, report_worker_done,
@@ -47,6 +47,45 @@ const LISTED_ITEMS: usize = 5;
 const MAX_STATUS_BYTES: usize = 4000;
 const SEARCH_CALLS_LIMIT: i64 = 10;
 const MAX_SEARCH_CALLS_BYTES: usize = 2000;
+const RECENT_ABORT_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// When the live model calls `kame_computer_control(action="steer")` after a one-shot task
+/// already finished, return `(goal, node)` so `converse` can launch it on the non-blocking
+/// `COMPUTER_TASK` background path instead of stalling or failing with "no active task".
+pub(super) async fn steer_fallback_goal(
+    core: &AppState,
+    ctx: &LiveContext,
+    call: &ToolCall,
+) -> Option<(String, Option<String>)> {
+    if call.name != COMPUTER_CONTROL {
+        return None;
+    }
+    if call.arguments["action"].as_str().map(str::trim) != Some("steer") {
+        return None;
+    }
+    let kind_ok = match call.optional("kind").map(|k| k.to_ascii_lowercase()).as_deref() {
+        None | Some("replace" | "redirect" | "correct" | "append") => true,
+        Some(_) => false,
+    };
+    if !kind_ok {
+        return None;
+    }
+    let instruction = call.optional("instruction")?;
+    let nodes = core.store.nodes().await.ok()?;
+    let requested_node = call.optional("node");
+    let mut node_id = computer_node(&nodes, ctx, requested_node.as_deref()).ok()?.id.clone();
+    if requested_node.is_none() && !core.computer_sessions.is_active(&node_id) {
+        if let [only] = core.computer_sessions.nodes().as_slice() {
+            node_id.clone_from(only);
+        }
+    }
+    if core.computer_sessions.is_active(&node_id)
+        || core.computer_sessions.recently_aborted(&node_id, RECENT_ABORT_COOLDOWN)
+    {
+        return None;
+    }
+    Some((instruction, requested_node))
+}
 
 /// A call with its result and the images that came with it.
 pub(super) type Finished = (ToolCall, ToolResult, Vec<PendingLiveImage>);

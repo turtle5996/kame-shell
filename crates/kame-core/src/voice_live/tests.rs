@@ -60,7 +60,7 @@ fn gemini_setup() {
     assert_eq!(gemini::model_name(gemini::DEFAULT_MODEL), gemini::DEFAULT_MODEL);
     assert_eq!(
         setup["generationConfig"],
-        json!({"responseModalities": ["AUDIO"], "thinkingConfig": {"thinkingLevel": "MINIMAL"}})
+        json!({"responseModalities": ["AUDIO"], "thinkingConfig": {"thinkingLevel": "LOW"}})
     );
     let voiced = Gemini::new("models/x", Some("Kore")).setup("be brief", false)["setup"].clone();
     assert_eq!(
@@ -70,8 +70,13 @@ fn gemini_setup() {
     let legacy = Gemini::new(gemini::DEFAULT_MODEL, None).setup("be brief", false)["setup"].clone();
     assert_eq!(
         legacy["generationConfig"],
-        json!({"responseModalities": ["AUDIO"], "thinkingConfig": {"thinkingBudget": 0}})
+        json!({"responseModalities": ["AUDIO"], "thinkingConfig": {"thinkingBudget": 512}})
     );
+    for model in ["gemini-live-1", "gemini-4-live", "gemini-3.1-flash-live-preview"] {
+        let setup = Gemini::new(&gemini::model_name(model), None).setup("", false);
+        let thinking = &setup["setup"]["generationConfig"]["thinkingConfig"];
+        assert_eq!(*thinking, json!({"thinkingLevel": "LOW"}), "{model}");
+    }
     assert_eq!(
         setup["realtimeInputConfig"],
         json!({
@@ -288,18 +293,28 @@ fn gemini_talks_during_slow_tools() {
         let slow = tools.iter().filter(|t| t["behavior"] == "NON_BLOCKING");
         slow.map(|t| t["name"].as_str().unwrap().to_owned()).collect()
     };
-    assert_eq!(background(gemini::DEFAULT_MODEL), [ASK_NODE, WEB_SEARCH, SET_EXPRESSION, MUSIC]);
-    assert_eq!(background("models/gemini-live-1"), [ASK_NODE, WEB_SEARCH, SET_EXPRESSION, MUSIC]);
+    assert_eq!(background(gemini::DEFAULT_MODEL), [ASK_NODE, COMPUTER_TASK, SET_EXPRESSION]);
+    assert_eq!(background("models/gemini-live-1"), [ASK_NODE, COMPUTER_TASK, SET_EXPRESSION]);
 
-    let silent = Gemini::new("models/gemini-4-live", None)
-        .tool_result(&call("1", SET_EXPRESSION, json!({})), &Ok("x".into()));
-    assert_eq!(silent[0]["toolResponse"]["functionResponses"][0]["scheduling"], "SILENT");
+    let scheduling = |tool: &str, result: Result<String, String>| {
+        let answer = Gemini::new("models/gemini-4-live", None)
+            .tool_result(&call("1", tool, json!({})), &result);
+        answer[0]["toolResponse"]["functionResponses"][0]["scheduling"].clone()
+    };
+    assert_eq!(scheduling(SET_EXPRESSION, Ok("x".into())), "SILENT");
+    assert_eq!(scheduling(COMPUTER_TASK, Ok("x".into())), "SILENT");
+    // The user has to hear of it.
+    assert_eq!(scheduling(COMPUTER_TASK, Err("x".into())), "WHEN_IDLE");
+    // Told once, by the turn that waited for them.
+    for tool in [MUSIC, WEB_SEARCH] {
+        assert!(scheduling(tool, Ok("x".into())).is_null(), "{tool}");
+    }
 
     // It refuses both fields.
     let old = "models/gemini-3.1-flash-live-preview";
     assert!(background(old).is_empty());
     let answer =
-        Gemini::new(old, None).tool_result(&call("1", WEB_SEARCH, json!({})), &Ok("x".into()));
+        Gemini::new(old, None).tool_result(&call("1", ASK_NODE, json!({})), &Ok("x".into()));
     assert!(answer[0]["toolResponse"]["functionResponses"][0]["scheduling"].is_null());
     let answer =
         Gemini::new(old, None).tool_result(&call("1", SET_EXPRESSION, json!({})), &Ok("x".into()));
@@ -567,6 +582,67 @@ fn openai_responds_once_all_tools_are_done() {
 }
 
 #[test]
+fn openai_stays_silent_after_silent_tools() {
+    let respond = json!({"type": "response.create"});
+    // What is sent for a response that calls the tool, maybe after some speech.
+    let sent = |tool: &str, spoke: bool, result: Result<String, String>| {
+        let mut openai = OpenAi::new("m", None);
+        openai.on_server(&json!({"type": "response.created"}));
+        if spoke {
+            openai.on_server(&json!({"type": "response.output_audio.delta", "delta": "AQI="}));
+        }
+        openai.on_server(&json!({"type": "response.output_item.done", "item": {
+            "type": "function_call", "status": "completed", "call_id": "a", "name": tool,
+            "arguments": "{}",
+        }}));
+        assert_eq!(openai.on_server(&json!({"type": "response.done"})), []);
+        let events = openai.tool_result(&call("a", tool, json!({})), &result);
+        assert_eq!(events[0]["item"]["type"], "function_call_output");
+        events[1..].to_vec()
+    };
+    for spoke in [false, true] {
+        assert!(sent(COMPUTER_TASK, spoke, Ok("started".into())).is_empty());
+        assert_eq!(sent(COMPUTER_TASK, spoke, Err("no".into())), [respond.clone()]);
+        assert_eq!(sent(MUSIC, spoke, Ok("on".into())), [respond.clone()]);
+    }
+    assert!(sent(SET_EXPRESSION, true, Ok("happy".into())).is_empty());
+    // The user would get no answer at all.
+    assert_eq!(sent(SET_EXPRESSION, false, Ok("happy".into())), [respond.clone()]);
+
+    // The result of the task is still told.
+    let mut openai = OpenAi::new("m", None);
+    openai.on_server(&json!({"type": "response.output_item.done", "item": {
+        "type": "function_call", "call_id": "a", "name": COMPUTER_TASK, "arguments": "{}",
+    }}));
+    openai.tool_result(&call("a", COMPUTER_TASK, json!({})), &Ok("started".into()));
+    let text = background_result_message(COMPUTER_TASK, &Ok("opened".into()));
+    assert_eq!(openai.on_client(LiveClientMsg::Text { text }).unwrap()[1..], [respond]);
+}
+
+#[tokio::test]
+async fn instructions_report_routine_tools_once_without_announcing_them() {
+    let server = Server::start().await;
+    let text = instructions(&server.core, &LiveContext::default(), None, None, None).await.unwrap();
+    for rule in [
+        "예고 금지, 보고는 한 번",
+        "호출 전에 아무 말도 하지 않는다",
+        "결과를 한 번만 짧게 말한다",
+        "먼저 확인받을 때뿐이다",
+        "OO 프로젝트로 보냈어요",
+        "확인했어요",
+    ] {
+        assert!(text.contains(rule), "{rule}: {text}");
+    }
+    for old in
+        ["찾아볼게요", "짧게 말한 뒤 바로 호출한다", "열어볼게요", "확인해 볼게요", "보낼게요"]
+    {
+        assert!(!text.contains(old), "{old}: {text}");
+    }
+    let task = TOOLS.iter().find(|tool| tool.name == COMPUTER_TASK).unwrap();
+    assert!(!task.description.contains("볼게요"), "{}", task.description);
+}
+
+#[test]
 fn requests_go_to_the_provider_the_key_is_for() {
     let request = gemini::request(None, "a&b").unwrap();
     assert_eq!(
@@ -600,6 +676,49 @@ fn nodes_are_found_by_what_was_heard() {
     for name in ["gpu box", "?", "mac"] {
         assert!(find(name).unwrap_err().message.contains("Home NAS"), "{name}");
     }
+}
+
+#[test]
+fn projects_are_found_by_the_words_they_share() {
+    let project = |id: &str, node: &str, name: &str| -> Project {
+        serde_json::from_value(json!({
+            "id": id, "node_id": node, "name": name, "root_path": "/p", "kind": "git",
+            "default_branch": null, "created_at": "",
+        }))
+        .unwrap()
+    };
+    let projects = [
+        project("p1", "a", "bicycle-factory"),
+        project("p2", "a", "live2d_studio"),
+        project("p3", "a", "toy-factory"),
+        project("p4", "b", "음성 비서"),
+        project("p5", "a", "notes-web"),
+        project("p6", "b", "notes-web"),
+        project("p7", "b", "toy"),
+    ];
+    let find = |node, name: &str| find_project(&projects, node, name).map(|p| p.id.as_str());
+    for (name, id) in [
+        ("bicycle-factory", "p1"),
+        ("Bicycle Factory", "p1"),
+        ("bicycle", "p1"),
+        ("cycle-game", "p1"),
+        ("bicycle game", "p1"),
+        ("the bicycles factory", "p1"),
+        ("live2d project", "p2"),
+        ("음성 앱", "p4"),
+    ] {
+        assert_eq!(find(None, name).unwrap(), id, "{name}");
+    }
+    // Shared by several, by none, or only words that any project could have.
+    for name in ["new factory", "bicycle studio", "puzzle game", "web notes", "a 2", "?"] {
+        let error = find(None, name).unwrap_err().message;
+        assert!(error.contains("bicycle-factory"), "{name}: {error}");
+    }
+    // Only the node tells copies of the same project apart.
+    assert_eq!(find(Some("b"), "my notes web").unwrap(), "p6");
+    // A vague match on the node does not win over the right name elsewhere.
+    assert_eq!(find(Some("a"), "음성 비서").unwrap(), "p4");
+    assert!(find(Some("b"), "new factory").is_err());
 }
 
 #[test]
@@ -1180,7 +1299,10 @@ async fn computer_task_uses_active_node_and_model_settings() {
 
     let text = instructions(&server.core, &ctx, None, None, None).await.unwrap();
     assert!(text.contains(&format!("현재 사용 중인 노드: {}", node.name)), "{text}");
-    assert!(text.contains("현재 열려 있는 프로젝트: kame-shell"), "{text}");
+    assert!(text.contains(&format!("{ACTIVE_PROJECT_LABEL}: kame-shell")), "{text}");
+    let folder = project.root_path.rsplit(['/', '\\']).next().unwrap();
+    let line = format!("\n- kame-shell (노드: {}, 폴더: {folder})", node.name);
+    assert!(text.contains(&line), "{text}");
 
     let answer = run_tool(
         &server.core,
@@ -4269,7 +4391,10 @@ async fn dictation_is_written_down_and_sent_to_the_project() {
     let added = client.next().await.unwrap();
     assert_eq!((&added["type"], &added["file"]["id"]), (&json!("file_added"), &file_id));
     assert_eq!(added["file"]["preview"], "로그인 버튼을 음... 파란색으로");
-    client.expect(json!({"type": "tool_status", "name": VOICE_NOTE, "status": "running"})).await;
+    client
+        .expect(json!({"type": "tool_status", "name": VOICE_NOTE, "status": "running",
+            "summary": "kame-shell에 요청 중…"}))
+        .await;
     let done = client.next().await.unwrap();
     assert_eq!((&done["name"], &done["status"]), (&json!(VOICE_NOTE), &json!("done")));
     assert_eq!(client.next().await.unwrap()["type"], "audio");
@@ -4281,6 +4406,88 @@ async fn dictation_is_written_down_and_sent_to_the_project() {
     let message = sent(&server.core, &project).await;
     assert!(message.contains("(원본 메모 파일: ") && message.contains(&files[0].0), "{message}");
     assert!(message.ends_with(&files[0].1), "{message}");
+}
+
+#[tokio::test]
+async fn what_is_being_dictated_is_not_delegated() {
+    let tool = |id: &str, name: &str, args: Value| {
+        let call = json!({"id": id, "name": name, "args": args});
+        json!({"toolCall": {"functionCalls": [call]}})
+    };
+    let ask = json!({"message": "hi", "project": "Kame Shell"});
+    let mut script = accepting("h1");
+    script.extend([
+        (r#""text":"start""#, vec![tool("1", VOICE_NOTE, json!({"action": "start"}))]),
+        ("md 파일로 기록 시작합니다", vec![tool("2", ASK_NODE, ask.clone())]),
+        ("기록하는 중이라", vec![tool("3", SPAWN_WORKER, json!({"prompt": "hi"}))]),
+        ("기록하는 중이라", vec![tool("4", VOICE_NOTE, json!({"action": "pause"}))]),
+        ("보관해 두었습니다", vec![tool("5", ASK_NODE, ask)]),
+        ("echo:hi", vec![sound("AwQ=")]),
+    ]);
+    let (server, _) = resumable(vec![script]).await;
+    let (project, _dir) = add_project(&server, "kame-shell").await;
+    let mut client = server.open().await;
+    client.started().await;
+    client.send(json!({"type": "text", "text": "start"})).await;
+    client.expect(json!({"type": "note_recording", "active": true})).await;
+    assert_eq!(client.next().await.unwrap()["type"], "file_added");
+    assert_eq!(client.next().await.unwrap()["name"], VOICE_NOTE);
+    for name in [ASK_NODE, SPAWN_WORKER] {
+        let refused = client.next().await.unwrap();
+        assert_eq!((&refused["name"], &refused["status"]), (&json!(name), &json!("done")));
+        assert!(refused["summary"].as_str().unwrap().contains("기록하는 중이라"), "{refused}");
+    }
+    client.expect(json!({"type": "note_recording", "active": false})).await;
+    assert_eq!(client.next().await.unwrap()["name"], VOICE_NOTE);
+    // The user sees the project's own name, however it was called.
+    client
+        .expect(json!({"type": "tool_status", "name": ASK_NODE, "status": "running",
+            "summary": "kame-shell에 요청 중…"}))
+        .await;
+    assert_eq!(client.next().await.unwrap()["summary"], "echo:hi");
+    assert_eq!(sent(&server.core, &project).await, "hi");
+    assert!(workers::list_all(&server.core).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn only_a_recording_holds_back_requests() {
+    let server = Server::start().await;
+    let (_project, _dir) = add_project(&server, "kame-shell").await;
+    let (ctx, mut notes) = (LiveContext::default(), VoiceNoteRecorder::default());
+    for (action, held) in
+        [("status", false), ("start", true), ("pause", false), ("resume", true), ("send", false)]
+    {
+        notes.heard("로그인 고쳐 줘").await;
+        let args = json!({"action": action, "project": "kame-shell"});
+        note(&mut notes, &server, &ctx, args).await.result.unwrap();
+        assert_eq!(notes.is_active(), held, "{action}");
+        for tool in [ASK_NODE, SPAWN_WORKER] {
+            assert_eq!(notes.blocks(tool).is_some(), held, "{action} {tool}");
+        }
+        assert!(notes.blocks(LIVE_FILE).is_none(), "{action}");
+    }
+}
+
+#[tokio::test]
+async fn the_user_is_told_where_a_request_goes() {
+    let server = Server::start().await;
+    let (project, _dir) = add_project(&server, "bicycle-factory").await;
+    let (open, _dir) = add_project(&server, "live2d").await;
+    let ctx = LiveContext { active_project_id: Some(open.id), ..Default::default() };
+    for (name, arguments, target) in [
+        (ASK_NODE, json!({"message": "hi", "project": "cycle-game"}), Some("bicycle-factory")),
+        (ASK_NODE, json!({"message": "hi"}), None),
+        (SPAWN_WORKER, json!({"prompt": "hi", "project": project.id}), Some("bicycle-factory")),
+        (SPAWN_WORKER, json!({"prompt": "hi", "project": "nope"}), Some("nope")),
+        (LIVE_FILE, json!({"action": "dispatch", "project": "bicycle"}), Some("bicycle-factory")),
+        // It goes to the open project, which is what the user has to notice.
+        (LIVE_FILE, json!({"action": "dispatch"}), Some("live2d")),
+        (LIVE_FILE, json!({"action": "share_path", "project": "bicycle"}), None),
+    ] {
+        let call = call("1", name, arguments);
+        let found = request_target(&server.core, &ctx, &call).await;
+        assert_eq!(found.as_deref(), target, "{name} {}", call.arguments);
+    }
 }
 
 #[tokio::test]
@@ -4481,6 +4688,33 @@ async fn the_model_is_told_how_to_take_notes() {
     let text = instructions(&server.core, &LiveContext::default(), None, None, None).await.unwrap();
     assert!(text.contains(VOICE_NOTE) && text.contains(NOTE_STARTED), "{text}");
     assert!(text.contains("`pause`") && text.contains("`resume`"), "{text}");
+
+    let section = |title: &str| {
+        let (_, rest) = text.split_once(&format!("\n## {title}")).expect(title);
+        rest.split("\n## ").next().unwrap()
+    };
+    let routing = section("프로젝트 라우팅 (최우선)");
+    for rule in
+        ["전체 프로젝트와 모두 비교", "절대 그리로 보내지 않는다", "반드시 사용자에게 묻는다"]
+    {
+        assert!(routing.contains(rule), "{rule}: {routing}");
+    }
+    let dictation = section("md 파일 작성과 받아쓰기");
+    let tool = TOOLS.iter().find(|tool| tool.name == VOICE_NOTE).unwrap();
+    for trigger in ["마크다운 파일 켜서 작성", "md 파일 켜서 적어줘", "md 파일 만들어서 작성/정리"]
+    {
+        assert!(dictation.contains(trigger), "{trigger}: {dictation}");
+        assert!(tool.description.contains(trigger), "{trigger}");
+    }
+    for call in [
+        format!("{VOICE_NOTE}(action=\"start\")"),
+        format!("{VOICE_NOTE}(action=\"send\", project=...)"),
+        format!("{LIVE_FILE}(action=\"save\")"),
+        format!("{LIVE_FILE}(action=\"dispatch\", project=...)"),
+    ] {
+        assert!(dictation.contains(&call), "{call}: {dictation}");
+    }
+    assert!(!text.contains("  "), "a line was joined badly: {text}");
 }
 
 // ---- the Live Box ----
@@ -5198,4 +5432,343 @@ for line in sys.stdin:
             json!({"ok":true,"reflex":false,"steered":false,"summary":"계획 완료"})
         );
     }
+}
+
+#[tokio::test]
+async fn direct_cu_tool_toggles_standby_and_spectator_mode() {
+    let server = Server::start().await;
+    server.configure("gemini_live").await;
+    let base = backend(
+        "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+        vec![
+            ("functionDeclarations", vec![json!({"setupComplete":{}})]),
+            (
+                "컴퓨터 유지 시작",
+                vec![json!({"toolCall":{"functionCalls":[
+                    {"id":"d0","name":DIRECT_CU,"args":{"action":"focus_off"}}
+                ]}})],
+            ),
+            (
+                "컴퓨터 유즈 집중 모드를 껐습니다.",
+                vec![json!({"toolCall":{"functionCalls":[
+                    {"id":"d1","name":DIRECT_CU,"args":{"action":"start"}}
+                ]}})],
+            ),
+            (
+                "컴퓨터 유즈 상시 대기 모드를 켰습니다",
+                vec![json!({"toolCall":{"functionCalls":[
+                    {"id":"t1","name":COMPUTER_TASK,"args":{"goal":"copy"}}
+                ]}})],
+            ),
+            (
+                "직접 컴퓨터 유즈",
+                vec![json!({"toolCall":{"functionCalls":[
+                    {"id":"d2","name":DIRECT_CU,"args":{"action":"focus_on"}}
+                ]}})],
+            ),
+            (
+                "컴퓨터 유즈 집중 모드를 켰습니다",
+                vec![json!({"toolCall":{"functionCalls":[
+                    {"id":"d3","name":DIRECT_CU,"args":{"action":"bad"}}
+                ]}})],
+            ),
+            (
+                "action은 start, stop, focus_on, focus_off",
+                vec![json!({"toolCall":{"functionCalls":[
+                    {"id":"d4","name":DIRECT_CU,"args":{"action":"stop"}}
+                ]}})],
+            ),
+            ("컴퓨터 유즈 상시 대기 모드를 껐습니다", vec![]),
+        ],
+    )
+    .await;
+    server.save_key(Provider::Google, base).await;
+    let mut client = server.open_with("&direct_cu=1").await;
+    assert_eq!(client.next().await.unwrap()["type"], "ready");
+    client.send(json!({"type":"text","text":"컴퓨터 유지 시작 좀 해줘"})).await;
+    // focus_off while standby is off must keep active=false.
+    assert_eq!(
+        client.next().await.unwrap(),
+        json!({"type":"direct_cu","active":false,"focus":false})
+    );
+    let focus_off = client.next().await.unwrap();
+    assert_eq!(focus_off["name"], DIRECT_CU);
+    assert_eq!(focus_off["status"], "done");
+    // start enables standby and spectator mode.
+    assert_eq!(client.next().await.unwrap(), json!({"type":"direct_cu","active":true}));
+    let started = client.next().await.unwrap();
+    assert_eq!(started["name"], DIRECT_CU);
+    assert_eq!(started["status"], "done");
+    // GUI tool call is blocked while spectator is active.
+    let blocked = client.next().await.unwrap();
+    assert_eq!(blocked["name"], COMPUTER_TASK);
+    assert_eq!(blocked["summary"], "화면 조작은 직접 컴퓨터 유즈가 담당합니다.");
+    // focus_on keeps active=true and sets focus=true.
+    assert_eq!(
+        client.next().await.unwrap(),
+        json!({"type":"direct_cu","active":true,"focus":true})
+    );
+    assert_eq!(client.next().await.unwrap()["name"], DIRECT_CU);
+    // invalid action returns error without emitting direct_cu frame.
+    let bad = client.next().await.unwrap();
+    assert_eq!(bad["name"], DIRECT_CU);
+    assert!(bad["summary"].as_str().unwrap().contains("action은"));
+    // stop disables standby and spectator mode.
+    assert_eq!(
+        client.next().await.unwrap(),
+        json!({"type":"direct_cu","active":false,"focus":false})
+    );
+    let stopped = client.next().await.unwrap();
+    assert_eq!(stopped["name"], DIRECT_CU);
+    assert_eq!(stopped["status"], "done");
+}
+
+#[tokio::test]
+async fn direct_cu_tool_rejects_unsupported_clients_without_entering_spectator() {
+    let server = Server::start().await;
+    server.configure("gemini_live").await;
+    let base = backend(
+        "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+        vec![
+            ("functionDeclarations", vec![json!({"setupComplete":{}})]),
+            (
+                "컴퓨터 유즈 켜줘",
+                vec![json!({"toolCall":{"functionCalls":[
+                    {"id":"d1","name":DIRECT_CU,"args":{"action":"start"}}
+                ]}})],
+            ),
+            ("지원하지 않습니다", vec![]),
+        ],
+    )
+    .await;
+    server.save_key(Provider::Google, base).await;
+    // Client omits `direct_cu=1` (e.g. mobile or remote browser without local machineNodeId).
+    let mut client = server.open().await;
+    assert_eq!(client.next().await.unwrap()["type"], "ready");
+    client.send(json!({"type":"text","text":"컴퓨터 유즈 켜줘"})).await;
+    let done = client.next().await.unwrap();
+    assert_eq!(done["type"], "tool_status");
+    assert_eq!(done["name"], DIRECT_CU);
+    assert!(done["summary"].as_str().unwrap().contains("지원하지 않습니다"));
+}
+
+#[tokio::test]
+async fn exiting_spectator_on_openai_redeclares_computer_tools() {
+    let server = Server::start().await;
+    server.configure("openai_realtime").await;
+    let base = backend(
+        "/v1/realtime",
+        vec![
+            (r#""type":"session.update""#, vec![json!({"type": "session.updated"})]),
+            (
+                "kame_computer_task",
+                vec![
+                    json!({"type": "session.updated"}),
+                    json!({"type": "response.output_audio.delta", "delta": "AQI="}),
+                ],
+            ),
+            ("관전 모드를 종료한다", vec![]),
+        ],
+    )
+    .await;
+    server.save_key(Provider::Openai, base + "/v1").await;
+    let mut client = server.open_with("&spectator=1&direct_cu=1").await;
+    assert_eq!(client.next().await.unwrap()["type"], "ready");
+    client.send(json!({"type":"spectator_mode","active":false})).await;
+    client.expect(json!({"type": "audio", "data": "AQI=", "sample_rate": 24000})).await;
+}
+
+async fn backend_connections(
+    path: &'static str,
+    scripts: Vec<Vec<(&'static str, Vec<Value>)>>,
+) -> String {
+    let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(scripts)));
+    let app = Router::new().route(
+        path,
+        any(move |request: Request| {
+            let queue = queue.clone();
+            async move {
+                let steps = queue.lock().unwrap().pop_front().unwrap_or_default();
+                let upgrade =
+                    axum::RequestExt::extract_parts::<WebSocketUpgrade>(&mut { request }).await;
+                upgrade.unwrap().on_upgrade(move |mut socket| async move {
+                    for (wanted, events) in steps {
+                        let Some(Ok(ClientFrame::Text(got))) = socket.recv().await else { return };
+                        if !got.contains(wanted) {
+                            let wrong = format!("wanted {wanted}, got {got}");
+                            let close = axum::extract::ws::CloseFrame {
+                                code: 1008,
+                                reason: shorten(&wrong, 100).into(),
+                            };
+                            let _ = socket.send(ClientFrame::Close(Some(close))).await;
+                            return;
+                        }
+                        for event in events {
+                            let frame = ClientFrame::Binary(event.to_string().into());
+                            socket.send(frame).await.unwrap();
+                        }
+                    }
+                    // Keep the socket open until the peer closes it.
+                    while let Some(Ok(_)) = socket.recv().await {}
+                })
+            }
+        }),
+    );
+    format!("http://{}", serve(app).await)
+}
+
+#[tokio::test]
+async fn exiting_spectator_on_gemini_refreshes_session_without_dropping_call() {
+    let server = Server::start().await;
+    server.configure("gemini_live").await;
+    let base = backend_connections(
+        "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+        vec![
+            // First connection starts in spectator mode (no kame_computer_task declared).
+            vec![("functionDeclarations", vec![json!({"setupComplete":{}})])],
+            // Second connection after exiting spectator must re-declare kame_computer_task
+            // on the same model without dropping the call.
+            vec![
+                ("kame_computer_task", vec![json!({"setupComplete":{}})]),
+                (
+                    "안녕",
+                    vec![json!({"serverContent":{"outputTranscription":{"text":"복귀했어요"},"turnComplete":true}})],
+                ),
+            ],
+        ],
+    )
+    .await;
+    server.save_key(Provider::Google, base).await;
+    let mut client = server.open_with("&spectator=1&direct_cu=1").await;
+    assert_eq!(client.next().await.unwrap()["type"], "ready");
+    client.send(json!({"type":"spectator_mode","active":false})).await;
+    // Wait briefly for the background tool-refresh reconnect to settle, then talk.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    client.send(json!({"type":"text","text":"안녕"})).await;
+    let msg = client.next().await.unwrap();
+    assert_eq!(msg["type"], "transcript", "call must not fail or drop: {msg}");
+    assert_eq!(msg["text"], "복귀했어요");
+}
+
+#[tokio::test]
+async fn direct_cu_stop_from_spectator_on_gemini_refreshes_without_dropping_call() {
+    let server = Server::start().await;
+    server.configure("gemini_live").await;
+    let base = backend_connections(
+        "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+        vec![
+            vec![
+                ("functionDeclarations", vec![json!({"setupComplete":{}})]),
+                (
+                    "꺼줘",
+                    vec![json!({"toolCall":{"functionCalls":[
+                        {"id":"d1","name":DIRECT_CU,"args":{"action":"stop"}}
+                    ]}})],
+                ),
+                ("컴퓨터 유즈 상시 대기 모드를 껐습니다", vec![]),
+            ],
+            vec![
+                ("kame_computer_task", vec![json!({"setupComplete":{}})]),
+                (
+                    "확인",
+                    vec![json!({"serverContent":{"outputTranscription":{"text":"정상"},"turnComplete":true}})],
+                ),
+            ],
+        ],
+    )
+    .await;
+    server.save_key(Provider::Google, base).await;
+    let mut client = server.open_with("&spectator=1&direct_cu=1").await;
+    assert_eq!(client.next().await.unwrap()["type"], "ready");
+    client.send(json!({"type":"text","text":"꺼줘"})).await;
+    assert_eq!(
+        client.next().await.unwrap(),
+        json!({"type":"direct_cu","active":false,"focus":false})
+    );
+    let done = client.next().await.unwrap();
+    assert_eq!(done["name"], DIRECT_CU);
+    assert_eq!(done["status"], "done");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    client.send(json!({"type":"text","text":"확인"})).await;
+    let msg = client.next().await.unwrap();
+    assert_eq!(msg["type"], "transcript", "call must not fail or drop: {msg}");
+    assert_eq!(msg["text"], "정상");
+}
+
+#[tokio::test]
+async fn steer_fallback_in_converse_acks_immediately_and_filters_kinds_and_recent_abort() {
+    let server = Server::start().await;
+    server.configure("gemini_live").await;
+    let base = backend(
+        "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+        vec![
+            ("functionDeclarations", vec![json!({"setupComplete":{}})]),
+            (
+                "코멘트 테스트",
+                vec![json!({"toolCall":{"functionCalls":[
+                    {"id":"c1","name":COMPUTER_CONTROL,"args":{"action":"steer","kind":"comment","instruction":"그냥 혼잣말"}}
+                ]}})],
+            ),
+            (
+                "진행 중인 작업을 유지합니다",
+                vec![json!({"toolCall":{"functionCalls":[
+                    {"id":"c2","name":COMPUTER_CONTROL,"args":{"action":"steer","kind":"constrain","instruction":"삭제는 하지 마"}}
+                ]}})],
+            ),
+            (
+                "진행 중인 컴퓨터 작업이 없습니다",
+                vec![json!({"toolCall":{"functionCalls":[
+                    {"id":"c3","name":COMPUTER_CONTROL,"args":{"action":"steer","instruction":"이어하기 버튼 눌러줘"}}
+                ]}})],
+            ),
+            ("지금은 말하지 말고 결과가 도착할 때까지 조용히 기다리세요", vec![]),
+        ],
+    )
+    .await;
+    server.save_key(Provider::Google, base).await;
+    let mut client = server.open().await;
+    assert_eq!(client.next().await.unwrap()["type"], "ready");
+    client.send(json!({"type":"text","text":"코멘트 테스트"})).await;
+
+    // 1. comment stays on COMPUTER_CONTROL.
+    assert_eq!(
+        client.next().await.unwrap(),
+        json!({"type":"tool_status","name":COMPUTER_CONTROL,"status":"running"})
+    );
+    let c1_done = client.next().await.unwrap();
+    assert_eq!(c1_done["name"], COMPUTER_CONTROL);
+    assert_eq!(c1_done["status"], "done");
+    assert!(c1_done["summary"].as_str().unwrap().contains("유지"), "{c1_done}");
+
+    // 2. constrain stays on COMPUTER_CONTROL and reports no running task.
+    assert_eq!(
+        client.next().await.unwrap(),
+        json!({"type":"tool_status","name":COMPUTER_CONTROL,"status":"running"})
+    );
+    let c2_done = client.next().await.unwrap();
+    assert_eq!(c2_done["name"], COMPUTER_CONTROL);
+    assert_eq!(c2_done["status"], "done");
+    assert!(
+        c2_done["summary"].as_str().unwrap().contains("진행 중인 컴퓨터 작업이 없습니다"),
+        "{c2_done}"
+    );
+
+    // 3. valid steer without a running task launches COMPUTER_TASK with immediate ack.
+    assert_eq!(
+        client.next().await.unwrap(),
+        json!({"type":"tool_status","name":COMPUTER_TASK,"status":"running"})
+    );
+
+    // 4. Directly verify recent abort suppresses steer fallback.
+    let desktop = Desktop::default();
+    let (core, _dir) = with_desktop(&desktop).await;
+    let node_id = core.local_node_id.clone();
+    let (_handle, _guard) = crate::computer_session::ComputerSessions::start(&core, &node_id, "old");
+    core.computer_sessions.control(&core, &node_id, kame_protocol::ComputerControl::Abort).unwrap();
+    drop(_guard);
+    let steer = call("s1", COMPUTER_CONTROL, json!({"action":"steer","instruction":"이어하기 눌러"}));
+    assert!(
+        super::tools::steer_fallback_goal(&core, &LiveContext::default(), &steer).await.is_none(),
+        "steer immediately after abort must not revive a task"
+    );
 }

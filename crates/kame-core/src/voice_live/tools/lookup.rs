@@ -2,7 +2,12 @@
 
 use crate::{
     error::{AppError, Result as CoreResult},
-    voice_live::LiveContext,
+    voice_live::{
+        catalog::{ASK_NODE, LIVE_FILE, SPAWN_WORKER},
+        dialect::ToolCall,
+        LiveContext,
+    },
+    Core,
 };
 use kame_protocol::{AiProfile, Node, Project};
 
@@ -98,6 +103,49 @@ pub(in crate::voice_live) fn find_node<'a>(
     })
 }
 
+/// Words that say nothing about which project is meant.
+const GENERIC_WORDS: [&str; 6] = ["project", "app", "game", "프로젝트", "앱", "게임"];
+
+/// The words of a name that can tell it from others.
+fn words(name: &str) -> Vec<String> {
+    name.split(|c: char| !c.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|word| word.chars().count() > 1 && !word.chars().all(char::is_numeric))
+        .filter(|word| !GENERIC_WORDS.contains(&word.as_str()))
+        .collect()
+}
+
+/// Whether two words are the same or one is part of the other (`cycle`, `bicycle`).
+/// Short ones are in too many others, though a syllable of Hangul says more than a letter.
+fn related(a: &str, b: &str) -> bool {
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let enough = if short.is_ascii() { 4 } else { 2 };
+    short == long || (short.chars().count() >= enough && long.contains(short))
+}
+
+/// The one project that shares the most words with what was said; never a guess between
+/// several. Copies on other nodes have the same name, so there the node decides.
+fn similar_project<'a>(
+    projects: &'a [Project],
+    node_id: Option<&str>,
+    wanted: &str,
+) -> Option<&'a Project> {
+    let wanted = words(wanted);
+    let score = |project: &Project| {
+        let name = words(&project.name);
+        wanted.iter().filter(|word| name.iter().any(|other| related(word, other))).count()
+    };
+    let best = projects.iter().map(score).max().filter(|best| *best > 0)?;
+    let found: Vec<_> = projects.iter().filter(|p| score(p) == best).collect();
+    if let [only] = found[..] {
+        return Some(only);
+    }
+    if found.iter().any(|p| plain_key(&p.name) != plain_key(&found[0].name)) {
+        return None;
+    }
+    found.into_iter().find(|p| Some(p.node_id.as_str()) == node_id)
+}
+
 /// Finds a project by spoken name or ID, preferring projects on `node_id` first.
 pub(in crate::voice_live) fn find_project<'a>(
     projects: &'a [Project],
@@ -112,11 +160,33 @@ pub(in crate::voice_live) fn find_project<'a>(
         }
     }
     let all: Vec<_> = projects.iter().collect();
-    find(&all).ok_or_else(|| {
+    find(&all).or_else(|| similar_project(projects, node_id, wanted)).ok_or_else(|| {
         let names: Vec<_> = projects.iter().map(|p| p.name.as_str()).collect();
         let names = names.join(", ");
         AppError::bad_request(format!("no single project matches `{wanted}`; there are: {names}"))
     })
+}
+
+/// The name of the project that a tool is about to send a request to, for the user.
+pub(in crate::voice_live) async fn request_target(
+    core: &Core,
+    ctx: &LiveContext,
+    call: &ToolCall,
+) -> Option<String> {
+    let wanted = match call.name.as_str() {
+        ASK_NODE | SPAWN_WORKER => call.optional("project"),
+        LIVE_FILE if call.optional("action")?.eq_ignore_ascii_case("dispatch") => {
+            call.optional("project").or_else(|| ctx.active_project_id.clone())
+        }
+        _ => None,
+    }?;
+    let (nodes, projects) = (core.store.nodes().await.ok()?, core.store.projects().await.ok()?);
+    let node = match call.optional("node") {
+        None if call.name != ASK_NODE => None,
+        named => computer_node(&nodes, ctx, named.as_deref()).ok(),
+    };
+    let found = find_project(&projects, node.map(|n| n.id.as_str()), &wanted);
+    Some(found.map_or(wanted, |project| project.name.clone()))
 }
 
 /// Profiles without a node run on the Main Host.

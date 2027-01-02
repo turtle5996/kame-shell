@@ -2,7 +2,7 @@
 //! This is its released form; the beta (`OpenAI-Beta: realtime=v1`) is shut down.
 
 use super::{
-    catalog::TOOLS,
+    catalog::{SET_EXPRESSION, SILENT_TOOLS, TOOLS},
     dialect::{
         mime_or, socket_url, speech, transcript, Action, Dialect, ToolCall, ToolResult, OUTPUT_RATE,
     },
@@ -72,6 +72,8 @@ pub struct OpenAi {
     responding: bool,
     /// There is something new to respond to.
     respond_next: bool,
+    /// The latest response has speech.
+    spoke: bool,
     /// Tools that are still running.
     tools: usize,
 }
@@ -85,6 +87,7 @@ impl OpenAi {
             audio: Upsampler::default(),
             responding: false,
             respond_next: false,
+            spoke: false,
             tools: 0,
         }
     }
@@ -138,6 +141,10 @@ impl OpenAi {
 }
 
 impl Dialect for OpenAi {
+    fn can_update_session(&self) -> bool {
+        true
+    }
+
     fn setup(&self, instructions: &str, spectator: bool) -> Value {
         let tools: Vec<_> = TOOLS
             .iter()
@@ -226,7 +233,10 @@ impl Dialect for OpenAi {
                 self.ready = true;
                 Some(Action::Ready)
             }
-            "response.output_audio.delta" => Some(speech(text("delta"))),
+            "response.output_audio.delta" => {
+                self.spoke = true;
+                Some(speech(text("delta")))
+            }
             "response.output_audio_transcript.done" => {
                 transcript(Role::Assistant, text("transcript"))
             }
@@ -236,6 +246,7 @@ impl Dialect for OpenAi {
             "input_audio_buffer.speech_started" => Some(Action::Tell(LiveServerMsg::Interrupted)),
             "response.created" => {
                 self.responding = true;
+                self.spoke = false;
                 None
             }
             // Unlike `response.function_call_arguments.done`, this always has the name
@@ -269,7 +280,11 @@ impl Dialect for OpenAi {
 
     fn tool_result(&mut self, call: &ToolCall, result: &ToolResult) -> Vec<Value> {
         self.tools -= 1;
-        self.respond_next = true;
+        // A response can be nothing but a new expression; the user is still to be answered then.
+        let unanswered = call.name == SET_EXPRESSION && !self.spoke;
+        if result.is_err() || unanswered || !SILENT_TOOLS.contains(&call.name.as_str()) {
+            self.respond_next = true;
+        }
         let output = match result {
             Ok(output) => json!({"output": output}),
             Err(error) => json!({"error": error}),

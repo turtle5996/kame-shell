@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import { expect, test, vi } from "vitest";
 import * as api from "./api";
 import { silentContext } from "./directCuRouter";
-import { setPreferences } from "./preferences";
+import { getPreferences, setPreferences } from "./preferences";
 import { useLiveVoice, type LiveVoice } from "./useLiveVoice";
 
 test("spectator calls reserve the microphone, send silent results, and resume PCM only when disabled", async () => {
@@ -35,6 +35,7 @@ test("spectator calls reserve the microphone, send silent results, and resume PC
     bufferedAmount = 0;
     constructor() { socket = this; }
     onmessage!: (e: { data: string }) => void;
+    onclose!: (e: { reason?: string }) => void;
     send(data: string) { sent.push(JSON.parse(data)); }
     close() {}
   }
@@ -43,7 +44,7 @@ test("spectator calls reserve the microphone, send silent results, and resume PC
   const root = createRoot(document.createElement("div"));
   let live!: LiveVoice;
   function Probe() {
-    live = useLiveVoice();
+    live = useLiveVoice({ deviceNodeId: "desk", directCuSupported: true });
     return null;
   }
   try {
@@ -68,9 +69,81 @@ test("spectator calls reserve the microphone, send silent results, and resume PC
     expect(stop).toHaveBeenCalledOnce();
     hear(block);
     expect(sent.at(-1)).toEqual({ type: "spectator_mode", active: true });
+    await act(async () => socket.onmessage({ data: '{"type":"direct_cu","active":false,"focus":false}' }));
+    expect(getPreferences().directCuEnabled).toBe(false);
+    await act(async () => socket.onmessage({ data: '{"type":"direct_cu","active":true,"focus":true}' }));
+    expect(getPreferences().directCuEnabled).toBe(true);
+    expect(getPreferences().directCuFocus).toBe(true);
+    // Reconnect always resynchronizes spectator_mode on ready.
+    vi.useFakeTimers();
+    try {
+      const beforeReconnect = sent.length;
+      await act(async () => socket.onclose({ reason: "dropped" }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+      await act(async () => socket.onmessage({ data: '{"type":"ready"}' }));
+      expect(sent.slice(beforeReconnect)).toContainEqual({ type: "spectator_mode", active: true });
+    } finally {
+      vi.useRealTimers();
+    }
   } finally {
     act(() => root.unmount());
-    setPreferences({ directCuEnabled: false });
+    setPreferences({ directCuEnabled: false, directCuFocus: false });
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  }
+});
+
+test("clients without local machineNodeId stay out of spectator mode and decline direct_cu", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const track = { stop: vi.fn() };
+  const getUserMedia = vi.fn(async () => ({ getTracks: () => [track], getAudioTracks: () => [track] }));
+  vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+  const node = { connect: vi.fn(), disconnect: vi.fn(), channelCount: 1 };
+  const processor = { ...node, onaudioprocess: null as null | ((e: unknown) => void) };
+  vi.stubGlobal("AudioContext", class {
+    state = "running";
+    currentTime = 0;
+    sampleRate = 16000;
+    destination = {};
+    createGain = () => ({ ...node, gain: { value: 1 } });
+    createAnalyser = () => ({ ...node, fftSize: 256 });
+    createMediaStreamSource = () => node;
+    createScriptProcessor = () => processor;
+    addEventListener = vi.fn();
+    resume = async () => {};
+    close = async () => {};
+  });
+  const sent: { type: string; active?: boolean }[] = [];
+  let socket!: { onmessage: (e: { data: string }) => void };
+  vi.stubGlobal("WebSocket", class {
+    static OPEN = 1;
+    readyState = 1;
+    bufferedAmount = 0;
+    constructor() { socket = this as unknown as { onmessage: (e: { data: string }) => void }; }
+    onmessage!: (e: { data: string }) => void;
+    send(data: string) { sent.push(JSON.parse(data)); }
+    close() {}
+  });
+  const url = vi.spyOn(api, "liveVoiceUrl").mockResolvedValue("ws://localhost/ws/voice/live");
+  const root = createRoot(document.createElement("div"));
+  let live!: LiveVoice;
+  function Probe() {
+    live = useLiveVoice({ deviceNodeId: null, directCuSupported: false });
+    return null;
+  }
+  try {
+    setPreferences({ directCuEnabled: false, directCuFocus: false });
+    await act(async () => root.render(<Probe />));
+    await act(async () => live.start("gemini_live"));
+    expect(url.mock.calls[0]?.[2]).toBe(false);
+    expect(getUserMedia).toHaveBeenCalledOnce();
+    await act(async () => socket.onmessage({ data: '{"type":"ready"}' }));
+    await act(async () => socket.onmessage({ data: '{"type":"direct_cu","active":true,"focus":true}' }));
+    expect(getPreferences().directCuEnabled).toBe(false);
+    expect(sent.at(-1)).toEqual({ type: "spectator_mode", active: false });
+  } finally {
+    act(() => root.unmount());
+    setPreferences({ directCuEnabled: false, directCuFocus: false });
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   }
@@ -95,7 +168,8 @@ test("hands-free speech routes actions silently and wakes Live by name", async (
   });
   const live = { active: true, speaking: false, sendText: vi.fn(), sendSilentContext: vi.fn() } as unknown as LiveVoice;
   const settings = { language: "ko", stt_backend: "browser", live_character_name: "카메" } as import("./types").VoiceSettings;
-  const control = { current: null };
+  const abortTask = vi.fn(async () => {});
+  const control = { current: () => abortTask };
   function Probe() {
     useDirectCu("desk", settings, live, [], control);
     return null;
@@ -117,6 +191,11 @@ test("hands-free speech routes actions silently and wakes Live by name", async (
     expect(live.sendText).not.toHaveBeenCalled();
     await say("카메야 안녕");
     expect(live.sendText).toHaveBeenCalledWith("카메야 안녕");
+    await say("컴퓨터 유즈 그만해");
+    expect(abortTask).toHaveBeenCalledOnce();
+    expect(getPreferences().directCuEnabled).toBe(false);
+    setPreferences({ directCuEnabled: true });
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
     live.speaking = true;
     await act(async () => root.render(<Probe />));
     expect(engine.abort).toHaveBeenCalled();

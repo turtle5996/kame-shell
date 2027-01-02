@@ -198,6 +198,8 @@ export type LiveEvent =
   | { type: "expression"; expression: string }
   /** Starts or stops sharing the screen. */
   | { type: "screen_stream"; active: boolean }
+  /** Enables or disables hands-free Direct Computer Use mode. */
+  | { type: "direct_cu"; active: boolean; focus?: boolean }
   /** Whether what the user says is being written to a note, and for whom. */
   | { type: "note_recording"; active: boolean; target?: string }
   /** A note or file was added to the live box. */
@@ -230,6 +232,7 @@ const TOOL_TEXT: Record<string, string> = {
   kame_spawn_worker: "⚡ 워커 시작 중…",
   kame_end_call: "⚡ 통화 종료 중…",
   kame_live_stream: "⚡ 화면 공유 전환 중…",
+  kame_direct_computer_use: "⚡ 음성 조작 전환 중…",
   kame_voice_note: "⚡ 음성 메모 전달 중…",
   kame_live_file: "⚡ 라이브 파일 처리 중…",
   kame_music: "⚡ 음악 제어 중…",

@@ -3,7 +3,7 @@
 //! request does not get lost in its summary.
 
 use super::{
-    catalog::VOICE_NOTE,
+    catalog::{ASK_NODE, SPAWN_WORKER, VOICE_NOTE},
     dialect::{ToolCall, ToolResult},
     instructions::INTERACTION_TAG,
     plain_key,
@@ -97,6 +97,8 @@ pub(super) struct Dispatch {
     message: String,
     choice: AiChoice,
     file: String,
+    /// The name of the project, for the user.
+    pub(super) target: Option<String>,
 }
 
 impl Dispatch {
@@ -109,7 +111,7 @@ impl Dispatch {
     ) {
         let core = core.clone();
         tokio::spawn(async move {
-            let Self { node_id, project_id, message, choice, file } = self;
+            let Self { node_id, project_id, message, choice, file, .. } = self;
             let result = ask_node(&core, &node_id, project_id, message, choice).await;
             let result = result.map_err(|error| {
                 format!("{} (메모 {file}은 남아 있어 다시 보낼 수 있습니다)", error.message)
@@ -160,6 +162,23 @@ pub(super) struct VoiceNoteRecorder {
 }
 
 impl VoiceNoteRecorder {
+    /// Whether what the user says is being written down right now.
+    pub(super) fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    /// Why a tool may not be called now: what is being dictated is sent as the
+    /// note, not as the model's summary of it.
+    pub(super) fn blocks(&self, tool: &str) -> Option<String> {
+        (self.is_active() && matches!(tool, ASK_NODE | SPAWN_WORKER)).then(|| {
+            format!(
+                "음성 메모를 기록하는 중이라 {tool}을 실행하지 않았습니다. 기록한 내용을 보내려면 \
+                 {VOICE_NOTE}(action=\"send\", project=...)를, 워커로 시키려면 mode=\"worker\"를 더해 호출하세요. \
+                 메모와 상관없는 요청이면 먼저 {VOICE_NOTE}(action=\"pause\")로 기록을 멈춘 뒤 다시 호출하세요."
+            )
+        })
+    }
+
     /// What a client is told that does not know about the recording yet.
     pub(super) fn recording(&self) -> Option<LiveServerMsg> {
         let note = self.active.as_ref()?;
@@ -486,6 +505,7 @@ impl VoiceNoteRecorder {
             NoteOutcome {
                 dispatch: Some(Dispatch {
                     node_id: node.id,
+                    target: project.as_ref().map(|p| p.name.clone()),
                     project_id: project.map(|p| p.id),
                     message,
                     choice,

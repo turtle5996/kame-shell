@@ -967,6 +967,8 @@ export interface LiveVoiceContextParams {
   avatarKind?: "live2d" | "image";
   /** Stays the same across reconnects, so that the server resumes the call. */
   callId?: string;
+  /** Whether this client can run local hands-free Direct Computer Use. */
+  directCuSupported?: boolean;
 }
 
 /** Where a live call sends what it hears and gets the answers from. */
@@ -989,7 +991,9 @@ export async function liveVoiceUrl(
   }
   // `speech`: this client can play what TTS says, not only the model's PCM.
   const query = new URLSearchParams({ token, speech: "1" });
-  if (spectator) query.set("spectator", "1");
+  const directCuSupported = context?.directCuSupported ?? Boolean(context?.deviceNodeId);
+  if (directCuSupported) query.set("direct_cu", "1");
+  if (spectator && directCuSupported) query.set("spectator", "1");
   if (context?.nodeId) query.set("node_id", context.nodeId);
   if (context?.deviceNodeId) query.set("device_node_id", context.deviceNodeId);
   if (context?.projectId) query.set("project_id", context.projectId);

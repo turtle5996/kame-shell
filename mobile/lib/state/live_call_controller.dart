@@ -42,6 +42,7 @@ const Map<String, String> _toolLabels = {
   'kame_spawn_worker': '⚡ 워커 시작 중…',
   'kame_end_call': '⚡ 통화 종료 중…',
   'kame_live_stream': '⚡ 화면 공유 전환 중…',
+  'kame_direct_computer_use': '⚡ 음성 조작 전환 중…',
   'kame_voice_note': '⚡ 음성 메모 처리 중…',
   'kame_live_file': '⚡ 라이브 파일 처리 중…',
   'web_search': '⚡ 웹 검색 중…',
@@ -582,6 +583,12 @@ class LiveCallController extends ChangeNotifier {
         final active = msg['active'] == true;
         if (active) {
           _sendJson({'type': 'screen_stream', 'active': false});
+        }
+
+      case 'direct_cu':
+        // Mobile cannot run local desktop Direct Computer Use; exit spectator mode so voice CU tools stay available.
+        if (msg['active'] == true) {
+          _sendJson({'type': 'spectator_mode', 'active': false});
         }
 
       case 'note_recording':

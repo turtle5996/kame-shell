@@ -367,6 +367,12 @@ pub enum LiveServerMsg {
     Expression { expression: String },
     /// Tells the client to start or stop sharing its screen.
     ScreenStream { active: bool },
+    /// Tells the client to enable or disable hands-free Direct Computer Use mode.
+    DirectCu {
+        active: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus: Option<bool>,
+    },
     /// Whether what the user says is being written to a note, and for which
     /// project or node, if that is known yet.
     NoteRecording {

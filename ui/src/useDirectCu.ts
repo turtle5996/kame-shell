@@ -91,6 +91,16 @@ export function useDirectCu(
       });
       switch (intent.kind) {
         case "ignore": return;
+        case "direct_cu":
+          if (!intent.active) {
+            if (abort) void abort();
+            else if (running.current > 0) {
+              void call("POST", `/nodes/${encodeURIComponent(node)}/computer/control`, { action: "abort" }).catch(() => {});
+            }
+            return setPreferences({ directCuEnabled: false, directCuFocus: false });
+          }
+          show("대기 중", "idle");
+          return;
         case "focus": return setPreferences({ directCuFocus: intent.active });
         case "approval": return approval?.answer(intent.decision);
         case "abort":

@@ -13,6 +13,10 @@ pub(super) const OUTPUT_RATE: u32 = 24_000;
 pub(super) trait Dialect: Send {
     /// Sent first.
     fn setup(&self, instructions: &str, spectator: bool) -> Value;
+    /// Whether `setup(...)` can be re-sent on an open connection to update tool declarations.
+    fn can_update_session(&self) -> bool {
+        false
+    }
     fn on_client(&mut self, message: LiveClientMsg) -> Result<Vec<Value>, String>;
     fn on_server(&mut self, event: &Value) -> Vec<Action>;
     /// Hands over an image fetched by a tool before sending its tool result.

@@ -43,7 +43,13 @@ impl WebSocket {
 }
 
 pub(super) fn tool_running(name: &str) -> LiveServerMsg {
-    LiveServerMsg::ToolStatus { name: name.into(), status: "running".into(), summary: None }
+    tool_running_for(name, None)
+}
+
+/// Shows where a request goes, so that the user can tell if it is the wrong project.
+pub(super) fn tool_running_for(name: &str, target: Option<&str>) -> LiveServerMsg {
+    let summary = target.map(|target| shorten(&format!("{target}에 요청 중…"), MAX_SUMMARY_CHARS));
+    LiveServerMsg::ToolStatus { name: name.into(), status: "running".into(), summary }
 }
 
 pub(super) fn tool_done(name: &str, summary: &str) -> LiveServerMsg {

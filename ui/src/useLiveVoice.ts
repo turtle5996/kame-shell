@@ -23,7 +23,7 @@ import {
 } from "./liveAudio";
 import { useMusicPlayer } from "./useMusicPlayer";
 import { releaseSource } from "./musicPlayer";
-import { getPreferences, usePreferences, type MusicDuckingMode } from "./preferences";
+import { getPreferences, setPreferences, usePreferences, type MusicDuckingMode } from "./preferences";
 import { loadLive2DExpressions } from "./characterStore";
 import { liveFileNotice } from "./liveFiles";
 import { shareScreen } from "./screenShare";
@@ -211,7 +211,8 @@ function openCall({ context, onEvent, onScreenShare, music, onSpeaking, onEnd, o
   resumeAudio(output);
   const initialPrefs = getPreferences();
 
-  let spectator = initialPrefs.directCuEnabled;
+  const canDirectCu = context?.directCuSupported ?? Boolean(context?.deviceNodeId);
+  let spectator = canDirectCu && initialPrefs.directCuEnabled;
   let micGeneration = 0;
   let stream: MediaStream | undefined;
   let socket: WebSocket | undefined;
@@ -470,10 +471,22 @@ function openCall({ context, onEvent, onScreenShare, music, onSpeaking, onEnd, o
         if (event.active) startSharing();
         else stopSharing();
       }
+      else if (event.type === "direct_cu") {
+        if (!canDirectCu) {
+          if (event.active && socketReady && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: "spectator_mode", active: false }));
+          }
+        } else {
+          setPreferences({
+            directCuEnabled: event.active,
+            ...(typeof event.focus === "boolean" ? { directCuFocus: event.focus } : {}),
+          });
+        }
+      }
       else if (event.type === "ready" && !socketReady) {
         clearTimeout(connectTimer);
         socketReady = true;
-        if (requestedSpectator !== spectator) syncSpectator();
+        if (everReady || requestedSpectator !== spectator) syncSpectator();
         flushContext();
         music.connect((command) => {
           if (!socketReady || ws.readyState !== WebSocket.OPEN) return false;
@@ -540,10 +553,11 @@ function openCall({ context, onEvent, onScreenShare, music, onSpeaking, onEnd, o
       tellNotSharing();
     },
     spectator(active) {
-      if (spectator === active) return;
-      spectator = active;
+      const next = canDirectCu && active;
+      if (spectator === next) return;
+      spectator = next;
       syncSpectator();
-      if (active) releaseMic();
+      if (next) releaseMic();
       else void acquireMic();
     },
     sendSilentContext(text) {
@@ -711,7 +725,7 @@ export function useLiveVoice(context?: LiveVoiceContextParams) {
                 ...lines,
                 event.status === "done"
                   ? { kind: "tool", role: "result", tool_name: event.name, text: event.summary ?? "" }
-                  : { kind: "tool", role: "call", tool_name: event.name, text: "실행 중…" },
+                  : { kind: "tool", role: "call", tool_name: event.name, text: event.summary || "실행 중…" },
               ]);
               break;
             case "expression":

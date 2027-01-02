@@ -416,6 +416,11 @@ void main() {
     ws.emitJson({'type': 'screen_stream', 'active': true});
     await _pumpMicrotasks();
     expect(ws.decodedSent.last, {'type': 'screen_stream', 'active': false});
+
+    // Direct CU request is auto-declined on mobile so spectator mode does not block CU tools.
+    ws.emitJson({'type': 'direct_cu', 'active': true});
+    await _pumpMicrotasks();
+    expect(ws.decodedSent.last, {'type': 'spectator_mode', 'active': false});
   });
 
   test('toggleMute sends end_turn, sendText sends text, ended vs error exit cleanly', () async {

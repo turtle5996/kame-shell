@@ -384,15 +384,16 @@ impl Gemini {
     }
 }
 
-/// No thinking (or minimal) keeps answers fast and cheap. Gemini 2.5 uses
-/// `thinkingBudget`; newer models (e.g. `gemini-live-1`, `gemini-4-live`)
-/// reject it and expect `thinkingLevel` instead.
+/// A little thinking is needed to pick the right tool and project; more would
+/// slow the answers down. Thoughts are not asked for (`includeThoughts`), so
+/// they are never heard. Gemini 2.5 uses `thinkingBudget`; newer models (e.g.
+/// `gemini-live-1`, `gemini-4-live`) reject it and expect `thinkingLevel` instead.
 fn thinking_config(model: &str) -> Value {
     let name = bare_name(model);
     if name.starts_with("gemini-2.5") {
-        json!({"thinkingBudget": 0})
+        json!({"thinkingBudget": 512})
     } else {
-        json!({"thinkingLevel": "MINIMAL"})
+        json!({"thinkingLevel": "LOW"})
     }
 }
 
@@ -539,10 +540,11 @@ impl Dialect for Gemini {
             Err(error) => json!({"error": error}),
         };
         let mut answer = json!({"id": call.id, "name": call.name, "response": response});
-        if self.is_silent(&call.name) {
-            // Silent so changing expression does not trigger a repeated speech turn.
+        let silent = self.is_silent(&call.name);
+        if silent && result.is_ok() {
+            // Silent so that it does not trigger a repeated speech turn.
             answer["scheduling"] = json!("SILENT");
-        } else if self.in_background(&call.name) {
+        } else if silent || self.in_background(&call.name) {
             // Told once the model has finished its sentence.
             answer["scheduling"] = json!("WHEN_IDLE");
         }

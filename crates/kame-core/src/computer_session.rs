@@ -27,6 +27,7 @@ const LEASE_TIMEOUT: Duration = Duration::from_millis(1500);
 #[derive(Default)]
 pub(crate) struct ComputerSessions {
     active: Mutex<HashMap<String, Arc<Session>>>,
+    aborted_at: Mutex<HashMap<String, Instant>>,
 }
 
 struct Session {
@@ -261,6 +262,11 @@ impl Session {
         {
             return;
         }
+        core.computer_sessions
+            .aborted_at
+            .lock()
+            .unwrap()
+            .insert(self.node_id.clone(), Instant::now());
         self.invalidate(reason);
         if self.visible.load(Ordering::SeqCst) {
             publish(core, &self.node_id, "aborted", status, self);
@@ -330,6 +336,7 @@ impl ComputerSessions {
         }
         let old = active.insert(node_id.to_owned(), session.clone());
         drop(active);
+        sessions.aborted_at.lock().unwrap().remove(node_id);
         if let Some(old) = old {
             old.stop(core);
         }
@@ -371,6 +378,14 @@ impl ComputerSessions {
 
     pub(crate) fn is_active(&self, node_id: &str) -> bool {
         self.get(node_id).is_some()
+    }
+
+    pub(crate) fn recently_aborted(&self, node_id: &str, within: Duration) -> bool {
+        self.aborted_at
+            .lock()
+            .unwrap()
+            .get(node_id)
+            .is_some_and(|at| at.elapsed() < within)
     }
 
     /// The nodes with a running task.

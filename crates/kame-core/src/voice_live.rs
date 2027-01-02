@@ -71,6 +71,8 @@ pub(crate) struct PendingLiveImage {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LiveContext {
     pub spectator: bool,
+    /// `true` when the connected client can run local hands-free Direct Computer Use.
+    pub direct_cu_supported: bool,
     // Copied when a tool starts, so later speech cannot authorize a queued call.
     last_user: Option<std::time::Instant>,
     pub active_node_id: Option<String>,
@@ -95,6 +97,8 @@ pub(crate) struct LiveContext {
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct LiveQuery {
     pub spectator: Option<String>,
+    /// `1` if the client can enable local hands-free Direct Computer Use mode.
+    pub direct_cu: Option<String>,
     pub node_id: Option<String>,
     /// The node of the device the client runs on.
     pub device_node_id: Option<String>,
@@ -118,6 +122,7 @@ pub(crate) async fn connect(
     let clean = |v: Option<String>| v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
     let ctx = LiveContext {
         spectator: matches!(query.spectator.as_deref(), Some("1" | "true")),
+        direct_cu_supported: matches!(query.direct_cu.as_deref(), Some("1" | "true")),
         active_node_id: clean(query.node_id),
         device_node_id: clean(query.device_node_id),
         active_project_id: clean(query.project_id),
