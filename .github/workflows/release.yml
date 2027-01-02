@@ -199,7 +199,29 @@ jobs:
         run: |
           mkdir -p dist
           cp mobile/build/app/outputs/flutter-apk/app-release.apk dist/kame-shell-android.apk
-          gh release upload "$TAG" dist/kame-shell-android.apk --clobber -R "$GITHUB_REPOSITORY"
+          ver=$(sed -n 's/^version:[[:space:]]*//p' mobile/pubspec.yaml | head -n1 | tr -d '[:space:]')
+          version_name="${ver%%+*}"
+          version_code="${ver##*+}"
+          if [ -z "$version_name" ] || ! [[ "$version_code" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid version '$ver' in mobile/pubspec.yaml"
+            exit 1
+          fi
+          sha256=$(sha256sum dist/kame-shell-android.apk | awk '{print $1}')
+          size_bytes=$(wc -c < dist/kame-shell-android.apk | tr -d '[:space:]')
+          published_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/kame-shell-android.apk"
+          jq -n \
+            --arg version_name "$version_name" \
+            --argjson version_code "$version_code" \
+            --arg sha256 "$sha256" \
+            --argjson size_bytes "$size_bytes" \
+            --arg notes "kame-shell $TAG" \
+            --arg published_at "$published_at" \
+            --arg url "$url" \
+            '{version_name: $version_name, version_code: $version_code, sha256: $sha256, size_bytes: $size_bytes, notes: $notes, published_at: $published_at, url: $url}' \
+            > dist/android.json
+          cat dist/android.json
+          gh release upload "$TAG" dist/kame-shell-android.apk dist/android.json --clobber -R "$GITHUB_REPOSITORY"
 
   publish:
     needs: [server, windows-app, android-apk]

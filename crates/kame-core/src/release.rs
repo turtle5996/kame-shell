@@ -115,7 +115,7 @@ async fn look_up(core: &Core) {
     }
 }
 
-fn repo() -> String {
+pub(crate) fn repo() -> String {
     std::env::var("KAME_UPDATE_REPO").ok().filter(|r| !r.trim().is_empty()).unwrap_or(REPO.into())
 }
 
