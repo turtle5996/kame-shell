@@ -90,7 +90,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           _statusMessage = '$serverName에 연결했습니다.';
         } else {
           _statusOk = false;
-          _statusMessage = '연결 정보를 저장했지만 서버에 접속하지 못했습니다: $err';
+          _statusMessage = '설정은 저장했지만 $err';
         }
       });
     } catch (e) {
@@ -98,7 +98,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       setState(() {
         _saving = false;
         _statusOk = false;
-        _statusMessage = '연결 실패: $e';
+        _statusMessage = e is ApiException ? '연결 실패: ${e.message}' : '연결 실패';
       });
     }
   }
@@ -158,7 +158,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           _statusMessage = '연결 정보를 저장했습니다.';
         } else {
           _statusOk = false;
-          _statusMessage = '연결 정보를 저장했지만 서버에 접속하지 못했습니다: $err';
+          _statusMessage = '설정은 저장했지만 $err';
         }
       });
     } catch (e) {
@@ -166,7 +166,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       setState(() {
         _saving = false;
         _statusOk = false;
-        _statusMessage = '저장 실패: $e';
+        _statusMessage = e is ApiException ? '저장 실패: ${e.message}' : '저장 실패';
       });
     }
   }

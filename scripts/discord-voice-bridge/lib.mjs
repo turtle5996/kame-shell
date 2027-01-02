@@ -283,7 +283,7 @@ export function createAudioMixer({
   onStart,
   onMusicEnded,
   prebufferMs = LIVE_PREBUFFER_MS,
-  duckLevel = 0.22,
+  duckLevel = 0.15,
   initialMusicVolume = 0.6,
   nowNs = process.hrtime.bigint,
 }) {

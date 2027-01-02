@@ -15,6 +15,7 @@ import android.media.AudioTrack
 import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.Handler
@@ -59,7 +60,12 @@ class LiveAudioBridge(
     private var pendingPermissionResult: MethodChannel.Result? = null
 
     private val running = AtomicBoolean(false)
-    @Volatile private var outputVolume = 1f
+    @Volatile private var userOutputVolume = 1f
+    @Volatile private var outputMuted = false
+    private val effectiveOutputVolume: Float
+        get() = if (outputMuted) 0f else userOutputVolume
+    private val trackOutputVolume: Float
+        get() = min(1f, effectiveOutputVolume)
     private val muted = AtomicBoolean(false)
     private val playbackGeneration = AtomicInteger(0)
 
@@ -96,6 +102,7 @@ class LiveAudioBridge(
     private var audioRecord: AudioRecord? = null
     private var echoCanceler: AcousticEchoCanceler? = null
     private var noiseSuppressor: NoiseSuppressor? = null
+    private var automaticGainControl: AutomaticGainControl? = null
     private var captureThread: Thread? = null
 
     private val pcmQueue = LinkedBlockingQueue<PcmChunk>()
@@ -178,6 +185,14 @@ class LiveAudioBridge(
                 val isMuted = call.arguments as? Boolean ?: false
                 muted.set(isMuted)
                 if (running.get()) LiveCallForegroundService.setMuted(isMuted)
+                result.success(null)
+            }
+            "setOutputVolume" -> {
+                val volume = (call.arguments as? Number)?.toFloat() ?: 1f
+                userOutputVolume = volume.coerceIn(0f, 2f)
+                val v = trackOutputVolume
+                synchronized(trackLock) { audioTrack?.setVolume(v) }
+                synchronized(fileLock) { mediaPlayer?.setVolume(v, v) }
                 result.success(null)
             }
             "listOutputs" -> result.success(outputs().map { device ->
@@ -265,6 +280,9 @@ class LiveAudioBridge(
         }
         if (NoiseSuppressor.isAvailable()) {
             noiseSuppressor = NoiseSuppressor.create(sessionId)?.apply { enabled = true }
+        }
+        if (AutomaticGainControl.isAvailable()) {
+            automaticGainControl = AutomaticGainControl.create(sessionId)?.apply { enabled = true }
         }
 
         audioRecord = record
@@ -364,7 +382,7 @@ class LiveAudioBridge(
                 return null
             }
             track.setPreferredDevice(output)
-            track.setVolume(outputVolume)
+            track.setVolume(trackOutputVolume)
             track.play()
             audioTrack = track
             audioTrackSampleRate = sampleRate
@@ -394,12 +412,14 @@ class LiveAudioBridge(
                 val chunk = pcmQueue.poll(100, TimeUnit.MILLISECONDS) ?: continue
                 if (chunk.generation != playbackGeneration.get()) continue
                 val track = ensureAudioTrack(chunk.sampleRate) ?: continue
+                val gain = effectiveOutputVolume
+                val pcmData = if (gain > 1.001f) applyPcmGain(chunk.data, gain) else chunk.data
                 var written = 0
-                while (running.get() && chunk.generation == playbackGeneration.get() && written < chunk.data.size) {
+                while (running.get() && chunk.generation == playbackGeneration.get() && written < pcmData.size) {
                     val activeTrack = synchronized(trackLock) { audioTrack }
                     if (activeTrack !== track) break
                     val res = try {
-                        track.write(chunk.data, written, chunk.data.size - written)
+                        track.write(pcmData, written, pcmData.size - written)
                     } catch (_: Exception) {
                         break
                     }
@@ -470,7 +490,8 @@ class LiveAudioBridge(
                     prepareAsync()
                     setOnPreparedListener { mp ->
                         if (running.get() && item.generation == playbackGeneration.get()) {
-                            mp.setVolume(outputVolume, outputVolume)
+                            val v = trackOutputVolume
+                            mp.setVolume(v, v)
                             mp.start()
                         } else {
                             synchronized(fileLock) {
@@ -657,7 +678,7 @@ class LiveAudioBridge(
 
     private fun stopInternal() {
         LiveCallForegroundService.stop()
-        outputVolume = 1f
+        outputMuted = false
         abandonAudioFocus()
         running.set(false)
         muted.set(false)
@@ -682,6 +703,8 @@ class LiveAudioBridge(
         echoCanceler = null
         noiseSuppressor?.release()
         noiseSuppressor = null
+        automaticGainControl?.release()
+        automaticGainControl = null
 
         record?.release()
 
@@ -729,14 +752,29 @@ class LiveAudioBridge(
         }
     }
 
+    private fun applyPcmGain(pcm: ByteArray, gain: Float): ByteArray {
+        val out = pcm.copyOf()
+        var i = 0
+        while (i + 1 < out.size) {
+            val lo = out[i].toInt() and 0xFF
+            val hi = out[i + 1].toInt()
+            val sample = ((hi shl 8) or lo).toShort()
+            val scaled = (sample * gain).toInt().coerceIn(-32768, 32767)
+            out[i] = (scaled and 0xFF).toByte()
+            out[i + 1] = ((scaled shr 8) and 0xFF).toByte()
+            i += 2
+        }
+        return out
+    }
+
     // Only attenuate call playback. Keep the selected device and music volume intact.
     fun emitControl(action: String) {
         if (action == LiveCallForegroundService.CONTROL_TOGGLE_OUTPUT) {
-            val volume = if (outputVolume == 0f) 1f else 0f
-            outputVolume = volume
-            synchronized(trackLock) { audioTrack?.setVolume(volume) }
-            synchronized(fileLock) { mediaPlayer?.setVolume(volume, volume) }
-            LiveCallForegroundService.setOutputMuted(volume == 0f)
+            outputMuted = !outputMuted
+            val v = trackOutputVolume
+            synchronized(trackLock) { audioTrack?.setVolume(v) }
+            synchronized(fileLock) { mediaPlayer?.setVolume(v, v) }
+            LiveCallForegroundService.setOutputMuted(outputMuted)
             return
         }
         if (eventSink == null && action == LiveCallForegroundService.CONTROL_END_CALL) {

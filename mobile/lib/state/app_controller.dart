@@ -56,6 +56,25 @@ class AppController extends ChangeNotifier {
       clock: _clock,
     );
     _liveCall.addListener(_notify);
+    if (_storage case final AudioPrefsStorage audioStorage) {
+      music.onVolumeChanged = (v) => _saveAudioPrefs(audioStorage);
+      music.onDuckingModeChanged = (m) => _saveAudioPrefs(audioStorage);
+      _liveCall.onMicVolumeChanged = (v) => _saveAudioPrefs(audioStorage);
+      _liveCall.onVoiceVolumeChanged = (v) => _saveAudioPrefs(audioStorage);
+    }
+  }
+
+  void _saveAudioPrefs(AudioPrefsStorage audioStorage) {
+    unawaited(
+      audioStorage.saveAudioPrefs(
+        AudioPrefs(
+          micVolume: _liveCall.micVolume,
+          voiceVolume: _liveCall.voiceVolume,
+          musicVolume: music.volume,
+          musicDucking: music.duckingMode.toWire(),
+        ),
+      ),
+    );
   }
 
   static KameApi _defaultApiFactory(ServerConnection connection) =>
@@ -546,6 +565,17 @@ class AppController extends ChangeNotifier {
 
   Future<void> initialize({bool waitForRefresh = true}) async {
     _notificationPrefs = await _storage.loadNotificationPrefs();
+    if (_storage case final AudioPrefsStorage audioStorage) {
+      final audio = await audioStorage.loadAudioPrefs();
+      music.loadAudioPrefs(
+        volume: audio.musicVolume,
+        duckingMode: MusicDuckingMode.fromWire(audio.musicDucking),
+      );
+      _liveCall.loadAudioPrefs(
+        micVolume: audio.micVolume,
+        voiceVolume: audio.voiceVolume,
+      );
+    }
     _connection ??= await _storage.loadConnection();
     _initialized = true;
     _notify();
@@ -648,7 +678,9 @@ class AppController extends ChangeNotifier {
         load(client.listAutomations(), (v) => _automations = v),
       ]);
     } catch (e) {
-      if (client == _api) _error = e is ApiException ? e.message : e.toString();
+      if (client == _api) {
+        _error = e is ApiException ? e.message : '서버에 연결할 수 없습니다.';
+      }
     } finally {
       if (client == _api) {
         _loading = false;
@@ -1454,8 +1486,8 @@ class AppController extends ChangeNotifier {
       );
     } on ApiException catch (e) {
       return ConnectionTestResult(ok: false, message: e.message);
-    } catch (e) {
-      return ConnectionTestResult(ok: false, message: e.toString());
+    } catch (_) {
+      return const ConnectionTestResult(ok: false, message: '서버에 연결할 수 없습니다.');
     } finally {
       testApi.close();
     }

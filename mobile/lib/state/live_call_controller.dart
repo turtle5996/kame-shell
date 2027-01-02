@@ -97,6 +97,7 @@ class LiveCallController extends ChangeNotifier {
   static const int inputSampleRate = 16000;
   static const int defaultOutputSampleRate = 24000;
   static const int pcmChunkBytes = 3200; // 100ms of 16kHz 16-bit mono PCM
+  static const double maxAudioGain = 2.0;
 
   /// The largest image that is sent into a call itself, not only mentioned.
   static const int maxCallImageBytes = 4 * 1024 * 1024;
@@ -127,9 +128,20 @@ class LiveCallController extends ChangeNotifier {
   StreamSubscription<LiveAudioMicEvent>? _micSub;
   Timer? _elapsedTimer;
   Timer? _aiDecayTimer;
+  Timer? _aiSpeakingTimer;
   Timer? _reconnectTimer;
   Timer? _connectTimer;
   DateTime? _startedAt;
+  final _SpeechAgc _speechAgc = _SpeechAgc(sampleRate: inputSampleRate);
+  final _UserSpeechDetector _speechDetector = _UserSpeechDetector(
+    sampleRate: inputSampleRate,
+  );
+  double _micVolume = 1.0;
+  double _voiceVolume = 1.0;
+  bool _aiSpeaking = false;
+  bool _userSpeaking = false;
+  void Function(double volume)? onMicVolumeChanged;
+  void Function(double volume)? onVoiceVolumeChanged;
 
   final BytesBuilder _micBuffer = BytesBuilder(copy: false);
   final StreamController<void> _openCallUi = StreamController<void>.broadcast();
@@ -211,6 +223,59 @@ class LiveCallController extends ChangeNotifier {
   Duration get elapsed => _elapsed;
   double get micLevel => _muted ? 0.0 : _micLevel;
   double get aiLevel => _aiLevel;
+  double get micVolume => _micVolume;
+  double get voiceVolume => _voiceVolume;
+  bool get hasVolumeControl => _audioBridge is AudioVolumeController;
+
+  void loadAudioPrefs({double? micVolume, double? voiceVolume}) {
+    var changed = false;
+    if (micVolume != null && micVolume.isFinite) {
+      _micVolume = micVolume.clamp(0.0, maxAudioGain);
+      changed = true;
+    }
+    if (voiceVolume != null && voiceVolume.isFinite) {
+      _voiceVolume = voiceVolume.clamp(0.0, maxAudioGain);
+      changed = true;
+    }
+    if (changed) _notify();
+  }
+
+  void setMicVolume(double value) {
+    if (!value.isFinite) return;
+    final next = value.clamp(0.0, maxAudioGain);
+    if ((next - _micVolume).abs() < 0.005) return;
+    _micVolume = next;
+    onMicVolumeChanged?.call(next);
+    _notify();
+  }
+
+  Future<void> setVoiceVolume(double value) async {
+    if (!value.isFinite) return;
+    final next = value.clamp(0.0, maxAudioGain);
+    if ((next - _voiceVolume).abs() < 0.005) return;
+    _voiceVolume = next;
+    onVoiceVolumeChanged?.call(next);
+    _notify();
+    if (_audioBridge case final AudioVolumeController ctrl) {
+      try {
+        await ctrl.setOutputVolume(next);
+      } catch (_) {
+        // Ignore volume errors when audio is not active.
+      }
+    }
+  }
+
+  void _updateDucking() {
+    final targetMusic = music;
+    if (targetMusic == null) return;
+    final mode = targetMusic.duckingMode;
+    final shouldDuck = switch (mode) {
+      MusicDuckingMode.off => false,
+      MusicDuckingMode.aiOnly => _aiSpeaking,
+      MusicDuckingMode.smart => _aiSpeaking || _userSpeaking,
+    };
+    targetMusic.setDucked(shouldDuck);
+  }
   List<String> get runningTools => _runningTools;
   List<LiveCallLogEntry> get entries => _entries;
   String? get error => _error;
@@ -480,7 +545,10 @@ class LiveCallController extends ChangeNotifier {
 
       case 'interrupted':
         _aiLevel = 0.0;
+        _aiSpeaking = false;
         _aiDecayTimer?.cancel();
+        _aiSpeakingTimer?.cancel();
+        _updateDucking();
         unawaited(_audioBridge.clearPlayback());
         _notify();
 
@@ -581,6 +649,13 @@ class LiveCallController extends ChangeNotifier {
       if (_muted) {
         await _audioBridge.setMuted(true);
       }
+      if (_audioBridge case final AudioVolumeController ctrl) {
+        try {
+          await ctrl.setOutputVolume(_voiceVolume);
+        } catch (_) {
+          // Ignore volume errors on startup.
+        }
+      }
     } catch (e) {
       if (gen != _callGen || _disposed) return;
       _fail(gen, '오디오 장치를 시작하지 못했습니다: $e');
@@ -607,17 +682,43 @@ class LiveCallController extends ChangeNotifier {
       _notify();
     }
 
-    final nextLevel = _muted ? 0.0 : event.level.clamp(0.0, 1.0);
+    final effectivePcm = _muted
+        ? Uint8List(pcm.length)
+        : _processMicPcm(pcm);
+    final nextLevel = _muted
+        ? 0.0
+        : computePcm16Level(effectivePcm).clamp(0.0, 1.0);
     if ((nextLevel - _micLevel).abs() > 0.015 ||
         (nextLevel == 0.0 && _micLevel != 0.0)) {
       _micLevel = nextLevel;
       _notify();
     }
 
+    if (_muted) {
+      if (_userSpeaking) {
+        _userSpeaking = false;
+        _updateDucking();
+      }
+    } else if (music != null && music!.duckingMode == MusicDuckingMode.smart) {
+      final nowSecs = _clock().millisecondsSinceEpoch / 1000.0;
+      final speaking = _speechDetector.update(
+        effectivePcm,
+        nextLevel,
+        nowSecs,
+        aiSpeaking: _aiSpeaking,
+      );
+      if (speaking != _userSpeaking) {
+        _userSpeaking = speaking;
+        _updateDucking();
+      }
+    } else if (_userSpeaking) {
+      _userSpeaking = false;
+      _updateDucking();
+    }
+
     // Backpressure: drop excess mic audio if too much is buffered.
     if (_queuedMicBytes > _maxQueuedMicBytes) return;
 
-    final effectivePcm = _muted ? Uint8List(pcm.length) : pcm;
     _micBuffer.add(effectivePcm);
     if (_micBuffer.length < pcmChunkBytes) return;
 
@@ -685,6 +786,18 @@ class LiveCallController extends ChangeNotifier {
 
   void _updateAiLevel(double level) {
     _aiLevel = level.clamp(0.0, 1.0);
+    if (!_aiSpeaking) {
+      _aiSpeaking = true;
+      _updateDucking();
+    }
+    _aiSpeakingTimer?.cancel();
+    _aiSpeakingTimer = Timer(const Duration(milliseconds: 600), () {
+      if (_disposed) return;
+      if (_aiSpeaking) {
+        _aiSpeaking = false;
+        _updateDucking();
+      }
+    });
     _aiDecayTimer?.cancel();
     _aiDecayTimer = Timer(const Duration(milliseconds: 220), () {
       if (_disposed) return;
@@ -694,6 +807,20 @@ class LiveCallController extends ChangeNotifier {
       }
     });
     _notify();
+  }
+
+  Uint8List _processMicPcm(Uint8List rawPcm) {
+    final copy = Uint8List.fromList(rawPcm);
+    _speechAgc.process(copy);
+    if ((_micVolume - 1.0).abs() > 0.005) {
+      final data = ByteData.sublistView(copy);
+      final sampleCount = copy.length ~/ 2;
+      for (var i = 0; i < sampleCount; i++) {
+        final s = (data.getInt16(i * 2, Endian.little) * _micVolume).round();
+        data.setInt16(i * 2, s.clamp(-32768, 32767), Endian.little);
+      }
+    }
+    return copy;
   }
 
   void _startElapsedTimer() {
@@ -735,12 +862,19 @@ class LiveCallController extends ChangeNotifier {
     _elapsedTimer = null;
     _aiDecayTimer?.cancel();
     _aiDecayTimer = null;
+    _aiSpeakingTimer?.cancel();
+    _aiSpeakingTimer = null;
+    _aiSpeaking = false;
+    _userSpeaking = false;
+    _speechAgc.reset();
+    _speechDetector.reset();
     _startedAt = null;
     _micSub?.cancel();
     _micSub = null;
     // The call is not coming back, so the server need not keep it.
     _closeSocket(1000, 'user_hangup');
     music?.callAudioActive = false;
+    music?.setDucked(false);
     unawaited(_audioBridge.stop().catchError((Object _) {}));
     _runningTools = const [];
     _noteRecording = false;
@@ -921,5 +1055,117 @@ class LiveCallController extends ChangeNotifier {
       _audioBridge.dispose();
     }
     super.dispose();
+  }
+}
+
+/// Lightweight speech AGC matching Discord bridge's `createSpeechAgc`.
+/// Boosts quiet voices cleanly without amplifying silence or constant hum.
+class _SpeechAgc {
+  _SpeechAgc({this.sampleRate = 16000});
+
+  final int sampleRate;
+  static const double _noiseFloor = 0.012;
+  static const double _targetRms = 0.11;
+  static const double _minGain = 0.5;
+  static const double _maxGain = 3.5;
+  static const double _attackS = 0.04;
+  static const double _releaseS = 0.45;
+  static const double _peakCeiling = 0.85;
+
+  double _gain = 1.0;
+
+  void reset() {
+    _gain = 1.0;
+  }
+
+  void process(Uint8List pcm) {
+    final count = pcm.length ~/ 2;
+    if (count == 0) return;
+    final data = ByteData.sublistView(pcm);
+    var sumSq = 0.0;
+    var peak = 0.0;
+    for (var i = 0; i < count; i++) {
+      final v = data.getInt16(i * 2, Endian.little) / 32768.0;
+      sumSq += v * v;
+      final a = v < 0 ? -v : v;
+      if (a > peak) peak = a;
+    }
+    final level = sqrt(sumSq / count);
+    if (level > _noiseFloor) {
+      final desired = (_targetRms / level).clamp(_minGain, _maxGain);
+      final tau = desired < _gain ? _attackS : _releaseS;
+      final alpha = 1.0 - exp(-(count / sampleRate) / tau);
+      _gain += (desired - _gain) * alpha;
+    }
+    final applied = peak > 0 ? min(_gain, _peakCeiling / peak) : _gain;
+    if (applied < _gain) _gain = applied;
+    if ((applied - 1.0).abs() < 0.01) return;
+    for (var i = 0; i < count; i++) {
+      final v = (data.getInt16(i * 2, Endian.little) * applied).round();
+      data.setInt16(i * 2, v.clamp(-32768, 32767), Endian.little);
+    }
+  }
+}
+
+/// Detects user speech from echo-cancelled mic audio to duck music smoothly.
+/// Mirrors `musicDucker` in `ui/src/liveAudio.ts`.
+class _UserSpeechDetector {
+  _UserSpeechDetector({this.sampleRate = 16000});
+
+  final int sampleRate;
+  double _floor = 0.005;
+  double _holdUntil = -1.0;
+  double _lastTime = 0.0;
+  double _active = 0.0;
+  double _consonants = 0.0;
+
+  void reset() {
+    _floor = 0.005;
+    _holdUntil = -1.0;
+    _lastTime = 0.0;
+    _active = 0.0;
+    _consonants = 0.0;
+  }
+
+  bool update(
+    Uint8List pcm,
+    double level,
+    double nowSecs, {
+    required bool aiSpeaking,
+  }) {
+    final elapsed = (nowSecs - _lastTime).clamp(0.0, 0.1);
+    _lastTime = nowSecs;
+    final loud = level > max(0.025, _floor * 2.5);
+    final count = pcm.length ~/ 2;
+    if (loud && count > 1) {
+      final data = ByteData.sublistView(pcm);
+      var energy = 0.0;
+      var diff = 0.0;
+      var prev = data.getInt16(0, Endian.little) / 32768.0;
+      for (var i = 1; i < count; i++) {
+        final x = data.getInt16(i * 2, Endian.little) / 32768.0;
+        energy += x * x;
+        final d = x - prev;
+        diff += d * d;
+        prev = x;
+      }
+      final seconds = count / sampleRate;
+      final s = sin(pi * 1100 / sampleRate);
+      final bright = diff > energy * (2 * s) * (2 * s);
+      _consonants = (_consonants + seconds * (bright ? 1.0 : -0.35)).clamp(
+        0.0,
+        0.18,
+      );
+      _active = _consonants > 0 ? _active + seconds : 0.0;
+      if (bright && _active >= 0.18 && _consonants >= 0.06) {
+        _holdUntil = nowSecs + 0.65;
+      }
+    } else {
+      _active = 0.0;
+      _consonants = 0.0;
+    }
+    final tau = level > _floor ? 3.0 : 0.4;
+    _floor += (level - _floor) * (1.0 - exp(-elapsed / tau));
+    return aiSpeaking || nowSecs < _holdUntil;
   }
 }

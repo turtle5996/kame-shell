@@ -4,6 +4,7 @@ import '../../models/models.dart';
 import '../../services/live_file_picker.dart';
 import '../../state/app_controller.dart';
 import '../../state/live_call_controller.dart';
+import '../../state/music_controller.dart';
 import '../../theme/kame_theme.dart';
 import '../music/playlists_screen.dart';
 import 'live_files_screen.dart';
@@ -138,6 +139,21 @@ class _LiveCallScreenState extends State<LiveCallScreen> {
     );
   }
 
+  void _openAudioSheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      backgroundColor: KameColors.panel,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (_) => _AudioMixerSheet(
+        liveCall: widget.liveCall,
+        music: widget.liveCall.music ?? widget.appController?.music,
+      ),
+    );
+  }
+
   Future<void> _chooseOutput() async {
     final call = widget.liveCall;
     if (!call.hasOutputSelector) return call.toggleSpeakerphone();
@@ -209,6 +225,12 @@ class _LiveCallScreenState extends State<LiveCallScreen> {
           appBar: AppBar(
             title: const Text('라이브 통화'),
             actions: [
+              IconButton(
+                key: const Key('live_call.audio_button'),
+                tooltip: '음향 조절',
+                icon: const Icon(Icons.tune),
+                onPressed: _openAudioSheet,
+              ),
               if (widget.appController case final controller?)
                 PlaylistsButton(controller),
               IconButton(
@@ -571,6 +593,171 @@ class _LiveCallScreenState extends State<LiveCallScreen> {
           ),
         );
       },
+    );
+  }
+}
+
+class _AudioMixerSheet extends StatelessWidget {
+  const _AudioMixerSheet({required this.liveCall, this.music});
+
+  final LiveCallController liveCall;
+  final MusicController? music;
+
+  @override
+  Widget build(BuildContext context) {
+    final listenables = <Listenable>[liveCall, ?music];
+    return ListenableBuilder(
+      listenable: Listenable.merge(listenables),
+      builder: (context, _) {
+        final targetMusic = music;
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  '음향 조절',
+                  style: TextStyle(
+                    color: KameColors.text,
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 14),
+                _VolumeSliderRow(
+                  label: '마이크',
+                  value: liveCall.micVolume,
+                  max: LiveCallController.maxAudioGain,
+                  divisions: 40,
+                  onChanged: liveCall.setMicVolume,
+                ),
+                _VolumeSliderRow(
+                  label: 'AI 음성',
+                  value: liveCall.voiceVolume,
+                  max: LiveCallController.maxAudioGain,
+                  divisions: 40,
+                  onChanged: (v) => liveCall.setVoiceVolume(v),
+                ),
+                if (targetMusic != null) ...[
+                  _VolumeSliderRow(
+                    label: '음악',
+                    value: targetMusic.volume,
+                    max: 1.0,
+                    divisions: 100,
+                    onChanged: targetMusic.setVolume,
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      const SizedBox(
+                        width: 58,
+                        child: Text(
+                          '덕킹 모드',
+                          style: TextStyle(
+                            color: KameColors.muted,
+                            fontSize: 13,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: SegmentedButton<MusicDuckingMode>(
+                          showSelectedIcon: false,
+                          segments: const [
+                            ButtonSegment(
+                              value: MusicDuckingMode.smart,
+                              label: Text('스마트'),
+                            ),
+                            ButtonSegment(
+                              value: MusicDuckingMode.aiOnly,
+                              label: Text('AI만'),
+                            ),
+                            ButtonSegment(
+                              value: MusicDuckingMode.off,
+                              label: Text('끄기'),
+                            ),
+                          ],
+                          selected: {targetMusic.duckingMode},
+                          onSelectionChanged: (selected) {
+                            targetMusic.setDuckingMode(selected.first);
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  const Text(
+                    '스마트: AI 또는 내 목소리가 들릴 때 음악을 자동으로 줄입니다.',
+                    style: TextStyle(color: KameColors.muted, fontSize: 11.5),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _VolumeSliderRow extends StatelessWidget {
+  const _VolumeSliderRow({
+    required this.label,
+    required this.value,
+    required this.max,
+    required this.divisions,
+    required this.onChanged,
+  });
+
+  final String label;
+  final double value;
+  final double max;
+  final int divisions;
+  final ValueChanged<double> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final percent = (value * 100).round();
+    return Row(
+      children: [
+        SizedBox(
+          width: 58,
+          child: Text(
+            label,
+            style: const TextStyle(color: KameColors.muted, fontSize: 13),
+          ),
+        ),
+        Expanded(
+          child: SliderTheme(
+            data: SliderTheme.of(context).copyWith(
+              activeTrackColor: KameColors.shell,
+              inactiveTrackColor: KameColors.line,
+              thumbColor: KameColors.shell,
+            ),
+            child: Slider(
+              min: 0,
+              max: max,
+              divisions: divisions,
+              value: value.clamp(0.0, max),
+              onChanged: onChanged,
+            ),
+          ),
+        ),
+        SizedBox(
+          width: 46,
+          child: Text(
+            '$percent%',
+            textAlign: TextAlign.right,
+            style: const TextStyle(
+              color: KameColors.muted,
+              fontSize: 12.5,
+              fontFeatures: [FontFeature.tabularFigures()],
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

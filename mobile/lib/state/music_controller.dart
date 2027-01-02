@@ -11,6 +11,25 @@ import '../services/kame_api.dart';
 
 typedef MusicSender = bool Function(Map<String, dynamic> command);
 
+/// Controls how music volume is lowered during live voice calls.
+enum MusicDuckingMode {
+  smart,
+  aiOnly,
+  off;
+
+  String toWire() => switch (this) {
+    MusicDuckingMode.smart => 'smart',
+    MusicDuckingMode.aiOnly => 'ai_only',
+    MusicDuckingMode.off => 'off',
+  };
+
+  static MusicDuckingMode fromWire(String? value) => switch (value) {
+    'ai_only' => MusicDuckingMode.aiOnly,
+    'off' => MusicDuckingMode.off,
+    _ => MusicDuckingMode.smart,
+  };
+}
+
 class MusicQueueEntry {
   const MusicQueueEntry({required this.title, this.channel});
   final String title;
@@ -48,7 +67,102 @@ class MusicController extends ChangeNotifier {
   bool _disposed = false;
   bool _seeking = false;
   int _generation = 0;
+  static const double duckFactor = 0.15;
   double _volume = 1;
+  double _appliedVolume = 1;
+  bool _ducked = false;
+  MusicDuckingMode _duckingMode = MusicDuckingMode.smart;
+  Timer? _duckRampTimer;
+  void Function(double volume)? onVolumeChanged;
+  void Function(MusicDuckingMode mode)? onDuckingModeChanged;
+
+  double get volume => _volume;
+  bool get ducked => _ducked;
+  MusicDuckingMode get duckingMode => _duckingMode;
+  double get _targetVolume =>
+      _volume * (_ducked && _duckingMode != MusicDuckingMode.off ? duckFactor : 1.0);
+
+  void loadAudioPrefs({double? volume, MusicDuckingMode? duckingMode}) {
+    var changed = false;
+    if (volume != null && volume.isFinite) {
+      _volume = volume.clamp(0.0, 1.0);
+      changed = true;
+    }
+    if (duckingMode != null) {
+      _duckingMode = duckingMode;
+      changed = true;
+    }
+    if (changed) {
+      _applyEffectiveVolume(immediate: true);
+      _notify();
+    }
+  }
+
+  void setVolume(double value, {bool syncRemote = true}) {
+    if (!value.isFinite) return;
+    final next = value.clamp(0.0, 1.0);
+    if ((next - _volume).abs() < 0.001) return;
+    _volume = next;
+    _applyEffectiveVolume(immediate: true);
+    if (syncRemote && _remote) {
+      _send?.call({'action': 'volume', 'volume': next});
+    }
+    onVolumeChanged?.call(next);
+    _notify();
+  }
+
+  void setDuckingMode(MusicDuckingMode mode) {
+    if (_duckingMode == mode) return;
+    _duckingMode = mode;
+    if (mode == MusicDuckingMode.off) {
+      _ducked = false;
+    }
+    _applyEffectiveVolume(immediate: false);
+    onDuckingModeChanged?.call(mode);
+    _notify();
+  }
+
+  void setDucked(bool value) {
+    final effective = value && _duckingMode != MusicDuckingMode.off;
+    if (_ducked == effective) return;
+    _ducked = effective;
+    _applyEffectiveVolume(immediate: false);
+  }
+
+  void _applyEffectiveVolume({required bool immediate}) {
+    final target = _targetVolume;
+    _duckRampTimer?.cancel();
+    _duckRampTimer = null;
+    if (immediate || (_appliedVolume - target).abs() < 0.005) {
+      _appliedVolume = target;
+      unawaited(_player?.setVolume(_appliedVolume));
+      return;
+    }
+    // Fast attack when ducking down so AI speech is heard immediately; smooth release up.
+    final down = target < _appliedVolume;
+    final steps = down ? 2 : 6;
+    final start = _appliedVolume;
+    var step = 0;
+    _duckRampTimer = Timer.periodic(
+      Duration(milliseconds: down ? 15 : 40),
+      (timer) {
+        if (_disposed) {
+          timer.cancel();
+          return;
+        }
+        step++;
+        if (step >= steps) {
+          _appliedVolume = target;
+          timer.cancel();
+          _duckRampTimer = null;
+        } else {
+          final t = step / steps;
+          _appliedVolume = start + (target - start) * t;
+        }
+        unawaited(_player?.setVolume(_appliedVolume));
+      },
+    );
+  }
   Duration _seekOffset = Duration.zero;
   Duration _position = Duration.zero;
   StreamSubscription<Duration>? _positionSub;
@@ -225,7 +339,12 @@ class MusicController extends ChangeNotifier {
   bool get _ownsAudioSession => defaultTargetPlatform == TargetPlatform.iOS;
 
   /// Whether a call holds the audio session, also while it reconnects.
-  bool callAudioActive = false;
+  bool _callAudioActive = false;
+  bool get callAudioActive => _callAudioActive;
+  set callAudioActive(bool active) {
+    _callAudioActive = active;
+    if (!active) setDucked(false);
+  }
 
   Future<void> _activateAudioSession() async {
     if (callAudioActive) return;
@@ -310,9 +429,11 @@ class MusicController extends ChangeNotifier {
         if (_remote) stop(remote: true);
       case 'volume':
         final v = message['volume'];
-        if (v is num) {
+        if (v is num && v.isFinite) {
           _volume = v.clamp(0, 1).toDouble();
-          unawaited(_player?.setVolume(_volume));
+          _applyEffectiveVolume(immediate: true);
+          onVolumeChanged?.call(_volume);
+          _notify();
         }
       case 'autoplay':
         autoplay = message['autoplay'] == true;
@@ -474,7 +595,8 @@ class MusicController extends ChangeNotifier {
         headers: {'Authorization': 'Bearer ${target.token}'},
       );
       if (generation != _generation) return;
-      await player.setVolume(_volume);
+      _appliedVolume = _targetVolume;
+      await player.setVolume(_appliedVolume);
       if (generation != _generation) return;
       if (append) {
         _queue.add(item.query);
@@ -548,7 +670,8 @@ class MusicController extends ChangeNotifier {
         headers: {'Authorization': 'Bearer ${server.token}'},
       );
       if (generation != _generation) return;
-      await player.setVolume(_volume);
+      _appliedVolume = _targetVolume;
+      await player.setVolume(_appliedVolume);
       if (generation != _generation) return;
       _seeking = false;
       if (wasPlaying) unawaited(_setPlaying(true));
@@ -609,6 +732,8 @@ class MusicController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _generation++;
+    _duckRampTimer?.cancel();
+    _duckRampTimer = null;
     if (_notificationEvents != null) {
       _syncNotification();
       unawaited(_notificationEvents?.cancel());

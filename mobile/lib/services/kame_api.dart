@@ -208,13 +208,17 @@ class HttpKameApi implements KameApi {
       return await request.timeout(
         slow ? const Duration(seconds: 90) : requestTimeout,
       );
-    } catch (e) {
-      if (e is TimeoutException ||
-          e is SocketException ||
-          e is http.ClientException) {
-        onUnreachable?.call();
-      }
-      throw ApiException('서버에 연결할 수 없습니다: $e');
+    } on TimeoutException {
+      onUnreachable?.call();
+      throw const ApiException('서버 응답 시간이 초과되었습니다.');
+    } on SocketException {
+      onUnreachable?.call();
+      throw const ApiException('서버에 연결할 수 없습니다.');
+    } on http.ClientException {
+      onUnreachable?.call();
+      throw const ApiException('서버에 연결할 수 없습니다.');
+    } catch (_) {
+      throw const ApiException('서버에 연결할 수 없습니다.');
     }
   }
 

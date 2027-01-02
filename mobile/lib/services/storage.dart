@@ -52,11 +52,67 @@ abstract class AppStorage {
   Future<void> saveNotificationPrefs(NotificationPrefs prefs);
 }
 
-class PrefsAppStorage implements AppStorage {
+class AudioPrefs {
+  const AudioPrefs({
+    this.micVolume = 1.0,
+    this.voiceVolume = 1.0,
+    this.musicVolume = 0.6,
+    this.musicDucking = 'smart',
+  });
+
+  final double micVolume;
+  final double voiceVolume;
+  final double musicVolume;
+  final String musicDucking;
+
+  AudioPrefs copyWith({
+    double? micVolume,
+    double? voiceVolume,
+    double? musicVolume,
+    String? musicDucking,
+  }) => AudioPrefs(
+    micVolume: micVolume ?? this.micVolume,
+    voiceVolume: voiceVolume ?? this.voiceVolume,
+    musicVolume: musicVolume ?? this.musicVolume,
+    musicDucking: musicDucking ?? this.musicDucking,
+  );
+
+  Map<String, dynamic> toJson() => {
+    'micVolume': micVolume,
+    'voiceVolume': voiceVolume,
+    'musicVolume': musicVolume,
+    'musicDucking': musicDucking,
+  };
+
+  factory AudioPrefs.fromJson(Map<String, dynamic> json) {
+    double readDouble(String key, double fallback, double max) {
+      final v = json[key];
+      if (v is num && v.isFinite) return v.toDouble().clamp(0.0, max);
+      return fallback;
+    }
+
+    final rawDuck = json['musicDucking'];
+    final duck = rawDuck == 'ai_only' || rawDuck == 'off' ? rawDuck as String : 'smart';
+    return AudioPrefs(
+      micVolume: readDouble('micVolume', 1.0, 2.0),
+      voiceVolume: readDouble('voiceVolume', 1.0, 2.0),
+      musicVolume: readDouble('musicVolume', 0.6, 1.0),
+      musicDucking: duck,
+    );
+  }
+}
+
+abstract interface class AudioPrefsStorage {
+  Future<AudioPrefs> loadAudioPrefs();
+  Future<void> saveAudioPrefs(AudioPrefs prefs);
+}
+
+class PrefsAppStorage implements AppStorage, AudioPrefsStorage {
   PrefsAppStorage([SharedPreferences? prefs]) : _prefs = prefs;
 
   static const String connectionKey = 'kame.server_connection';
   static const String notificationPrefsKey = 'kame.notification_prefs';
+  static const String audioPrefsKey = 'kame.audio_prefs';
 
   SharedPreferences? _prefs;
 
@@ -135,5 +191,28 @@ class PrefsAppStorage implements AppStorage {
       notificationPrefsKey,
       jsonEncode(prefsValue.toJson()),
     );
+  }
+
+  @override
+  Future<AudioPrefs> loadAudioPrefs() async {
+    final prefs = await _instance();
+    final raw = prefs.getString(audioPrefsKey);
+    if (raw == null || raw.isEmpty) return const AudioPrefs();
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) return AudioPrefs.fromJson(decoded);
+      if (decoded is Map) {
+        return AudioPrefs.fromJson(Map<String, dynamic>.from(decoded));
+      }
+    } catch (_) {
+      return const AudioPrefs();
+    }
+    return const AudioPrefs();
+  }
+
+  @override
+  Future<void> saveAudioPrefs(AudioPrefs prefsValue) async {
+    final prefs = await _instance();
+    await prefs.setString(audioPrefsKey, jsonEncode(prefsValue.toJson()));
   }
 }

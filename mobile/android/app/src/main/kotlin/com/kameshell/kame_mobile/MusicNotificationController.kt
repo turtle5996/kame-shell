@@ -29,7 +29,7 @@ import java.util.concurrent.Future
 class MusicNotificationController(private val context: Context, messenger: BinaryMessenger) {
     private companion object {
         const val CHANNEL = "kame_music"
-        const val ID = 4723
+        const val ID = MusicPlaybackService.NOTIFICATION_ID
         const val CONTROL = "com.kameshell.kame_mobile.MUSIC_CONTROL"
     }
 
@@ -171,7 +171,13 @@ class MusicNotificationController(private val context: Context, messenger: Binar
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "정지", button("stop"))
             .setStyle(MediaStyle().setMediaSession(current.sessionToken).setShowActionsInCompactView(0, 1, 2))
             .build()
-        manager.notify(ID, notification)
+        if (playing) {
+            if (!MusicPlaybackService.start(context, notification)) {
+                manager.notify(ID, notification)
+            }
+        } else {
+            manager.notify(ID, notification)
+        }
     }
 
     private fun loadArt(url: String?) {
@@ -206,6 +212,7 @@ class MusicNotificationController(private val context: Context, messenger: Binar
             context.unregisterReceiver(receiver)
         }
         session = null
+        MusicPlaybackService.stop()
         manager.cancel(ID)
     }
 

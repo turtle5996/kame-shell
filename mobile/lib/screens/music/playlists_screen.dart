@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../models/models.dart';
 import '../../services/kame_api.dart';
 import '../../state/app_controller.dart';
+import '../../state/music_controller.dart';
 import '../../theme/kame_theme.dart';
 
 class PlaylistsButton extends StatelessWidget {
@@ -232,6 +233,112 @@ class MiniPlayer extends StatelessWidget {
     );
   }
 
+  void _showVolumeSheet(BuildContext context, MusicController music) {
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      backgroundColor: KameColors.panel,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (context) => ListenableBuilder(
+        listenable: music,
+        builder: (context, _) {
+          final percent = (music.volume * 100).round();
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    '음악 음향 조절',
+                    style: TextStyle(
+                      color: KameColors.text,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      const SizedBox(
+                        width: 58,
+                        child: Text(
+                          '음악',
+                          style: TextStyle(color: KameColors.muted, fontSize: 13),
+                        ),
+                      ),
+                      Expanded(
+                        child: Slider(
+                          min: 0,
+                          max: 1,
+                          divisions: 100,
+                          activeColor: KameColors.shell,
+                          value: music.volume.clamp(0.0, 1.0),
+                          onChanged: music.setVolume,
+                        ),
+                      ),
+                      SizedBox(
+                        width: 46,
+                        child: Text(
+                          '$percent%',
+                          textAlign: TextAlign.right,
+                          style: const TextStyle(
+                            color: KameColors.muted,
+                            fontSize: 12.5,
+                            fontFeatures: [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      const SizedBox(
+                        width: 58,
+                        child: Text(
+                          '덕킹 모드',
+                          style: TextStyle(color: KameColors.muted, fontSize: 13),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: SegmentedButton<MusicDuckingMode>(
+                          showSelectedIcon: false,
+                          segments: const [
+                            ButtonSegment(
+                              value: MusicDuckingMode.smart,
+                              label: Text('스마트'),
+                            ),
+                            ButtonSegment(
+                              value: MusicDuckingMode.aiOnly,
+                              label: Text('AI만'),
+                            ),
+                            ButtonSegment(
+                              value: MusicDuckingMode.off,
+                              label: Text('끄기'),
+                            ),
+                          ],
+                          selected: {music.duckingMode},
+                          onSelectionChanged: (selected) {
+                            music.setDuckingMode(selected.first);
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final music = controller.music;
@@ -347,6 +454,16 @@ class MiniPlayer extends StatelessWidget {
                       tooltip: '다음 곡',
                       onPressed: music.next,
                       icon: const Icon(Icons.skip_next),
+                    ),
+                    IconButton(
+                      tooltip: '음악 볼륨',
+                      onPressed: () => _showVolumeSheet(context, music),
+                      icon: Icon(
+                        music.volume <= 0.001
+                            ? Icons.volume_off
+                            : Icons.volume_up,
+                        size: 20,
+                      ),
                     ),
                   ],
                   IconButton(

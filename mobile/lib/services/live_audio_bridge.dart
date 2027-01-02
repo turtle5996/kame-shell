@@ -86,8 +86,19 @@ abstract interface class AudioOutputRouter {
   Future<bool> selectOutput(int id);
 }
 
+abstract interface class AudioVolumeController {
+  Future<void> setOutputVolume(double volume);
+}
+
 class MethodChannelLiveAudioBridge
-    implements LiveAudioBridge, AudioOutputRouter {
+    implements LiveAudioBridge, AudioOutputRouter, AudioVolumeController {
+  @override
+  Future<void> setOutputVolume(double volume) async {
+    await _methodChannel.invokeMethod<void>(
+      'setOutputVolume',
+      volume.clamp(0.0, 2.0),
+    );
+  }
   @override
   Future<List<AudioOutput>> listOutputs() async {
     final items = await _methodChannel.invokeListMethod<dynamic>('listOutputs');

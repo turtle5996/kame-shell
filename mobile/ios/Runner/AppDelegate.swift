@@ -170,6 +170,7 @@ private final class LiveAudioBridge: NSObject, FlutterStreamHandler, AVAudioPlay
   /// the input format of the inactive session, and its tap then never delivers audio.
   private var engine: AVAudioEngine?
   private var playerNode: AVAudioPlayerNode?
+  private var outputVolume: Float = 1.0
   private var playerFormat: AVAudioFormat?
   private var configChangeObserver: NSObjectProtocol?
   private var sessionActive = false
@@ -285,6 +286,15 @@ private final class LiveAudioBridge: NSObject, FlutterStreamHandler, AVAudioPlay
       isMuted = muted
       stateLock.unlock()
       result(nil)
+    case "setOutputVolume":
+      let vol = (call.arguments as? NSNumber)?.floatValue ?? 1.0
+      let clamped = max(0.0, min(2.0, vol))
+      audioQueue.async { [weak self] in
+        guard let self = self else { return }
+        self.outputVolume = clamped
+        self.playerNode?.volume = clamped
+        DispatchQueue.main.async { result(nil) }
+      }
     case "setSpeakerphone":
       let enabled = (call.arguments as? Bool) ?? true
       audioQueue.async { [weak self] in
@@ -502,6 +512,7 @@ private final class LiveAudioBridge: NSObject, FlutterStreamHandler, AVAudioPlay
     }
 
     self.engine = engine
+    player.volume = outputVolume
     playerNode = player
     playerFormat = format
 
